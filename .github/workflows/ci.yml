@@ -40,6 +40,20 @@ jobs:
           "./forge${EXT}" --selftest
           "./forge${EXT}" --provider demo -p "hello"
 
+  go-race:
+    name: go 1.26 -race (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Run Go race detector
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./...
+
   legacy-ts:
     name: legacy-ts (node 24 / ubuntu)
     runs-on: ubuntu-latest

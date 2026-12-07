@@ -2,25 +2,31 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.3.0] - 2026-12-07
 
 ### 重大架构演进：基于 Mirelth-Synth v8.0 的 Go 单二进制旗舰版（v0.3.0）
 
 - **底座升级为 Mirelth-Synth v8.0**：仓库根目录切换为零 CGO 单二进制 Go 工程（`github.com/Mirelth/Mirelth-Forge`），直接消费已发布的 `github.com/Mirelth/Mirelth-Synth/v8/synth/pkg`；原 TypeScript/Node `v0.2.0` 版本归档至 `legacy-ts/`。
 - **零 CGO 全屏终端 TUI + 启动动画 + 首次环境引导 (`internal/tui`)**：
-  - 支持 24-bit TrueColor 熔炉像素 `F` Logo 启动动效与极简 Hero Banner，底部对齐显示模式/模型/思考强度/上下文预算状态栏。
+  - 支持 24-bit TrueColor 熔炉像素 `F` Logo 启动动效与极简 Hero Banner，底部对齐显示模式/模型/思考强度/上下文预算/Token 费用状态栏。
   - 无 API Key 启动交互 TUI 时不再闪退，自动弹出交互式环境配置引导向导（随时可用 `/setup`、`Ctrl+G` 或 `--setup` 呼出），一站式配置服务商、接口地址、API Key（`0600` 权限单独存 `~/.forge/credentials.json`，`config.json` 不落盘密钥）、模型、上下文长度（`/context`）与思考强度（`/thinking`）。
-  - 支持双端 Windows/Unix 原始控制台与窗口尺寸监听、CJK 宽字符精确折行与光标定位、Markdown/Diff 语法着色、思考过程折叠（`Ctrl+T`）、Plan/Build 快捷切换（`Ctrl+P`/`Shift+Tab`）、`/命令` 与 `@文件` 实时自动补全弹窗，以及彩色 Diff 授权审批框。保留 `--no-tui` 回退轻量行式 REPL。
+  - 支持双端 Windows/Unix 原始控制台与窗口尺寸监听、CJK 宽字符精确折行与光标定位、全语言代码块语法高亮、Markdown 表格渲染、多行编辑（`Shift+Enter`）、外部编辑器（`Ctrl+X`/`/editor`）、系统剪贴板贴图（`Ctrl+V`/`/paste`）、实时 Mid-turn 纠偏、思考过程折叠（`Ctrl+T`）、Plan/Build 快捷切换（`Ctrl+P`/`Shift+Tab`）、`/命令` 与 `@文件` 实时自动补全弹窗，以及彩色 Diff 授权审批框。保留 `--no-tui` 回退轻量行式 REPL。
+  - 渲染热路径优化：O(1) 缓存快照计数、系统提示词 Token 估算缓存及流式 30fps（33ms）帧率合并节流，消除流式输出期间重复派生 `git` 子进程与磁盘重读开销。
+- **标准生态协议与内建 Coding Eval (`internal/runtime`, `internal/eval`)**：
+  - 新增标准 **ACP**（Agent Client Protocol）全双工 Stdio 服务（`--acp`，适配 Zed / JetBrains / Neovim）与双向 JSON-RPC 2.0 Stdio 服务（`--rpc`），支持 `session/request_permission` 与 `session/cancel`。
+  - 强化 `--serve-agui` SSE 服务：支持 `--agui-token` / `FORGE_AGUI_TOKEN` Bearer 鉴权与回环 Origin 限制，无令牌时自动收敛到 `127.0.0.1`。
+  - 新增内置 20+ 用例 Coding Eval 基准评测框架（`--eval --eval-suite smoke|coding|all --eval-json`），涵盖 bugfix、跨文件重构、特性实现、安全加固、并发修复与 Plan 只读保护。
 - **专业化 Subagent 与子代理团队 (`internal/team`)**：
-  - 内置 5 大角色（`explorer`、`architect`、`coder`、`reviewer`、`tester`）并支持加载 `~/.forge/agents/*.md` 与 `.forge/agents/*.md` 自定义角色（可按角色覆盖服务商、模型、思考强度与权限）。
-  - 写入型角色支持自动创建隔离 `git worktree` 并行开发，完成后捕获 Unified Diff 并在 `/team apply <成员>` 时先建快照再安全合回主工作区；升级 `spawn_agent` 工具并新增 `team_board` 工具。
+  - 内置 5 大角色（`explorer`、`architect`、`coder`、`reviewer`、`tester`）并支持加载 `~/.forge/agents/*.md` 与 `.forge/agents/*.md` 自定义角色（可按角色覆盖服务商、模型、思考强度与权限，且切换服务商时严格隔离 API Key）。
+  - 写入型角色支持自动创建隔离 `git worktree` 并行开发，完成后捕获 Unified Diff 并在 `/team apply <成员>` 时先建快照再安全合回主工作区（支持冲突自动解决子代理）；升级 `spawn_agent` 工具并新增 `team_board` 工具。
   - 新增 `/agents`、`/team`（别名 `/swarm`）四阶段协作流水线（规划 → 并行执行 → Reviewer 交叉审查 → 汇总交付）、`/team board` 共享任务与消息板、TUI 实时动态子代理进度面板，以及接通 Synth v8.0 原生 `NewDebate` 的 `/debate` 多代理正反辩论。
-- **多模态工具桥接、Agent Skills、配置化 Hooks 与网页搜索**：
+- **多模态工具桥接、Agent Skills、配置化 Hooks、后台任务与 LSP/MCP 增强**：
   - 打通 `--image` / `@shot.png` 到 Synth `NewMultimodalProvider`（`StreamMultimodal`）的端到端图片传递，新增 `analyze_image` 工具并在“图文 + `@代码`”混合场景自动桥接视觉分析结果进入完整 Agent 工具循环。
-  - 补齐 `web_search`（Brave / Bing / 免密钥 DuckDuckGo，全链路 SSRF 校验）、渐进披露 Agent Skills（`use_skill` + `/skills`），以及带 SHA-256 内容哈希信任门控的 `PreToolUse` / `PostToolUse` Hooks（`/hooks` + `/hooks-trust`）。
-  - 整合路径穿越防护、双语义 Shell 解析、跨平台进程树超时清理、全仓库 UTF-8 安全截断（`internal/textutil`）、SHA-256 信任门控的持久化权限与项目 MCP（完整桥接 tools/resources/prompts）、Ed25519 签名校验的 `wazero` WASM 插件沙箱，以及多语言常驻热启动 LSP（TS/JS、Python、Go、Rust）。
-- **非线性会话树 + 分支 Memory 隔离 + Git 影子快照 + AG-UI 服务端**：支持 `/tree`、`/fork`、`/checkout` 与 `/undo` 同步回退（原分支保留在 `undo-<id>`），底层 Synth SQLite Memory 按 `<treeID>:<branch>` 分支隔离；支持 `--serve-agui` 直接输出标准 AG-UI SSE HTTP 服务。
-- **发版与许可规范化**：新增 MIT + Apache-2.0 [`NOTICE`](NOTICE)，升级跨平台 6 目标零 CGO 静态交叉编译与 `SHA256SUMS.txt` 发布流水线。
+  - 新增后台任务管理器（`bash(background=true)` + `/tasks`）、会话任务步骤清单（`todo_write` + `/todo`）、超长工具输出溢写与分页读取（`read_tool_output`）、跨会话持久记忆（`memory_read`/`memory_save` + `/memory`）以及 `.gitignore` 感知检索。
+  - 补齐 `web_search`（Brave / Bing / 免密钥 DuckDuckGo，全链路 `SafeDialContext` 防 DNS Rebinding）、渐进披露 Agent Skills（`use_skill` + `/skills`），以及带 SHA-256 内容哈希信任门控的 `PreToolUse` / `PostToolUse` Hooks（`/hooks` + `/hooks-trust`）。
+  - 整合路径穿越防护、双语义 Shell 解析、OS 级命令沙箱（`sandbox-exec`/`bwrap` 屏蔽 `~/.ssh` 等敏感凭证读访问）、读写锁屏障（`rwBarrier` 保证路径写与全局变更操作严格互斥）、跨平台进程树超时清理、全仓库 UTF-8 安全截断（`internal/textutil`）、SHA-256 信任门控的持久化权限与项目 MCP（完整桥接 tools/resources/prompts）、Ed25519 签名校验的 `wazero` WASM 插件沙箱，以及多语言常驻热启动 LSP（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断）。
+- **非线性会话树 + 分支 Memory 隔离 + Git 影子快照 + 日志静默收口**：支持 `/tree`、`/fork`、`/checkout` 与 `/undo` 同步回退（原分支保留在 `undo-<id>`），会话树并发读加锁保护，底层 Synth SQLite Memory 按 `<treeID>:<branch>` 分支隔离；默认静默内部 `slog` 防止污染 TUI/stderr，支持 `--debug-log <路径>` 或 `FORGE_DEBUG_LOG` 定向输出调试日志。
+- **发版与许可规范化**：新增 MIT + Apache-2.0 [`NOTICE`](NOTICE)，对齐仓库路径为 `github.com/Mirelth/Mirelth-Forge`，升级跨平台 6 目标零 CGO 静态交叉编译与 `SHA256SUMS.txt` 发布流水线。
 
 ### 新增与优化（TS 第五轮收口，现归档于 `legacy-ts/`）
 

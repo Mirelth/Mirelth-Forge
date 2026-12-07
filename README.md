@@ -25,11 +25,11 @@ flowchart TB
 | 维度 | Forge (Synth v8.0 底座) | Claude Code | OpenCode | Codex CLI | Pi |
 | --- | --- | --- | --- | --- | --- |
 | **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
-| **模型底座与容灾** | **10+ Synth Provider + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
-| **扩展沙箱** | **OS 沙箱 + Ed25519 签名 WASM (`wazero`) + SHA-256 信任 MCP** | MCP / Hook | MCP / LSP | Seatbelt / Landlock | JS Extension |
-| **会话与回滚** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照与旁路 `.env` 同步回退** | 线性会话 + 检查点 | 会话历史 + Undo | 线性会话 | 树状会话 |
-| **代码反馈** | **全屏 TUI Diff 弹窗 + 常驻热启动多语言 LSP 增量 `didChange` 诊断** | TUI + LSP | TUI + LSP | TUI | 极简 TUI |
-| **远程与生态协议** | **原生一键输出 `--serve-agui` SSE 协议** | 封闭 CLI | Server 模式 | 封闭 CLI | RPC |
+| **模型底座与容灾** | **12+ Synth Provider + 内置定价/缓存优化 + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **扩展与权限** | **OS 沙箱(敏感凭证读隔离) + 三态规则(Allow/Ask/Deny) + Ed25519 WASM + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
+| **会话与记忆** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照同步回退 + 跨会话 `MEMORY.md`** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
+| **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
+| **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
 
 ---
 
@@ -42,12 +42,12 @@ flowchart TB
 ### 2. 从源码构建（需要 Go 1.26+）
 
 ```bash
-git clone https://github.com/Mirelth/MIirelth-Forge.git && cd MIirelth-Forge
+git clone https://github.com/Mirelth/Mirelth-Forge.git && cd Mirelth-Forge
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/forge ./cmd/forge
 ./bin/forge --version
 ```
 
-> 亦可通过 `go install github.com/Mirelth/Mirelth-Forge/cmd/forge@latest` 安装（需 Go module 路径与仓库大小写对齐后生效）。
+> 亦可通过 `go install github.com/Mirelth/Mirelth-Forge/cmd/forge@latest` 直接安装（Go 1.26+）。
 
 ---
 
@@ -77,11 +77,19 @@ forge --base-url http://localhost:8000/v1 --model my-model
 forge --image screenshot.png run "结合截图和 @internal/runtime/engine.go 定位布局问题"
 echo "扫描仓库中的潜在竞态" | forge -p
 
-# 6. 启动标准 AG-UI SSE HTTP 服务（同时提供 /healthz 与 /agui）
-forge --serve-agui :8090
+# 6. 启动标准 AG-UI SSE HTTP 服务（无 --agui-token 时默认仅绑定 127.0.0.1，外网监听需设置令牌）
+forge --serve-agui 127.0.0.1:8090
+forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
+
+# 7. 启动标准 ACP (Agent Client Protocol) 或双向 JSON-RPC 2.0 Stdio 服务
+forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
+forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
+
+# 8. 运行内置 Coding Eval 基准评测（20 用例 coding 套件 / smoke / all + JSON 报告导出）
+forge --provider demo --eval --eval-suite smoke
 ```
 
-首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。API 密钥仅从环境变量读取，不会写入配置文件。
+首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 
 ---
 
@@ -93,7 +101,10 @@ forge --serve-agui :8090
 | --- | --- |
 | `Tab` | 触发或切换 `@文件/@目录/@图片` 模糊补全与 `/斜杠命令` 自动补全 |
 | `↑` / `↓` | 在补全弹窗中选择候选；弹窗关闭时浏览历史输入 |
-| `Enter` | 补全弹窗打开时确认选中项；否则提交消息或执行斜杠命令 |
+| `Enter` / `Shift+Enter` | 提交消息（流式运行中提交即注入 **Mid-turn 实时纠偏**）；`Shift+Enter` / `Alt+Enter` 多行换行 |
+| `Ctrl+V` / `/paste` | 直接从系统剪贴板粘贴截图挂载到下一条多模态消息 |
+| `Ctrl+X` / `/editor` | 唤起外部 `$VISUAL` / `$EDITOR` 编写长提示词并载入 |
+| `Alt+M` / `/mouse` | 切换鼠标滚轮捕获与终端原生拖选复制 |
 | `Ctrl+P` / `Shift+Tab` | 在 Build（可读写）与 Plan（只读规划）模式间即时切换（弹窗打开时 `Shift+Tab` 向上切换候选） |
 | `Ctrl+T` | 展开 / 折叠模型推理思考过程（Thinking） |
 | `PgUp` / `PgDn` / 鼠标滚轮 | 上下滚动历史对话流；`End` 回到最新输出 |
@@ -112,6 +123,12 @@ forge --serve-agui :8090
 | `/setup`（或 `Ctrl+G`） | 打开交互式环境引导向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度） |
 | `/thinking <级别>` | 查看或热切换思考强度（`off` / `low` / `medium` / `high`） |
 | `/context <长度>` | 查看或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`） |
+| `/compact [重点]` | 语义压缩早期对话，释放上下文窗口（原历史保留在 `pre-compact-*` 分支） |
+| `/cost` | 查看本会话 Token 用量、上下文占用比例与估算费用 |
+| `/resume [id\|latest]` | 列出或恢复历史会话（亦支持 CLI 参数 `-c` / `--resume`） |
+| `/tasks [output\|kill]` | 查看、读取输出或终止 `bash(background=true)` 后台任务 |
+| `/todo` | 查看当前会话的任务步骤清单 |
+| `/commands` | 查看 `~/.forge/commands/*.md` 与 `.forge/commands/*.md` 自定义斜杠模板命令 |
 | `/agents` | 查看内置（`explorer`/`architect`/`coder`/`reviewer`/`tester`）与 `.forge/agents/*.md` 自定义子代理角色 |
 | `/team <目标>`（别名 `/swarm`） | 启动多角色子代理团队（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 汇总交付），TUI 实时展示进度看板 |
 | `/team board` / `/team apply <成员>` | 查看子代理共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
@@ -122,15 +139,17 @@ forge --serve-agui :8090
 | `/undo [编号] [--keep-chat]` | 从 Git 影子快照 `refs/forge/checkpoints/*` 回滚代码（默认同步回退对话树，原对话保留在 `undo-<id>` 分支） |
 | `/checkpoints` | 列出本会话所有已创建的代码与对话检查点 |
 | `/diff` | 显示当前工作区未提交的彩色 Unified Diff |
-| `/allow [规则] [--save]` | 查看或新增会话/项目级持久化权限规则 |
-| `/deny <规则>` | 撤销会话内授权规则 |
-| `/at <关键词>` | 模糊检索工作区路径（对话中直接输入 `@片段` 即可自动注入文件内容或图片） |
-| `/image <路径>` | 挂载 `png/jpg/webp/gif` 图片到下一条多模态消息（自动路由至 Synth `MultimodalProvider`） |
-| `/mcp` / `/mcp-trust` | 查看 MCP 工具/资源/提示词状态，或按 SHA-256 信任项目级 `.forge/mcp.json` |
+| `/allow [规则] [--save]` | 查看或新增三态权限规则（支持 `allow:`/`ask:`/`deny:` 前缀与 `web_fetch:<域名>`） |
+| `/deny <规则> [--block] [--save]` | 撤销授权规则或新增拒绝黑名单规则（Deny > Ask > Allow） |
+| `/memory [add\|global\|clear]` | 查看或管理跨会话持久记忆（`<dataDir>/memory/*.md`，`memory_read`/`memory_save` 工具可用） |
+| `/models [服务商]` | 查看内置模型目录、上下文窗口与 Token/Cache 定价 |
+| `/at <关键词>` | 模糊检索工作区路径（遵循 `.gitignore`，对话中 `@片段` 自动注入；`read_file` 支持 `.ipynb`） |
+| `/image <路径>` / `/paste` | 挂载图片文件或直接粘贴剪贴板截图到下一条多模态消息 |
+| `/mcp` / `/mcp-trust` | 查看 MCP 工具/资源/提示词状态（支持 Stdio 与远程 Streamable HTTP/SSE），或按 SHA-256 信任项目级 `.forge/mcp.json` |
 | `/hooks` / `/hooks-trust` | 查看 `PreToolUse` / `PostToolUse` 钩子，或按 SHA-256 信任项目级 `.forge/hooks.json` |
 | `/skills` | 查看 `~/.forge/skills` 与 `.forge/skills` 下已发现的 Agent Skills（按需 `use_skill` 加载） |
-| `/lsp` | 查看常驻多语言 LSP 支持（TS/JS、Python、Go、Rust） |
-| `/wasm` | 查看 `.forge/wasm/` 下已通过 Ed25519 验签的 `wazero` 插件工具 |
+| `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断） |
+| `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |
 | `/model [名称]` / `/provider <名称>` | 运行时热切换模型与 Synth 服务商 |
 | `/clear` / `/help` / `/quit` | 清屏、查看帮助或保存退出 |
 
@@ -138,10 +157,10 @@ forge --serve-agui :8090
 
 ## 安全与信任边界
 
-- **工作区路径沙箱**：所有读写与符号链接解析（`EvalSymlinks`）均被严格限制在 `--cwd` 工作目录内，阻止目录穿越。
+- **工作区路径沙箱**：所有读写与符号链接解析（`EvalSymlinks`）均被严格限制在 `--cwd` 工作目录内，阻止目录穿越；只读 Shell 命令参数越界也会触发审批拦截。
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
-- **项目配置 SHA-256 信任门控**：仓库自带的 `.forge/mcp.json` 与 `.forge/permissions.json` 默认隔离，必须人工通过 `/mcp-trust` 或显式授权按内容哈希校验后才允许生效，任何篡改立即失效。
-- **OS 沙箱 + Ed25519 WASM 插件沙箱**：在支持平台上启用 `sandbox-exec`（macOS）与 `bubblewrap`（Linux）；第三方扩展运行在 Synth v8.0 提供的零 CGO `wazero` 沙箱中，加载前强制验证 Ed25519 公钥签名。
+- **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json` 与 `.forge/wasm/*.wasm` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust` 或显式授权校验后才允许生效。
+- **OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：在支持平台上启用 `sandbox-exec`（macOS）与 `bubblewrap`（Linux）并屏蔽 `~/.ssh`、`~/.aws`、`credentials.json` 等敏感路径读取；`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。
 
 ---
 
