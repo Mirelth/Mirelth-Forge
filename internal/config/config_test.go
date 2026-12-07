@@ -1,10 +1,17 @@
 package config
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 func TestLoadAndBuildProvider(t *testing.T) {
@@ -152,6 +159,135 @@ func TestResolveProviderAPIKeyIsolation(t *testing.T) {
 		if got := ResolveProviderAPIKey(tmp, local); got != "" {
 			t.Fatalf("expected empty key for %q, got %q", local, got)
 		}
+	}
+}
+
+func TestAnthropicNativeProviderToolCallingAndBaseURL(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FORGE_BASE_URL", "")
+	t.Setenv("SYNTH_LLM_BASE_URL", "")
+	t.Setenv("OPENAI_BASE_URL", "https://openai-only.example/v1")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:3425")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+
+	antCfg := Load(Overrides{Provider: "anthropic", DataDir: tmp, Cwd: tmp})
+	if antCfg.BaseURL != "http://127.0.0.1:3425" {
+		t.Fatalf("expected ANTHROPIC_BASE_URL, got %q", antCfg.BaseURL)
+	}
+	oaiCfg := Load(Overrides{Provider: "openai", DataDir: tmp, Cwd: tmp})
+	if oaiCfg.BaseURL != "https://openai-only.example/v1" {
+		t.Fatalf("expected OPENAI_BASE_URL for openai, got %q", oaiCfg.BaseURL)
+	}
+
+	var sawToolResult bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Fatalf("unexpected anthropic path: %s", r.URL.Path)
+		}
+		if r.Header.Get("x-api-key") != "sk-ant-test" || r.Header.Get("anthropic-version") == "" {
+			t.Fatalf("missing anthropic auth/version headers: %v", r.Header)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Stream   bool   `json:"stream"`
+			System   string `json:"system"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type      string `json:"type"`
+					Text      string `json:"text"`
+					ToolUseID string `json:"tool_use_id"`
+				} `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("invalid anthropic request JSON: %v\nbody=%s", err, string(raw))
+		}
+		for _, m := range req.Messages {
+			for _, b := range m.Content {
+				if b.Type == "tool_result" && b.ToolUseID == "toolu_1" {
+					sawToolResult = true
+				}
+			}
+		}
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")
+			_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"stream-ok\"}}\n\n")
+			_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n")
+			_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !sawToolResult {
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"main.go"}}],"model":"test","usage":{"input_tokens":12,"output_tokens":8}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"all done"}],"model":"test","usage":{"input_tokens":20,"output_tokens":5}}`)
+	}))
+	defer srv.Close()
+
+	cfg := Load(configForTestAnthropic(tmp, srv.URL))
+	p, err := BuildProvider(cfg)
+	if err != nil {
+		t.Fatalf("BuildProvider(anthropic): %v", err)
+	}
+	ctx := context.Background()
+	res1, err := p.CallTools(ctx, &synth.ToolCallRequest{
+		Messages: []synth.ChatMessage{
+			{Role: "system", Content: "be helpful"},
+			{Role: "user", Content: "check main.go"},
+		},
+		Tools: []synth.ToolDefinition{{
+			Type:     "function",
+			Function: synth.FunctionDefinition{Name: "read_file", Description: "read", Parameters: map[string]any{"type": "object"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CallTools round 1 failed: %v", err)
+	}
+	if len(res1.ToolCalls) != 1 || res1.ToolCalls[0].Name != "read_file" || !strings.Contains(res1.ToolCalls[0].Arguments, `"main.go"`) {
+		t.Fatalf("unexpected tool call parsed: %+v", res1)
+	}
+
+	res2, err := p.CallTools(ctx, &synth.ToolCallRequest{
+		Messages: []synth.ChatMessage{
+			{Role: "system", Content: "be helpful"},
+			{Role: "user", Content: "check main.go"},
+			{Role: "assistant", Content: res1.Content, ToolCalls: res1.ToolCalls},
+			{Role: "tool", ToolCallID: "toolu_1", Content: "package main"},
+		},
+	})
+	if err != nil || !sawToolResult || res2.Content != "all done" {
+		t.Fatalf("CallTools round 2 failed: res=%+v sawToolResult=%v err=%v", res2, sawToolResult, err)
+	}
+
+	ch, err := p.Stream(ctx, &synth.CompletionRequest{
+		Messages: []synth.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	var streamed strings.Builder
+	for ck := range ch {
+		if ck.Error != "" {
+			t.Fatalf("stream chunk error: %s", ck.Error)
+		}
+		streamed.WriteString(ck.Content)
+	}
+	if streamed.String() != "stream-ok" {
+		t.Fatalf("unexpected stream output: %q", streamed.String())
+	}
+}
+
+func configForTestAnthropic(tmp, baseURL string) Overrides {
+	return Overrides{
+		Provider: "anthropic",
+		BaseURL:  baseURL,
+		APIKey:   "sk-ant-test",
+		Model:    "claude-sonnet-4-5",
+		DataDir:  tmp,
+		Cwd:      tmp,
 	}
 }
 

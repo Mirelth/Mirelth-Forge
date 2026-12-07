@@ -15,7 +15,7 @@ import (
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=X.Y.Z".
-var version = "0.3.0"
+var version = "0.3.1"
 
 const synthVersionLabel = "Mirelth-Synth v8.0"
 

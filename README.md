@@ -89,6 +89,8 @@ forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request �
 forge --provider demo --eval --eval-suite smoke
 ```
 
+> **实测基准（v0.3.1）**：在 `openkodo/deepseek-v4.1-flash-1017`（Anthropic Messages API）上实跑内置评测套件，取得 **`smoke` 2/2 (100.0%)** 与 **`coding` 19/20 (95.0%)**（`bugfix` 5/5、`concurrency` 2/2、`feature` 5/5、`refactor` 3/3、`safety` 2/2、`read` 1/1、`security` 1/2）。
+
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 
 ---

@@ -319,11 +319,23 @@ func Load(ov Overrides) Config {
 		preset = Presets["openai"]
 	}
 
+	var providerBaseURL string
+	switch provider {
+	case "anthropic":
+		providerBaseURL = os.Getenv("ANTHROPIC_BASE_URL")
+	case "gemini":
+		providerBaseURL = os.Getenv("GEMINI_BASE_URL")
+	}
+	var genericBaseURL string
+	if provider != "anthropic" && provider != "gemini" && provider != "cohere" && provider != "mistral" {
+		genericBaseURL = os.Getenv("OPENAI_BASE_URL")
+	}
 	baseURL := firstNonEmpty(
 		ov.BaseURL,
 		os.Getenv("FORGE_BASE_URL"),
 		os.Getenv("SYNTH_LLM_BASE_URL"),
-		os.Getenv("OPENAI_BASE_URL"),
+		providerBaseURL,
+		genericBaseURL,
 		fc.BaseURL,
 		preset.BaseURL,
 	)
@@ -518,7 +530,7 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 		}
 		return p, nil
 	case "anthropic":
-		p, err = synth.NewAnthropicProvider(llmCfg)
+		p, err = newAnthropicProvider(llmCfg)
 	case "gemini":
 		p, err = synth.NewGeminiProvider(llmCfg)
 	case "deepseek":

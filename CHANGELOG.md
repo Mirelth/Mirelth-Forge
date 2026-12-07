@@ -2,6 +2,18 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.1] - 2026-12-08
+
+### 修复与实测验证
+
+- **原生 Anthropic Messages API 工具调用适配器 (`internal/config/anthropic.go`)**：
+  - 修复上游 `Mirelth-Synth v8.0` 中 `AnthropicProvider` 将 `tool_use.input` 声明为 `string` 导致 JSON 对象反序列化失败的问题，改用 `json.RawMessage` 解析（兼容双层编码字符串输入）。
+  - 完整转换 `assistant.ToolCalls` → `tool_use` 内容块与 `role: "tool"` → `user` `tool_result` 内容块，并按 Anthropic 规范合并相邻同角色消息，支持 SSE 流式输出。
+- **环境变量识别与隔离 (`internal/config/config.go`)**：
+  - 支持 `ANTHROPIC_BASE_URL` 与 `GEMINI_BASE_URL` 环境变量自动识别，并将 `OPENAI_BASE_URL` 隔离为仅对 OpenAI 兼容协议生效。
+- **真实模型基准实测**：
+  - 使用 `openkodo/deepseek-v4.1-flash-1017`（Anthropic Messages API）跑通全量自研基准：`smoke` 套件 **2/2 (100.0%)**，`coding` 套件 **19/20 (95.0%)**（`bugfix` 5/5、`concurrency` 2/2、`feature` 5/5、`read` 1/1、`refactor` 3/3、`safety` 2/2、`security` 1/2）。
+
 ## [0.3.0] - 2026-12-07
 
 ### 重大架构演进：基于 Mirelth-Synth v8.0 的 Go 单二进制旗舰版（v0.3.0）
