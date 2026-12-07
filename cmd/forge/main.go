@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/eval"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/tui"
 )
@@ -47,10 +48,19 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --mode <模式>        build（默认）| plan（只读规划）
   --approval <模式>    all | writes（默认）| never
   --image <路径>       附加图片（可多次传入，支持 png/jpg/webp/gif）
+  -c, --continue       恢复当前目录最近一次历史会话
+  --resume [会话ID]    恢复指定历史会话（不传 ID 则恢复最近会话）
   --no-tui             禁用全屏 TUI，使用传统行式 REPL
   -y, --yes            自动批准所有工具调用
   -p, --print          强制非交互输出
-  --serve-agui <地址>  启动 AG-UI SSE 服务（例如 :8090）
+  --serve-agui <地址>  启动 AG-UI SSE 服务（例如 127.0.0.1:8090）
+  --agui-token <令牌>  为 AG-UI 服务设置 Bearer 鉴权令牌（亦可读 FORGE_AGUI_TOKEN）
+  --rpc                    启动无头 JSON-RPC 2.0 Stdio 服务（供编辑器/脚本嵌入）
+  --acp                    启动标准 ACP（Agent Client Protocol）Stdio 服务（适配 Zed/JetBrains）
+  --eval                   运行内置 Coding Eval 基准评测并输出报告
+  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | all
+  --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
+  --debug-log <路径>       将内部调试日志写入指定文件（默认静默，不输出到 stderr）
   --selftest           运行离线自检（零网络、零密钥）
   -h, --help           显示帮助
   -v, --version        显示版本`
@@ -65,7 +75,14 @@ func run(args []string) int {
 	var noTUI bool
 	var openSetup bool
 	var selftest bool
+	var rpcMode bool
+	var acpMode bool
+	var evalMode bool
+	var evalSuite string
+	var evalJSON string
 	var serveAGUI string
+	var aguiToken string
+	var debugLogPath string
 	var images []string
 	var positional []string
 
@@ -91,8 +108,42 @@ func run(args []string) int {
 			return 0
 		case "--selftest":
 			selftest = true
+		case "--rpc":
+			rpcMode = true
+		case "--acp":
+			acpMode = true
+		case "--eval":
+			evalMode = true
+		case "--eval-suite":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			evalSuite, i = v, ni
+		case "--eval-json":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			evalJSON, i = v, ni
 		case "--no-tui":
 			noTUI = true
+		case "-c", "--continue":
+			ov.ResumeSession = "latest"
+		case "--resume":
+			if idx := strings.IndexByte(arg, '='); idx >= 0 {
+				ov.ResumeSession = strings.TrimSpace(arg[idx+1:])
+				if ov.ResumeSession == "" {
+					ov.ResumeSession = "latest"
+				}
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				ov.ResumeSession = strings.TrimSpace(args[i+1])
+				i++
+			} else {
+				ov.ResumeSession = "latest"
+			}
 		case "--setup":
 			openSetup = true
 		case "-y", "--yes":
@@ -196,6 +247,20 @@ func run(args []string) int {
 				return 1
 			}
 			serveAGUI, i = v, ni
+		case "--agui-token":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			aguiToken, i = v, ni
+		case "--debug-log":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			debugLogPath, i = v, ni
 		default:
 			if strings.HasPrefix(arg, "-") {
 				fmt.Fprintf(os.Stderr, "未知参数: %s（输入 forge --help 查看用法）\n", arg)
@@ -204,6 +269,13 @@ func run(args []string) int {
 			positional = append(positional, arg)
 		}
 	}
+
+	logCleanup, logErr := runtime.ConfigureLogging(debugLogPath)
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "初始化调试日志失败：%v\n", logErr)
+		return 1
+	}
+	defer logCleanup()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -220,8 +292,36 @@ func run(args []string) int {
 	}
 
 	cfg := config.Load(ov)
+	if evalMode {
+		suiteName, cases, serr := eval.SuiteByName(evalSuite)
+		if serr != nil {
+			fmt.Fprintln(os.Stderr, serr)
+			return 1
+		}
+		rep := eval.RunSuiteWithFactory(ctx, suiteName, cfg, cases, nil)
+		fmt.Println(rep.RenderMarkdown())
+		if evalJSON != "" {
+			if raw, jerr := rep.MarshalJSONBytes(); jerr != nil {
+				fmt.Fprintf(os.Stderr, "序列化 Eval JSON 失败：%v\n", jerr)
+				return 1
+			} else if werr := os.WriteFile(evalJSON, append(raw, '\n'), 0o600); werr != nil {
+				fmt.Fprintf(os.Stderr, "写入 Eval JSON 失败：%v\n", werr)
+				return 1
+			}
+		}
+		if rep.Passed < rep.Total {
+			return 1
+		}
+		return 0
+	}
+	if rpcMode {
+		return runtime.ServeRPC(ctx, cfg)
+	}
+	if acpMode {
+		return runtime.ServeACP(ctx, cfg)
+	}
 	if serveAGUI != "" {
-		return runtime.ServeAGUI(ctx, cfg, serveAGUI)
+		return runtime.ServeAGUI(ctx, cfg, serveAGUI, aguiToken)
 	}
 
 	if len(positional) > 0 && positional[0] == "run" {

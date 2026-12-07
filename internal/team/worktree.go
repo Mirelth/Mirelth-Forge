@@ -120,7 +120,7 @@ func (h *WorktreeHandle) CaptureChanges() ([]string, string) {
 }
 
 // ApplyPatchToMain applies a captured unified diff patch cleanly onto repoRoot
-// using `git apply --check` followed by `git apply`.
+// using `git apply --check` followed by `git apply`, with a 3-way merge fallback.
 func ApplyPatchToMain(repoRoot, patchText string) error {
 	if strings.TrimSpace(patchText) == "" {
 		return fmt.Errorf("该子代理没有可合并的代码改动")
@@ -130,18 +130,34 @@ func ApplyPatchToMain(repoRoot, patchText string) error {
 	check.Stdin = strings.NewReader(patchText)
 	var errBuf bytes.Buffer
 	check.Stderr = &errBuf
-	if err := check.Run(); err != nil {
-		return fmt.Errorf("补丁冲突或校验失败：%s", strings.TrimSpace(errBuf.String()))
+	if err := check.Run(); err == nil {
+		apply := exec.Command("git", "apply", "-")
+		apply.Dir = repoRoot
+		apply.Stdin = strings.NewReader(patchText)
+		errBuf.Reset()
+		apply.Stderr = &errBuf
+		if err := apply.Run(); err != nil {
+			return fmt.Errorf("应用补丁失败：%s", strings.TrimSpace(errBuf.String()))
+		}
+		return nil
 	}
-	apply := exec.Command("git", "apply", "-")
-	apply.Dir = repoRoot
-	apply.Stdin = strings.NewReader(patchText)
-	errBuf.Reset()
-	apply.Stderr = &errBuf
-	if err := apply.Run(); err != nil {
-		return fmt.Errorf("应用补丁失败：%s", strings.TrimSpace(errBuf.String()))
+	// Fallback: attempt 3-way merge without leaving unmerged conflict markers if check fails
+	check3 := exec.Command("git", "apply", "--3way", "--check", "-")
+	check3.Dir = repoRoot
+	check3.Stdin = strings.NewReader(patchText)
+	var err3 bytes.Buffer
+	check3.Stderr = &err3
+	if err := check3.Run(); err == nil {
+		apply3 := exec.Command("git", "apply", "--3way", "-")
+		apply3.Dir = repoRoot
+		apply3.Stdin = strings.NewReader(patchText)
+		err3.Reset()
+		apply3.Stderr = &err3
+		if err := apply3.Run(); err == nil {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("补丁冲突或校验失败：%s", strings.TrimSpace(errBuf.String()))
 }
 
 // Cleanup removes the temporary git worktree cleanly.

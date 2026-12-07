@@ -311,6 +311,231 @@ func ReadOnlyCommand(tokens []string) bool {
 	}
 }
 
+func pathArgWithinCwd(arg, cwd string) bool {
+	if arg == "" || arg == "-" {
+		return true
+	}
+	if strings.HasPrefix(arg, "~") || strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, `\`) {
+		return false
+	}
+	if len(arg) >= 2 && ((arg[0] >= 'A' && arg[0] <= 'Z') || (arg[0] >= 'a' && arg[0] <= 'z')) && arg[1] == ':' {
+		return false
+	}
+	if strings.Contains(arg, "..") {
+		return false
+	}
+	if cwd == "" {
+		return true
+	}
+	_, err := ResolveWithin(cwd, arg)
+	return err == nil
+}
+
+func gitPathsWithinCwd(tokens []string, cwd string) bool {
+	i := 1
+	for i < len(tokens) {
+		t := tokens[i]
+		if t == "-C" || t == "--git-dir" || t == "--work-tree" {
+			if i+1 >= len(tokens) || !pathArgWithinCwd(tokens[i+1], cwd) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if gitGlobalWithValue[t] {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(t, "--") && strings.Contains(t, "=") {
+			name, val, _ := strings.Cut(t, "=")
+			if name == "--git-dir" || name == "--work-tree" {
+				if !pathArgWithinCwd(val, cwd) {
+					return false
+				}
+			}
+			if gitGlobalWithValue[name] {
+				i++
+				continue
+			}
+		}
+		if gitGlobalFlags[t] {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) {
+		return true
+	}
+	// Inspect subcommand arguments for --no-index, --pathspec-from-file, or escaping paths.
+	rest := tokens[i+1:]
+	for j := 0; j < len(rest); j++ {
+		arg := rest[j]
+		if arg == "--no-index" {
+			return false
+		}
+		if arg == "--pathspec-from-file" || arg == "--file" {
+			if j+1 >= len(rest) || !pathArgWithinCwd(rest[j+1], cwd) {
+				return false
+			}
+			j++
+			continue
+		}
+		if strings.HasPrefix(arg, "--pathspec-from-file=") || strings.HasPrefix(arg, "--file=") {
+			_, val, _ := strings.Cut(arg, "=")
+			if !pathArgWithinCwd(val, cwd) {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		// Check both plain paths and rev:path (e.g. HEAD:../secret)
+		check := arg
+		if colon := strings.IndexByte(arg, ':'); colon > 0 {
+			check = arg[colon+1:]
+		}
+		if check != "" && (strings.Contains(check, "..") || strings.HasPrefix(check, "~") || strings.HasPrefix(check, "/") || strings.HasPrefix(check, `\`) || !pathArgWithinCwd(check, cwd)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPathReadingFlag(first, flag string) bool {
+	switch flag {
+	case "-f", "--file", "--ignore-file", "--files0-from", "--exclude-from", "--path":
+		return true
+	case "-m", "--magic-file":
+		return first == "file"
+	}
+	return false
+}
+
+func isNonPathValueFlag(first, flag string) bool {
+	switch first {
+	case "rg":
+		switch flag {
+		case "-e", "--regexp", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+			"-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context",
+			"-j", "--threads", "--max-depth", "--max-filesize", "--encoding", "-E", "--color":
+			return true
+		}
+	case "fd":
+		switch flag {
+		case "-e", "--extension", "-E", "--exclude", "-t", "--type", "-d", "--max-depth", "--min-depth", "-S", "--size", "-c", "--color":
+			return true
+		}
+	case "head", "tail":
+		return flag == "-n" || flag == "--lines" || flag == "-c" || flag == "--bytes"
+	case "find":
+		switch flag {
+		case "-name", "-iname", "-type", "-maxdepth", "-mindepth", "-size", "-perm", "-user", "-group", "-mtime", "-ctime", "-atime", "-regex", "-iregex":
+			return true
+		}
+	}
+	return false
+}
+
+func ReadOnlyCommandInCwd(tokens []string, cwd string) bool {
+	if !ReadOnlyCommand(tokens) {
+		return false
+	}
+	first := tokens[0]
+	switch first {
+	case "git":
+		return gitPathsWithinCwd(tokens, cwd)
+	case "ls", "cat", "head", "tail", "wc", "stat", "file", "du", "find", "fd", "rg":
+		hasExplicitPattern := false
+		patternConsumed := false
+		expectPathNext := false
+		skipNonPathNext := false
+		afterDoubleDash := false
+
+		checkPositional := func(arg string) bool {
+			if (first == "rg" || first == "fd") && !hasExplicitPattern && !patternConsumed {
+				patternConsumed = true
+				return true
+			}
+			return pathArgWithinCwd(arg, cwd)
+		}
+
+		for _, t := range tokens[1:] {
+			if expectPathNext {
+				expectPathNext = false
+				if !pathArgWithinCwd(t, cwd) {
+					return false
+				}
+				continue
+			}
+			if skipNonPathNext {
+				skipNonPathNext = false
+				continue
+			}
+			if afterDoubleDash {
+				if !checkPositional(t) {
+					return false
+				}
+				continue
+			}
+			if t == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if strings.HasPrefix(t, "-") && len(t) > 1 {
+				if strings.Contains(t, "=") {
+					name, val, _ := strings.Cut(t, "=")
+					if isPathReadingFlag(first, name) {
+						if !pathArgWithinCwd(val, cwd) {
+							return false
+						}
+						if first == "rg" && (name == "-f" || name == "--file") {
+							hasExplicitPattern = true
+						}
+					} else if first == "rg" && (name == "-e" || name == "--regexp") {
+						hasExplicitPattern = true
+					}
+					continue
+				}
+				if isPathReadingFlag(first, t) {
+					expectPathNext = true
+					if first == "rg" && (t == "-f" || t == "--file") {
+						hasExplicitPattern = true
+					}
+					continue
+				}
+				if isNonPathValueFlag(first, t) {
+					skipNonPathNext = true
+					if (first == "rg" || first == "fd") && (t == "-e" || t == "--regexp") && first == "rg" {
+						hasExplicitPattern = true
+					}
+					continue
+				}
+				continue
+			}
+			if !checkPositional(t) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func BashReadOnlyInCwd(command, cwd string) bool {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return false
+	}
+	a := AnalyzeCommand(trimmed, runtime.GOOS)
+	if a.HasOperators {
+		return false
+	}
+	return ReadOnlyCommandInCwd(a.Tokens, cwd)
+}
+
 func BashNeedsSnapshot(command string) bool {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {

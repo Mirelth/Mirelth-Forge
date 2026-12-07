@@ -15,6 +15,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
+	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -388,6 +389,159 @@ func TestWebHelpersAndSSRFEdgeCases(t *testing.T) {
 	if !IsBlockedIP(net.ParseIP("10.0.0.5")) || !IsBlockedIP(net.ParseIP("100.64.0.1")) {
 		t.Fatalf("private/CGNAT IPs should be blocked")
 	}
+	if _, err := SafeDialContext(context.Background(), "tcp", "127.0.0.1:8080"); err == nil {
+		t.Fatal("expected SafeDialContext to reject loopback IP")
+	}
+	if _, err := SafeDialContext(context.Background(), "tcp", "localhost:8080"); err == nil {
+		t.Fatal("expected SafeDialContext to reject localhost")
+	}
+}
+
+func TestSpawnAgentApprovalAndWorktreeBashGating(t *testing.T) {
+	prompts := 0
+	var promptedTools []string
+	choice := ChoiceNo
+	exec, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, false, func(req ApprovalPrompt) ApprovalChoice {
+		prompts++
+		promptedTools = append(promptedTools, req.ToolName)
+		return choice
+	}, func(_ context.Context, ps []string) ([]string, error) {
+		return ps, nil
+	})
+	guard.SubagentDispatch = func(_ context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error) {
+		out := make([]team.SubagentResult, len(tasks))
+		for i, tk := range tasks {
+			out[i] = team.SubagentResult{Name: "w", Role: tk.Role, Output: "ok"}
+		}
+		return out, nil
+	}
+
+	// Read-only role (explorer) skips approval under ApprovalWrites
+	resRO := mustExec(t, exec, "spawn_agent", map[string]any{"role": "explorer", "task": "scan"})
+	if resRO.IsError || prompts != 0 {
+		t.Fatalf("expected explorer spawn_agent without prompt, res=%+v prompts=%d", resRO, prompts)
+	}
+
+	// Writable role (coder) requires approval and respects denial
+	resDen := mustExec(t, exec, "spawn_agent", map[string]any{"role": "coder", "task": "edit code"})
+	if !resDen.IsError || prompts != 1 {
+		t.Fatalf("expected writable spawn_agent denial to fail and prompt once, res=%+v prompts=%d", resDen, prompts)
+	}
+
+	// Writable role succeeds once approved
+	choice = ChoiceYes
+	resOK := mustExec(t, exec, "spawn_agent", map[string]any{"role": "coder", "task": "edit code"})
+	if resOK.IsError || prompts != 2 {
+		t.Fatalf("expected approved coder spawn_agent to succeed, res=%+v prompts=%d", resOK, prompts)
+	}
+
+	// Writable role via resume_id (even without explicit role) must trigger approval & Plan gate
+	guard.TeamBoard = team.NewBoard()
+	guard.TeamBoard.StartRun("r1", "subagents", "test")
+	guard.TeamBoard.AddWorker(team.WorkerState{ID: "w-1-coder-1", Name: "coder-1", Role: "coder", Status: team.StatusCompleted})
+
+	choice = ChoiceNo
+	resRes := mustExec(t, exec, "spawn_agent", map[string]any{"task": "continue edit", "resume_id": "coder-1"})
+	if !resRes.IsError || prompts != 3 {
+		t.Fatalf("expected resume_id=coder-1 without role to trigger approval, res=%+v prompts=%d", resRes, prompts)
+	}
+	guard.Cfg.Mode = config.ModePlan
+	resPlanResume := mustExec(t, exec, "spawn_agent", map[string]any{"task": "continue edit", "resume_id": "coder-1"})
+	if !resPlanResume.IsError || !strings.Contains(resPlanResume.Content, "Plan") {
+		t.Fatalf("expected Plan mode to block resume_id=coder-1, got %+v", resPlanResume)
+	}
+	guard.Cfg.Mode = config.ModeBuild
+
+	// 4. Stale-read guard blocks overwriting externally modified file
+	stalePath := filepath.Join(cwd, "stale.txt")
+	_ = os.WriteFile(stalePath, []byte("v1"), 0o644)
+	guard.Files = NewFileReadTracker()
+	guard.Outputs = NewOutputStore(t.TempDir())
+	prevMode := guard.Policy.Mode()
+	guard.Policy.SetMode(config.ApprovalNever)
+	defer guard.Policy.SetMode(prevMode)
+	execStale, err := RegisterAll(guard.Cfg, guard, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	se := synth.NewToolExecutor(execStale)
+	if r := mustExec(t, se, "read_file", map[string]any{"path": "stale.txt"}); r.IsError {
+		t.Fatalf("read_file failed: %+v", r)
+	}
+	_ = os.WriteFile(stalePath, []byte("external-v2"), 0o644)
+	if w := mustExec(t, se, "edit_file", map[string]any{"path": "stale.txt", "old_str": "v1", "new_str": "v3"}); !w.IsError || !strings.Contains(w.Content, "外部修改") {
+		t.Fatalf("expected stale-read conflict error, got %+v", w)
+	}
+
+	// 5. Notebook .ipynb reading extracts cell text cleanly
+	_ = os.WriteFile(filepath.Join(cwd, "demo.ipynb"), []byte(`{"cells":[{"cell_type":"markdown","source":["# Title"]},{"cell_type":"code","source":["print(123)"]}],"nbformat":4}`), 0o644)
+	if nb := mustExec(t, se, "read_file", map[string]any{"path": "demo.ipynb"}); nb.IsError || !strings.Contains(nb.Content, "Cell 2 (code)") || !strings.Contains(nb.Content, "print(123)") {
+		t.Fatalf("expected notebook cells extracted, got %+v", nb)
+	}
+
+	// 6. .gitignore matcher supports negation & nested dirs
+	_ = os.WriteFile(filepath.Join(cwd, ".gitignore"), []byte("*.log\n!keep.log\ngen/\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(cwd, "gen"), 0o755)
+	_ = os.WriteFile(filepath.Join(cwd, "skip.log"), []byte("ignore-me"), 0o644)
+	_ = os.WriteFile(filepath.Join(cwd, "keep.log"), []byte("keep-me"), 0o644)
+	_ = os.WriteFile(filepath.Join(cwd, "gen", "out.go"), []byte("package gen"), 0o644)
+	ig := newGitIgnoreMatcher(cwd)
+	if !ig.Match("skip.log", false) || ig.Match("keep.log", false) || !ig.Match("gen/out.go", false) {
+		t.Fatalf("unexpected gitignore matching: skip=%v keep=%v gen=%v", ig.Match("skip.log", false), ig.Match("keep.log", false), ig.Match("gen/out.go", false))
+	}
+
+	// 7. OutputStore offloads large outputs and supports grep & pagination
+	var big strings.Builder
+	for i := 1; i <= 400; i++ {
+		big.WriteString("line-" + string(rune('0'+i%10)) + " payload-data-padding-0123456789abcdef\n")
+	}
+	big.WriteString("NEEDLE_FAIL_AT_LINE_401\n")
+	off := guard.Outputs.FormatOffloaded("bash", big.String(), 400)
+	if !strings.Contains(off, "out-1") || !strings.Contains(off, "read_tool_output") {
+		t.Fatalf("expected offload pointer in summary:\n%s", off)
+	}
+	ro := mustExec(t, se, "read_tool_output", map[string]any{"id": "out-1", "grep": "NEEDLE_FAIL"})
+	if ro.IsError || !strings.Contains(ro.Content, "NEEDLE_FAIL_AT_LINE_401") {
+		t.Fatalf("read_tool_output grep failed: %+v", ro)
+	}
+
+	// 8. Live Mid-turn Steering injects queued instruction into next completed tool result
+	guard.PushSteer("请改用 sync.RWMutex 实现")
+	_ = os.WriteFile(filepath.Join(cwd, "steer.txt"), []byte("hello"), 0o644)
+	sRead := mustExec(t, se, "read_file", map[string]any{"path": "steer.txt"})
+	if sRead.IsError || !strings.Contains(sRead.Content, "<user-steering-instruction>") || !strings.Contains(sRead.Content, "sync.RWMutex") {
+		t.Fatalf("expected steering instruction injected into tool result, got %+v", sRead)
+	}
+
+	// Worktree ScopedSubagentTools auto-approves writes inside worktree, but still gates bash
+	wtDir := t.TempDir()
+	wtChoice := ChoiceNo
+	wtPrompts := 0
+	wtGuard := &Guard{
+		Cfg:    guard.Cfg,
+		Policy: security.NewPolicy(config.ApprovalWrites),
+		Confirm: func(req ApprovalPrompt) ApprovalChoice {
+			wtPrompts++
+			return wtChoice
+		},
+	}
+	subTools := ScopedSubagentTools(guard.Cfg, wtGuard, wtDir, false)
+	subReg := synth.NewToolRegistry()
+	for _, st := range subTools {
+		_ = subReg.Register(st)
+	}
+	subExec := synth.NewToolExecutor(subReg)
+
+	wres := mustExec(t, subExec, "write_file", map[string]any{"path": "a.txt", "content": "hi"})
+	if wres.IsError || wtPrompts != 0 {
+		t.Fatalf("expected worktree write_file auto-approved without prompt, res=%+v prompts=%d", wres, wtPrompts)
+	}
+	bres := mustExec(t, subExec, "bash", map[string]any{"command": "echo hi"})
+	if !bres.IsError || wtPrompts != 1 {
+		t.Fatalf("expected worktree bash to trigger approval and fail on ChoiceNo, res=%+v prompts=%d", bres, wtPrompts)
+	}
+	_ = cwd
+	_ = exec.Execute
 }
 
 func TestWebSearchParserSkillsAndTrustGatedHooks(t *testing.T) {

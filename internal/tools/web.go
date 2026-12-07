@@ -160,6 +160,52 @@ func htmlToText(html string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+// SafeDialContext resolves host once, validates every IP against IsBlockedIP,
+// and dials the validated IP directly so DNS rebinding cannot bypass SSRF checks.
+func SafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("无效地址 %q: %w", addr, err)
+	}
+	if IsBlockedHost(host) {
+		return nil, fmt.Errorf("拒绝连接内网或回环地址：%s", host)
+	}
+	var dialIPs []net.IP
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		if IsBlockedIP(ip) {
+			return nil, fmt.Errorf("拒绝连接受限 IP：%s", ip.String())
+		}
+		dialIPs = []net.IP{ip}
+	} else {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("域名解析失败：%w", err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("域名 %s 未解析到有效地址", host)
+		}
+		for _, a := range addrs {
+			if IsBlockedIP(a.IP) {
+				return nil, fmt.Errorf("域名 %s 解析到内网地址 %s，已拒绝", host, a.IP.String())
+			}
+			dialIPs = append(dialIPs, a.IP)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var lastErr error
+	for _, ip := range dialIPs {
+		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("无法连接到 %s", addr)
+}
+
 func newWebFetchTool() *simpleTool {
 	return &simpleTool{
 		name:     "web_fetch",
@@ -196,8 +242,15 @@ func newWebFetchTool() *simpleTool {
 			if err := checkDNS(u.Hostname()); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
+			tr := &http.Transport{
+				DialContext:     SafeDialContext,
+				MaxIdleConns:    4,
+				IdleConnTimeout: 15 * time.Second,
+			}
+			defer tr.CloseIdleConnections()
 			client := &http.Client{
-				Timeout: 10 * time.Second,
+				Timeout:   10 * time.Second,
+				Transport: tr,
 				CheckRedirect: func(req *http.Request, via []*http.Request) error {
 					if len(via) >= webMaxRedirects {
 						return fmt.Errorf("重定向次数过多")

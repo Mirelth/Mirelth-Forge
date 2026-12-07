@@ -56,6 +56,45 @@ func TestShellParseAndReadOnly(t *testing.T) {
 	if AnalyzeCommand("echo '& calc'", "windows").HasOperators == false {
 		t.Fatal("expected cmd.exe single quote to not shield &")
 	}
+
+	cwd := t.TempDir()
+	_ = os.WriteFile(filepath.Join(cwd, "main.go"), []byte("package main\n"), 0o644)
+	if !BashReadOnlyInCwd("cat main.go", cwd) {
+		t.Fatal("expected relative cat main.go inside cwd to be read-only")
+	}
+	if !BashReadOnlyInCwd("git -C . status", cwd) {
+		t.Fatal("expected git -C . status inside cwd to be read-only")
+	}
+	for _, escapeCmd := range []string{
+		"cat ../secret.txt",
+		"cat /etc/passwd",
+		"cat ~/.ssh/id_rsa",
+		"git -C .. status",
+		`cat C:\Windows\win.ini`,
+		"rg -f /etc/passwd foo",
+		"rg --file=/etc/passwd foo",
+		"rg --ignore-file=/etc/passwd foo",
+		"rg -e foo /etc/passwd",
+		"file -f /etc/passwd",
+		"wc --files0-from=/etc/passwd",
+		"git diff --no-index /etc/passwd /dev/null",
+		"git show HEAD:../../../etc/passwd",
+	} {
+		if BashReadOnlyInCwd(escapeCmd, cwd) {
+			t.Fatalf("expected %q outside cwd to NOT be read-only", escapeCmd)
+		}
+	}
+	for _, safeCmd := range []string{
+		`rg "/api/v1" main.go`,
+		`rg "a..b" main.go`,
+		`rg -e "foo" main.go`,
+		`head -n 20 main.go`,
+		`git -C . status`,
+	} {
+		if !BashReadOnlyInCwd(safeCmd, cwd) {
+			t.Fatalf("expected %q inside cwd to be read-only", safeCmd)
+		}
+	}
 }
 
 func TestPersistentApprovalAndTrust(t *testing.T) {
@@ -74,6 +113,12 @@ func TestPersistentApprovalAndTrust(t *testing.T) {
 	}
 	if r := RuleFor("bash", map[string]any{"command": "git -C . status"}); r == nil || r.Pattern != "git -C . status" {
 		t.Fatalf("expected exact git rule with option, got %+v", r)
+	}
+	if r := RuleFor("bash", map[string]any{"command": "python -c print(1)"}); r == nil || r.Pattern != "python -c print(1)" {
+		t.Fatalf("expected exact rule for flagged interpreter command, got %+v", r)
+	}
+	if RuleFor("spawn_agent", map[string]any{"role": "coder", "task": "edit"}) != nil {
+		t.Fatal("spawn_agent should never produce memorizable rule")
 	}
 
 	// Untrusted project permissions must not auto-load
@@ -116,6 +161,27 @@ func TestPersistentApprovalAndTrust(t *testing.T) {
 	}
 	if pol3.Matches("write_file", map[string]any{"path": "src/../other/main.go"}) {
 		t.Fatal("path traversal must not match src/**")
+	}
+
+	// 3-state precedence: Deny > Ask > Allow + web_fetch domain policy
+	triPol := NewPolicy(config.ApprovalWrites)
+	rAllow, err := ParseRule("allow:web_fetch:*.github.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAsk, _ := ParseRule("ask:web_fetch:api.github.com")
+	rDeny, _ := ParseRule("deny:web_fetch:evil.github.com")
+	triPol.Remember(*rAllow)
+	triPol.Remember(*rAsk)
+	triPol.Remember(*rDeny)
+	if dec, _ := triPol.Evaluate("web_fetch", map[string]any{"url": "https://docs.github.com/a"}, true); dec != DecisionAllow {
+		t.Fatalf("expected allow for docs.github.com, got %v", dec)
+	}
+	if dec, _ := triPol.Evaluate("web_fetch", map[string]any{"url": "https://api.github.com/user"}, true); dec != DecisionAsk {
+		t.Fatalf("expected ask override for api.github.com, got %v", dec)
+	}
+	if dec, _ := triPol.Evaluate("web_fetch", map[string]any{"url": "https://evil.github.com/x"}, true); dec != DecisionDeny {
+		t.Fatalf("expected deny precedence for evil.github.com, got %v", dec)
 	}
 }
 
@@ -173,5 +239,60 @@ func TestWASMSandboxGateAndExecution(t *testing.T) {
 	res, err := tool.Execute(ctx, json.RawMessage(`{"ok":true}`))
 	if err != nil || res.IsError || !strings.Contains(res.Content, "wasm-audit-digest:checksum=") {
 		t.Fatalf("unexpected WASM execution result: res=%+v err=%v", res, err)
+	}
+}
+
+func TestSandboxSensitivePathsAndWASMTrustDir(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "work")
+	dataDir := filepath.Join(root, "home")
+	wasmDir := filepath.Join(cwd, ".forge", "wasm")
+	_ = os.MkdirAll(wasmDir, 0o755)
+	_ = os.MkdirAll(dataDir, 0o755)
+
+	prof := SeatbeltProfile(SandboxOptions{Cwd: cwd, DataDir: dataDir})
+	if !strings.Contains(prof, `(deny file-read*`) || !strings.Contains(prof, "credentials.json") {
+		t.Fatalf("expected SeatbeltProfile to deny sensitive credential reads, got:\n%s", prof)
+	}
+
+	priv, pub, err := synth.WASMGenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasmBytes := BuildSampleAuditWASM()
+	sig, _, err := synth.WASMSignWASM(wasmBytes, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := synth.WASMToolMetadata{
+		Name: "dir_audit", Description: "dir audit", Version: "1.0.0",
+		ExecuteFunc: "tool_execute", Parameters: json.RawMessage(`{"type":"object"}`),
+		Signature: sig, PublicKey: pub,
+	}
+	metaBytes, _ := json.Marshal(meta)
+	_ = os.WriteFile(filepath.Join(wasmDir, "dir_audit.wasm"), wasmBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(wasmDir, "dir_audit.meta.json"), metaBytes, 0o644)
+
+	if notice := PendingWASMNotice(dataDir, wasmDir); notice == "" {
+		t.Fatal("expected PendingWASMNotice before trusting")
+	}
+
+	names, fps, err := TrustProjectWASMDir(dataDir, wasmDir)
+	if err != nil || len(names) != 1 || len(fps) != 1 {
+		t.Fatalf("TrustProjectWASMDir failed: names=%v fps=%v err=%v", names, fps, err)
+	}
+	if notice := PendingWASMNotice(dataDir, wasmDir); notice != "" {
+		t.Fatalf("expected no pending notice after trust, got %q", notice)
+	}
+
+	keys, recs := LoadTrustedWASMKeys(dataDir)
+	if len(keys) != 1 || len(recs) != 1 {
+		t.Fatalf("expected 1 persisted WASM key, got keys=%d recs=%d", len(keys), len(recs))
+	}
+	host := NewWASMHost(keys...)
+	defer host.Close()
+	loaded, errs := host.LoadFromDir(context.Background(), wasmDir)
+	if len(loaded) != 1 || len(errs) != 0 {
+		t.Fatalf("expected trusted WASM tool loaded from dir, got loaded=%v errs=%v", loaded, errs)
 	}
 }

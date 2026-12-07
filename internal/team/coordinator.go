@@ -18,6 +18,7 @@ type SubagentTask struct {
 	Name       string                `json:"name,omitempty"`
 	Role       string                `json:"role,omitempty"`
 	Task       string                `json:"task"`
+	ResumeID   string                `json:"resume_id,omitempty"`
 	Provider   string                `json:"provider,omitempty"`
 	Model      string                `json:"model,omitempty"`
 	Thinking   config.ThinkingEffort `json:"thinking,omitempty"`
@@ -85,8 +86,28 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 	preps := make([]prepared, 0, len(tasks))
 	for i, t := range tasks {
 		roleKey := strings.ToLower(strings.TrimSpace(t.Role))
+		var prevWorker *WorkerState
+		if strings.TrimSpace(t.ResumeID) != "" && c.Board != nil {
+			if pw, ok := c.Board.WorkerByNameOrID(t.ResumeID); ok {
+				cp := pw
+				prevWorker = &cp
+				if roleKey == "" {
+					roleKey = pw.Role
+				}
+			}
+		}
 		if roleKey == "" {
 			roleKey = "explorer"
+		}
+		if prevWorker != nil {
+			var ctxBuf strings.Builder
+			fmt.Fprintf(&ctxBuf, "<previous-worker-context id=%q name=%q role=%q>\nOriginal task: %s\n\nPrevious output:\n%s",
+				prevWorker.ID, prevWorker.Name, prevWorker.Role, prevWorker.Task, prevWorker.FullOutput)
+			if len(prevWorker.ChangedFiles) > 0 {
+				fmt.Fprintf(&ctxBuf, "\n\nPreviously changed files: %s", strings.Join(prevWorker.ChangedFiles, ", "))
+			}
+			ctxBuf.WriteString("\n</previous-worker-context>\n\nFollow-up instruction:\n")
+			t.Task = ctxBuf.String() + t.Task
 		}
 		spec, ok := roles[roleKey]
 		if !ok {
@@ -131,11 +152,11 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 
 		prov := c.Provider
 		if subCfg.Provider != c.Cfg.Provider || subCfg.Model != c.Cfg.Model {
-			if pr, ok := config.Presets[subCfg.Provider]; ok && subCfg.Provider != c.Cfg.Provider {
-				subCfg.BaseURL = pr.BaseURL
-				if key := config.LoadCredential(subCfg.DataDir, subCfg.Provider); key != "" {
-					subCfg.APIKey = key
+			if subCfg.Provider != c.Cfg.Provider {
+				if pr, ok := config.Presets[subCfg.Provider]; ok {
+					subCfg.BaseURL = pr.BaseURL
 				}
+				subCfg.APIKey = config.ResolveProviderAPIKey(subCfg.DataDir, subCfg.Provider)
 			}
 			if custom, err := config.BuildProvider(subCfg); err == nil && custom != nil {
 				prov = custom
@@ -255,6 +276,13 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				switch ev.Type {
 				case synth.StreamEventToken:
 					ans.WriteString(ev.Content)
+				case synth.StreamEventToolCall:
+					if detail := strings.TrimSpace(ev.Content); detail != "" {
+						live := "⚙ " + summarizeText(detail, 70)
+						c.Board.UpdateWorker(item.id, func(w *WorkerState) {
+							w.Summary = live
+						})
+					}
 				case synth.StreamEventComplete:
 					if ans.Len() == 0 && ev.Content != "" {
 						ans.WriteString(ev.Content)

@@ -3,6 +3,7 @@ package security
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -34,8 +36,81 @@ type SandboxPlan struct {
 
 type SandboxOptions struct {
 	Cwd           string
+	DataDir       string
 	Network       bool
 	ExtraWritable []string
+}
+
+func isInsideDir(base, target string) bool {
+	if base == "" || target == "" {
+		return false
+	}
+	absBase, err1 := filepath.Abs(base)
+	absTarget, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return withinReal(absBase, absTarget)
+}
+
+// SensitiveReadDenyPaths returns credential/key directories and files outside cwd
+// that should be blocked from reads inside OS command sandboxes.
+func SensitiveReadDenyPaths(cwd, dataDir string) (dirs []string, files []string) {
+	home, _ := os.UserHomeDir()
+	seenDir := map[string]bool{}
+	seenFile := map[string]bool{}
+	addDir := func(p string) {
+		if p == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil || isInsideDir(cwd, abs) {
+			return
+		}
+		if !seenDir[abs] {
+			seenDir[abs] = true
+			dirs = append(dirs, abs)
+		}
+		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !isInsideDir(cwd, realP) && !seenDir[realP] {
+			seenDir[realP] = true
+			dirs = append(dirs, realP)
+		}
+	}
+	addFile := func(p string) {
+		if p == "" {
+			return
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil || isInsideDir(cwd, abs) {
+			return
+		}
+		if !seenFile[abs] {
+			seenFile[abs] = true
+			files = append(files, abs)
+		}
+		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !isInsideDir(cwd, realP) && !seenFile[realP] {
+			seenFile[realP] = true
+			files = append(files, realP)
+		}
+	}
+	if home != "" {
+		for _, d := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker"} {
+			addDir(filepath.Join(home, d))
+		}
+		for _, f := range []string{
+			filepath.Join(home, ".forge", "credentials.json"),
+			filepath.Join(home, ".netrc"),
+			filepath.Join(home, ".git-credentials"),
+			filepath.Join(home, ".npmrc"),
+			filepath.Join(home, ".pypirc"),
+		} {
+			addFile(f)
+		}
+	}
+	if dataDir != "" {
+		addFile(filepath.Join(dataDir, "credentials.json"))
+	}
+	return dirs, files
 }
 
 func DetectSandbox() SandboxKind {
@@ -72,6 +147,13 @@ func SeatbeltProfile(opts SandboxOptions) string {
 		"(allow sysctl-read)",
 		"(allow mach-lookup)",
 		"(allow file-read*)",
+	}
+	denyDirs, denyFiles := SensitiveReadDenyPaths(opts.Cwd, opts.DataDir)
+	for _, d := range denyDirs {
+		lines = append(lines, fmt.Sprintf("(deny file-read* (subpath %s))", SeatbeltQuote(d)))
+	}
+	for _, f := range denyFiles {
+		lines = append(lines, fmt.Sprintf("(deny file-read* (literal %s))", SeatbeltQuote(f)))
 	}
 	for _, p := range writable {
 		lines = append(lines, fmt.Sprintf("(allow file-write* (subpath %s))", SeatbeltQuote(p)))
@@ -110,6 +192,17 @@ func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
 			"--chdir", opts.Cwd,
 			"--die-with-parent",
 			"--new-session",
+		}
+		denyDirs, denyFiles := SensitiveReadDenyPaths(opts.Cwd, opts.DataDir)
+		for _, d := range denyDirs {
+			if info, err := os.Stat(d); err == nil && info.IsDir() {
+				args = append(args, "--tmpfs", d)
+			}
+		}
+		for _, f := range denyFiles {
+			if info, err := os.Stat(f); err == nil && !info.IsDir() {
+				args = append(args, "--ro-bind", "/dev/null", f)
+			}
 		}
 		for _, dir := range opts.ExtraWritable {
 			args = append(args, "--bind", dir, dir)
@@ -260,6 +353,180 @@ func (h *WASMHost) Close() error {
 		return h.Sandbox.Close()
 	}
 	return nil
+}
+
+// TrustedWASMKey stores a user-pinned Ed25519 public key for WASM plugins.
+type TrustedWASMKey struct {
+	Label        string `json:"label,omitempty"`
+	Fingerprint  string `json:"fingerprint"`
+	PublicKeyB64 string `json:"publicKeyB64"`
+	AddedAt      int64  `json:"addedAt"`
+}
+
+func trustedWASMKeysPath(dataDir string) string {
+	return filepath.Join(dataDir, "trusted-wasm-keys.json")
+}
+
+// LoadTrustedWASMKeys reads pinned Ed25519 public keys from <dataDir>/trusted-wasm-keys.json.
+func LoadTrustedWASMKeys(dataDir string) ([][]byte, []TrustedWASMKey) {
+	if dataDir == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(trustedWASMKeysPath(dataDir))
+	if err != nil {
+		return nil, nil
+	}
+	var records []TrustedWASMKey
+	if json.Unmarshal(raw, &records) != nil {
+		return nil, nil
+	}
+	var keys [][]byte
+	var valid []TrustedWASMKey
+	for _, rec := range records {
+		pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.PublicKeyB64))
+		if err != nil || len(pub) == 0 {
+			continue
+		}
+		if rec.Fingerprint == "" {
+			rec.Fingerprint = synth.WASMKeyFingerprint(pub)
+		}
+		keys = append(keys, pub)
+		valid = append(valid, rec)
+	}
+	return keys, valid
+}
+
+// SaveTrustedWASMKey pins an Ed25519 public key into <dataDir>/trusted-wasm-keys.json (0600).
+func SaveTrustedWASMKey(dataDir, label string, pub []byte) (string, error) {
+	if dataDir == "" {
+		return "", fmt.Errorf("未设置 DataDir")
+	}
+	if len(pub) == 0 {
+		return "", fmt.Errorf("公钥不能为空")
+	}
+	fp := synth.WASMKeyFingerprint(pub)
+	b64 := base64.StdEncoding.EncodeToString(pub)
+	_, existing := LoadTrustedWASMKeys(dataDir)
+	for _, rec := range existing {
+		if rec.PublicKeyB64 == b64 {
+			return fp, nil
+		}
+	}
+	existing = append(existing, TrustedWASMKey{
+		Label:        strings.TrimSpace(label),
+		Fingerprint:  fp,
+		PublicKeyB64: b64,
+		AddedAt:      time.Now().UnixMilli(),
+	})
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", err
+	}
+	data, err := json.MarshalIndent(existing, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(trustedWASMKeysPath(dataDir), append(data, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return fp, nil
+}
+
+type wasmPluginArtifact struct {
+	fileBase  string
+	wasmBytes []byte
+	meta      synth.WASMToolMetadata
+}
+
+func scanWASMDirArtifacts(wasmDir string) ([]wasmPluginArtifact, []error) {
+	entries, err := os.ReadDir(wasmDir)
+	if err != nil {
+		return nil, nil
+	}
+	var out []wasmPluginArtifact
+	var errs []error
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".wasm") {
+			continue
+		}
+		base := strings.TrimSuffix(entry.Name(), ".wasm")
+		wasmBytes, err := os.ReadFile(filepath.Join(wasmDir, entry.Name()))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		metaBytes, err := os.ReadFile(filepath.Join(wasmDir, base+".meta.json"))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s 缺少 .meta.json：%w", entry.Name(), err))
+			continue
+		}
+		var meta synth.WASMToolMetadata
+		if err := json.Unmarshal(metaBytes, &meta); err != nil {
+			errs = append(errs, fmt.Errorf("%s 元数据损坏：%w", entry.Name(), err))
+			continue
+		}
+		if len(meta.Signature) == 0 {
+			if sigRaw, err := os.ReadFile(filepath.Join(wasmDir, base+".sig")); err == nil {
+				meta.Signature = sigRaw
+			}
+		}
+		out = append(out, wasmPluginArtifact{fileBase: base, wasmBytes: wasmBytes, meta: meta})
+	}
+	return out, errs
+}
+
+// TrustProjectWASMDir verifies Ed25519 signatures for plugins in wasmDir and pins
+// their public keys into <dataDir>/trusted-wasm-keys.json.
+func TrustProjectWASMDir(dataDir, wasmDir string) (pluginNames []string, fingerprints []string, err error) {
+	artifacts, errs := scanWASMDirArtifacts(wasmDir)
+	if len(artifacts) == 0 {
+		if len(errs) > 0 {
+			return nil, nil, errs[0]
+		}
+		return nil, nil, fmt.Errorf("未在 %s 中发现可信任的 WASM 插件", wasmDir)
+	}
+	seenFP := map[string]bool{}
+	for _, art := range artifacts {
+		if len(art.meta.Signature) == 0 || len(art.meta.PublicKey) == 0 {
+			return nil, nil, fmt.Errorf("%s 缺少签名或公钥", art.fileBase)
+		}
+		if verr := synth.WASMVerifySignature(art.wasmBytes, art.meta.Signature, art.meta.PublicKey); verr != nil {
+			return nil, nil, fmt.Errorf("%s Ed25519 验签失败：%w", art.fileBase, verr)
+		}
+		label := art.meta.Name
+		if label == "" {
+			label = art.fileBase
+		}
+		fp, serr := SaveTrustedWASMKey(dataDir, label, art.meta.PublicKey)
+		if serr != nil {
+			return nil, nil, serr
+		}
+		pluginNames = append(pluginNames, label)
+		if !seenFP[fp] {
+			seenFP[fp] = true
+			fingerprints = append(fingerprints, fp)
+		}
+	}
+	return pluginNames, fingerprints, nil
+}
+
+// PendingWASMNotice reports untrusted or unverified .wasm artifacts in wasmDir.
+func PendingWASMNotice(dataDir, wasmDir string) string {
+	artifacts, errs := scanWASMDirArtifacts(wasmDir)
+	if len(artifacts) == 0 && len(errs) == 0 {
+		return ""
+	}
+	keys, _ := LoadTrustedWASMKeys(dataDir)
+	gate := NewWASMPluginGate(keys...)
+	untrusted := len(errs)
+	for _, art := range artifacts {
+		if gate.Verify(art.wasmBytes, art.meta.Signature, art.meta.PublicKey) != nil {
+			untrusted++
+		}
+	}
+	if untrusted == 0 {
+		return ""
+	}
+	return fmt.Sprintf("检测到 %d 个未信任或待验证的 WASM 插件（.forge/wasm/*.wasm 已隔离，输入 /wasm-trust 验证签名并钉扎公钥）", untrusted)
 }
 
 // BuildSampleAuditWASM builds a valid zero-external-toolchain WASM plugin implementing

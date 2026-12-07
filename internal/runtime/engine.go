@@ -2,13 +2,16 @@ package runtime
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -47,11 +50,30 @@ type Engine struct {
 	WASM       *security.WASMHost
 	Guard      *tools.Guard
 	Registry   *synth.ToolRegistry
-	Memory      synth.Memory
-	Agent       *synth.CapabilityAgent
-	Locks       *synth.FileLockManager
-	TeamBoard   *team.Board
-	agentBranch string
+	Memory       synth.Memory
+	Cost         *synth.CostTracker
+	Agent        *synth.CapabilityAgent
+	Locks        *synth.FileLockManager
+	TeamBoard    *team.Board
+	Tasks        *tools.TaskManager
+	Todos        *tools.TodoStore
+	Outputs      *tools.OutputStore
+	Files           *tools.FileReadTracker
+	metaMu          sync.RWMutex
+	sysPromptTokens int
+	agentBranch     string
+	syncedHeadID    string
+	costRecSeen     int
+}
+
+// UsageStats reports live token usage, estimated context window utilization, and USD cost.
+type UsageStats struct {
+	InputTokens   int
+	OutputTokens  int
+	ContextTokens int
+	ContextLimit  int
+	ContextPct    int
+	CostUSD       float64
 }
 
 type EngineOptions struct {
@@ -146,13 +168,19 @@ func BuildSystemPrompt(cfg config.Config) string {
 		thinkingGuidance(cfg.ThinkingEffort),
 		fmt.Sprintf("Date: %s", time.Now().Format("2006-01-02")),
 	}, "\n")
-	parts := []string{basePrompt, "<environment>\n" + envBlock + "\n</environment>"}
-	if skillIdx := tools.SkillIndexText(tools.LoadSkills(cfg.Cwd, cfg.DataDir)); skillIdx != "" {
-		parts = append(parts, skillIdx)
-	}
+	parts := []string{basePrompt}
 	if proj := loadProjectInstructions(cfg.Cwd); proj != "" {
 		parts = append(parts, proj)
 	}
+	if skillIdx := tools.SkillIndexText(tools.LoadSkills(cfg.Cwd, cfg.DataDir)); skillIdx != "" {
+		parts = append(parts, skillIdx)
+	}
+	if mem := session.LoadPersistentMemory(cfg.DataDir, cfg.Cwd, 8000); mem != "" {
+		parts = append(parts, "<persistent-memory>\n"+mem+"\n</persistent-memory>")
+	}
+	// Keep dynamic per-turn/session metadata at the end so the leading prefix
+	// stays byte-stable for LLM Prompt Caching.
+	parts = append(parts, "<environment>\n"+envBlock+"\n</environment>")
 	if cfg.SystemPromptExtra != "" {
 		parts = append(parts, "<user-instructions>\n"+cfg.SystemPromptExtra+"\n</user-instructions>")
 	}
@@ -172,13 +200,26 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		}
 	}
 	tree := session.NewTree(cfg.Cwd)
+	if cfg.ResumeSession != "" {
+		var loaded *session.Tree
+		var lerr error
+		if strings.EqualFold(cfg.ResumeSession, "latest") {
+			loaded, lerr = session.LatestSession(cfg.DataDir, cfg.Cwd)
+		} else {
+			loaded, lerr = session.Load(cfg.DataDir, cfg.ResumeSession)
+		}
+		if lerr == nil && loaded != nil {
+			tree = loaded
+		}
+	}
 	pol := security.NewPolicy(cfg.Approval)
 	pol.LoadPersistent(cfg)
 	snaps := snapshot.NewStore(cfg.Cwd, cfg.DataDir, tree.ID)
 	locks := synth.NewFileLockManager()
 
 	mcpMgr := mcpext.NewManager(ctx, cfg)
-	wasmHost := security.NewWASMHost()
+	trustedWASMKeys, _ := security.LoadTrustedWASMKeys(cfg.DataDir)
+	wasmHost := security.NewWASMHost(trustedWASMKeys...)
 	wasmDir := filepath.Join(cfg.Cwd, ".forge", "wasm")
 	_, _ = wasmHost.LoadFromDir(ctx, wasmDir)
 
@@ -194,6 +235,7 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 	}
 
 	mmProvider, _ := config.BuildMultimodalProvider(cfg)
+	costTracker := synth.NewCostTracker(config.SynthPricingMap(), nil)
 
 	eng := &Engine{
 		Cfg:        cfg,
@@ -206,7 +248,12 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		WASM:       wasmHost,
 		Locks:      locks,
 		Memory:     mem,
+		Cost:       costTracker,
 		TeamBoard:  team.NewBoard(),
+		Tasks:      tools.NewTaskManager(),
+		Todos:      tools.NewTodoStore(),
+		Outputs:    tools.NewOutputStore(cfg.DataDir),
+		Files:      tools.NewFileReadTracker(),
 	}
 	eng.Guard = &tools.Guard{
 		Cfg:              &eng.Cfg,
@@ -214,6 +261,10 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		Snapshots:        snaps,
 		Locks:            locks,
 		Confirm:          opts.Confirm,
+		Tasks:            eng.Tasks,
+		Todos:            eng.Todos,
+		Outputs:          eng.Outputs,
+		Files:            eng.Files,
 		SubagentRunner:   eng.SpawnSubagents,
 		SubagentDispatch: eng.DispatchSubagents,
 		AnalyzeImage:     eng.AnalyzeImage,
@@ -223,6 +274,13 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		eng.Close()
 		return nil, err
 	}
+	if len(tree.Nodes) > 0 {
+		_ = eng.SyncMemoryFromTree(ctx)
+	}
+	_ = tools.RunLifecycleHooks(ctx, eng.Cfg, tools.HookSessionStart, map[string]any{
+		"sessionId": eng.Tree.ID,
+		"branch":    eng.Tree.CurrentBranch,
+	})
 	return eng, nil
 }
 
@@ -247,9 +305,10 @@ func (e *Engine) RebuildAgent() error {
 	e.Registry = reg
 
 	hooks := synth.NewHookManager()
+	sysPrompt := BuildSystemPrompt(e.Cfg)
 	agent, err := synth.NewAgent(
 		"forge",
-		BuildSystemPrompt(e.Cfg),
+		sysPrompt,
 		e.Provider,
 		synth.WithToolkit(reg),
 		synth.WithMaxTurns(e.Cfg.MaxTurns),
@@ -258,15 +317,182 @@ func (e *Engine) RebuildAgent() error {
 		synth.WithSessionID(e.MemorySessionID()),
 		synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
 		synth.WithHooks(hooks),
+		synth.WithCostTracker(e.Cost),
 	)
 	if err != nil {
 		return err
 	}
+	e.metaMu.Lock()
 	e.Agent = agent
+	e.sysPromptTokens = session.EstimateTokens(sysPrompt)
+	e.metaMu.Unlock()
 	if e.Tree != nil {
 		e.agentBranch = e.Tree.CurrentBranch
 	}
 	return nil
+}
+
+// SyncMemoryFromTree synchronizes Synth's session Memory with the active context
+// path of e.Tree (from the most recent compaction summary to HEAD). Because this
+// runs only when the tree head diverges (fork/checkout/undo/compact/resume),
+// normal consecutive turns keep a stable message prefix for LLM prompt caching.
+func (e *Engine) SyncMemoryFromTree(ctx context.Context) error {
+	if e.Memory == nil || e.Tree == nil {
+		return nil
+	}
+	sid := e.MemorySessionID()
+	_ = e.Memory.ClearAll(ctx, sid)
+	nodes := e.Tree.ActiveContextPath()
+	for i, n := range nodes {
+		role := n.Role
+		content := n.Content
+		switch role {
+		case "user", "assistant":
+		case "summary":
+			role = "user"
+			content = "<compacted-conversation-summary>\n" + content + "\n</compacted-conversation-summary>"
+		default:
+			continue
+		}
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+		_ = e.Memory.Add(ctx, &synth.Episode{
+			ID:        fmt.Sprintf("%s-%d-%s", sid, i, n.ID),
+			SessionID: sid,
+			Role:      role,
+			Content:   content,
+		})
+	}
+	e.syncedHeadID = e.Tree.HeadID
+	e.agentBranch = e.Tree.CurrentBranch
+	return nil
+}
+
+// ResumeSession replaces the active session Tree with a loaded session, rebinds
+// snapshots and Synth memory, and rebuilds the agent.
+func (e *Engine) ResumeSession(ctx context.Context, t *session.Tree) error {
+	if t == nil {
+		return fmt.Errorf("会话为空")
+	}
+	e.Tree = t
+	e.Snapshots = snapshot.NewStore(e.Cfg.Cwd, e.Cfg.DataDir, t.ID)
+	if e.Guard != nil {
+		e.Guard.Snapshots = e.Snapshots
+	}
+	if err := e.RebuildAgent(); err != nil {
+		return err
+	}
+	return e.SyncMemoryFromTree(ctx)
+}
+
+// UsageSnapshot returns cumulative token usage, estimated context occupancy, and USD cost.
+func (e *Engine) UsageSnapshot() UsageStats {
+	e.metaMu.RLock()
+	ctxLimit := e.Cfg.ContextLength
+	sysToks := e.sysPromptTokens
+	cfgCopy := e.Cfg
+	e.metaMu.RUnlock()
+
+	if sysToks == 0 {
+		sysToks = session.EstimateTokens(BuildSystemPrompt(cfgCopy))
+	}
+	st := UsageStats{
+		ContextLimit: ctxLimit,
+	}
+	if st.ContextLimit <= 0 {
+		st.ContextLimit = 128000
+	}
+	if e.Tree != nil {
+		inTok, outTok, costUSD := e.Tree.UsageTotals()
+		st.InputTokens = inTok
+		st.OutputTokens = outTok
+		st.CostUSD = costUSD
+		st.ContextTokens = e.Tree.EstimatedContextTokens() + sysToks
+	}
+	if st.ContextLimit > 0 {
+		st.ContextPct = (st.ContextTokens * 100) / st.ContextLimit
+		if st.ContextPct > 100 {
+			st.ContextPct = 100
+		}
+	}
+	return st
+}
+
+// Compact semantically summarizes older turns on the active branch, archives the
+// pre-compaction head to `pre-compact-*`, retains the most recent turns verbatim,
+// and re-syncs Synth Memory.
+func (e *Engine) Compact(ctx context.Context, focus string) (summary string, compactedNodes int, savedTokens int, err error) {
+	if e.Tree == nil {
+		return "", 0, 0, fmt.Errorf("当前没有活跃会话")
+	}
+	active := e.Tree.ActiveContextPath()
+	if len(active) < 2 {
+		return "", 0, 0, fmt.Errorf("当前上下文较短（%d 条消息），暂无需压缩", len(active))
+	}
+	beforeToks := e.Tree.EstimatedContextTokens()
+	keepRecent := 2
+	if len(active) <= 3 {
+		keepRecent = 1
+	}
+	toSummarize := active[:len(active)-keepRecent]
+
+	var transcript strings.Builder
+	for _, n := range toSummarize {
+		c := n.Content
+		if trunc, ok := textutil.TruncateRunes(c, 1600); ok {
+			c = trunc + "…"
+		}
+		fmt.Fprintf(&transcript, "[%s] %s\n", n.Role, c)
+	}
+
+	if e.Provider != nil && e.Cfg.Provider != "demo" && e.Cfg.Provider != "mock" {
+		prompt := "请将以下编程对话历史压缩为高密度技术交接摘要（保留：当前任务目标、已修改/涉及的文件路径、关键架构决策、已验证结论、待办或阻塞项；去掉寒暄与冗余输出）。"
+		if strings.TrimSpace(focus) != "" {
+			prompt += "\n重点保留：" + strings.TrimSpace(focus)
+		}
+		prompt += "\n\n" + transcript.String()
+		cCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		resp, cerr := e.Provider.Complete(cCtx, &synth.CompletionRequest{
+			Model: e.Cfg.Model,
+			Messages: []synth.ChatMessage{
+				{Role: "system", Content: "You are a concise technical session compactor. Preserve exact file paths, symbol names, decisions, and open tasks."},
+				{Role: "user", Content: prompt},
+			},
+		})
+		if cerr == nil && resp != nil && strings.TrimSpace(resp.Content) != "" {
+			summary = strings.TrimSpace(resp.Content)
+		}
+	}
+
+	if summary == "" {
+		// Deterministic offline fallback summary (used by demo provider or when LLM call fails)
+		var fb strings.Builder
+		fb.WriteString("会话上下文压缩摘要")
+		if strings.TrimSpace(focus) != "" {
+			fb.WriteString("（重点：" + strings.TrimSpace(focus) + "）")
+		}
+		fb.WriteString("：\n")
+		for _, n := range toSummarize {
+			line := strings.Join(strings.Fields(n.Content), " ")
+			if trunc, ok := textutil.TruncateRunes(line, 120); ok {
+				line = trunc + "…"
+			}
+			fmt.Fprintf(&fb, "- [%s] %s\n", n.Role, line)
+		}
+		summary = strings.TrimSpace(fb.String())
+	}
+
+	_, compactedNodes = e.Tree.Compact(summary, keepRecent)
+	_ = e.SyncMemoryFromTree(ctx)
+	_ = e.Tree.Save(e.Cfg.DataDir)
+	afterToks := e.Tree.EstimatedContextTokens()
+	savedTokens = beforeToks - afterToks
+	if savedTokens < 0 {
+		savedTokens = 0
+	}
+	return summary, compactedNodes, savedTokens, nil
 }
 
 func (e *Engine) ReloadMCP(ctx context.Context) {
@@ -275,6 +501,19 @@ func (e *Engine) ReloadMCP(ctx context.Context) {
 	}
 	e.MCP = mcpext.NewManager(ctx, e.Cfg)
 	_ = e.RebuildAgent()
+}
+
+// ReloadWASM closes the current WASM host, reloads pinned Ed25519 keys and
+// `.forge/wasm/*.wasm` plugins, and rebuilds the active agent toolkit.
+func (e *Engine) ReloadWASM(ctx context.Context) ([]string, []error) {
+	if e.WASM != nil {
+		_ = e.WASM.Close()
+	}
+	keys, _ := security.LoadTrustedWASMKeys(e.Cfg.DataDir)
+	e.WASM = security.NewWASMHost(keys...)
+	loaded, errs := e.WASM.LoadFromDir(ctx, filepath.Join(e.Cfg.Cwd, ".forge", "wasm"))
+	_ = e.RebuildAgent()
+	return loaded, errs
 }
 
 // ApplyConfig updates provider, endpoint, credentials, model, context length,
@@ -328,15 +567,16 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 func (e *Engine) SetProviderAndModel(provider, model string) error {
 	next := e.Cfg
 	if provider != "" {
-		next.Provider = strings.ToLower(provider)
-		if pr, ok := config.Presets[next.Provider]; ok {
-			next.BaseURL = pr.BaseURL
-			if model == "" {
-				next.Model = pr.Model
+		nextProv := strings.ToLower(strings.TrimSpace(provider))
+		if nextProv != next.Provider {
+			next.Provider = nextProv
+			if pr, ok := config.Presets[next.Provider]; ok {
+				next.BaseURL = pr.BaseURL
+				if model == "" {
+					next.Model = pr.Model
+				}
 			}
-		}
-		if key := config.LoadCredential(next.DataDir, next.Provider); key != "" {
-			next.APIKey = key
+			next.APIKey = config.ResolveProviderAPIKey(next.DataDir, next.Provider)
 		}
 	}
 	if model != "" {
@@ -351,6 +591,9 @@ func (e *Engine) Close() {
 	}
 	if e.WASM != nil {
 		_ = e.WASM.Close()
+	}
+	if e.Tasks != nil {
+		e.Tasks.KillAll()
 	}
 	if e.Memory != nil {
 		_ = e.Memory.Close()
@@ -378,14 +621,39 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	e.Guard.ResetLastSnapshot()
-	if e.Tree != nil && e.agentBranch != e.Tree.CurrentBranch {
-		if err := e.RebuildAgent(); err != nil {
-			return nil, err
+	if pre := tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookUserPromptSubmit, map[string]any{
+		"prompt": userInput,
+		"branch": e.Tree.CurrentBranch,
+	}); pre.Blocked {
+		return nil, fmt.Errorf("UserPromptSubmit hook 拦截：%s", pre.Message)
+	}
+	if e.Tree != nil {
+		branchChanged := e.agentBranch != e.Tree.CurrentBranch
+		headDiverged := e.syncedHeadID != e.Tree.HeadID
+		if branchChanged {
+			if err := e.RebuildAgent(); err != nil {
+				return nil, err
+			}
+		}
+		if branchChanged || headDiverged {
+			_ = e.SyncMemoryFromTree(ctx)
 		}
 	}
 
-	// Prepend active branch history so /fork and /undo are respected by the model
-	active := e.Tree.ActivePath()
+	// Auto-compact when estimated context exceeds 80% of the configured window
+	active := e.Tree.ActiveContextPath()
+	if e.Cfg.ContextLength > 0 && len(active) >= 6 {
+		est := e.Tree.EstimatedContextTokens() + session.EstimateTokens(BuildSystemPrompt(e.Cfg))
+		if est >= (e.Cfg.ContextLength*80)/100 {
+			if _, compacted, saved, cerr := e.Compact(ctx, ""); cerr == nil && compacted > 0 {
+				if onThought != nil {
+					onThought(fmt.Sprintf("[自动上下文压缩] 已归档 %d 条早期消息，释放约 %d tokens\n", compacted, saved))
+				}
+				active = e.Tree.ActiveContextPath()
+			}
+		}
+	}
+
 	msg, refs, warnings, err := fctx.BuildUserMessage(e.Cfg.Cwd, userInput, imagePaths)
 	if err != nil {
 		return nil, err
@@ -409,27 +677,6 @@ func (e *Engine) RunTurn(
 			}
 			msg.Content = "<attached-image-analysis>\n" + visionObs + "\n</attached-image-analysis>\n\n" + msg.Content
 			msg.ContentParts = nil
-		}
-	}
-	if len(active) > 0 {
-		maxNodes, maxRunes := historyBudgetForContext(e.Cfg.ContextLength)
-		var hist strings.Builder
-		hist.WriteString("<conversation-history branch=\"" + e.Tree.CurrentBranch + "\">\n")
-		start := 0
-		if len(active) > maxNodes {
-			start = len(active) - maxNodes
-		}
-		for _, n := range active[start:] {
-			content := n.Content
-			if trunc, ok := textutil.TruncateRunes(content, maxRunes); ok {
-				content = trunc + "…"
-			}
-			hist.WriteString(fmt.Sprintf("[%s] %s\n", n.Role, content))
-		}
-		hist.WriteString("</conversation-history>\n\n")
-		msg.Content = hist.String() + msg.Content
-		if len(msg.ContentParts) > 0 && msg.ContentParts[0].Type == string(synth.ContentTypeText) {
-			msg.ContentParts[0].Text = msg.Content
 		}
 	}
 
@@ -482,7 +729,10 @@ func (e *Engine) RunTurn(
 	}
 
 	snapID := e.Guard.LastSnapshotID()
-	if streamErr != nil {
+	if streamErr != nil || ctx.Err() != nil {
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
 		_ = e.Tree.Save(e.Cfg.DataDir)
 		return &TurnOutput{
 			Answer:     answerBuf.String(),
@@ -496,7 +746,15 @@ func (e *Engine) RunTurn(
 
 	ans := strings.TrimSpace(answerBuf.String())
 	e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+	e.syncedHeadID = e.Tree.HeadID
+	e.recordTurnUsage(msg.Content, ans)
 	_ = e.Tree.Save(e.Cfg.DataDir)
+	_ = tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookStop, map[string]any{
+		"sessionId":  e.Tree.ID,
+		"branch":     e.Tree.CurrentBranch,
+		"toolCalls":  toolCalls,
+		"snapshotId": snapID,
+	})
 
 	return &TurnOutput{
 		Answer:     ans,
@@ -506,6 +764,33 @@ func (e *Engine) RunTurn(
 		Warnings:   warnings,
 		Refs:       refs,
 	}, nil
+}
+
+func (e *Engine) recordTurnUsage(promptText, answerText string) {
+	if e.Tree == nil {
+		return
+	}
+	var inTok, outTok int
+	var costUSD float64
+	if e.Cost != nil {
+		recs := e.Cost.Records()
+		if len(recs) > e.costRecSeen {
+			for _, r := range recs[e.costRecSeen:] {
+				inTok += r.PromptTokens
+				outTok += r.CompletionTokens
+				costUSD += r.CostUSD
+			}
+			e.costRecSeen = len(recs)
+		}
+	}
+	if inTok == 0 && outTok == 0 {
+		inTok = session.EstimateTokens(promptText)
+		outTok = session.EstimateTokens(answerText)
+	}
+	if costUSD == 0 && (inTok > 0 || outTok > 0) {
+		costUSD = config.EstimateCostUSD(e.Cfg.Model, inTok, outTok, 0)
+	}
+	e.Tree.RecordUsage(inTok, outTok, costUSD)
 }
 
 func (e *Engine) runMultimodalTurn(
@@ -585,7 +870,10 @@ func (e *Engine) runMultimodalTurn(
 		}
 	}
 
-	if streamErr != nil {
+	if streamErr != nil || ctx.Err() != nil {
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
 		_ = e.Tree.Save(e.Cfg.DataDir)
 		return &TurnOutput{
 			Answer:   answerBuf.String(),
@@ -596,7 +884,15 @@ func (e *Engine) runMultimodalTurn(
 
 	ans := strings.TrimSpace(answerBuf.String())
 	e.Tree.Append("assistant", ans, "", 0)
+	e.syncedHeadID = e.Tree.HeadID
+	e.recordTurnUsage(msg.Content, ans)
 	_ = e.Tree.Save(e.Cfg.DataDir)
+	_ = tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookStop, map[string]any{
+		"sessionId":  e.Tree.ID,
+		"branch":     e.Tree.CurrentBranch,
+		"toolCalls":  0,
+		"snapshotId": 0,
+	})
 
 	return &TurnOutput{
 		Answer:   ans,
@@ -711,7 +1007,7 @@ func (e *Engine) RunDebate(ctx context.Context, topic string) (string, error) {
 
 // ApplyTeamWorkerPatch creates a safety snapshot and applies the captured diff
 // from an isolated coder/tester worktree back into the main working directory.
-func (e *Engine) ApplyTeamWorkerPatch(workerQuery string) (string, int, error) {
+func (e *Engine) ApplyTeamWorkerPatch(ctx context.Context, workerQuery string) (string, int, error) {
 	if e.Cfg.Mode == config.ModePlan {
 		return "", 0, fmt.Errorf("当前处于 Plan 只读模式，请先执行 /build 再合回子代理改动")
 	}
@@ -732,6 +1028,27 @@ func (e *Engine) ApplyTeamWorkerPatch(workerQuery string) (string, int, error) {
 		}
 	}
 	if err := team.ApplyPatchToMain(e.Cfg.Cwd, w.PatchText); err != nil {
+		// If 3-way merge still conflicts and a real LLM provider is active, attempt
+		// an automated conflict-resolver coder subagent in main workspace (snapshot-protected).
+		if e.Provider != nil && e.Cfg.Provider != "demo" && e.Cfg.Provider != "mock" {
+			noWT := false
+			resolveTask := team.SubagentTask{
+				Name:     "merger-" + w.Name,
+				Role:     "coder",
+				Worktree: &noWT,
+				Task: fmt.Sprintf(
+					"成员 %s 的隔离 Worktree 补丁在合回主工作区时出现冲突（%v）。请检查涉及的文件（%s）并用最小改动把以下补丁的语义干净合并进主工作区，不要留冲突标记：\n\n```diff\n%s\n```",
+					w.Name, err, strings.Join(w.ChangedFiles, ", "), w.PatchText,
+				),
+			}
+			rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			if res, rerr := e.TeamCoordinator().DispatchSubagents(rctx, "自动解决 Worktree 合并冲突", []team.SubagentTask{resolveTask}, true); rerr == nil && len(res) == 1 && res[0].Err == nil {
+				e.TeamBoard.UpdateWorker(w.ID, func(ws *team.WorkerState) { ws.PatchApplied = true })
+				e.TeamBoard.Post("coordinator", "all", "system", fmt.Sprintf("已通过冲突解决子代理自动合回 %s 的改动（快照 #%d）", w.Name, snapID))
+				return fmt.Sprintf("✓ 检测到补丁冲突并已由冲突解决子代理自动合回 %s 的改动（快照 #%d，/undo %d 可一键回滚）。", w.Name, snapID, snapID), snapID, nil
+			}
+		}
 		return "", snapID, err
 	}
 	e.TeamBoard.UpdateWorker(w.ID, func(ws *team.WorkerState) {
@@ -770,6 +1087,23 @@ func (e *Engine) SpawnSubagents(ctx context.Context, prompts []string) ([]string
 	return out, nil
 }
 
+// Steer injects a live mid-turn user steering instruction to be surfaced to
+// the active agent loop right after the current tool call finishes.
+func (e *Engine) Steer(msg string) {
+	if e != nil && e.Guard != nil {
+		e.Guard.PushSteer(msg)
+	}
+}
+
+// DrainPendingSteer removes and returns any unconsumed steering instructions.
+func (e *Engine) DrainPendingSteer() []string {
+	if e != nil && e.Guard != nil {
+		return e.Guard.DrainSteer()
+	}
+	return nil
+}
+
+// NewAGUIMux exposes standard AG-UI SSE and /healthz endpoints.
 func (e *Engine) NewAGUIMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -777,5 +1111,40 @@ func (e *Engine) NewAGUIMux() *http.ServeMux {
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, e.Cfg.Mode))
 	})
 	mux.Handle("/agui", synth.NewAGUIHandler(e.Agent))
+	return mux
+}
+
+func isLoopbackOrigin(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+// NewAGUIMuxWithAuth wraps /agui with optional Bearer token verification and
+// loopback-only browser Origin enforcement while keeping /healthz open.
+func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
+	base := e.NewAGUIMux()
+	aguiHandler := synth.NewAGUIHandler(e.Agent)
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", base)
+	mux.Handle("/agui", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" && !isLoopbackOrigin(origin) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if token != "" {
+			const prefix = "Bearer "
+			auth := r.Header.Get("Authorization")
+			if !strings.HasPrefix(auth, prefix) || subtle.ConstantTimeCompare([]byte(auth[len(prefix):]), []byte(token)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="forge-agui"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		aguiHandler.ServeHTTP(w, r)
+	}))
 	return mux
 }

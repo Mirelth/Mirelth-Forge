@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/diff"
+	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
 	"github.com/Mirelth/Mirelth-Forge/internal/mcpext"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
@@ -43,9 +44,17 @@ type Guard struct {
 	Policy           *security.Policy
 	Snapshots        *snapshot.Store
 	Locks            *synth.FileLockManager
-	globalMu         sync.Mutex
+	rwBarrier        sync.RWMutex
+	confirmMu        *sync.Mutex
 	Confirm          ConfirmFunc
 	OnSnapshot       func(snap *snapshot.Snapshot)
+	OnShellOutput    func(line string)
+	Tasks            *TaskManager
+	Todos            *TodoStore
+	Outputs          *OutputStore
+	Files            *FileReadTracker
+	steerMu          sync.Mutex
+	steerQueue       []string
 	SubagentRunner   func(ctx context.Context, prompts []string) ([]string, error)
 	SubagentDispatch func(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error)
 	AnalyzeImage     func(ctx context.Context, path, question string) (string, error)
@@ -63,6 +72,50 @@ func (g *Guard) LastSnapshotID() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.LastSnapshot
+}
+
+func (g *Guard) ensureConfirmMu() *sync.Mutex {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.confirmMu == nil {
+		g.confirmMu = &sync.Mutex{}
+	}
+	return g.confirmMu
+}
+
+func (g *Guard) confirm(req ApprovalPrompt) ApprovalChoice {
+	if g == nil || g.Confirm == nil {
+		return ChoiceNo
+	}
+	mu := g.ensureConfirmMu()
+	mu.Lock()
+	defer mu.Unlock()
+	return g.Confirm(req)
+}
+
+// PushSteer enqueues a live mid-turn user steering instruction.
+func (g *Guard) PushSteer(msg string) {
+	if g == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	g.steerMu.Lock()
+	g.steerQueue = append(g.steerQueue, strings.TrimSpace(msg))
+	g.steerMu.Unlock()
+}
+
+// DrainSteer consumes and returns all pending mid-turn steering instructions.
+func (g *Guard) DrainSteer() []string {
+	if g == nil {
+		return nil
+	}
+	g.steerMu.Lock()
+	defer g.steerMu.Unlock()
+	if len(g.steerQueue) == 0 {
+		return nil
+	}
+	out := append([]string(nil), g.steerQueue...)
+	g.steerQueue = nil
+	return out
 }
 
 func BuildDiffPreview(cwd, toolName string, args map[string]any) (detail string, preview string) {
@@ -102,6 +155,36 @@ func BuildDiffPreview(cwd, toolName string, args map[string]any) (detail string,
 	case "apply_patch":
 		patch, _ := strArg(args, "patch")
 		return "patch", diff.Colorize(patch)
+	case "spawn_agent":
+		if task, _ := strArg(args, "task"); strings.TrimSpace(task) != "" {
+			role, _ := strArg(args, "role")
+			if role == "" {
+				role = "explorer"
+			}
+			return role, fmt.Sprintf("role=%s\n%s", role, task)
+		}
+		if list, ok := args["tasks"].([]any); ok {
+			defaultRole, _ := strArg(args, "role")
+			if defaultRole == "" {
+				defaultRole = "explorer"
+			}
+			var lines []string
+			for i, item := range list {
+				switch v := item.(type) {
+				case string:
+					lines = append(lines, fmt.Sprintf("#%d [%s] %s", i+1, defaultRole, v))
+				case map[string]any:
+					r, _ := v["role"].(string)
+					if r == "" {
+						r = defaultRole
+					}
+					t, _ := v["task"].(string)
+					lines = append(lines, fmt.Sprintf("#%d [%s] %s", i+1, r, t))
+				}
+			}
+			return fmt.Sprintf("%d subagents", len(lines)), strings.Join(lines, "\n")
+		}
+		return "spawn_agent", ""
 	default:
 		p, _ := strArg(args, "path")
 		if p == "" {
@@ -121,13 +204,83 @@ func (g *guardedTool) Name() string                { return g.inner.Name() }
 func (g *guardedTool) Description() string         { return g.inner.Description() }
 func (g *guardedTool) Parameters() json.RawMessage { return g.inner.Parameters() }
 
+func spawnAgentIsReadOnly(guard *Guard, args map[string]any) bool {
+	if guard == nil || guard.Cfg == nil {
+		return false
+	}
+	cfg := guard.Cfg
+	roles := team.LoadRoles(cfg.Cwd, cfg.DataDir)
+	roleReadOnly := func(r, resumeID string) bool {
+		key := strings.ToLower(strings.TrimSpace(r))
+		if key == "" && strings.TrimSpace(resumeID) != "" {
+			if guard.TeamBoard != nil {
+				if pw, ok := guard.TeamBoard.WorkerByNameOrID(resumeID); ok && pw.Role != "" {
+					key = strings.ToLower(strings.TrimSpace(pw.Role))
+				}
+			}
+			if key == "" {
+				return false
+			}
+		}
+		if key == "" {
+			key = "explorer"
+		}
+		spec, ok := roles[key]
+		if !ok {
+			spec = roles["explorer"]
+		}
+		return spec.ReadOnly
+	}
+	defaultRole, _ := strArg(args, "role")
+	defaultResume, _ := strArg(args, "resume_id")
+	hasAny := false
+	if single, _ := strArg(args, "task"); strings.TrimSpace(single) != "" {
+		hasAny = true
+		if !roleReadOnly(defaultRole, defaultResume) {
+			return false
+		}
+	}
+	if list, ok := args["tasks"].([]any); ok {
+		for _, item := range list {
+			switch v := item.(type) {
+			case string:
+				if strings.TrimSpace(v) != "" {
+					hasAny = true
+					if !roleReadOnly(defaultRole, "") {
+						return false
+					}
+				}
+			case map[string]any:
+				if t, _ := v["task"].(string); strings.TrimSpace(t) != "" {
+					hasAny = true
+					r, _ := v["role"].(string)
+					if r == "" {
+						r = defaultRole
+					}
+					resID, _ := v["resume_id"].(string)
+					if !roleReadOnly(r, resID) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	if !hasAny {
+		return roleReadOnly(defaultRole, defaultResume)
+	}
+	return true
+}
+
 func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
+	if g.inner.Name() == "spawn_agent" {
+		return spawnAgentIsReadOnly(g.guard, args)
+	}
 	if g.readOnly {
 		return true
 	}
 	if g.inner.Name() == "bash" {
 		cmd, _ := strArg(args, "command")
-		return !security.BashNeedsSnapshot(cmd)
+		return security.BashReadOnlyInCwd(cmd, g.guard.Cfg.Cwd)
 	}
 	return false
 }
@@ -148,13 +301,23 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		)), nil
 	}
 
-	// 2. Approval check (readOnly argument uses declared readOnly; approval mode "writes" skips readOnly tools)
-	if g.guard.Policy.Needs(name, args, g.readOnly) {
+	// 2. 3-state Approval check (Deny > Ask > Allow)
+	approvalReadOnly := g.readOnly
+	if name == "spawn_agent" {
+		approvalReadOnly = effReadOnly
+	}
+	if decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly); decision == security.DecisionDeny {
+		label := name
+		if matched != nil && matched.Label != "" {
+			label = matched.Label
+		}
+		return synth.NewToolErrorResult("权限黑名单规则拒绝了工具调用：" + label), nil
+	} else if decision == security.DecisionAsk {
 		detail, preview := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
 		rule := security.RuleFor(name, args)
 		choice := ChoiceNo
 		if g.guard.Confirm != nil {
-			choice = g.guard.Confirm(ApprovalPrompt{
+			choice = g.guard.confirm(ApprovalPrompt{
 				ToolName: name,
 				Detail:   detail,
 				Preview:  preview,
@@ -183,9 +346,12 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		}
 	}
 
-	// 3. Acquire lock BEFORE creating snapshot so parallel workers never snapshot half-written state
+	// 3. Acquire lock BEFORE creating snapshot so parallel workers never snapshot half-written state.
+	// Lock order invariant: always rwBarrier -> Locks (path writes take RLock + path lock; global ops take WLock).
 	if !effReadOnly && g.guard.Locks != nil {
 		if name == "write_file" || name == "edit_file" {
+			g.guard.rwBarrier.RLock()
+			defer g.guard.rwBarrier.RUnlock()
 			if target, _ := strArg(args, "path"); target != "" {
 				if abs, err := security.ResolveWithin(g.guard.Cfg.Cwd, target); err == nil {
 					g.guard.Locks.Acquire(abs)
@@ -193,8 +359,8 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				}
 			}
 		} else {
-			g.guard.globalMu.Lock()
-			defer g.guard.globalMu.Unlock()
+			g.guard.rwBarrier.Lock()
+			defer g.guard.rwBarrier.Unlock()
 		}
 	}
 
@@ -215,12 +381,60 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	}
 
 	res, err := g.inner.Execute(ctx, raw)
+	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
+		var diagParts []string
+		for _, mp := range extractModifiedPaths(name, args) {
+			if diag := lsp.AutoDiagnoseIfAvailable(ctx, g.guard.Cfg.Cwd, mp); diag != "" {
+				diagParts = append(diagParts, diag)
+			}
+		}
+		if len(diagParts) > 0 {
+			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n[LSP 自动诊断]\n" + strings.Join(diagParts, "\n")
+		}
+	}
 	if g.guard != nil && g.guard.Cfg != nil && res != nil {
 		if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
 			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
 		}
 	}
+	if g.guard != nil && res != nil {
+		if steers := g.guard.DrainSteer(); len(steers) > 0 {
+			res.Content = strings.TrimRight(res.Content, "\n") +
+				"\n\n<user-steering-instruction>\n" +
+				strings.Join(steers, "\n---\n") +
+				"\n</user-steering-instruction>\n请立即根据用户最新纠偏指令调整后续步骤。"
+		}
+	}
 	return res, err
+}
+
+func extractModifiedPaths(toolName string, args map[string]any) []string {
+	if toolName == "write_file" || toolName == "edit_file" {
+		if p, _ := strArg(args, "path"); strings.TrimSpace(p) != "" {
+			return []string{p}
+		}
+		return nil
+	}
+	if toolName == "apply_patch" {
+		patch, _ := strArg(args, "patch")
+		seen := map[string]bool{}
+		var out []string
+		for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(line, "+++ ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+				p = strings.TrimPrefix(p, "b/")
+				if p != "" && p != "/dev/null" && !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+					if len(out) >= 3 {
+						break
+					}
+				}
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // ReadOnlyTools returns the guarded built-in read-only toolset suitable for
@@ -244,28 +458,61 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 	}
 	subGuard := guard
 	if targetCwd != cfg.Cwd {
+		mode := config.ApprovalWrites
+		var inherited []security.ApprovalRule
+		var confirm ConfirmFunc
+		var onShell func(string)
+		var confirmMu *sync.Mutex
+		if guard != nil {
+			if guard.Policy != nil {
+				mode = guard.Policy.Mode()
+				inherited = guard.Policy.List()
+			}
+			confirm = guard.Confirm
+			onShell = guard.OnShellOutput
+			confirmMu = guard.ensureConfirmMu()
+		}
+		wtPol := security.NewPolicy(mode)
+		for _, r := range inherited {
+			wtPol.Remember(r)
+		}
+		if mode != config.ApprovalAll {
+			wtPol.Remember(security.ApprovalRule{
+				Tool:    "write",
+				Pattern: "**",
+				Label:   "write:**",
+				Scope:   security.ScopeSession,
+			})
+		}
 		subGuard = &Guard{
-			Cfg:    &subCfg,
-			Policy: security.NewPolicy(config.ApprovalNever),
-			Locks:  synth.NewFileLockManager(),
+			Cfg:           &subCfg,
+			Policy:        wtPol,
+			Locks:         synth.NewFileLockManager(),
+			confirmMu:     confirmMu,
+			Confirm:       confirm,
+			OnShellOutput: onShell,
 		}
 	}
 	builtins := []*simpleTool{
-		newReadFileTool(targetCwd),
+		newReadFileTool(targetCwd, subGuard),
 		newListDirTool(targetCwd),
 		newGlobTool(targetCwd),
-		newGrepTool(targetCwd),
+		newGrepTool(targetCwd, subGuard),
 		newRepoMapTool(targetCwd),
 		newWebFetchTool(),
 		newWebSearchTool(),
 		newDiagnosticsTool(targetCwd),
+		newLSPDefinitionTool(targetCwd),
+		newLSPReferencesTool(targetCwd),
+		newLSPHoverTool(targetCwd),
+		newLSPSymbolsTool(targetCwd),
 	}
 	if !readOnly {
 		builtins = append(builtins,
-			newWriteFileTool(targetCwd),
-			newEditFileTool(targetCwd),
+			newWriteFileTool(targetCwd, subGuard),
+			newEditFileTool(targetCwd, subGuard),
 			newApplyPatchTool(targetCwd),
-			newBashTool(&subCfg),
+			newBashTool(&subCfg, subGuard),
 		)
 	}
 	out := make([]synth.Tool, 0, len(builtins))
@@ -285,6 +532,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 			"properties":{
 				"task":{"type":"string","description":"单个子代理任务描述"},
 				"role":{"type":"string","description":"子代理角色名（默认 explorer，可选 architect/coder/reviewer/tester 或自定义角色）"},
+				"resume_id":{"type":"string","description":"可选：续聊已有子代理的 ID 或名称，自动继承其上下文与改动记录"},
 				"provider":{"type":"string","description":"可选：覆盖此子代理的 LLM 服务商"},
 				"model":{"type":"string","description":"可选：覆盖此子代理的模型名"},
 				"thinking":{"type":"string","description":"可选：思考强度 off/low/medium/high"},
@@ -301,6 +549,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 				return synth.NewToolErrorResult("当前运行环境未启用子代理调度器"), nil
 			}
 			defaultRole, _ := strArg(args, "role")
+			defaultResume, _ := strArg(args, "resume_id")
 			defaultProv, _ := strArg(args, "provider")
 			defaultModel, _ := strArg(args, "model")
 			defaultThinkStr, _ := strArg(args, "thinking")
@@ -315,6 +564,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 			if single, ok := strArg(args, "task"); ok && strings.TrimSpace(single) != "" {
 				tasks = append(tasks, team.SubagentTask{
 					Role:     defaultRole,
+					ResumeID: defaultResume,
 					Task:     strings.TrimSpace(single),
 					Provider: defaultProv,
 					Model:    defaultModel,
@@ -459,19 +709,35 @@ func RegisterAll(
 ) (*synth.ToolRegistry, error) {
 	reg := synth.NewToolRegistry()
 	builtins := []*simpleTool{
-		newReadFileTool(cfg.Cwd),
-		newWriteFileTool(cfg.Cwd),
-		newEditFileTool(cfg.Cwd),
+		newReadFileTool(cfg.Cwd, guard),
+		newWriteFileTool(cfg.Cwd, guard),
+		newEditFileTool(cfg.Cwd, guard),
 		newApplyPatchTool(cfg.Cwd),
 		newListDirTool(cfg.Cwd),
 		newGlobTool(cfg.Cwd),
-		newGrepTool(cfg.Cwd),
+		newGrepTool(cfg.Cwd, guard),
 		newRepoMapTool(cfg.Cwd),
 		newWebFetchTool(),
 		newWebSearchTool(),
 		newUseSkillTool(cfg.Cwd, cfg.DataDir),
 		newDiagnosticsTool(cfg.Cwd),
-		newBashTool(cfg),
+		newLSPDefinitionTool(cfg.Cwd),
+		newLSPReferencesTool(cfg.Cwd),
+		newLSPHoverTool(cfg.Cwd),
+		newLSPSymbolsTool(cfg.Cwd),
+		newBashTool(cfg, guard),
+	}
+	if guard != nil && guard.Outputs != nil {
+		builtins = append(builtins, newReadToolOutputTool(guard.Outputs))
+	}
+	if cfg != nil && cfg.DataDir != "" {
+		builtins = append(builtins, newMemoryReadTool(cfg.DataDir, cfg.Cwd), newMemorySaveTool(cfg.DataDir, cfg.Cwd))
+	}
+	if guard != nil && guard.Tasks != nil {
+		builtins = append(builtins, newTaskOutputTool(guard), newKillTaskTool(guard))
+	}
+	if guard != nil && guard.Todos != nil {
+		builtins = append(builtins, newTodoWriteTool(guard))
 	}
 	if guard != nil && (guard.SubagentDispatch != nil || guard.SubagentRunner != nil) {
 		builtins = append(builtins, newSpawnAgentTool(guard))

@@ -13,6 +13,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -74,6 +77,50 @@ func TestEngineRunTurnPlanGateUndoAndAGUI(t *testing.T) {
 		t.Fatalf("unexpected /healthz response: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// 3b. Auth-wrapped AG-UI mux enforces Bearer token & loopback Origin
+	authMux := eng.NewAGUIMuxWithAuth("secret-tok")
+	unauthReq := httptest.NewRequest(http.MethodPost, "/agui", strings.NewReader(`{}`))
+	unauthRec := httptest.NewRecorder()
+	authMux.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unauthRec.Code)
+	}
+	badOriginReq := httptest.NewRequest(http.MethodPost, "/agui", strings.NewReader(`{}`))
+	badOriginReq.Header.Set("Origin", "https://evil.example.com")
+	badOriginReq.Header.Set("Authorization", "Bearer secret-tok")
+	badOriginRec := httptest.NewRecorder()
+	authMux.ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site origin, got %d", badOriginRec.Code)
+	}
+	okReq := httptest.NewRequest(http.MethodPost, "/agui", strings.NewReader(`{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"hi"}]}`))
+	okReq.Header.Set("Authorization", "Bearer secret-tok")
+	okReq.Header.Set("Origin", "http://localhost:3000")
+	okRec := httptest.NewRecorder()
+	authMux.ServeHTTP(okRec, okReq)
+	if okRec.Code == http.StatusUnauthorized || okRec.Code == http.StatusForbidden {
+		t.Fatalf("expected authorized loopback request to pass auth middleware, got %d", okRec.Code)
+	}
+
+	// 3c. /wasm-trust pins Ed25519 key and loads tool into engine registry
+	wasmDir := filepath.Join(cwd, ".forge", "wasm")
+	_ = os.MkdirAll(wasmDir, 0o755)
+	priv, pub, _ := synth.WASMGenerateKeyPair()
+	wbytes := security.BuildSampleAuditWASM()
+	wsig, _, _ := synth.WASMSignWASM(wbytes, priv)
+	wmeta, _ := json.Marshal(synth.WASMToolMetadata{
+		Name: "trusted_probe", Description: "probe", Version: "1.0.0",
+		ExecuteFunc: "tool_execute", Parameters: json.RawMessage(`{"type":"object"}`),
+		Signature: wsig, PublicKey: pub,
+	})
+	_ = os.WriteFile(filepath.Join(wasmDir, "trusted_probe.wasm"), wbytes, 0o644)
+	_ = os.WriteFile(filepath.Join(wasmDir, "trusted_probe.meta.json"), wmeta, 0o644)
+	var imgs []string
+	wtOut, _ := ExecuteSlash(ctx, eng, "/wasm-trust", &imgs)
+	if _, ok := eng.Registry.Get("trusted_probe"); !strings.Contains(wtOut, "trusted_probe") || !ok {
+		t.Fatalf("expected /wasm-trust to load trusted_probe into registry, got %q", wtOut)
+	}
+
 	// 4. Offline selftest passes
 	if code := RunSelftest(ctx); code != 0 {
 		t.Fatalf("RunSelftest returned %d", code)
@@ -103,9 +150,15 @@ func TestRunTurnMultimodalWireFormat(t *testing.T) {
 	root := t.TempDir()
 	cwd := filepath.Join(root, "work")
 	home := filepath.Join(root, "home")
-	_ = os.MkdirAll(cwd, 0o755)
+	_ = os.MkdirAll(filepath.Join(cwd, ".forge"), 0o755)
 	_ = os.MkdirAll(home, 0o755)
 	_ = os.WriteFile(filepath.Join(cwd, "shot.png"), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}, 0o644)
+
+	stopMarker := filepath.Join(cwd, "stop_hook_ran.txt")
+	stopHookJSON, _ := json.Marshal(map[string]any{
+		"Stop": []map[string]any{{"command": "echo stopped > " + stopMarker}},
+	})
+	_ = os.WriteFile(filepath.Join(cwd, ".forge", "hooks.json"), stopHookJSON, 0o600)
 
 	cfg := config.Load(config.Overrides{
 		Provider: "openai",
@@ -116,6 +169,9 @@ func TestRunTurnMultimodalWireFormat(t *testing.T) {
 		DataDir:  home,
 		Yes:      true,
 	})
+	if !tools.TrustProjectHooks(cfg) {
+		t.Fatal("TrustProjectHooks failed")
+	}
 	eng, err := NewEngine(context.Background(), cfg, EngineOptions{})
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
@@ -131,6 +187,13 @@ func TestRunTurnMultimodalWireFormat(t *testing.T) {
 	}
 	if out.Answer != "看到了图片" || streamed.String() != "看到了图片" {
 		t.Fatalf("unexpected multimodal answer: out=%q streamed=%q", out.Answer, streamed.String())
+	}
+	u := eng.UsageSnapshot()
+	if u.InputTokens <= 0 || u.OutputTokens <= 0 {
+		t.Fatalf("expected multimodal turn to record token usage, got %+v", u)
+	}
+	if _, herr := os.Stat(stopMarker); herr != nil {
+		t.Fatalf("expected Stop hook to run after multimodal turn: %v", herr)
 	}
 
 	var parsed struct {
@@ -279,5 +342,54 @@ func TestAllowUnconfiguredBootAndApplyConfig(t *testing.T) {
 	out, err := eng.RunTurn(ctx, "hello", nil, nil, nil, nil)
 	if err != nil || out.Answer == "" {
 		t.Fatalf("RunTurn after ApplyConfig failed: out=%+v err=%v", out, err)
+	}
+}
+
+func TestCompactUsageAndResumeSession(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
+	eng, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for i := 0; i < 3; i++ {
+		if _, err := eng.RunTurn(ctx, "第几轮测试内容 "+strings.Repeat("代码细节 ", 20), nil, nil, nil, nil); err != nil {
+			t.Fatalf("RunTurn %d: %v", i, err)
+		}
+	}
+	u := eng.UsageSnapshot()
+	if u.InputTokens == 0 || u.OutputTokens == 0 || u.ContextTokens == 0 {
+		t.Fatalf("expected non-zero usage stats, got %+v", u)
+	}
+
+	summary, compacted, _, err := eng.Compact(ctx, "保留接口设计")
+	if err != nil || compacted == 0 || !strings.Contains(summary, "保留接口设计") {
+		t.Fatalf("Compact failed: summary=%q compacted=%d err=%v", summary, compacted, err)
+	}
+
+	var pending []string
+	if costOut, q := ExecuteSlash(ctx, eng, "/cost", &pending); q || !strings.Contains(costOut, "Token 用量") {
+		t.Fatalf("/cost failed: %q", costOut)
+	}
+
+	// Resume into a brand-new Engine instance
+	savedID := eng.Tree.ID
+	eng2, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+	loaded, err := session.Load(tmp, savedID)
+	if err != nil {
+		t.Fatalf("session.Load: %v", err)
+	}
+	if err := eng2.ResumeSession(ctx, loaded); err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+	if eng2.Tree.ID != savedID || len(eng2.Tree.ActiveContextPath()) == 0 {
+		t.Fatalf("expected resumed session %s, got %s", savedID, eng2.Tree.ID)
 	}
 }

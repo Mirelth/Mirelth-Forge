@@ -1,0 +1,452 @@
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+type rpcFrame struct {
+	JSONRPC string          `json:"jsonrpc,omitempty"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type rpcServerRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      string `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+type rpcNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+// ServeRPC runs a headless newline-delimited JSON-RPC 2.0 server over stdio so
+// editors (Neovim, VSCode, Zed) and outer orchestrators can drive Forge without ports.
+func ServeRPC(ctx context.Context, cfg config.Config) int {
+	eng, err := NewEngine(ctx, cfg, EngineOptions{
+		Confirm: func(_ tools.ApprovalPrompt) tools.ApprovalChoice { return tools.ChoiceNo },
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "RPC 初始化失败：%v\n", err)
+		return 1
+	}
+	defer eng.Close()
+	if err := ServeRPCStream(ctx, eng, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "RPC 错误：%v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// ServeRPCStream serves full-duplex JSON-RPC 2.0 requests over arbitrary reader/writer
+// pairs, supporting streaming events, bidirectional approval/request, and cancel.
+func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) error {
+	var writeMu sync.Mutex
+	sendJSON := func(v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		_, _ = w.Write(append(b, '\n'))
+		writeMu.Unlock()
+	}
+	notify := func(event string, data any) {
+		sendJSON(rpcNotification{
+			JSONRPC: "2.0",
+			Method:  "event",
+			Params: map[string]any{
+				"type": event,
+				"data": data,
+			},
+		})
+	}
+
+	var (
+		stateMu                sync.Mutex
+		clientSupportsApproval bool
+		clientReqSeq           int
+		pendingClientReqs      = map[string]chan rpcFrame{}
+		activeTurnCancel       context.CancelFunc
+		activeTurnAbort        chan struct{}
+		readerClosed           bool
+		activeTurnWG           sync.WaitGroup
+	)
+	eofCh := make(chan struct{})
+
+	closePendingClientReqs := func(cancelActive bool) {
+		stateMu.Lock()
+		if !readerClosed {
+			readerClosed = true
+			close(eofCh)
+		}
+		for id, ch := range pendingClientReqs {
+			close(ch)
+			delete(pendingClientReqs, id)
+		}
+		cancel := activeTurnCancel
+		if cancelActive && activeTurnAbort != nil {
+			close(activeTurnAbort)
+			activeTurnAbort = nil
+		}
+		stateMu.Unlock()
+		if cancelActive && cancel != nil {
+			cancel()
+		}
+	}
+
+	var origConfirm tools.ConfirmFunc
+	var origShellOut func(string)
+	if eng.Guard != nil {
+		origConfirm = eng.Guard.Confirm
+		origShellOut = eng.Guard.OnShellOutput
+		eng.Guard.OnShellOutput = func(line string) {
+			notify("shell_output", map[string]any{"line": line})
+		}
+		eng.Guard.Confirm = func(req tools.ApprovalPrompt) tools.ApprovalChoice {
+			stateMu.Lock()
+			enabled := clientSupportsApproval && !readerClosed
+			if !enabled {
+				stateMu.Unlock()
+				if origConfirm != nil {
+					return origConfirm(req)
+				}
+				return tools.ChoiceNo
+			}
+			clientReqSeq++
+			reqID := fmt.Sprintf("approval-%d", clientReqSeq)
+			ch := make(chan rpcFrame, 1)
+			pendingClientReqs[reqID] = ch
+			abortCh := activeTurnAbort
+			stateMu.Unlock()
+
+			cleanup := func() {
+				stateMu.Lock()
+				delete(pendingClientReqs, reqID)
+				stateMu.Unlock()
+			}
+
+			var rulePayload any
+			if req.Rule != nil {
+				rulePayload = map[string]any{
+					"tool":    req.Rule.Tool,
+					"pattern": req.Rule.Pattern,
+					"label":   req.Rule.Label,
+				}
+			}
+			sendJSON(rpcServerRequest{
+				JSONRPC: "2.0",
+				ID:      reqID,
+				Method:  "approval/request",
+				Params: map[string]any{
+					"tool":    req.ToolName,
+					"detail":  req.Detail,
+					"preview": req.Preview,
+					"rule":    rulePayload,
+				},
+			})
+
+			select {
+			case resp, ok := <-ch:
+				if !ok {
+					return tools.ChoiceNo
+				}
+				if resp.Error != nil {
+					return tools.ChoiceNo
+				}
+				var res struct {
+					Choice string `json:"choice"`
+				}
+				if json.Unmarshal(resp.Result, &res) != nil {
+					return tools.ChoiceNo
+				}
+				switch strings.ToLower(strings.TrimSpace(res.Choice)) {
+				case "y", "yes":
+					return tools.ChoiceYes
+				case "a", "always":
+					return tools.ChoiceAlways
+				case "s", "save", "persist":
+					return tools.ChoicePersist
+				default:
+					return tools.ChoiceNo
+				}
+			case <-abortCh:
+				cleanup()
+				return tools.ChoiceNo
+			case <-eofCh:
+				cleanup()
+				return tools.ChoiceNo
+			case <-ctx.Done():
+				cleanup()
+				return tools.ChoiceNo
+			}
+		}
+		defer func() {
+			eng.Guard.Confirm = origConfirm
+			eng.Guard.OnShellOutput = origShellOut
+		}()
+	}
+
+	var pendingImages []string
+	var imgMu sync.Mutex
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var frame rpcFrame
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			sendJSON(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON: " + err.Error()}})
+			continue
+		}
+
+		// Client response to a server-initiated request (e.g. approval/request)
+		if frame.Method == "" && frame.ID != nil {
+			key := fmt.Sprintf("%v", frame.ID)
+			stateMu.Lock()
+			ch := pendingClientReqs[key]
+			if ch != nil {
+				delete(pendingClientReqs, key)
+			}
+			stateMu.Unlock()
+			if ch != nil {
+				ch <- frame
+				close(ch)
+			}
+			continue
+		}
+
+		switch frame.Method {
+		case "initialize":
+			var p struct {
+				Capabilities struct {
+					Approval bool `json:"approval"`
+				} `json:"capabilities"`
+			}
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &p)
+			}
+			stateMu.Lock()
+			if p.Capabilities.Approval {
+				clientSupportsApproval = true
+			}
+			stateMu.Unlock()
+			sendJSON(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      frame.ID,
+				Result: map[string]any{
+					"service":      "forge",
+					"synthVersion": synth.Version,
+					"provider":     eng.Cfg.Provider,
+					"model":        eng.Cfg.Model,
+					"mode":         eng.Cfg.Mode,
+					"sessionId":    eng.Tree.ID,
+					"branch":       eng.Tree.CurrentBranch,
+					"cwd":          eng.Cfg.Cwd,
+					"capabilities": map[string]any{
+						"bidirectionalApproval": true,
+						"cancel":                true,
+						"streaming":             true,
+					},
+				},
+			})
+		case "status":
+			sid, branch, head := eng.Tree.SnapshotMeta()
+			u := eng.UsageSnapshot()
+			sendJSON(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      frame.ID,
+				Result: map[string]any{
+					"sessionId": sid,
+					"branch":    branch,
+					"headId":    head,
+					"mode":      eng.Cfg.Mode,
+					"usage":     u,
+					"todos":     eng.Todos.List(),
+					"tasks":     eng.Tasks.List(),
+				},
+			})
+		case "cancel":
+			stateMu.Lock()
+			cancel := activeTurnCancel
+			if activeTurnAbort != nil {
+				close(activeTurnAbort)
+				activeTurnAbort = nil
+			}
+			for id, ch := range pendingClientReqs {
+				close(ch)
+				delete(pendingClientReqs, id)
+			}
+			stateMu.Unlock()
+			cancelled := false
+			if cancel != nil {
+				cancel()
+				cancelled = true
+			}
+			sendJSON(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      frame.ID,
+				Result:  map[string]any{"cancelled": cancelled},
+			})
+		case "prompt":
+			var p struct {
+				Text   string   `json:"text"`
+				Images []string `json:"images"`
+			}
+			_ = json.Unmarshal(frame.Params, &p)
+			if strings.TrimSpace(p.Text) == "" {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32602, Message: "missing params.text"}})
+				continue
+			}
+			stateMu.Lock()
+			if activeTurnCancel != nil {
+				stateMu.Unlock()
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "a prompt turn is already in progress"}})
+				continue
+			}
+			turnCtx, turnCancel := context.WithCancel(ctx)
+			abortCh := make(chan struct{})
+			activeTurnCancel = turnCancel
+			activeTurnAbort = abortCh
+			activeTurnWG.Add(1)
+			stateMu.Unlock()
+
+			reqID := frame.ID
+			go func() {
+				defer activeTurnWG.Done()
+				defer func() {
+					turnCancel()
+					stateMu.Lock()
+					activeTurnCancel = nil
+					if activeTurnAbort == abortCh {
+						close(abortCh)
+						activeTurnAbort = nil
+					}
+					stateMu.Unlock()
+				}()
+
+				out, err := eng.RunTurn(turnCtx, p.Text, p.Images,
+					func(tok string) { notify("token", map[string]any{"text": tok}) },
+					func(th string) { notify("thought", map[string]any{"text": th}) },
+					func(kind, detail string) { notify("tool_"+kind, map[string]any{"detail": detail}) },
+				)
+				if err != nil {
+					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error()}})
+					return
+				}
+				sendJSON(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      reqID,
+					Result: map[string]any{
+						"answer":     out.Answer,
+						"reasoning":  out.Reasoning,
+						"snapshotId": out.SnapshotID,
+						"toolCalls":  out.ToolCalls,
+						"usage":      eng.UsageSnapshot(),
+					},
+				})
+			}()
+		case "slash":
+			stateMu.Lock()
+			busy := activeTurnCancel != nil
+			stateMu.Unlock()
+			if busy {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot run slash while a prompt turn is in progress"}})
+				continue
+			}
+			var p struct {
+				Command string `json:"command"`
+			}
+			_ = json.Unmarshal(frame.Params, &p)
+			imgMu.Lock()
+			out, quit := ExecuteSlash(ctx, eng, p.Command, &pendingImages)
+			imgMu.Unlock()
+			sendJSON(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      frame.ID,
+				Result:  map[string]any{"output": out, "quit": quit},
+			})
+			if quit {
+				stateMu.Lock()
+				bidir := clientSupportsApproval
+				stateMu.Unlock()
+				closePendingClientReqs(bidir)
+				activeTurnWG.Wait()
+				return nil
+			}
+		case "compact":
+			stateMu.Lock()
+			busy := activeTurnCancel != nil
+			stateMu.Unlock()
+			if busy {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot compact while a prompt turn is in progress"}})
+				continue
+			}
+			var p struct {
+				Focus string `json:"focus"`
+			}
+			_ = json.Unmarshal(frame.Params, &p)
+			summary, n, saved, err := eng.Compact(ctx, p.Focus)
+			if err != nil {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32000, Message: err.Error()}})
+				continue
+			}
+			sendJSON(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      frame.ID,
+				Result:  map[string]any{"summary": summary, "compactedNodes": n, "savedTokens": saved},
+			})
+		case "shutdown":
+			stateMu.Lock()
+			bidir := clientSupportsApproval
+			stateMu.Unlock()
+			closePendingClientReqs(bidir)
+			activeTurnWG.Wait()
+			_ = eng.Tree.Save(eng.Cfg.DataDir)
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"ok": true}})
+			return nil
+		default:
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32601, Message: "unknown method: " + frame.Method}})
+		}
+	}
+	stateMu.Lock()
+	bidir := clientSupportsApproval
+	stateMu.Unlock()
+	closePendingClientReqs(bidir)
+	activeTurnWG.Wait()
+	return sc.Err()
+}

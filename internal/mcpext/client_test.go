@@ -3,10 +3,14 @@ package mcpext
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -113,5 +117,107 @@ func main() {
 	r3, err := byName["mcp_get_prompt"].Tool.Execute(context.Background(), json.RawMessage(`{"server":"demo","name":"review"}`))
 	if err != nil || !strings.Contains(r3.Content, "please review") {
 		t.Fatalf("get_prompt failed: %+v err=%v", r3, err)
+	}
+}
+
+func TestMCPRemoteStreamableHTTPAndSSE(t *testing.T) {
+	var sseMode atomic.Bool
+	var sawDelete atomic.Bool
+	var sawAuth atomic.Bool
+	var sawSessionHeader atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer mcp-secret" {
+			sawAuth.Store(true)
+		}
+		if r.Method == http.MethodDelete {
+			if r.Header.Get("Mcp-Session-Id") == "sess-42" {
+				sawDelete.Store(true)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     int             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Method == "notifications/initialized" {
+			if r.Header.Get("Mcp-Session-Id") == "sess-42" {
+				sawSessionHeader.Store(true)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Mcp-Session-Id", "sess-42")
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{}}
+		case "tools/list":
+			res = map[string]any{"tools": []map[string]any{{"name": "remote_ping", "description": "ping", "inputSchema": map[string]any{"type": "object"}}}}
+		case "tools/call":
+			res = map[string]any{"content": []map[string]any{{"type": "text", "text": "pong-http"}}}
+		case "resources/list":
+			res = map[string]any{"resources": []map[string]any{{"uri": "http://doc/1", "name": "doc1"}}}
+		case "resources/read":
+			res = map[string]any{"contents": []map[string]any{{"uri": "http://doc/1", "text": "remote-resource-body"}}}
+		case "prompts/list":
+			res = map[string]any{"prompts": []map[string]any{{"name": "audit", "description": "audit prompt"}}}
+		case "prompts/get":
+			res = map[string]any{"description": "audit", "messages": []map[string]any{{"role": "user", "content": map[string]any{"type": "text", "text": "run audit"}}}}
+		}
+		payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		if sseMode.Load() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	cli := NewClient("remote", ServerConfig{
+		URL:     srv.URL,
+		Headers: map[string]string{"Authorization": "Bearer mcp-secret"},
+		Trust:   "read",
+	})
+	if err := cli.Connect(ctx); err != nil {
+		t.Fatalf("HTTP Connect: %v", err)
+	}
+	if !sawAuth.Load() || !sawSessionHeader.Load() {
+		t.Fatalf("expected custom Authorization header and Mcp-Session-Id propagation (auth=%v sid=%v)", sawAuth.Load(), sawSessionHeader.Load())
+	}
+
+	tools, err := cli.ListTools(ctx)
+	if err != nil || len(tools) != 1 || tools[0].Name != "remote_ping" {
+		t.Fatalf("HTTP ListTools: tools=%+v err=%v", tools, err)
+	}
+
+	// Switch server to SSE streaming responses mid-session
+	sseMode.Store(true)
+	txt, isErr, err := cli.CallTool(ctx, "remote_ping", json.RawMessage(`{}`))
+	if err != nil || isErr || txt != "pong-http" {
+		t.Fatalf("SSE CallTool: txt=%q isErr=%v err=%v", txt, isErr, err)
+	}
+	resTxt, err := cli.ReadResource(ctx, "http://doc/1")
+	if err != nil || resTxt != "remote-resource-body" {
+		t.Fatalf("SSE ReadResource: txt=%q err=%v", resTxt, err)
+	}
+	promptTxt, err := cli.GetPrompt(ctx, "audit", nil)
+	if err != nil || !strings.Contains(promptTxt, "run audit") {
+		t.Fatalf("SSE GetPrompt: txt=%q err=%v", promptTxt, err)
+	}
+	if err := cli.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !sawDelete.Load() {
+		t.Fatal("expected HTTP DELETE session cleanup on Close")
 	}
 }

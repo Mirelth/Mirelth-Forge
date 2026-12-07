@@ -2,12 +2,15 @@ package mcpext
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +29,7 @@ type ServerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
 	Trust   string            `json:"trust,omitempty"` // "read" | "all"
 }
 
@@ -180,14 +184,17 @@ type rpcResponse struct {
 }
 
 type Client struct {
-	mu      sync.Mutex
-	name    string
-	cfg     ServerConfig
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	nextID  int
-	pending map[int]chan rpcResponse
-	closed  bool
+	mu         sync.Mutex
+	name       string
+	cfg        ServerConfig
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	isHTTP     bool
+	httpClient *http.Client
+	sessionID  string
+	nextID     int
+	pending    map[int]chan rpcResponse
+	closed     bool
 }
 
 func NewClient(name string, cfg ServerConfig) *Client {
@@ -200,8 +207,28 @@ func NewClient(name string, cfg ServerConfig) *Client {
 }
 
 func (c *Client) Connect(ctx context.Context) error {
+	if c.cfg.Command == "" && c.cfg.URL != "" {
+		u, err := url.Parse(strings.TrimSpace(c.cfg.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("MCP 服务器 %s 的 URL 无效：%s", c.name, c.cfg.URL)
+		}
+		c.mu.Lock()
+		c.isHTTP = true
+		c.httpClient = &http.Client{Timeout: 30 * time.Second}
+		c.mu.Unlock()
+		if _, err := c.call(ctx, "initialize", map[string]any{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "forge-go", "version": "0.3.0"},
+		}); err != nil {
+			_ = c.Close()
+			return err
+		}
+		_ = c.notify(ctx, "notifications/initialized", map[string]any{})
+		return nil
+	}
 	if c.cfg.Command == "" {
-		return fmt.Errorf("MCP 服务器 %s 缺少 command", c.name)
+		return fmt.Errorf("MCP 服务器 %s 缺少 command 或 url", c.name)
 	}
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
 	if len(c.cfg.Env) > 0 {
@@ -238,7 +265,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		_ = c.Close()
 		return err
 	}
-	_ = c.notify("notifications/initialized", map[string]any{})
+	_ = c.notify(ctx, "notifications/initialized", map[string]any{})
 	return nil
 }
 
@@ -276,7 +303,13 @@ func (c *Client) readLoop(r io.Reader) {
 	c.closePending()
 }
 
-func (c *Client) notify(method string, params any) error {
+func (c *Client) notify(ctx context.Context, method string, params any) error {
+	c.mu.Lock()
+	isHTTP := c.isHTTP
+	c.mu.Unlock()
+	if isHTTP {
+		return c.notifyHTTP(ctx, method, params)
+	}
 	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -287,7 +320,163 @@ func (c *Client) notify(method string, params any) error {
 	return err
 }
 
+func (c *Client) applyHTTPHeaders(req *http.Request, sessionID string) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	for k, v := range c.cfg.Headers {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+}
+
+func (c *Client) notifyHTTP(ctx context.Context, method string, params any) error {
+	c.mu.Lock()
+	if c.closed || c.httpClient == nil {
+		c.mu.Unlock()
+		return fmt.Errorf("MCP %s 已关闭", c.name)
+	}
+	sid := c.sessionID
+	httpCli := c.httpClient
+	c.mu.Unlock()
+
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.cfg.URL, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	c.applyHTTPHeaders(req, sid)
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
+		c.mu.Lock()
+		c.sessionID = newSID
+		c.mu.Unlock()
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("MCP %s HTTP %d", c.name, resp.StatusCode)
+	}
+	return nil
+}
+
+func parseSSERPCResponse(r io.Reader, expectedID int) (rpcResponse, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 32*1024), 4*1024*1024)
+	var dataLines []string
+	var fallback *rpcResponse
+	flushEvent := func() (rpcResponse, bool) {
+		if len(dataLines) == 0 {
+			return rpcResponse{}, false
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
+		var resp rpcResponse
+		if json.Unmarshal([]byte(payload), &resp) != nil {
+			return rpcResponse{}, false
+		}
+		if resp.ID == expectedID {
+			return resp, true
+		}
+		if resp.ID != 0 {
+			cp := resp
+			fallback = &cp
+		}
+		return rpcResponse{}, false
+	}
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if line == "" {
+			if resp, ok := flushEvent(); ok {
+				return resp, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	if resp, ok := flushEvent(); ok {
+		return resp, nil
+	}
+	if fallback != nil {
+		return *fallback, nil
+	}
+	if err := sc.Err(); err != nil {
+		return rpcResponse{}, err
+	}
+	return rpcResponse{}, fmt.Errorf("SSE 流未返回有效 JSON-RPC 响应")
+}
+
+func (c *Client) callHTTP(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
+	if c.closed || c.httpClient == nil {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("MCP %s 已断开", c.name)
+	}
+	id := c.nextID
+	c.nextID++
+	sid := c.sessionID
+	httpCli := c.httpClient
+	c.mu.Unlock()
+
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.cfg.URL, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	c.applyHTTPHeaders(req, sid)
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("MCP %s HTTP 请求失败：%w", c.name, err)
+	}
+	defer resp.Body.Close()
+
+	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
+		c.mu.Lock()
+		c.sessionID = newSID
+		c.mu.Unlock()
+	}
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("MCP %s HTTP %d: %s", c.name, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	var rpcResp rpcResponse
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		rpcResp, err = parseSSERPCResponse(resp.Body, id)
+		if err != nil {
+			return nil, fmt.Errorf("MCP %s SSE 解析失败：%w", c.name, err)
+		}
+	} else {
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		if rerr != nil {
+			return nil, rerr
+		}
+		if uerr := json.Unmarshal(body, &rpcResp); uerr != nil {
+			return nil, fmt.Errorf("MCP %s 响应 JSON 无效：%w", c.name, uerr)
+		}
+	}
+	if rpcResp.Error != nil {
+		return nil, fmt.Errorf("MCP %s: %s", c.name, rpcResp.Error.Message)
+	}
+	return rpcResp.Result, nil
+}
+
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if c.isHTTP {
+		return c.callHTTP(ctx, method, params)
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -464,7 +653,26 @@ func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]str
 }
 
 func (c *Client) Close() error {
+	c.mu.Lock()
+	isHTTP := c.isHTTP
+	sid := c.sessionID
+	httpCli := c.httpClient
+	c.mu.Unlock()
+
 	c.closePending()
+	if isHTTP {
+		if sid != "" && httpCli != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.cfg.URL, nil); err == nil {
+				c.applyHTTPHeaders(req, sid)
+				if resp, derr := httpCli.Do(req); derr == nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		return nil
+	}
 	if c.stdin != nil {
 		_ = c.stdin.Close()
 	}

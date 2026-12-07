@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -100,6 +101,29 @@ func TestContextLengthThinkingAndCredentials(t *testing.T) {
 	}
 	if NeedsOnboarding(reloaded) {
 		t.Fatalf("expected NeedsOnboarding=false after saving config")
+	}
+}
+
+func TestModelCatalogPricingAndPresets(t *testing.T) {
+	if _, ok := Presets["openrouter"]; !ok {
+		t.Fatal("expected openrouter preset")
+	}
+	if _, ok := Presets["siliconflow"]; !ok {
+		t.Fatal("expected siliconflow preset")
+	}
+	spec, ok := LookupModel("claude-sonnet-4-5-20250929")
+	if !ok || spec.Provider != "anthropic" || spec.ContextWindow < 200000 {
+		t.Fatalf("expected prefix lookup for claude-sonnet-4-5, got %+v ok=%v", spec, ok)
+	}
+	cost := EstimateCostUSD("gpt-4o", 1_000_000, 1_000_000, 500_000)
+	if cost < 11.87 || cost > 11.88 {
+		t.Fatalf("unexpected cached cost estimate: %f", cost)
+	}
+	if m := SynthPricingMap(); len(m) < 15 || m["gpt-4o"].PromptPricePer1M != 2.50 {
+		t.Fatalf("unexpected SynthPricingMap: len=%d", len(m))
+	}
+	if cat := FormatModelCatalog("anthropic"); !strings.Contains(cat, "claude-sonnet-4-5") {
+		t.Fatalf("unexpected FormatModelCatalog: %s", cat)
 	}
 }
 

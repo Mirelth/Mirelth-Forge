@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,17 +24,38 @@ const (
 	ScopeProject RuleScope = "project"
 )
 
+type RuleEffect string
+
+const (
+	EffectAllow RuleEffect = "allow"
+	EffectAsk   RuleEffect = "ask"
+	EffectDeny  RuleEffect = "deny"
+)
+
+type Decision int
+
+const (
+	DecisionAllow Decision = iota
+	DecisionAsk
+	DecisionDeny
+)
+
 type ApprovalRule struct {
-	Tool    string    `json:"tool"`
-	Pattern string    `json:"pattern"`
-	Label   string    `json:"label"`
-	Scope   RuleScope `json:"scope,omitempty"`
+	Tool    string     `json:"tool"`
+	Pattern string     `json:"pattern"`
+	Label   string     `json:"label"`
+	Scope   RuleScope  `json:"scope,omitempty"`
+	Effect  RuleEffect `json:"effect,omitempty"`
 }
 
 var subcommandTools = map[string]bool{
 	"git": true, "npm": true, "pnpm": true, "yarn": true, "docker": true,
 	"kubectl": true, "cargo": true, "pip": true, "pip3": true, "brew": true,
 	"apt": true, "systemctl": true, "go": true,
+	"python": true, "python3": true, "node": true, "ruby": true, "perl": true, "php": true,
+	"sh": true, "bash": true, "zsh": true, "pwsh": true, "powershell": true, "cmd": true, "cmd.exe": true,
+	"env": true, "xargs": true, "curl": true, "wget": true, "ssh": true, "scp": true, "rsync": true,
+	"chmod": true, "chown": true, "rm": true, "mv": true, "dd": true, "sudo": true, "su": true,
 }
 
 var writeTools = map[string]bool{
@@ -125,7 +147,7 @@ func RuleFor(name string, args map[string]any) *ApprovalRule {
 			return nil
 		}
 		return &ApprovalRule{Tool: "bash", Pattern: pat, Label: "bash:" + pat, Scope: ScopeSession}
-	case name == "apply_patch":
+	case name == "apply_patch", name == "spawn_agent":
 		return nil
 	case writeTools[name]:
 		sub := writeSubject(args)
@@ -150,13 +172,29 @@ func ParseRule(text string) (*ApprovalRule, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("规则不能为空")
 	}
+	effect := EffectAllow
+	low := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(low, "deny:"):
+		effect = EffectDeny
+		raw = strings.TrimSpace(raw[5:])
+	case strings.HasPrefix(low, "ask:"):
+		effect = EffectAsk
+		raw = strings.TrimSpace(raw[4:])
+	case strings.HasPrefix(low, "allow:"):
+		effect = EffectAllow
+		raw = strings.TrimSpace(raw[6:])
+	}
+	if raw == "" {
+		return nil, fmt.Errorf("规则不能为空")
+	}
 	idx := strings.IndexByte(raw, ':')
 	if idx <= 0 {
 		pat := bashPattern(normalizeSpaces(raw))
 		if pat == "" {
 			return nil, fmt.Errorf("复合命令不能记为授权规则")
 		}
-		return &ApprovalRule{Tool: "bash", Pattern: pat, Label: "bash:" + pat}, nil
+		return &ApprovalRule{Tool: "bash", Pattern: pat, Label: "bash:" + pat, Effect: effect}, nil
 	}
 	tool := strings.TrimSpace(raw[:idx])
 	pat := strings.TrimSpace(raw[idx+1:])
@@ -168,7 +206,7 @@ func ParseRule(text string) (*ApprovalRule, error) {
 			return nil, fmt.Errorf("bash 规则不能包含 shell 操作符")
 		}
 	}
-	return &ApprovalRule{Tool: tool, Pattern: pat, Label: tool + ":" + pat}, nil
+	return &ApprovalRule{Tool: tool, Pattern: pat, Label: tool + ":" + pat, Effect: effect}, nil
 }
 
 func ruleToolMatches(ruleTool, name string) bool {
@@ -191,6 +229,12 @@ func subjectFor(name string, args map[string]any) string {
 	}
 	if writeTools[name] {
 		return writeSubject(args)
+	}
+	if name == "web_fetch" {
+		raw, _ := args["url"].(string)
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" {
+			return strings.ToLower(u.Hostname())
+		}
 	}
 	return name
 }
@@ -218,20 +262,69 @@ func (p *Policy) SetMode(mode config.ApprovalMode) {
 	p.mode = mode
 }
 
-func (p *Policy) Needs(name string, args map[string]any, readOnly bool) bool {
+func (r ApprovalRule) effectiveEffect() RuleEffect {
+	if r.Effect == EffectDeny || r.Effect == EffectAsk {
+		return r.Effect
+	}
+	return EffectAllow
+}
+
+// Evaluate applies 3-state rules with precedence Deny > Ask > Allow before mode defaults.
+func (p *Policy) Evaluate(name string, args map[string]any, readOnly bool) (Decision, *ApprovalRule) {
+	sub := subjectFor(name, args)
+	hasShellOps := name == "bash" && (AnalyzeCommand(sub, "linux").HasOperators || AnalyzeCommand(sub, "windows").HasOperators)
+	outside := writeTools[name] && outsideWorkspace(sub)
+
 	p.mu.RLock()
 	mode := p.mode
+	rules := append([]ApprovalRule(nil), p.rules...)
 	p.mu.RUnlock()
+
+	var askHit *ApprovalRule
+	var allowHit *ApprovalRule
+	for i := range rules {
+		r := rules[i]
+		if !ruleToolMatches(r.toolOrLabel(), name) || !GlobMatch(r.Pattern, sub) {
+			continue
+		}
+		eff := r.effectiveEffect()
+		switch eff {
+		case EffectDeny:
+			cp := r
+			return DecisionDeny, &cp
+		case EffectAsk:
+			if askHit == nil {
+				cp := r
+				askHit = &cp
+			}
+		case EffectAllow:
+			if !hasShellOps && !outside && allowHit == nil {
+				cp := r
+				allowHit = &cp
+			}
+		}
+	}
+	if askHit != nil {
+		return DecisionAsk, askHit
+	}
 	if mode == config.ApprovalNever {
-		return false
+		return DecisionAllow, nil
 	}
 	if mode == config.ApprovalAll {
-		return true
+		return DecisionAsk, nil
 	}
 	if readOnly {
-		return false
+		return DecisionAllow, nil
 	}
-	return !p.Matches(name, args)
+	if allowHit != nil {
+		return DecisionAllow, allowHit
+	}
+	return DecisionAsk, nil
+}
+
+func (p *Policy) Needs(name string, args map[string]any, readOnly bool) bool {
+	dec, _ := p.Evaluate(name, args, readOnly)
+	return dec != DecisionAllow
 }
 
 func (p *Policy) Matches(name string, args map[string]any) bool {
@@ -245,7 +338,7 @@ func (p *Policy) Matches(name string, args map[string]any) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	for _, r := range p.rules {
-		if ruleToolMatches(r.toolOrLabel(), name) && GlobMatch(r.Pattern, sub) {
+		if r.effectiveEffect() == EffectAllow && ruleToolMatches(r.toolOrLabel(), name) && GlobMatch(r.Pattern, sub) {
 			return true
 		}
 	}
@@ -260,7 +353,7 @@ func (p *Policy) Remember(rule ApprovalRule) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, existing := range p.rules {
-		if existing.Label == rule.Label {
+		if existing.Label == rule.Label && existing.effectiveEffect() == rule.effectiveEffect() {
 			p.rules[i] = rule
 			return
 		}
@@ -381,6 +474,7 @@ func readPermFile(file string, scope RuleScope) []ApprovalRule {
 		}
 		r.Label = r.Tool + ":" + r.Pattern
 		r.Scope = scope
+		r.Effect = r.effectiveEffect()
 		valid = append(valid, r)
 	}
 	return valid
@@ -413,6 +507,7 @@ func SavePersistentRule(cfg config.Config, scope RuleScope, rule ApprovalRule) e
 	}
 	rule.Label = rule.Tool + ":" + rule.Pattern
 	rule.Scope = scope
+	rule.Effect = rule.effectiveEffect()
 
 	target := globalPermPath(cfg.DataDir)
 	if scope == ScopeProject {
@@ -421,7 +516,7 @@ func SavePersistentRule(cfg config.Config, scope RuleScope, rule ApprovalRule) e
 	existing := readPermFile(target, scope)
 	updated := false
 	for i, r := range existing {
-		if r.Label == rule.Label {
+		if r.Label == rule.Label && r.effectiveEffect() == rule.Effect {
 			existing[i] = rule
 			updated = true
 			break

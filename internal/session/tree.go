@@ -36,11 +36,228 @@ type Tree struct {
 	Branches      map[string]string `json:"branches"`
 	Nodes         map[string]*Node  `json:"nodes"`
 	Order         []string         `json:"order"`
-	UsageInput    int              `json:"usageInput"`
-	UsageOutput   int              `json:"usageOutput"`
-	CreatedAt     int64            `json:"createdAt"`
-	UpdatedAt     int64            `json:"updatedAt"`
+	UsageInput    int               `json:"usageInput"`
+	UsageOutput   int               `json:"usageOutput"`
+	CostUSD       float64           `json:"costUsd,omitempty"`
+	CreatedAt     int64             `json:"createdAt"`
+	UpdatedAt     int64             `json:"updatedAt"`
 	seq           int
+}
+
+// SessionSummary is a lightweight descriptor returned by ListSessions for --resume / /resume.
+type SessionSummary struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	Cwd           string `json:"cwd"`
+	CurrentBranch string `json:"currentBranch"`
+	NodeCount     int    `json:"nodeCount"`
+	UpdatedAt     int64  `json:"updatedAt"`
+}
+
+// EstimateTokens provides a fast, CJK-aware token estimate for context budgeting.
+func EstimateTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	var cjk, other int
+	for _, r := range text {
+		if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3000 && r <= 0x303F) || (r >= 0xFF00 && r <= 0xFFEF) {
+			cjk++
+		} else {
+			other++
+		}
+	}
+	est := (cjk*3)/2 + (other+3)/4
+	if est < 1 {
+		return 1
+	}
+	return est
+}
+
+// RecordUsage accumulates real token usage and USD cost onto the session tree.
+func (t *Tree) RecordUsage(inputTokens, outputTokens int, costUSD float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if inputTokens > 0 {
+		t.UsageInput += inputTokens
+	}
+	if outputTokens > 0 {
+		t.UsageOutput += outputTokens
+	}
+	if costUSD > 0 {
+		t.CostUSD += costUSD
+	}
+	t.UpdatedAt = time.Now().UnixMilli()
+}
+
+// SnapshotMeta safely returns the current session ID, active branch, and head ID.
+func (t *Tree) SnapshotMeta() (id, branch, head string) {
+	if t == nil {
+		return "", "", ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ID, t.CurrentBranch, t.HeadID
+}
+
+// Branch safely returns the active branch name.
+func (t *Tree) Branch() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.CurrentBranch
+}
+
+// NodeCount safely returns the total node count in the session tree.
+func (t *Tree) NodeCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.Nodes)
+}
+
+// UsageTotals safely returns accumulated token counts and USD cost.
+func (t *Tree) UsageTotals() (inputTokens, outputTokens int, costUSD float64) {
+	if t == nil {
+		return 0, 0, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.UsageInput, t.UsageOutput, t.CostUSD
+}
+
+// ActiveContextPath returns the active conversation nodes from the most recent
+// compaction summary (inclusive) up to HeadID. If no summary exists, it returns
+// the full ActivePath.
+func (t *Tree) ActiveContextPath() []*Node {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var path []*Node
+	seen := map[string]bool{}
+	cur := t.HeadID
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		n := t.Nodes[cur]
+		if n == nil {
+			break
+		}
+		path = append(path, n)
+		if n.Role == "summary" {
+			break
+		}
+		cur = n.ParentID
+	}
+	for i, j := 0, len(path)-1; i < j; i, j = i+1, j-1 {
+		path[i], path[j] = path[j], path[i]
+	}
+	return path
+}
+
+// EstimatedContextTokens returns the estimated token footprint of ActiveContextPath.
+func (t *Tree) EstimatedContextTokens() int {
+	nodes := t.ActiveContextPath()
+	total := 0
+	for _, n := range nodes {
+		total += EstimateTokens(n.Content) + 8
+	}
+	return total
+}
+
+// Compact archives the current HEAD under a `pre-compact-<n>` branch, appends a
+// semantic `summary` checkpoint node, and re-attaches the last `keepRecent` nodes
+// so subsequent turns start cleanly from the summary + recent tail without losing history.
+func (t *Tree) Compact(summary string, keepRecent int) (*Node, int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil, 0
+	}
+	if keepRecent < 0 {
+		keepRecent = 0
+	}
+	// Collect current context path (up to previous summary if any)
+	var path []*Node
+	seen := map[string]bool{}
+	cur := t.HeadID
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		n := t.Nodes[cur]
+		if n == nil {
+			break
+		}
+		path = append(path, n)
+		if n.Role == "summary" {
+			break
+		}
+		cur = n.ParentID
+	}
+	for i, j := 0, len(path)-1; i < j; i, j = i+1, j-1 {
+		path[i], path[j] = path[j], path[i]
+	}
+	if len(path) == 0 {
+		return nil, 0
+	}
+	if keepRecent > len(path)-1 {
+		keepRecent = max(0, len(path)-1)
+	}
+	compactedCount := len(path) - keepRecent
+
+	// Archive pre-compaction head so history is always recoverable via /checkout
+	if t.Branches == nil {
+		t.Branches = map[string]string{}
+	}
+	archiveBase := fmt.Sprintf("pre-compact-%d", len(t.Nodes))
+	archiveName := archiveBase
+	for i := 1; ; i++ {
+		if _, exists := t.Branches[archiveName]; !exists {
+			break
+		}
+		archiveName = fmt.Sprintf("%s-%d", archiveBase, i)
+	}
+	if t.HeadID != "" {
+		t.Branches[archiveName] = t.HeadID
+	}
+
+	nextNode := func(parentID, role, content, reasoning string, snapID int, images []string) *Node {
+		t.seq++
+		id := fmt.Sprintf("n%d", t.seq)
+		for t.Nodes[id] != nil {
+			t.seq++
+			id = fmt.Sprintf("n%d", t.seq)
+		}
+		n := &Node{
+			ID:         id,
+			ParentID:   parentID,
+			Branch:     t.CurrentBranch,
+			Role:       role,
+			Content:    content,
+			Reasoning:  reasoning,
+			SnapshotID: snapID,
+			Images:     append([]string(nil), images...),
+			CreatedAt:  time.Now().UnixMilli(),
+		}
+		t.Nodes[id] = n
+		t.Order = append(t.Order, id)
+		return n
+	}
+
+	sumNode := nextNode(t.HeadID, "summary", summary, "", 0, nil)
+	head := sumNode.ID
+	if keepRecent > 0 {
+		for _, tail := range path[len(path)-keepRecent:] {
+			cloned := nextNode(head, tail.Role, tail.Content, tail.Reasoning, tail.SnapshotID, tail.Images)
+			head = cloned.ID
+		}
+	}
+	t.HeadID = head
+	t.Branches[t.CurrentBranch] = head
+	t.UpdatedAt = time.Now().UnixMilli()
+	return sumNode, compactedCount
 }
 
 func newID() string {
@@ -327,4 +544,73 @@ func Load(dataDir, id string) (*Tree, error) {
 	}
 	t.seq = len(t.Nodes)
 	return &t, nil
+}
+
+// ListSessions enumerates saved sessions sorted newest-first. If cwdFilter is
+// non-empty, only sessions matching that working directory (case-insensitive on
+// Windows via filepath.Clean) are returned.
+func ListSessions(dataDir, cwdFilter string, limit int) ([]SessionSummary, error) {
+	dir := filepath.Join(dataDir, "sessions")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	normFilter := ""
+	if strings.TrimSpace(cwdFilter) != "" {
+		normFilter = filepath.Clean(cwdFilter)
+	}
+	var out []SessionSummary
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var t Tree
+		if err := json.Unmarshal(raw, &t); err != nil || t.ID == "" {
+			continue
+		}
+		if normFilter != "" && !strings.EqualFold(filepath.Clean(t.Cwd), normFilter) {
+			continue
+		}
+		out = append(out, SessionSummary{
+			ID:            t.ID,
+			Title:         t.Title,
+			Cwd:           t.Cwd,
+			CurrentBranch: t.CurrentBranch,
+			NodeCount:     len(t.Nodes),
+			UpdatedAt:     t.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// LatestSession loads the most recently updated saved session for cwd (or any
+// cwd if none match cwd).
+func LatestSession(dataDir, cwd string) (*Tree, error) {
+	list, err := ListSessions(dataDir, cwd, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 && cwd != "" {
+		list, err = ListSessions(dataDir, "", 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(list) == 0 {
+		return nil, fmt.Errorf("未找到可恢复的历史会话")
+	}
+	return Load(dataDir, list[0].ID)
 }

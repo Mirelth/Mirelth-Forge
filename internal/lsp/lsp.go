@@ -407,6 +407,417 @@ func (c *Client) ensureInitialized(ctx context.Context) error {
 	return c.initErr
 }
 
+func (c *Client) syncDocument(ctx context.Context, abs string, spec ServerSpec) (string, error) {
+	if err := c.ensureInitialized(ctx); err != nil {
+		return "", err
+	}
+	textBytes, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	uri := fileURI(abs)
+	key := uriKey(uri)
+
+	c.mu.Lock()
+	c.lastUse = time.Now()
+	ver, warm := c.openDoc[key]
+	if !warm {
+		c.openDoc[key] = 1
+	} else {
+		c.openDoc[key] = ver + 1
+	}
+	c.mu.Unlock()
+
+	if !warm {
+		c.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": spec.LanguageID,
+				"version":    1,
+				"text":       string(textBytes),
+			},
+		})
+	} else {
+		c.notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": uri, "version": ver + 1},
+			"contentChanges": []map[string]any{{"text": string(textBytes)}},
+		})
+	}
+	return uri, nil
+}
+
+type lspPosition struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type lspRange struct {
+	Start lspPosition `json:"start"`
+	End   lspPosition `json:"end"`
+}
+
+type lspLocation struct {
+	URI   string   `json:"uri"`
+	Range lspRange `json:"range"`
+}
+
+type lspLocationLink struct {
+	TargetURI            string   `json:"targetUri"`
+	TargetSelectionRange lspRange `json:"targetSelectionRange"`
+	TargetRange          lspRange `json:"targetRange"`
+}
+
+type lspDocumentSymbol struct {
+	Name           string              `json:"name"`
+	Detail         string              `json:"detail,omitempty"`
+	Kind           int                 `json:"kind"`
+	Range          lspRange            `json:"range"`
+	SelectionRange lspRange            `json:"selectionRange"`
+	Children       []lspDocumentSymbol `json:"children,omitempty"`
+}
+
+type lspSymbolInfo struct {
+	Name     string      `json:"name"`
+	Kind     int         `json:"kind"`
+	Location lspLocation `json:"location"`
+}
+
+func uriToDisplayPath(cwd, rawURI string) string {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Scheme != "file" {
+		return rawURI
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	p = filepath.FromSlash(p)
+	if rel, rerr := filepath.Rel(cwd, p); rerr == nil {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.ToSlash(p)
+}
+
+func readPreviewLine(cwd, rawURI string, line0 int) string {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Scheme != "file" {
+		return ""
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	p = filepath.FromSlash(p)
+	if _, rerr := security.ResolveWithin(cwd, p); rerr != nil {
+		return ""
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(raw), "\n")
+	if line0 < 0 || line0 >= len(lines) {
+		return ""
+	}
+	return strings.TrimSpace(lines[line0])
+}
+
+func parseLocations(raw json.RawMessage) []lspLocation {
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" {
+		return nil
+	}
+	if strings.HasPrefix(trim, "{") {
+		var single lspLocation
+		if json.Unmarshal(raw, &single) == nil && single.URI != "" {
+			return []lspLocation{single}
+		}
+		return nil
+	}
+	var locs []lspLocation
+	if json.Unmarshal(raw, &locs) == nil && len(locs) > 0 && locs[0].URI != "" {
+		return locs
+	}
+	var links []lspLocationLink
+	if json.Unmarshal(raw, &links) == nil && len(links) > 0 {
+		out := make([]lspLocation, 0, len(links))
+		for _, lk := range links {
+			r := lk.TargetSelectionRange
+			if r.Start.Line == 0 && r.Start.Character == 0 && (lk.TargetRange.Start.Line != 0 || lk.TargetRange.Start.Character != 0) {
+				r = lk.TargetRange
+			}
+			out = append(out, lspLocation{URI: lk.TargetURI, Range: r})
+		}
+		return out
+	}
+	return nil
+}
+
+func formatLocations(cwd string, locs []lspLocation, emptyMsg string, maxCount int) string {
+	if len(locs) == 0 {
+		return emptyMsg
+	}
+	truncated := len(locs) > maxCount
+	if truncated {
+		locs = locs[:maxCount]
+	}
+	var out []string
+	for _, loc := range locs {
+		disp := uriToDisplayPath(cwd, loc.URI)
+		line := loc.Range.Start.Line + 1
+		col := loc.Range.Start.Character + 1
+		preview := readPreviewLine(cwd, loc.URI, loc.Range.Start.Line)
+		if preview != "" {
+			out = append(out, fmt.Sprintf("%s:%d:%d  %s", disp, line, col, preview))
+		} else {
+			out = append(out, fmt.Sprintf("%s:%d:%d", disp, line, col))
+		}
+	}
+	if truncated {
+		out = append(out, fmt.Sprintf("… 仅显示前 %d 项", maxCount))
+	}
+	return strings.Join(out, "\n")
+}
+
+func symbolKindName(k int) string {
+	names := map[int]string{
+		1: "File", 2: "Module", 3: "Namespace", 4: "Package", 5: "Class", 6: "Method",
+		7: "Property", 8: "Field", 9: "Constructor", 10: "Enum", 11: "Interface",
+		12: "Function", 13: "Variable", 14: "Constant", 15: "String", 23: "Struct",
+	}
+	if n, ok := names[k]; ok {
+		return n
+	}
+	return "Symbol"
+}
+
+func acquireDocClient(ctx context.Context, cwd, target string) (*Client, string, string, error) {
+	abs, err := security.ResolveWithin(cwd, target)
+	if err != nil {
+		return nil, "", "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
+		return nil, "", "", fmt.Errorf("文件不存在：%s", target)
+	}
+	spec, ok := SpecFor(abs)
+	if !ok {
+		return nil, "", "", fmt.Errorf("暂不支持该文件类型的 LSP 操作：%s（支持 ts/tsx/js/jsx/py/go/rs）", filepath.Ext(abs))
+	}
+	client, err := acquireClient(spec, cwd)
+	if err != nil {
+		return nil, "", "", err
+	}
+	uri, err := client.syncDocument(ctx, abs, spec)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return client, abs, uri, nil
+}
+
+// GotoDefinition queries textDocument/definition at 1-based line and character.
+func GotoDefinition(ctx context.Context, cwd, target string, line, col int) (string, error) {
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/definition", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"position":     map[string]any{"line": line - 1, "character": col - 1},
+	})
+	if err != nil {
+		return "", err
+	}
+	return formatLocations(cwd, parseLocations(raw), "未找到符号定义位置", 20), nil
+}
+
+// FindReferences queries textDocument/references at 1-based line and character.
+func FindReferences(ctx context.Context, cwd, target string, line, col int, includeDecl bool) (string, error) {
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/references", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"position":     map[string]any{"line": line - 1, "character": col - 1},
+		"context":      map[string]any{"includeDeclaration": includeDecl},
+	})
+	if err != nil {
+		return "", err
+	}
+	return formatLocations(cwd, parseLocations(raw), "未找到引用位置", 80), nil
+}
+
+// Hover queries textDocument/hover at 1-based line and character.
+func Hover(ctx context.Context, cwd, target string, line, col int) (string, error) {
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/hover", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"position":     map[string]any{"line": line - 1, "character": col - 1},
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return "该位置无 Hover 类型/文档信息", nil
+	}
+	var hv struct {
+		Contents json.RawMessage `json:"contents"`
+	}
+	if err := json.Unmarshal(raw, &hv); err != nil || len(hv.Contents) == 0 {
+		return "该位置无 Hover 类型/文档信息", nil
+	}
+	var str string
+	if json.Unmarshal(hv.Contents, &str) == nil {
+		if strings.TrimSpace(str) == "" {
+			return "该位置无 Hover 类型/文档信息", nil
+		}
+		return strings.TrimSpace(str), nil
+	}
+	var mc struct {
+		Value string `json:"value"`
+	}
+	if json.Unmarshal(hv.Contents, &mc) == nil && strings.TrimSpace(mc.Value) != "" {
+		return strings.TrimSpace(mc.Value), nil
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(hv.Contents, &arr) == nil && len(arr) > 0 {
+		var parts []string
+		for _, item := range arr {
+			var s string
+			if json.Unmarshal(item, &s) == nil && strings.TrimSpace(s) != "" {
+				parts = append(parts, strings.TrimSpace(s))
+				continue
+			}
+			var obj struct {
+				Language string `json:"language"`
+				Value    string `json:"value"`
+			}
+			if json.Unmarshal(item, &obj) == nil && strings.TrimSpace(obj.Value) != "" {
+				parts = append(parts, strings.TrimSpace(obj.Value))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n\n"), nil
+		}
+	}
+	return "该位置无 Hover 类型/文档信息", nil
+}
+
+// DocumentSymbols queries textDocument/documentSymbol for target file.
+func DocumentSymbols(ctx context.Context, cwd, target string) (string, error) {
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/documentSymbol", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return "文件中未发现符号", nil
+	}
+
+	var docSyms []lspDocumentSymbol
+	if json.Unmarshal(raw, &docSyms) == nil && len(docSyms) > 0 && (docSyms[0].SelectionRange.Start.Line > 0 || docSyms[0].Range.End.Line > 0 || len(docSyms[0].Children) > 0 || docSyms[0].Name != "") {
+		// Check whether it actually populated Range/SelectionRange vs SymbolInformation (which uses Location).
+		if docSyms[0].Range.End.Line > 0 || docSyms[0].SelectionRange.Start.Line > 0 || len(docSyms[0].Children) > 0 || !strings.Contains(string(raw), `"location"`) {
+			var lines []string
+			var walk func(syms []lspDocumentSymbol, depth int)
+			walk = func(syms []lspDocumentSymbol, depth int) {
+				for _, s := range syms {
+					if len(lines) >= 200 {
+						return
+					}
+					r := s.SelectionRange
+					if r.Start.Line == 0 && s.Range.Start.Line > 0 {
+						r = s.Range
+					}
+					indent := strings.Repeat("  ", depth)
+					detail := ""
+					if s.Detail != "" {
+						detail = " " + s.Detail
+					}
+					lines = append(lines, fmt.Sprintf("%s%s [%s] :%d%s", indent, s.Name, symbolKindName(s.Kind), r.Start.Line+1, detail))
+					if len(s.Children) > 0 {
+						walk(s.Children, depth+1)
+					}
+				}
+			}
+			walk(docSyms, 0)
+			if len(lines) > 0 {
+				return strings.Join(lines, "\n"), nil
+			}
+		}
+	}
+
+	var symInfos []lspSymbolInfo
+	if json.Unmarshal(raw, &symInfos) == nil && len(symInfos) > 0 {
+		var lines []string
+		for _, s := range symInfos {
+			if len(lines) >= 200 {
+				break
+			}
+			lines = append(lines, fmt.Sprintf("%s [%s] :%d", s.Name, symbolKindName(s.Kind), s.Location.Range.Start.Line+1))
+		}
+		if len(lines) > 0 {
+			return strings.Join(lines, "\n"), nil
+		}
+	}
+	return "文件中未发现符号", nil
+}
+
+// AutoDiagnoseIfAvailable runs fast incremental LSP diagnostics after an edit only
+// if a supported language server binary is already installed on PATH.
+func AutoDiagnoseIfAvailable(ctx context.Context, cwd, target string) string {
+	abs, err := security.ResolveWithin(cwd, target)
+	if err != nil {
+		return ""
+	}
+	spec, ok := SpecFor(abs)
+	if !ok || ResolveOnPath(spec.Command, cwd) == "" {
+		return ""
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	out, err := Diagnose(dCtx, cwd, target)
+	if err != nil || strings.Contains(out, "LSP 未报告诊断问题") {
+		return ""
+	}
+	return out
+}
+
 func (c *Client) checkDocument(ctx context.Context, abs string, spec ServerSpec) ([]Diagnostic, error) {
 	if err := c.ensureInitialized(ctx); err != nil {
 		return nil, err

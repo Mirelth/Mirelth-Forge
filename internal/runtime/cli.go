@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -25,6 +28,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -38,15 +42,16 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /undo [编号] [--keep-chat]   回滚快照（默认同步回退对话树，并保留原分支）
   /checkpoints                列出本会话快照
   /diff                       显示工作区彩色 git diff
-  /allow [规则] [--save]       查看/新增授权规则（--save 写入当前项目持久化配置）
-  /deny <规则>                 撤销授权规则
+  /allow [规则] [--save]       查看/新增授权规则（支持 allow:/ask:/deny: 与 web_fetch:<域名>）
+  /deny <规则> [--block] [--save] 撤销授权规则，或新增拒绝黑名单规则
+  /memory [add|global|clear]  查看或管理跨会话持久记忆（MEMORY.md）
   /at <关键词>                 模糊补全工作区文件（对话中可直接输入 @路径 自动展开）
   /image <图片路径>            挂载多模态图片到下一条消息（也支持 @shot.png）
   /mcp / /mcp-trust           查看或信任项目级 .forge/mcp.json（tools/resources/prompts）
   /hooks / /hooks-trust       查看或信任项目级 .forge/hooks.json（PreToolUse / PostToolUse）
   /skills                     查看已发现的 Agent Skills（~/.forge/skills 与 .forge/skills）
   /lsp                        查看支持的多语言常驻 LSP（TS/JS/Py/Go/Rust）
-  /wasm                       查看已通过 Ed25519 验签的 WASM 沙箱插件
+  /wasm / /wasm-trust         查看或信任钉扎 .forge/wasm/ 下的 Ed25519 签名 WASM 插件
   /agents                     列出内置与自定义子代理角色（.forge/agents/*.md）
   /team <目标>                启动多角色子代理团队（规划→并行执行→交叉审查→交付；别名 /swarm）
   /team board                 查看子代理团队实时状态与共享消息板（别名 /swarm board）
@@ -56,13 +61,17 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /thinking [off|low|medium|high] 查看或切换思考强度
   /context [32k|64k|128k|200k|1M] 查看或设置上下文长度
   /model [名称]                查看或切换模型
-  /provider <名称>             切换模型商（10+ Synth Provider）
+  /models [服务商]             查看内置模型目录与 Token/Cache 定价
+  /provider <名称>             切换模型商（12+ Synth Provider）
   /clear                      清空屏幕对话视图（保留后台会话树）
   /quit                       退出`
 
 func PromptInteractiveConfirm(in io.Reader, out io.Writer) tools.ConfirmFunc {
 	br := bufio.NewReader(in)
+	var mu sync.Mutex
 	return func(req tools.ApprovalPrompt) tools.ApprovalChoice {
+		mu.Lock()
+		defer mu.Unlock()
 		fmt.Fprintf(out, "\n\x1b[33;1m⚠ 需要授权：%s %s\x1b[0m\n", req.ToolName, req.Detail)
 		if req.Preview != "" {
 			lines := strings.Split(req.Preview, "\n")
@@ -114,6 +123,9 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 	if notice := mcpext.PendingProjectNotice(eng.Cfg); notice != "" {
 		fmt.Fprintf(os.Stderr, "\x1b[33m[mcp] %s（可用 /mcp-trust 信任）\x1b[0m\n", notice)
 	}
+	if wnotice := security.PendingWASMNotice(eng.Cfg.DataDir, filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")); wnotice != "" {
+		fmt.Fprintf(os.Stderr, "\x1b[33m[wasm] %s\x1b[0m\n", wnotice)
+	}
 
 	pendingImages := append([]string(nil), initialImages...)
 	runInput := func(text string) {
@@ -156,7 +168,19 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		if line == "" {
 			continue
 		}
+		if strings.HasPrefix(line, "!") {
+			cmdText := strings.TrimSpace(strings.TrimPrefix(line, "!"))
+			if cmdText != "" {
+				fmt.Println(RunQuickShell(ctx, eng, cmdText))
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "/") {
+			if cmdSpec, expanded, ok := ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
+				fmt.Printf("\x1b[90m[command /%s (%s)]\x1b[0m\n", cmdSpec.Name, cmdSpec.Source)
+				runInput(expanded)
+				continue
+			}
 			out, quit := ExecuteSlash(ctx, eng, line, &pendingImages)
 			if out != "" {
 				fmt.Println(out)
@@ -169,6 +193,50 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		runInput(line)
 	}
 	return 0
+}
+
+// RunQuickShell executes a local `!cmd` directly in eng.Cfg.Cwd and injects its
+// output into the active session tree + Synth memory so the model sees it on the next turn.
+func RunQuickShell(ctx context.Context, eng *Engine, command string) string {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return ""
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	var c *exec.Cmd
+	if goruntime.GOOS == "windows" {
+		c = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", command)
+	} else {
+		c = exec.CommandContext(runCtx, "/bin/sh", "-c", command)
+	}
+	c.Dir = eng.Cfg.Cwd
+	var buf bytes.Buffer
+	c.Stdout = &buf
+	c.Stderr = &buf
+	err := c.Run()
+	exitCode := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	body := strings.TrimSpace(buf.String())
+	if body == "" {
+		body = "(无输出)"
+	}
+	if trunc, ok := textutil.TruncateBytes(body, 8000); ok {
+		body = trunc + "\n…(输出已截断)"
+	}
+	note := fmt.Sprintf("$ %s  [exit %d]\n%s", command, exitCode, body)
+	if eng.Tree != nil {
+		eng.Tree.Append("user", "<local-shell-output>\n"+note+"\n</local-shell-output>", "", 0)
+		_ = eng.SyncMemoryFromTree(ctx)
+		_ = eng.Tree.Save(eng.Cfg.DataDir)
+	}
+	return note
 }
 
 // ExecuteSlash executes a slash command against eng and returns printable output
@@ -192,6 +260,103 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 		out.WriteString(InteractiveHelp)
 	case "clear":
 		out.WriteString("已清空屏幕显示（当前会话树与快照仍保留）。")
+	case "compact":
+		summary, n, saved, err := eng.Compact(ctx, argStr)
+		if err != nil {
+			fmt.Fprintf(&out, "压缩失败：%v", err)
+			return out.String(), false
+		}
+		fmt.Fprintf(&out, "✓ 已语义压缩 %d 条早期消息，释放约 %d tokens（完整历史已归档至 pre-compact-* 分支）。\n\n摘要预览：\n%s", n, saved, summary)
+	case "cost", "usage":
+		u := eng.UsageSnapshot()
+		fmt.Fprintf(&out, "Token 用量：输入 %d · 输出 %d · 合计 %d\n上下文窗口：约 %s / %s（%d%%）\n估算费用：$%.4f",
+			u.InputTokens, u.OutputTokens, u.InputTokens+u.OutputTokens,
+			config.FormatContextLength(u.ContextTokens), config.FormatContextLength(u.ContextLimit), u.ContextPct, u.CostUSD)
+	case "resume", "sessions":
+		if argStr == "" {
+			list, err := session.ListSessions(eng.Cfg.DataDir, eng.Cfg.Cwd, 15)
+			if err != nil {
+				fmt.Fprintf(&out, "读取历史会话失败：%v", err)
+				return out.String(), false
+			}
+			if len(list) == 0 {
+				list, _ = session.ListSessions(eng.Cfg.DataDir, "", 15)
+			}
+			if len(list) == 0 {
+				out.WriteString("暂无已保存的历史会话。")
+				return out.String(), false
+			}
+			out.WriteString("历史会话列表（执行 /resume <id> 或 /resume latest 恢复）：")
+			for _, s := range list {
+				curMark := "  "
+				if s.ID == eng.Tree.ID {
+					curMark = "* "
+				}
+				fmt.Fprintf(&out, "\n%s%-18s  %s  [%s|%d条]  %s",
+					curMark, s.ID, time.UnixMilli(s.UpdatedAt).Format("01-02 15:04"), s.CurrentBranch, s.NodeCount, s.Title)
+			}
+			return out.String(), false
+		}
+		var loaded *session.Tree
+		var err error
+		if strings.EqualFold(argStr, "latest") || strings.EqualFold(argStr, "last") {
+			loaded, err = session.LatestSession(eng.Cfg.DataDir, eng.Cfg.Cwd)
+		} else {
+			loaded, err = session.Load(eng.Cfg.DataDir, argStr)
+		}
+		if err != nil {
+			fmt.Fprintf(&out, "恢复会话失败：%v", err)
+			return out.String(), false
+		}
+		if err := eng.ResumeSession(ctx, loaded); err != nil {
+			fmt.Fprintf(&out, "恢复会话失败：%v", err)
+			return out.String(), false
+		}
+		fmt.Fprintf(&out, "✓ 已恢复会话 %s（分支 %s，共 %d 节点）：%s", loaded.ID, loaded.CurrentBranch, len(loaded.Nodes), loaded.Title)
+	case "tasks":
+		if eng.Tasks == nil {
+			out.WriteString("当前未启用后台任务管理器。")
+			return out.String(), false
+		}
+		if len(args) == 0 {
+			out.WriteString(eng.Tasks.RenderSummary())
+			return out.String(), false
+		}
+		sub := strings.ToLower(args[0])
+		if (sub == "output" || sub == "log" || sub == "logs") && len(args) >= 2 {
+			info, body, err := eng.Tasks.Output(args[1], 60)
+			if err != nil {
+				fmt.Fprintf(&out, "查看失败：%v", err)
+			} else {
+				fmt.Fprintf(&out, "[%s | %s | exit=%d] %s\n%s", info.ID, info.Status, info.ExitCode, info.Command, body)
+			}
+			return out.String(), false
+		}
+		if sub == "kill" && len(args) >= 2 {
+			if err := eng.Tasks.Kill(args[1]); err != nil {
+				fmt.Fprintf(&out, "终止失败：%v", err)
+			} else {
+				fmt.Fprintf(&out, "✓ 已终止后台任务 %s", args[1])
+			}
+			return out.String(), false
+		}
+		out.WriteString("用法：/tasks | /tasks output <id> | /tasks kill <id>")
+	case "todo":
+		if eng.Todos == nil {
+			out.WriteString("当前未启用任务清单。")
+			return out.String(), false
+		}
+		out.WriteString(eng.Todos.Render())
+	case "commands":
+		cmds := ListCustomCommands(eng.Cfg.Cwd, eng.Cfg.DataDir)
+		if len(cmds) == 0 {
+			out.WriteString("未发现自定义命令（可在 .forge/commands/<名称>.md 或 ~/.forge/commands/<名称>.md 创建，支持 $ARGUMENTS 占位符）。")
+			return out.String(), false
+		}
+		out.WriteString("已发现的自定义斜杠命令：")
+		for _, c := range cmds {
+			fmt.Fprintf(&out, "\n  /%-14s [%s] %s", c.Name, c.Source, c.Description)
+		}
 	case "plan":
 		eng.Cfg.Mode = config.ModePlan
 		_ = eng.RebuildAgent()
@@ -215,6 +380,7 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 			fmt.Fprintf(&out, "分叉失败：%v", err)
 		} else {
 			_ = eng.RebuildAgent()
+			_ = eng.SyncMemoryFromTree(ctx)
 			fmt.Fprintf(&out, "已创建并切换到分支 %s（HEAD=%s）", eng.Tree.CurrentBranch, eng.Tree.HeadID)
 		}
 	case "checkout":
@@ -226,6 +392,7 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 			fmt.Fprintf(&out, "切换失败：%v", err)
 		} else {
 			_ = eng.RebuildAgent()
+			_ = eng.SyncMemoryFromTree(ctx)
 			fmt.Fprintf(&out, "已切换到分支 %s（HEAD=%s）", eng.Tree.CurrentBranch, eng.Tree.HeadID)
 		}
 	case "checkpoints":
@@ -265,6 +432,7 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 		if !keepChat && id > 0 {
 			if head, rerr := eng.Tree.RollbackToSnapshot(id); rerr == nil {
 				_ = eng.RebuildAgent()
+				_ = eng.SyncMemoryFromTree(ctx)
 				fmt.Fprintf(&out, "\n对话树已同步回退到 %s（原路径保留在分支 undo-%d）。", head, id)
 			}
 		}
@@ -290,7 +458,11 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 				if i > 0 {
 					out.WriteByte('\n')
 				}
-				fmt.Fprintf(&out, "  %s [%s]", r.Label, r.Scope)
+				eff := r.Effect
+				if eff == "" {
+					eff = security.EffectAllow
+				}
+				fmt.Fprintf(&out, "  [%s] %s (%s)", eff, r.Label, r.Scope)
 			}
 			return out.String(), false
 		}
@@ -317,17 +489,96 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 			rule.Scope = security.ScopeProject
 		}
 		eng.Policy.Remember(*rule)
-		fmt.Fprintf(&out, "已允许：%s（%s）", rule.Label, rule.Scope)
+		fmt.Fprintf(&out, "已添加规则：[%s] %s（%s）", rule.Effect, rule.Label, rule.Scope)
 	case "deny":
 		if argStr == "" {
-			out.WriteString("用法：/deny <规则>")
+			out.WriteString("用法：/deny <规则> [--block] [--save]（例如 /deny web_fetch:*.evil.com --block --save）")
 			return out.String(), false
 		}
-		rule, err := security.ParseRule(argStr)
-		if err == nil && eng.Policy.Forget(rule.Label) {
-			fmt.Fprintf(&out, "已撤销：%s", rule.Label)
-		} else {
-			fmt.Fprintf(&out, "未找到规则：%s", argStr)
+		persist := false
+		block := false
+		var parts []string
+		for _, a := range args {
+			switch a {
+			case "--save":
+				persist = true
+				block = true
+			case "--block":
+				block = true
+			default:
+				parts = append(parts, a)
+			}
+		}
+		rawRule := strings.Join(parts, " ")
+		rule, err := security.ParseRule(rawRule)
+		if err != nil {
+			fmt.Fprintf(&out, "无效规则：%v", err)
+			return out.String(), false
+		}
+		if !block && eng.Policy.Forget(rule.Label) {
+			fmt.Fprintf(&out, "已撤销授权规则：%s", rule.Label)
+			return out.String(), false
+		}
+		rule.Effect = security.EffectDeny
+		rule.Scope = security.ScopeSession
+		if persist {
+			if err := security.SavePersistentRule(eng.Cfg, security.ScopeProject, *rule); err != nil {
+				fmt.Fprintf(&out, "持久化失败：%v", err)
+				return out.String(), false
+			}
+			rule.Scope = security.ScopeProject
+		}
+		eng.Policy.Remember(*rule)
+		fmt.Fprintf(&out, "已加入拒绝黑名单：%s（%s）", rule.Label, rule.Scope)
+	case "memory":
+		if len(args) == 0 {
+			mem := session.LoadPersistentMemory(eng.Cfg.DataDir, eng.Cfg.Cwd, 8000)
+			if mem == "" {
+				out.WriteString("暂无跨会话持久记忆（可用 /memory add <内容> 或 /memory global <内容> 添加）。")
+			} else {
+				out.WriteString(mem)
+			}
+			return out.String(), false
+		}
+		sub := strings.ToLower(args[0])
+		switch sub {
+		case "add", "project":
+			text := strings.TrimSpace(strings.Join(args[1:], " "))
+			p, err := session.AppendPersistentMemory(eng.Cfg.DataDir, eng.Cfg.Cwd, "project", text)
+			if err != nil {
+				fmt.Fprintf(&out, "保存失败：%v", err)
+			} else {
+				_ = eng.RebuildAgent()
+				fmt.Fprintf(&out, "✓ 已写入项目长期记忆（%s）", p)
+			}
+		case "global":
+			text := strings.TrimSpace(strings.Join(args[1:], " "))
+			p, err := session.AppendPersistentMemory(eng.Cfg.DataDir, eng.Cfg.Cwd, "global", text)
+			if err != nil {
+				fmt.Fprintf(&out, "保存失败：%v", err)
+			} else {
+				_ = eng.RebuildAgent()
+				fmt.Fprintf(&out, "✓ 已写入全局长期记忆（%s）", p)
+			}
+		case "clear":
+			scope := "project"
+			if len(args) > 1 {
+				scope = args[1]
+			}
+			if err := session.ClearPersistentMemory(eng.Cfg.DataDir, eng.Cfg.Cwd, scope); err != nil {
+				fmt.Fprintf(&out, "清理失败：%v", err)
+			} else {
+				_ = eng.RebuildAgent()
+				fmt.Fprintf(&out, "✓ 已清理 %s 持久记忆", scope)
+			}
+		default:
+			p, err := session.AppendPersistentMemory(eng.Cfg.DataDir, eng.Cfg.Cwd, "project", argStr)
+			if err != nil {
+				fmt.Fprintf(&out, "保存失败：%v", err)
+			} else {
+				_ = eng.RebuildAgent()
+				fmt.Fprintf(&out, "✓ 已写入项目长期记忆（%s）", p)
+			}
 		}
 	case "at":
 		hits := fctx.Complete(eng.Cfg.Cwd, argStr, 15)
@@ -405,15 +656,30 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 	case "lsp":
 		out.WriteString("支持常驻 LSP 扩展名：" + strings.Join(lsp.SupportedExtensions(), ", "))
 	case "wasm":
+		_, pinned := security.LoadTrustedWASMKeys(eng.Cfg.DataDir)
+		if notice := security.PendingWASMNotice(eng.Cfg.DataDir, filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")); notice != "" {
+			out.WriteString(notice + "\n")
+		}
 		if len(eng.WASM.Tools) == 0 {
-			out.WriteString("未加载签名 WASM 工具（存放目录：.forge/wasm/*.wasm + .meta.json）。")
+			fmt.Fprintf(&out, "未加载签名 WASM 工具（已钉扎公钥 %d 个；存放目录：.forge/wasm/*.wasm + .meta.json）。", len(pinned))
 		} else {
-			for i, t := range eng.WASM.Tools {
-				if i > 0 {
-					out.WriteByte('\n')
-				}
-				fmt.Fprintf(&out, "  %s - %s", t.Name(), t.Description())
+			fmt.Fprintf(&out, "已加载 WASM 工具（%d 个，已钉扎公钥 %d 个）：", len(eng.WASM.Tools), len(pinned))
+			for _, t := range eng.WASM.Tools {
+				fmt.Fprintf(&out, "\n  %s - %s", t.Name(), t.Description())
 			}
+		}
+	case "wasm-trust":
+		wasmDir := filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")
+		names, fps, err := security.TrustProjectWASMDir(eng.Cfg.DataDir, wasmDir)
+		if err != nil {
+			fmt.Fprintf(&out, "信任 WASM 插件失败：%v", err)
+			return out.String(), false
+		}
+		loaded, errs := eng.ReloadWASM(ctx)
+		fmt.Fprintf(&out, "✓ 已验证签名并钉扎 %d 个公钥（%s），已加载 %d 个 WASM 工具：%s",
+			len(fps), strings.Join(fps, ", "), len(loaded), strings.Join(names, ", "))
+		if len(errs) > 0 {
+			fmt.Fprintf(&out, "\n[warn] 部分插件加载异常：%v", errs)
 		}
 	case "agents":
 		roles := team.ListRoles(eng.Cfg.Cwd, eng.Cfg.DataDir)
@@ -451,7 +717,7 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 				out.WriteString("用法：/team apply <成员名>（可先用 /team board 查看成员）")
 				return out.String(), false
 			}
-			msg, _, err := eng.ApplyTeamWorkerPatch(args[1])
+			msg, _, err := eng.ApplyTeamWorkerPatch(ctx, args[1])
 			if err != nil {
 				fmt.Fprintf(&out, "合回失败：%v", err)
 			} else {
@@ -531,6 +797,8 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 		} else {
 			fmt.Fprintf(&out, "已切换模型：%s", argStr)
 		}
+	case "models":
+		out.WriteString(config.FormatModelCatalog(argStr))
 	case "provider":
 		if argStr == "" {
 			fmt.Fprintf(&out, "当前服务商：%s", eng.Cfg.Provider)
@@ -582,7 +850,29 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 	return 0
 }
 
-func ServeAGUI(ctx context.Context, cfg config.Config, addr string) int {
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func ServeAGUI(ctx context.Context, cfg config.Config, addr, token string) int {
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("FORGE_AGUI_TOKEN"))
+	}
+	if token == "" {
+		if strings.HasPrefix(addr, ":") {
+			addr = "127.0.0.1" + addr
+			fmt.Fprintln(os.Stderr, "[security] 未设置 --agui-token / FORGE_AGUI_TOKEN，已自动收敛监听地址为 "+addr)
+		} else if !isLoopbackListenAddr(addr) {
+			fmt.Fprintf(os.Stderr, "拒绝在非回环地址 %s 上无认证启动 AG-UI 服务；请设置 --agui-token 或 FORGE_AGUI_TOKEN\n", addr)
+			return 1
+		}
+	}
+
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(req tools.ApprovalPrompt) tools.ApprovalChoice {
 			return tools.ChoiceNo
@@ -596,9 +886,16 @@ func ServeAGUI(ctx context.Context, cfg config.Config, addr string) int {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           eng.NewAGUIMux(),
+		Handler:           eng.NewAGUIMuxWithAuth(token),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
 	fmt.Printf("Forge · Powered by Mirelth-Synth %s AG-UI SSE 服务监听于 http://%s/agui\n", synth.Version, addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "AG-UI 服务异常：%v\n", err)

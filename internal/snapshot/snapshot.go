@@ -153,13 +153,15 @@ func walkFiles(root string, maxFiles, maxDepth int) walkResult {
 }
 
 type Store struct {
-	mu        sync.Mutex
-	cwd       string
-	dataDir   string
-	sessionID string
-	gitDir    string
-	nextID    int
-	last      *Snapshot
+	mu         sync.Mutex
+	cwd        string
+	dataDir    string
+	sessionID  string
+	gitDir     string
+	nextID     int
+	count      int
+	countKnown bool
+	last       *Snapshot
 }
 
 func NewStore(cwd, dataDir, sessionID string) *Store {
@@ -169,7 +171,10 @@ func NewStore(cwd, dataDir, sessionID string) *Store {
 		sessionID: sessionID,
 		gitDir:    detectGitDir(cwd),
 	}
-	s.nextID = s.scanExistingIDs() + 1
+	maxID, count := s.scanExistingIDs()
+	s.nextID = maxID + 1
+	s.count = count
+	s.countKnown = true
 	return s
 }
 
@@ -179,27 +184,34 @@ func (s *Store) copyRoot() string {
 	return filepath.Join(s.dataDir, "checkpoints", s.sessionID)
 }
 
-func (s *Store) scanExistingIDs() int {
+func (s *Store) scanExistingIDs() (int, int) {
 	maxID := 0
+	count := 0
 	if s.gitDir != "" {
 		if out, err := runGit(s.cwd, nil, "for-each-ref", "--format=%(refname)", "refs/forge/checkpoints"); err == nil {
 			for _, line := range strings.Split(out, "\n") {
 				parts := strings.Split(strings.TrimSpace(line), "/")
-				if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && n > maxID {
+				if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && n > 0 {
+					count++
+					if n > maxID {
+						maxID = n
+					}
+				}
+			}
+		}
+		return maxID, count
+	}
+	if entries, err := os.ReadDir(s.copyRoot()); err == nil {
+		for _, e := range entries {
+			if n, err := strconv.Atoi(e.Name()); err == nil && n > 0 {
+				count++
+				if n > maxID {
 					maxID = n
 				}
 			}
 		}
-		return maxID
 	}
-	if entries, err := os.ReadDir(s.copyRoot()); err == nil {
-		for _, e := range entries {
-			if n, err := strconv.Atoi(e.Name()); err == nil && n > maxID {
-				maxID = n
-			}
-		}
-	}
-	return maxID
+	return maxID, count
 }
 
 func (s *Store) Create(label string) (*Snapshot, error) {
@@ -212,6 +224,8 @@ func (s *Store) Create(label string) (*Snapshot, error) {
 			return nil, err
 		}
 		s.last = snap
+		s.count++
+		s.countKnown = true
 		return snap, nil
 	}
 	snap, err := s.createCopy(label, now)
@@ -219,7 +233,24 @@ func (s *Store) Create(label string) (*Snapshot, error) {
 		return nil, err
 	}
 	s.last = snap
+	s.count++
+	s.countKnown = true
 	return snap, nil
+}
+
+// Count returns the number of stored snapshots in O(1) time without spawning git.
+func (s *Store) Count() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	if s.countKnown {
+		c := s.count
+		s.mu.Unlock()
+		return c
+	}
+	s.mu.Unlock()
+	return len(s.List())
 }
 
 func (s *Store) createGit(label string, now int64) (*Snapshot, error) {
@@ -441,11 +472,15 @@ func (s *Store) List() []Snapshot {
 			})
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+		s.count = len(list)
+		s.countKnown = true
 		return list
 	}
 
 	entries, err := os.ReadDir(s.copyRoot())
 	if err != nil {
+		s.count = 0
+		s.countKnown = true
 		return nil
 	}
 	var list []Snapshot
@@ -460,6 +495,8 @@ func (s *Store) List() []Snapshot {
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	s.count = len(list)
+	s.countKnown = true
 	return list
 }
 

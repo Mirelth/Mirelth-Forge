@@ -85,12 +85,33 @@ func main() {
 			Method string `+"`json:\"method\"`"+`
 			Params struct {
 				TextDocument struct { URI string `+"`json:\"uri\"`"+` } `+"`json:\"textDocument\"`"+`
+				Position     struct {
+					Line      int `+"`json:\"line\"`"+`
+					Character int `+"`json:\"character\"`"+`
+				} `+"`json:\"position\"`"+`
 			} `+"`json:\"params\"`"+`
 		}
 		_ = json.Unmarshal(body, &m)
 		switch m.Method {
 		case "initialize":
-			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{"capabilities":map[string]any{"textDocumentSync":1}}})
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{"capabilities":map[string]any{"textDocumentSync":1,"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"documentSymbolProvider":true}}})
+		case "textDocument/definition":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{
+				"uri": m.Params.TextDocument.URI,
+				"range": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}},
+			}})
+		case "textDocument/references":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{
+				{"uri": m.Params.TextDocument.URI, "range": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}}},
+			}})
+		case "textDocument/hover":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{
+				"contents": map[string]any{"kind": "markdown", "value": "func main()"},
+			}})
+		case "textDocument/documentSymbol":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{
+				{"name": "main", "kind": 12, "range": map[string]any{"start": map[string]any{"line": 1, "character": 0}, "end": map[string]any{"line": 1, "character": 15}}, "selectionRange": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}}},
+			}})
 		case "textDocument/didOpen":
 			_ = os.WriteFile(logPath, append(readOrEmpty(logPath), []byte("didOpen\n")...), 0644)
 			send(map[string]any{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":map[string]any{
@@ -154,6 +175,28 @@ func readOrEmpty(p string) []byte { b, _ := os.ReadFile(p); return b }
 	events := strings.TrimSpace(strings.ReplaceAll(string(eventsRaw), "\r\n", "\n"))
 	if events != "spawn\ndidOpen\ndidChange" {
 		t.Fatalf("expected warm LSP reuse [spawn, didOpen, didChange], got:\n%s", events)
+	}
+
+	// Test semantic navigation & symbols on the warm LSP client
+	defOut, err := GotoDefinition(context.Background(), cwd, "main.go", 2, 6)
+	if err != nil || !strings.Contains(defOut, "main.go:2:6") {
+		t.Fatalf("GotoDefinition failed: err=%v out=%s", err, defOut)
+	}
+	refOut, err := FindReferences(context.Background(), cwd, "main.go", 2, 6, true)
+	if err != nil || !strings.Contains(refOut, "main.go:2:6") {
+		t.Fatalf("FindReferences failed: err=%v out=%s", err, refOut)
+	}
+	hovOut, err := Hover(context.Background(), cwd, "main.go", 2, 6)
+	if err != nil || !strings.Contains(hovOut, "func main()") {
+		t.Fatalf("Hover failed: err=%v out=%s", err, hovOut)
+	}
+	symOut, err := DocumentSymbols(context.Background(), cwd, "main.go")
+	if err != nil || !strings.Contains(symOut, "main [Function] :2") {
+		t.Fatalf("DocumentSymbols failed: err=%v out=%s", err, symOut)
+	}
+	autoOut := AutoDiagnoseIfAvailable(context.Background(), cwd, "main.go")
+	if !strings.Contains(autoOut, "v2-warn") {
+		t.Fatalf("AutoDiagnoseIfAvailable expected v2-warn, got %q", autoOut)
 	}
 }
 

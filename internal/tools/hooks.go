@@ -22,8 +22,12 @@ import (
 type HookEvent string
 
 const (
-	HookPreToolUse  HookEvent = "PreToolUse"
-	HookPostToolUse HookEvent = "PostToolUse"
+	HookPreToolUse       HookEvent = "PreToolUse"
+	HookPostToolUse      HookEvent = "PostToolUse"
+	HookSessionStart     HookEvent = "SessionStart"
+	HookUserPromptSubmit HookEvent = "UserPromptSubmit"
+	HookStop             HookEvent = "Stop"
+	HookNotification     HookEvent = "Notification"
 )
 
 type HookSpec struct {
@@ -33,8 +37,12 @@ type HookSpec struct {
 }
 
 type hookFile struct {
-	PreToolUse  []HookSpec `json:"PreToolUse,omitempty"`
-	PostToolUse []HookSpec `json:"PostToolUse,omitempty"`
+	PreToolUse       []HookSpec `json:"PreToolUse,omitempty"`
+	PostToolUse      []HookSpec `json:"PostToolUse,omitempty"`
+	SessionStart     []HookSpec `json:"SessionStart,omitempty"`
+	UserPromptSubmit []HookSpec `json:"UserPromptSubmit,omitempty"`
+	Stop             []HookSpec `json:"Stop,omitempty"`
+	Notification     []HookSpec `json:"Notification,omitempty"`
 }
 
 type HookOutcome struct {
@@ -133,6 +141,90 @@ func readHooksFile(path string) hookFile {
 		return hookFile{}
 	}
 	return hf
+}
+
+// LoadAllActiveHooks loads global + trusted project hooks across all lifecycle events.
+func LoadAllActiveHooks(cfg config.Config) map[HookEvent][]HookSpec {
+	out := map[HookEvent][]HookSpec{}
+	merge := func(hf hookFile) {
+		out[HookPreToolUse] = append(out[HookPreToolUse], hf.PreToolUse...)
+		out[HookPostToolUse] = append(out[HookPostToolUse], hf.PostToolUse...)
+		out[HookSessionStart] = append(out[HookSessionStart], hf.SessionStart...)
+		out[HookUserPromptSubmit] = append(out[HookUserPromptSubmit], hf.UserPromptSubmit...)
+		out[HookStop] = append(out[HookStop], hf.Stop...)
+		out[HookNotification] = append(out[HookNotification], hf.Notification...)
+	}
+	merge(readHooksFile(globalHooksPath(cfg)))
+	if ProjectHooksHash(cfg) != "" && ProjectHooksTrusted(cfg) {
+		merge(readHooksFile(projectHooksPath(cfg)))
+	}
+	return out
+}
+
+// RunLifecycleHooks executes all hooks registered for SessionStart, UserPromptSubmit,
+// Stop, or Notification. A non-zero exit from UserPromptSubmit blocks the prompt.
+func RunLifecycleHooks(ctx context.Context, cfg config.Config, event HookEvent, payload map[string]any) HookOutcome {
+	list := LoadAllActiveHooks(cfg)[event]
+	if len(list) == 0 {
+		return HookOutcome{}
+	}
+	body := map[string]any{
+		"event": string(event),
+		"cwd":   cfg.Cwd,
+	}
+	for k, v := range payload {
+		body[k] = v
+	}
+	stdinJSON, _ := json.Marshal(body)
+
+	var notes []string
+	for _, h := range list {
+		cmdStr := strings.TrimSpace(h.Command)
+		if cmdStr == "" {
+			continue
+		}
+		timeout := 10 * time.Second
+		if h.TimeoutMs > 0 && h.TimeoutMs <= 60_000 {
+			timeout = time.Duration(h.TimeoutMs) * time.Millisecond
+		}
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", cmdStr)
+		} else {
+			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", cmdStr)
+		}
+		cmd.Dir = cfg.Cwd
+		cmd.Stdin = bytes.NewReader(stdinJSON)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		configureProcessTree(cmd)
+		err := cmd.Run()
+		cancel()
+
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if trunc, ok := textutil.TruncateRunes(msg, 400); ok {
+			msg = trunc + "…"
+		}
+		if err != nil {
+			if event == HookUserPromptSubmit {
+				if msg == "" {
+					msg = fmt.Sprintf("UserPromptSubmit hook 拒绝了本次输入（%v）", err)
+				}
+				return HookOutcome{Blocked: true, Message: msg}
+			}
+			if msg != "" {
+				notes = append(notes, fmt.Sprintf("[hook %s] %s", event, msg))
+			}
+		} else if msg != "" {
+			notes = append(notes, fmt.Sprintf("[hook %s] %s", event, msg))
+		}
+	}
+	return HookOutcome{Message: strings.Join(notes, "\n")}
 }
 
 // LoadActiveHooks loads global hooks plus project hooks (only if SHA-256 trusted).

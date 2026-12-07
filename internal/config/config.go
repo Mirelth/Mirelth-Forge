@@ -60,6 +60,8 @@ var ProviderOrder = []string{
 	"ollama",
 	"mistral",
 	"cohere",
+	"openrouter",
+	"siliconflow",
 	"demo",
 }
 
@@ -132,10 +134,12 @@ var Presets = map[string]Preset{
 	"qwen":      {BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus", KeyEnv: "DASHSCOPE_API_KEY"},
 	"glm":       {BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4", KeyEnv: "ZHIPU_API_KEY"},
 	"ollama":    {BaseURL: "http://localhost:11434", Model: "qwen2.5-coder:7b", KeyEnv: ""},
-	"mistral":   {BaseURL: "https://api.mistral.ai/v1", Model: "mistral-large-latest", KeyEnv: "MISTRAL_API_KEY"},
-	"cohere":    {BaseURL: "https://api.cohere.ai/v2", Model: "command-r-plus", KeyEnv: "COHERE_API_KEY"},
-	"demo":      {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
-	"mock":      {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
+	"mistral":     {BaseURL: "https://api.mistral.ai/v1", Model: "mistral-large-latest", KeyEnv: "MISTRAL_API_KEY"},
+	"cohere":      {BaseURL: "https://api.cohere.ai/v2", Model: "command-r-plus", KeyEnv: "COHERE_API_KEY"},
+	"openrouter":  {BaseURL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", KeyEnv: "OPENROUTER_API_KEY"},
+	"siliconflow": {BaseURL: "https://api.siliconflow.cn/v1", Model: "deepseek-ai/DeepSeek-V3", KeyEnv: "SILICONFLOW_API_KEY"},
+	"demo":        {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
+	"mock":        {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
 }
 
 type Config struct {
@@ -156,6 +160,7 @@ type Config struct {
 	SandboxNetwork    bool           `json:"sandboxNetwork"`
 	MemoryPath        string         `json:"memoryPath,omitempty"`
 	SystemPromptExtra string         `json:"systemPrompt,omitempty"`
+	ResumeSession     string         `json:"-"`
 }
 
 type Overrides struct {
@@ -173,6 +178,7 @@ type Overrides struct {
 	DataDir        string
 	MemoryPath     string
 	Yes            bool
+	ResumeSession  string
 }
 
 type fileConfig struct {
@@ -206,6 +212,27 @@ func LoadCredential(dataDir, provider string) string {
 		return ""
 	}
 	return strings.TrimSpace(cf.Keys[strings.ToLower(provider)])
+}
+
+// ResolveProviderAPIKey resolves the API key strictly for the target provider from
+// its dedicated environment variable or saved credentials.json, returning "" for
+// local/demo providers or when no key is configured for that provider.
+func ResolveProviderAPIKey(dataDir, provider string) string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" || p == "demo" || p == "mock" || p == "ollama" {
+		return ""
+	}
+	if preset, ok := Presets[p]; ok && preset.KeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(preset.KeyEnv)); v != "" {
+			return v
+		}
+	}
+	if dataDir != "" {
+		if v := LoadCredential(dataDir, p); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // SaveCredential persists an API key for provider to <dataDir>/credentials.json
@@ -423,6 +450,7 @@ func Load(ov Overrides) Config {
 		SandboxNetwork:    sandboxNet,
 		MemoryPath:        memPath,
 		SystemPromptExtra: fc.SystemPrompt,
+		ResumeSession:     ov.ResumeSession,
 	}
 }
 
@@ -464,6 +492,10 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 	if cfg.ThinkingEffort != "" {
 		extra["reasoning_effort"] = string(cfg.ThinkingEffort)
 		extra["thinking_effort"] = string(cfg.ThinkingEffort)
+	}
+	if cfg.Provider != "demo" && cfg.Provider != "mock" && cfg.Provider != "ollama" {
+		extra["prompt_caching"] = true
+		extra["cache_control"] = "ephemeral"
 	}
 	llmCfg := synth.Config{
 		APIKey:      cfg.APIKey,
