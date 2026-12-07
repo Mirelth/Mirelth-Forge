@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/mcpext"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -21,9 +26,12 @@ type keyBatchMsg struct{ events []KeyEvent }
 type resizeMsg struct{ w, h int }
 type tickMsg struct{}
 type introTickMsg struct{}
+type renderFlushMsg struct{}
 type streamTokenMsg struct{ text string }
 type streamThoughtMsg struct{ text string }
 type streamToolMsg struct{ kind, detail string }
+type shellLineMsg struct{ line string }
+type todoUpdateMsg struct{ items []tools.TodoItem }
 type teamUpdateMsg struct{ snap team.BoardSnapshot }
 type asyncReportDoneMsg struct {
 	report string
@@ -105,6 +113,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	if hnotice := tools.PendingHooksNotice(eng.Cfg); hnotice != "" {
 		m.AppendEntry(RoleNotice, "", "[hooks] "+hnotice)
 	}
+	if wnotice := security.PendingWASMNotice(eng.Cfg.DataDir, filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")); wnotice != "" {
+		m.AppendEntry(RoleNotice, "", "[wasm] "+wnotice)
+	}
 	refreshBanner := func() {
 		if eng.Cfg.Provider == "demo" || eng.Cfg.Provider == "mock" {
 			m.Banner = &BannerCard{
@@ -136,6 +147,38 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		})
 		defer eng.TeamBoard.SetOnUpdate(nil)
+	}
+	if eng.Guard != nil {
+		eng.Guard.OnShellOutput = func(line string) {
+			select {
+			case msgCh <- shellLineMsg{line: line}:
+			default:
+			}
+		}
+	}
+	if eng.Todos != nil {
+		eng.Todos.SetOnUpdate(func(items []tools.TodoItem) {
+			select {
+			case msgCh <- todoUpdateMsg{items: items}:
+			default:
+			}
+		})
+		defer eng.Todos.SetOnUpdate(nil)
+	}
+	// If started with -c / --resume, hydrate visible transcript from active context path
+	if eng.Tree != nil && eng.Tree.NodeCount() > 0 {
+		for _, n := range eng.Tree.ActiveContextPath() {
+			switch n.Role {
+			case "user":
+				m.AppendEntry(RoleUser, "", n.Content)
+			case "assistant":
+				m.AppendEntry(RoleAssistant, "", n.Content)
+			case "summary":
+				m.AppendEntry(RoleNotice, "上下文压缩摘要", n.Content)
+			}
+		}
+		sid, br, _ := eng.Tree.SnapshotMeta()
+		m.StatusNote = fmt.Sprintf("已恢复会话 %s（%s）", sid, br)
 	}
 
 	// Startup splash animation driver (~630ms, skippable on any keypress)
@@ -205,6 +248,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}()
 
 	var turnCancel context.CancelFunc
+	var approvalQueue []approvalReqMsg
+	dequeueApproval := func() {
+		if m.Modal == nil && len(approvalQueue) > 0 {
+			next := approvalQueue[0]
+			approvalQueue = approvalQueue[1:]
+			m.Modal = &ApprovalState{Prompt: next.prompt, Reply: next.reply}
+		}
+	}
 	startAsyncTeam := func(kind, prompt string) {
 		m.AppendEntry(RoleUser, "", "/"+kind+" "+prompt)
 		m.Streaming = true
@@ -249,6 +300,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 
 	renderFrame := func() {
+		usage := eng.UsageSnapshot()
+		_, branch, _ := eng.Tree.SnapshotMeta()
 		meta := HeaderMeta{
 			Version:        appVersion,
 			Provider:       eng.Cfg.Provider,
@@ -258,9 +311,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			ContextLength:  eng.Cfg.ContextLength,
 			ThinkingEffort: eng.Cfg.ThinkingEffort,
 			Mode:           eng.Cfg.Mode,
-			Branch:         eng.Tree.CurrentBranch,
-			Snapshots:      len(eng.Snapshots.List()),
+			Branch:         branch,
+			Snapshots:      eng.Snapshots.Count(),
 			Cwd:            eng.Cfg.Cwd,
+			ContextTokens:  usage.ContextTokens,
+			ContextPct:     usage.ContextPct,
+			InputTokens:    usage.InputTokens,
+			OutputTokens:   usage.OutputTokens,
+			CostUSD:        usage.CostUSD,
 		}
 		frame, _, _ := Render(m, meta)
 		_, _ = os.Stdout.WriteString(frame)
@@ -291,6 +349,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		m.SetCompletions(kind, items)
 	}
 
+	lastRender := time.Now()
+	renderPending := false
+
 	for {
 		var rawMsg tuiMsg
 		select {
@@ -303,11 +364,20 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 
 		needRender := true
+		immediateRender := false
 		switch ev := rawMsg.(type) {
+		case renderFlushMsg:
+			if renderPending {
+				renderPending = false
+				immediateRender = true
+			} else {
+				needRender = false
+			}
 		case introTickMsg:
 			if !m.IntroActive {
 				needRender = false
 			} else {
+				immediateRender = true
 				m.IntroFrame++
 				if m.IntroFrame >= introMaxFrames {
 					finishIntro()
@@ -320,6 +390,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				m.SpinnerIdx++
 			}
 		case resizeMsg:
+			immediateRender = true
 			m.Width, m.Height = ev.w, ev.h
 		case streamTokenMsg:
 			m.StreamAnswer += ev.text
@@ -328,7 +399,25 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		case streamToolMsg:
 			if ev.kind == "call" {
 				m.AppendEntry(RoleTool, ev.detail, "")
+			} else {
+				needRender = false
 			}
+		case shellLineMsg:
+			if len(m.Entries) > 0 && m.Entries[len(m.Entries)-1].Role == RoleTool {
+				last := &m.Entries[len(m.Entries)-1]
+				if last.Body != "" {
+					last.Body += "\n"
+				}
+				last.Body += ev.line
+				// Keep live preview bounded to last 20 lines
+				if lines := strings.Split(last.Body, "\n"); len(lines) > 20 {
+					last.Body = strings.Join(lines[len(lines)-20:], "\n")
+				}
+			} else {
+				m.AppendEntry(RoleTool, "shell", ev.line)
+			}
+		case todoUpdateMsg:
+			m.Todos = ev.items
 		case teamUpdateMsg:
 			cp := ev.snap
 			if len(cp.Workers) == 0 && cp.TeamID == "" {
@@ -341,6 +430,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				}
 			}
 		case asyncReportDoneMsg:
+			immediateRender = true
 			if turnCancel != nil {
 				turnCancel()
 				turnCancel = nil
@@ -352,8 +442,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				m.AppendEntry(RoleAssistant, "", ev.report)
 			}
 		case approvalReqMsg:
-			m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply}
+			immediateRender = true
+			if m.Modal != nil {
+				approvalQueue = append(approvalQueue, ev)
+			} else {
+				m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply}
+			}
 		case turnDoneMsg:
+			immediateRender = true
 			if turnCancel != nil {
 				turnCancel()
 				turnCancel = nil
@@ -363,6 +459,10 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				m.Modal.Reply <- tools.ChoiceNo
 				m.Modal = nil
 			}
+			for _, q := range approvalQueue {
+				q.reply <- tools.ChoiceNo
+			}
+			approvalQueue = nil
 			thought := strings.TrimSpace(m.StreamThought)
 			ans := m.StreamAnswer
 			if ev.out != nil {
@@ -392,7 +492,19 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 			m.StreamAnswer = ""
 			m.StreamThought = ""
+			// Auto-dequeue any unconsumed mid-turn steer messages or queued prompts
+			if ev.err == nil {
+				if unconsumed := eng.DrainPendingSteer(); len(unconsumed) > 0 {
+					m.QueuedPrompts = append(unconsumed, m.QueuedPrompts...)
+				}
+			}
+			if ev.err == nil && len(m.QueuedPrompts) > 0 {
+				nextPrompt := m.QueuedPrompts[0]
+				m.QueuedPrompts = m.QueuedPrompts[1:]
+				startTurn(nextPrompt)
+			}
 		case keyBatchMsg:
+			immediateRender = true
 			for _, k := range ev.events {
 				if m.IntroActive {
 					finishIntro()
@@ -404,6 +516,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				if handleKeyEvent(loopCtx, eng, m, k, &turnCancel, startTurn, startAsyncTeam, refreshComp, refreshBanner) {
 					return 0
 				}
+				dequeueApproval()
 			}
 		}
 
@@ -411,6 +524,10 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		for len(msgCh) > 0 {
 			next := <-msgCh
 			switch nev := next.(type) {
+			case renderFlushMsg:
+				renderPending = false
+				immediateRender = true
+				needRender = true
 			case streamTokenMsg:
 				m.StreamAnswer += nev.text
 				needRender = true
@@ -419,6 +536,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				needRender = true
 			case resizeMsg:
 				m.Width, m.Height = nev.w, nev.h
+				immediateRender = true
 				needRender = true
 			default:
 				// Re-queue non-coalescible events in order and render now
@@ -432,7 +550,21 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	paint:
 		if needRender {
-			renderFrame()
+			const frameInterval = 33 * time.Millisecond
+			if immediateRender || time.Since(lastRender) >= frameInterval {
+				renderFrame()
+				lastRender = time.Now()
+				renderPending = false
+			} else if !renderPending {
+				renderPending = true
+				wait := frameInterval - time.Since(lastRender)
+				time.AfterFunc(wait, func() {
+					select {
+					case msgCh <- renderFlushMsg{}:
+					case <-loopCtx.Done():
+					}
+				})
+			}
 		}
 	}
 }
@@ -514,6 +646,67 @@ func handleKeyEvent(
 		return false
 	}
 
+	// 1.5 Picker modal (/tree or /resume interactive selector)
+	if m.Picker != nil {
+		switch k.Kind {
+		case KeyEsc, KeyCtrlC:
+			m.Picker = nil
+		case KeyUp:
+			if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
+			}
+		case KeyDown:
+			if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx + 1) % len(m.Picker.Items)
+			}
+		case KeyEnter:
+			if len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				kind := m.Picker.Kind
+				m.Picker = nil
+				switch kind {
+				case "tree":
+					if err := eng.Tree.Checkout(sel.ID); err != nil {
+						m.AppendEntry(RoleError, "", "切换节点失败："+err.Error())
+					} else {
+						_ = eng.RebuildAgent()
+						_ = eng.SyncMemoryFromTree(ctx)
+						hydrateFromTree(eng, m)
+						_, br, head := eng.Tree.SnapshotMeta()
+						m.StatusNote = fmt.Sprintf("已切换到分支 %s (HEAD=%s)", br, head)
+					}
+				case "resume":
+					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
+					if err != nil {
+						m.AppendEntry(RoleError, "", "加载会话失败："+err.Error())
+					} else if err := eng.ResumeSession(ctx, loaded); err != nil {
+						m.AppendEntry(RoleError, "", "恢复会话失败："+err.Error())
+					} else {
+						hydrateFromTree(eng, m)
+						m.StatusNote = fmt.Sprintf("已恢复会话 %s (%s)", loaded.ID, loaded.CurrentBranch)
+					}
+				}
+			} else {
+				m.Picker = nil
+			}
+		case KeyRune:
+			if m.Picker.Kind == "tree" && (k.Rune == 'f' || k.Rune == 'F') && len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				m.Picker = nil
+				branchName := fmt.Sprintf("fork-%s-%d", sel.ID, time.Now().Unix()%1000)
+				if err := eng.Tree.Fork(branchName, sel.ID); err != nil {
+					m.AppendEntry(RoleError, "", "分叉失败："+err.Error())
+				} else {
+					_ = eng.RebuildAgent()
+					_ = eng.SyncMemoryFromTree(ctx)
+					hydrateFromTree(eng, m)
+					m.StatusNote = fmt.Sprintf("已从 %s 分叉新分支 %s", sel.ID, branchName)
+				}
+			}
+		}
+		return false
+	}
+
 	// 2. Global shortcuts
 	switch k.Kind {
 	case KeyCtrlC:
@@ -557,6 +750,27 @@ func handleKeyEvent(
 		return false
 	case KeyCtrlP:
 		togglePlanBuild(eng, m)
+		return false
+	case KeyCtrlV:
+		if imgPath, perr := PasteClipboardImage(eng.Cfg.DataDir); perr != nil {
+			m.StatusNote = perr.Error()
+		} else {
+			m.PendingImages = append(m.PendingImages, imgPath)
+			m.StatusNote = "已从剪贴板贴图：" + filepath.Base(imgPath)
+		}
+		return false
+	case KeyCtrlX:
+		if !m.Streaming {
+			if txt, ok, eerr := openExternalEditor(m.Input.Text()); eerr != nil {
+				m.StatusNote = "外部编辑器失败：" + eerr.Error()
+			} else if ok {
+				m.Input.Set(txt)
+				m.StatusNote = "已从外部编辑器载入内容"
+			}
+		}
+		return false
+	case KeyAltM:
+		toggleMouseCapture(m)
 		return false
 	case KeyPgUp, KeyMouseWheelUp:
 		m.ScrollBy(5)
@@ -623,11 +837,7 @@ func handleKeyEvent(
 		return false
 	}
 
-	// 4. Input editing & submit
-	if m.Streaming {
-		return false
-	}
-
+	// 4. Input editing & submit (steering/queueing allowed while streaming!)
 	switch k.Kind {
 	case KeyEnter:
 		line := strings.TrimSpace(m.Input.Text())
@@ -636,9 +846,28 @@ func handleKeyEvent(
 		if line == "" {
 			return false
 		}
+		if m.Streaming {
+			m.Input.PushHistory(line)
+			eng.Steer(line)
+			m.AppendEntry(RoleNotice, "", "⚡ 已注入实时纠偏指令："+line)
+			m.StatusNote = "⚡ 已注入实时纠偏指令（将在当前工具完成后生效）"
+			return false
+		}
+		if strings.HasPrefix(line, "!") {
+			m.Input.PushHistory(line)
+			cmdText := strings.TrimSpace(strings.TrimPrefix(line, "!"))
+			if cmdText != "" {
+				m.AppendEntry(RoleUser, "", line)
+				res := runtime.RunQuickShell(ctx, eng, cmdText)
+				m.AppendEntry(RoleTool, "! "+cmdText, res)
+				m.StatusNote = "本地命令输出已注入上下文"
+			}
+			return false
+		}
 		if strings.HasPrefix(line, "/") {
 			m.Input.PushHistory(line)
-			firstCmd := strings.ToLower(strings.Fields(line)[0])
+			fields := strings.Fields(line)
+			firstCmd := strings.ToLower(fields[0])
 			if firstCmd == "/clear" {
 				m.ClearTranscript()
 				m.StatusNote = "已清空屏幕显示"
@@ -648,8 +877,40 @@ func handleKeyEvent(
 				m.Setup = NewSetupState(eng.Cfg, false)
 				return false
 			}
+			if firstCmd == "/tree" && len(fields) == 1 && eng.Tree != nil && eng.Tree.NodeCount() > 0 {
+				m.Picker = buildTreePicker(eng.Tree)
+				return false
+			}
+			if firstCmd == "/paste" {
+				if imgPath, perr := PasteClipboardImage(eng.Cfg.DataDir); perr != nil {
+					m.StatusNote = perr.Error()
+					m.AppendEntry(RoleError, "", perr.Error())
+				} else {
+					m.PendingImages = append(m.PendingImages, imgPath)
+					m.StatusNote = "已从剪贴板贴图：" + filepath.Base(imgPath)
+				}
+				return false
+			}
+			if firstCmd == "/editor" {
+				if txt, ok, eerr := openExternalEditor(""); eerr != nil {
+					m.AppendEntry(RoleError, "", "外部编辑器失败："+eerr.Error())
+				} else if ok {
+					m.Input.Set(txt)
+					m.StatusNote = "已从外部编辑器载入内容"
+				}
+				return false
+			}
+			if firstCmd == "/mouse" {
+				toggleMouseCapture(m)
+				return false
+			}
+			if (firstCmd == "/resume" || firstCmd == "/sessions") && len(fields) == 1 {
+				if p := buildResumePicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
 			if firstCmd == "/team" || firstCmd == "/swarm" {
-				fields := strings.Fields(line)
 				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") {
 					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("team", goal)
@@ -657,16 +918,23 @@ func handleKeyEvent(
 				}
 			}
 			if firstCmd == "/debate" {
-				fields := strings.Fields(line)
 				if len(fields) >= 2 {
 					topic := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("debate", topic)
 					return false
 				}
 			}
+			if cmdSpec, expanded, ok := runtime.ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
+				m.StatusNote = fmt.Sprintf("执行自定义命令 /%s (%s)", cmdSpec.Name, cmdSpec.Source)
+				startTurn(expanded)
+				return false
+			}
 			out, quit := runtime.ExecuteSlash(ctx, eng, line, &m.PendingImages)
 			if quit {
 				return true
+			}
+			if (firstCmd == "/resume" || firstCmd == "/checkout" || firstCmd == "/fork") && len(fields) >= 2 {
+				hydrateFromTree(eng, m)
 			}
 			refreshBanner()
 			if out != "" {
@@ -679,15 +947,19 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				"快捷键速查：Ctrl+G 打开环境配置向导 · Shift+Tab / Ctrl+P 切换 Plan/Build · Tab 补全(@文件 /命令) · Ctrl+T 展开思考 · PgUp/Dn 滚动 · Esc 关闭弹窗/中止 · Ctrl+C×2 退出")
+				"快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出")
 			return false
 		}
 		m.StatusNote = ""
 		m.Input.Insert(k.Rune)
 		refreshComp()
+	case KeyNewline:
+		m.StatusNote = ""
+		m.Input.InsertNewline()
+		m.CloseCompletions()
 	case KeyPaste:
 		m.StatusNote = ""
-		m.Input.InsertString(strings.ReplaceAll(k.Text, "\n", " "))
+		m.Input.InsertString(k.Text)
 		refreshComp()
 	case KeyBackspace:
 		m.Input.Backspace()
@@ -717,13 +989,68 @@ func handleKeyEvent(
 		m.Input.KillWordBack()
 		refreshComp()
 	case KeyUp:
-		m.Input.HistoryPrev()
+		if !m.Input.MoveLineUp() {
+			m.Input.HistoryPrev()
+		}
 		m.CloseCompletions()
 	case KeyDown:
-		m.Input.HistoryNext()
+		if !m.Input.MoveLineDown() {
+			m.Input.HistoryNext()
+		}
 		m.CloseCompletions()
 	}
 	return false
+}
+
+func toggleMouseCapture(m *Model) {
+	m.MouseCapture = !m.MouseCapture
+	if m.MouseCapture {
+		_, _ = os.Stdout.WriteString("\x1b[?1000h\x1b[?1006h")
+		m.StatusNote = "已开启鼠标滚轮捕获（Alt+M 可切回终端原生划选复制）"
+	} else {
+		_, _ = os.Stdout.WriteString("\x1b[?1000l\x1b[?1006l")
+		m.StatusNote = "已关闭鼠标捕获（可直接拖选复制文本，Alt+M 恢复滚轮）"
+	}
+}
+
+func openExternalEditor(initial string) (string, bool, error) {
+	ed := strings.TrimSpace(os.Getenv("VISUAL"))
+	if ed == "" {
+		ed = strings.TrimSpace(os.Getenv("EDITOR"))
+	}
+	if ed == "" {
+		if goruntime.GOOS == "windows" {
+			ed = "notepad"
+		} else {
+			ed = "vi"
+		}
+	}
+	tmp, err := os.CreateTemp("", "forge-edit-*.md")
+	if err != nil {
+		return "", false, err
+	}
+	tmpPath := tmp.Name()
+	_, _ = tmp.WriteString(initial)
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+
+	_, _ = os.Stdout.WriteString("\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l")
+	parts := strings.Fields(ed)
+	args := append(parts[1:], tmpPath)
+	cmd := exec.Command(parts[0], args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	runErr := cmd.Run()
+	_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+	if runErr != nil {
+		return "", false, runErr
+	}
+	raw, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimRight(string(raw), "\r\n"), true, nil
 }
 
 func togglePlanBuild(eng *runtime.Engine, m *Model) {
@@ -739,3 +1066,78 @@ func togglePlanBuild(eng *runtime.Engine, m *Model) {
 
 // SynthVersion exposes Synth runtime version string cleanly.
 func SynthVersion() string { return synth.Version }
+
+func hydrateFromTree(eng *runtime.Engine, m *Model) {
+	if eng == nil || eng.Tree == nil {
+		return
+	}
+	m.ClearTranscript()
+	for _, n := range eng.Tree.ActiveContextPath() {
+		switch n.Role {
+		case "user":
+			m.AppendEntry(RoleUser, "", n.Content)
+		case "assistant":
+			m.AppendEntry(RoleAssistant, "", n.Content)
+		case "summary":
+			m.AppendEntry(RoleNotice, "上下文压缩摘要", n.Content)
+		}
+	}
+}
+
+func buildTreePicker(tree *session.Tree) *PickerState {
+	_, br, head := tree.SnapshotMeta()
+	p := &PickerState{
+		Kind:  "tree",
+		Title: fmt.Sprintf("会话分支树（当前分支: %s · HEAD: %s）", br, head),
+		Hint:  "Enter 切换节点 · f 从节点分叉 · Esc 关闭",
+	}
+	for i := len(tree.Order) - 1; i >= 0; i-- {
+		id := tree.Order[i]
+		n := tree.Nodes[id]
+		if n == nil {
+			continue
+		}
+		preview := strings.Join(strings.Fields(n.Content), " ")
+		if rs := []rune(preview); len(rs) > 48 {
+			preview = string(rs[:48]) + "…"
+		}
+		tag := fmt.Sprintf("[%s|%s]", n.Branch, n.Role)
+		if n.ID == head {
+			tag += " HEAD"
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     n.ID,
+			Label:  fmt.Sprintf("%-5s %s", n.ID, tag),
+			Detail: preview,
+		})
+	}
+	return p
+}
+
+func buildResumePicker(eng *runtime.Engine) *PickerState {
+	list, err := session.ListSessions(eng.Cfg.DataDir, eng.Cfg.Cwd, 15)
+	if err != nil || len(list) == 0 {
+		list, err = session.ListSessions(eng.Cfg.DataDir, "", 15)
+	}
+	if err != nil || len(list) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "resume",
+		Title: "恢复历史会话",
+		Hint:  "↑/↓ 选择 · Enter 恢复 · Esc 关闭",
+	}
+	curID, _, _ := eng.Tree.SnapshotMeta()
+	for _, s := range list {
+		mark := ""
+		if curID != "" && s.ID == curID {
+			mark = " (当前)"
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     s.ID,
+			Label:  fmt.Sprintf("%-18s %s%s", s.ID, time.UnixMilli(s.UpdatedAt).Format("01-02 15:04"), mark),
+			Detail: fmt.Sprintf("[%s|%d条] %s", s.CurrentBranch, s.NodeCount, s.Title),
+		})
+	}
+	return p
+}

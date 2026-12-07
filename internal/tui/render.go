@@ -7,6 +7,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"time"
 )
 
@@ -30,10 +31,20 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		bottomLines = append(bottomLines, renderApprovalBox(m, w, max(6, h/2))...)
 	} else if m.Setup != nil {
 		bottomLines = append(bottomLines, renderSetupModal(m.Setup, w)...)
+	} else if m.Picker != nil {
+		bottomLines = append(bottomLines, renderPickerModal(m.Picker, w)...)
 	} else if m.CompOpen && len(m.CompItems) > 0 {
 		bottomLines = append(bottomLines, renderCompletionPopup(m, w)...)
 	} else if m.Team != nil && len(m.Team.Workers) > 0 && (m.Team.Status == team.StatusRunning || m.ShowTeamPanel) {
 		bottomLines = append(bottomLines, renderTeamPanel(*m.Team, m.SpinnerIdx, w)...)
+	}
+	if len(m.Todos) > 0 {
+		bottomLines = append(bottomLines, renderTodoBar(m.Todos, w))
+	}
+	if len(m.QueuedPrompts) > 0 {
+		qLine := fmt.Sprintf(" \x1b[38;2;255;180;70m⏳ 已排队 %d 条追问\x1b[0m \x1b[90m(本轮结束后自动发送；下一条: %s)\x1b[0m",
+			len(m.QueuedPrompts), TruncateVisual(m.QueuedPrompts[0], max(16, w-42)))
+		bottomLines = append(bottomLines, TruncateVisual(qLine, w))
 	}
 	if len(m.PendingImages) > 0 {
 		names := make([]string, 0, len(m.PendingImages))
@@ -47,22 +58,55 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	rule := "\x1b[38;2;68;74;86m" + strings.Repeat("─", w) + "\x1b[0m"
 	bottomLines = append(bottomLines, rule)
 
-	// agy-inspired clean prompt line: "> " + user input (or subtle placeholder when empty)
+	// agy-inspired clean prompt area: supports multiline input (up to 6 visible lines)
 	promptPrefix := "> "
 	promptPrefixStyled := "\x1b[1;38;2;92;156;255m> \x1b[0m"
+	contPrefixStyled := "\x1b[90m· \x1b[0m"
 	prefixW := DisplayWidth(promptPrefix)
 	availInputW := max(8, w-prefixW-1)
-	visInput, cursorRelCol := sliceVisibleInput(m.Input.Text(), m.Input.Cursor(), availInputW)
-	inputLine := promptPrefixStyled + visInput
+	rawLines := m.Input.Lines()
+	curLine, curCol := m.Input.CursorLineCol()
+	maxInputRows := 6
+	startLine := 0
+	if len(rawLines) > maxInputRows {
+		if curLine >= maxInputRows {
+			startLine = curLine - maxInputRows + 1
+		}
+		if startLine+maxInputRows > len(rawLines) {
+			startLine = len(rawLines) - maxInputRows
+		}
+	}
+	endLine := min(len(rawLines), startLine+maxInputRows)
+	cursorRelCol := 0
+	cursorLineOffsetFromEnd := 0
+
 	if m.Input.Len() == 0 && !m.Streaming && m.Setup == nil && m.Modal == nil {
-		placeholder := fmt.Sprintf("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换模式）", strings.ToUpper(string(meta.Mode)))
+		placeholder := fmt.Sprintf("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换 · Shift+Enter 换行 · Ctrl+V 贴图）", strings.ToUpper(string(meta.Mode)))
 		if meta.Mode == config.ModePlan {
 			placeholder = "PLAN 只读规划模式：分析与制定方案，拦截写入（Shift+Tab 切回 Build）"
 		}
-		inputLine = promptPrefixStyled + "\x1b[38;2;104;112;128m" + TruncateVisual(placeholder, availInputW) + "\x1b[0m"
+		inputLine := promptPrefixStyled + "\x1b[38;2;104;112;128m" + TruncateVisual(placeholder, availInputW) + "\x1b[0m"
+		bottomLines = append(bottomLines, TruncateVisual(inputLine, w))
+		cursorLineOffsetFromEnd = 0
+	} else {
+		for li := startLine; li < endLine; li++ {
+			pfx := contPrefixStyled
+			if li == 0 {
+				pfx = promptPrefixStyled
+			}
+			cInLine := 0
+			if li == curLine {
+				cInLine = curCol
+			}
+			visLine, relCol := sliceVisibleInput(rawLines[li], cInLine, availInputW)
+			if li == curLine {
+				cursorRelCol = relCol
+				cursorLineOffsetFromEnd = (endLine - 1) - li
+			}
+			bottomLines = append(bottomLines, TruncateVisual(pfx+visLine, w))
+		}
 	}
-	inputRowIdxFromBottom := 2 // bottom rule + footer line are below inputLine
-	bottomLines = append(bottomLines, TruncateVisual(inputLine, w))
+	inputRowIdxFromBottom := 2 + cursorLineOffsetFromEnd // bottom rule + footer line are below inputLines
 	bottomLines = append(bottomLines, rule)
 
 	// Bottom status bar (left shortcuts / streaming spinner; right mode · model · thinking · ctx)
@@ -72,7 +116,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	}
 	if m.Streaming {
 		sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
-		leftStatus = fmt.Sprintf(" \x1b[38;2;92;156;255m%s\x1b[0m \x1b[38;2;190;198;212mSynth 推理/工具执行中...\x1b[0m \x1b[90m(Esc 中止 · Ctrl+T 思考)\x1b[0m", sp)
+		leftStatus = fmt.Sprintf(" \x1b[38;2;92;156;255m%s\x1b[0m \x1b[38;2;190;198;212mSynth 推理/工具执行中...\x1b[0m \x1b[90m(直接输入回车可实时纠偏 · Esc 中止)\x1b[0m", sp)
 	} else if m.Setup != nil {
 		leftStatus = " \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m"
 	}
@@ -86,8 +130,22 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		thinking = config.ThinkingMedium
 	}
 	ctxLabel := config.FormatContextLength(meta.ContextLength)
-	rightStatus := fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s\x1b[0m ",
-		modeColor, meta.Mode, meta.Model, thinking, ctxLabel)
+	ctxUsage := ctxLabel
+	if meta.ContextTokens > 0 {
+		pctColor := "\x1b[38;2;140;148;164m"
+		if meta.ContextPct >= 80 {
+			pctColor = "\x1b[38;2;255;110;110m"
+		} else if meta.ContextPct >= 60 {
+			pctColor = "\x1b[38;2;255;180;70m"
+		}
+		ctxUsage = fmt.Sprintf("%s%s/%s (%d%%)\x1b[0m", pctColor, config.FormatContextLength(meta.ContextTokens), ctxLabel, meta.ContextPct)
+	}
+	costPart := ""
+	if meta.CostUSD > 0 {
+		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
+	}
+	rightStatus := fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
+		modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
 
 	footer := joinLeftRight(leftStatus, rightStatus, w)
 	bottomLines = append(bottomLines, footer)
@@ -144,7 +202,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	if cursorRow < 1 {
 		cursorRow = 1
 	}
-	if m.Setup != nil || m.Modal != nil || m.IntroActive {
+	if m.Setup != nil || m.Modal != nil || m.Picker != nil || m.IntroActive {
 		// Hide text cursor while modal/wizard/intro splash is active
 		frame.WriteString("\x1b[?25l\x1b[?2026l")
 	} else {
@@ -256,6 +314,60 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 		}
 	}
 	return lines
+}
+
+func renderTodoBar(items []tools.TodoItem, w int) string {
+	done := 0
+	activeText := ""
+	for _, it := range items {
+		if it.Status == "done" {
+			done++
+		} else if it.Status == "in_progress" && activeText == "" {
+			activeText = it.Content
+		}
+	}
+	if activeText == "" {
+		if done == len(items) {
+			activeText = "全部步骤已完成"
+		} else {
+			for _, it := range items {
+				if it.Status != "done" {
+					activeText = it.Content
+					break
+				}
+			}
+		}
+	}
+	line := fmt.Sprintf(" \x1b[38;2;64;214;178m☑ [%d/%d]\x1b[0m \x1b[38;2;205;212;224m%s\x1b[0m \x1b[90m(/todo 查看全部)\x1b[0m", done, len(items), activeText)
+	return TruncateVisual(line, w)
+}
+
+func renderPickerModal(p *PickerState, w int) []string {
+	var out []string
+	header := fmt.Sprintf("\x1b[38;2;92;156;255;1m┌─ %s \x1b[0m\x1b[90m(%s)\x1b[0m", p.Title, p.Hint)
+	out = append(out, TruncateVisual(header, w))
+	maxItems := min(len(p.Items), 10)
+	start := 0
+	if p.Idx >= maxItems {
+		start = p.Idx - maxItems + 1
+	}
+	end := min(len(p.Items), start+maxItems)
+	for i := start; i < end; i++ {
+		it := p.Items[i]
+		marker := "  "
+		styleStart, styleEnd := "\x1b[37m", "\x1b[0m"
+		if i == p.Idx {
+			marker = "\x1b[38;2;92;156;255m▸ \x1b[0m"
+			styleStart, styleEnd = "\x1b[1;38;2;92;156;255m", "\x1b[0m"
+		}
+		line := fmt.Sprintf("\x1b[90m│ \x1b[0m%s%s%s%s \x1b[90m%s\x1b[0m", marker, styleStart, it.Label, styleEnd, it.Detail)
+		out = append(out, TruncateVisual(line, w))
+	}
+	if len(p.Items) == 0 {
+		out = append(out, "\x1b[90m│  (空列表)\x1b[0m")
+	}
+	out = append(out, "\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m")
+	return out
 }
 
 func renderCompletionPopup(m *Model, w int) []string {

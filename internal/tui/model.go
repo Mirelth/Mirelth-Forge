@@ -38,6 +38,11 @@ type HeaderMeta struct {
 	Branch         string
 	Snapshots      int
 	Cwd            string
+	ContextTokens  int
+	ContextPct     int
+	InputTokens    int
+	OutputTokens   int
+	CostUSD        float64
 }
 
 type BannerCard struct {
@@ -50,6 +55,20 @@ type ApprovalState struct {
 	Prompt tools.ApprovalPrompt
 	Reply  chan tools.ApprovalChoice
 	Scroll int
+}
+
+type PickerItem struct {
+	ID     string
+	Label  string
+	Detail string
+}
+
+type PickerState struct {
+	Kind  string // "tree" | "resume"
+	Title string
+	Hint  string
+	Items []PickerItem
+	Idx   int
 }
 
 type Model struct {
@@ -76,8 +95,12 @@ type Model struct {
 
 	Setup         *SetupState
 	Modal         *ApprovalState
+	Picker        *PickerState
 	Team          *team.BoardSnapshot
 	ShowTeamPanel bool
+	Todos         []tools.TodoItem
+	QueuedPrompts []string
+	MouseCapture  bool
 	StatusNote    string
 	LastCtrlC     time.Time
 }
@@ -90,9 +113,10 @@ func NewModel(w, h int) *Model {
 		h = 30
 	}
 	return &Model{
-		Width:  w,
-		Height: h,
-		Input:  NewInputEditor(),
+		Width:        w,
+		Height:       h,
+		Input:        NewInputEditor(),
+		MouseCapture: true,
 	}
 }
 

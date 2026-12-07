@@ -242,3 +242,47 @@ func TestStartupAnimationAndSetupWizard(t *testing.T) {
 		t.Fatalf("team panel missing expected info:\n%s", plainTeam)
 	}
 }
+
+func TestMultilineInputHighlightTableAndNewKeys(t *testing.T) {
+	// 1. Multiline editor line/column movement
+	ed := NewInputEditor()
+	ed.InsertString("line1")
+	ed.InsertNewline()
+	ed.InsertString("line22")
+	if ed.LineCount() != 2 {
+		t.Fatalf("expected 2 lines, got %d", ed.LineCount())
+	}
+	if l, c := ed.CursorLineCol(); l != 1 || c != 6 {
+		t.Fatalf("expected cursor (1,6), got (%d,%d)", l, c)
+	}
+	if !ed.MoveLineUp() {
+		t.Fatal("MoveLineUp should succeed")
+	}
+	if l, c := ed.CursorLineCol(); l != 0 || c != 5 {
+		t.Fatalf("expected clamped cursor (0,5) on line1, got (%d,%d)", l, c)
+	}
+	if !ed.MoveLineDown() {
+		t.Fatal("MoveLineDown should succeed")
+	}
+
+	// 2. New keys: Shift+Enter (CSI u), Alt+Enter, Ctrl+V, Ctrl+X, Alt+M
+	evs, rem := ParseKeys([]byte("\x1b[13;2u\x1b\n\x16\x18\x1bm"))
+	if len(rem) != 0 || len(evs) != 5 {
+		t.Fatalf("expected 5 new key events, got len=%d rem=%v evs=%+v", len(evs), rem, evs)
+	}
+	if evs[0].Kind != KeyNewline || evs[1].Kind != KeyNewline || evs[2].Kind != KeyCtrlV || evs[3].Kind != KeyCtrlX || evs[4].Kind != KeyAltM {
+		t.Fatalf("unexpected parsed key kinds: %+v", evs)
+	}
+
+	// 3. Multi-language syntax highlight + Markdown table rendering
+	md := "```go\nfunc main() {\n\treturn \"ok\" // comment\n}\n```\n\n| 模块 | 状态 |\n| --- | --- |\n| LSP | 就绪 |\n"
+	lines := RenderMarkdown(md, 70)
+	joined := strings.Join(lines, "\n")
+	plain := StripANSI(joined)
+	if !strings.Contains(joined, "\x1b[38;2;198;120;221mfunc") || !strings.Contains(joined, "\x1b[38;2;152;195;121m\"ok\"") {
+		t.Fatalf("expected Go syntax highlighting ANSI codes, got:\n%s", joined)
+	}
+	if !strings.Contains(plain, "┌") || !strings.Contains(plain, "│ LSP") || !strings.Contains(plain, "就绪") {
+		t.Fatalf("expected Unicode bordered Markdown table, got:\n%s", plain)
+	}
+}

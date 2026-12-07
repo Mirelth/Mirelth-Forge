@@ -1,6 +1,9 @@
 package tui
 
-import "unicode"
+import (
+	"strings"
+	"unicode"
+)
 
 // InputEditor manages a UTF-8 rune buffer, cursor offset, and prompt history.
 type InputEditor struct {
@@ -82,6 +85,78 @@ func (e *InputEditor) MoveRight() bool {
 	}
 	e.cursor++
 	return true
+}
+
+func (e *InputEditor) InsertNewline() {
+	e.Insert('\n')
+}
+
+func (e *InputEditor) LineCount() int {
+	n := 1
+	for _, r := range e.buf {
+		if r == '\n' {
+			n++
+		}
+	}
+	return n
+}
+
+func (e *InputEditor) CursorLineCol() (lineIdx, colRunes int) {
+	for i := 0; i < e.cursor && i < len(e.buf); i++ {
+		if e.buf[i] == '\n' {
+			lineIdx++
+			colRunes = 0
+		} else {
+			colRunes++
+		}
+	}
+	return lineIdx, colRunes
+}
+
+func (e *InputEditor) MoveLineUp() bool {
+	lineIdx, col := e.CursorLineCol()
+	if lineIdx == 0 {
+		return false
+	}
+	// Find start of current line, then start of previous line
+	curStart := e.cursor - col
+	prevEnd := curStart - 1
+	prevStart := prevEnd
+	for prevStart > 0 && e.buf[prevStart-1] != '\n' {
+		prevStart--
+	}
+	prevLen := prevEnd - prevStart
+	if col > prevLen {
+		col = prevLen
+	}
+	e.cursor = prevStart + col
+	return true
+}
+
+func (e *InputEditor) MoveLineDown() bool {
+	_, col := e.CursorLineCol()
+	curEnd := e.cursor
+	for curEnd < len(e.buf) && e.buf[curEnd] != '\n' {
+		curEnd++
+	}
+	if curEnd >= len(e.buf) {
+		return false
+	}
+	nextStart := curEnd + 1
+	nextEnd := nextStart
+	for nextEnd < len(e.buf) && e.buf[nextEnd] != '\n' {
+		nextEnd++
+	}
+	nextLen := nextEnd - nextStart
+	if col > nextLen {
+		col = nextLen
+	}
+	e.cursor = nextStart + col
+	return true
+}
+
+func (e *InputEditor) Lines() []string {
+	return strings.Split(string(e.buf), "\n")
 }
 
 func (e *InputEditor) MoveHome() { e.cursor = 0 }

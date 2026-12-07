@@ -39,6 +39,10 @@ const (
 	KeyCtrlW
 	KeyMouseWheelUp
 	KeyMouseWheelDown
+	KeyNewline
+	KeyCtrlV
+	KeyCtrlX
+	KeyAltM
 )
 
 type KeyEvent struct {
@@ -122,6 +126,18 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 				i += 2
 				continue
 			}
+			// Alt+Enter (newline in multiline input)
+			if next == '\r' || next == '\n' {
+				events = append(events, KeyEvent{Kind: KeyNewline})
+				i += 2
+				continue
+			}
+			// Alt+M (toggle mouse capture)
+			if next == 'm' || next == 'M' {
+				events = append(events, KeyEvent{Kind: KeyAltM})
+				i += 2
+				continue
+			}
 			events = append(events, KeyEvent{Kind: KeyEsc})
 			i++
 			continue
@@ -167,8 +183,14 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 		case 0x15:
 			events = append(events, KeyEvent{Kind: KeyCtrlU})
 			i++
+		case 0x16:
+			events = append(events, KeyEvent{Kind: KeyCtrlV})
+			i++
 		case 0x17:
 			events = append(events, KeyEvent{Kind: KeyCtrlW})
+			i++
+		case 0x18:
+			events = append(events, KeyEvent{Kind: KeyCtrlX})
 			i++
 		default:
 			if b < 0x20 {
@@ -220,7 +242,15 @@ func decodeCSI(params string, term byte) (KeyEvent, bool) {
 		return KeyEvent{Kind: KeyEnd}, true
 	case 'Z':
 		return KeyEvent{Kind: KeyShiftTab}, true
+	case 'u':
+		// Kitty / xterm CSI u Shift+Enter or Alt+Enter: 13;2u / 13;3u
+		if params == "13;2" || params == "13;3" {
+			return KeyEvent{Kind: KeyNewline}, true
+		}
 	case '~':
+		if params == "27;2;13" || params == "27;3;13" {
+			return KeyEvent{Kind: KeyNewline}, true
+		}
 		code := strings.SplitN(params, ";", 2)[0]
 		switch code {
 		case "1", "7":

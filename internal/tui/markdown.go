@@ -11,7 +11,8 @@ var (
 	boldTextRe   = regexp.MustCompile(`\*\*([^\*\n]+)\*\*`)
 )
 
-// RenderMarkdown converts assistant Markdown into ANSI-colored, width-wrapped lines.
+// RenderMarkdown converts assistant Markdown into ANSI-colored, width-wrapped lines,
+// supporting multi-language syntax highlighting and Unicode-bordered Markdown tables.
 func RenderMarkdown(md string, width int) []string {
 	if width < 20 {
 		width = 20
@@ -23,7 +24,8 @@ func RenderMarkdown(md string, width int) []string {
 	inCode := false
 	codeLang := ""
 
-	for _, line := range rawLines {
+	for idx := 0; idx < len(rawLines); idx++ {
+		line := rawLines[idx]
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "```") {
 			if !inCode {
@@ -45,10 +47,24 @@ func RenderMarkdown(md string, width int) []string {
 		}
 
 		if inCode {
-			styled := styleCodeLine(line, codeLang)
+			styled := HighlightCodeLine(line, codeLang)
 			for _, wline := range WrapText(styled, max(10, width-2)) {
 				rendered = append(rendered, "\x1b[90m│ \x1b[0m"+wline)
 			}
+			continue
+		}
+
+		// Markdown table detection: header row + separator row (e.g. | --- | --- |)
+		if isTableRow(trim) && idx+1 < len(rawLines) && isTableSeparator(strings.TrimSpace(rawLines[idx+1])) {
+			var tableRows [][]string
+			tableRows = append(tableRows, parseTableCells(trim))
+			j := idx + 2
+			for j < len(rawLines) && isTableRow(strings.TrimSpace(rawLines[j])) {
+				tableRows = append(tableRows, parseTableCells(strings.TrimSpace(rawLines[j])))
+				j++
+			}
+			rendered = append(rendered, renderMarkdownTable(tableRows, width)...)
+			idx = j - 1
 			continue
 		}
 
@@ -98,22 +114,116 @@ func RenderMarkdown(md string, width int) []string {
 	return rendered
 }
 
-func styleCodeLine(line, lang string) string {
-	isDiff := lang == "diff" || lang == "patch" ||
-		strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, "@@")
-	if isDiff {
-		switch {
-		case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
-			return "\x1b[1m" + line + "\x1b[0m"
-		case strings.HasPrefix(line, "+"):
-			return "\x1b[32m" + line + "\x1b[0m"
-		case strings.HasPrefix(line, "-"):
-			return "\x1b[31m" + line + "\x1b[0m"
-		case strings.HasPrefix(line, "@@"):
-			return "\x1b[36m" + line + "\x1b[0m"
+func isTableRow(trim string) bool {
+	return strings.HasPrefix(trim, "|") && strings.Contains(trim[1:], "|")
+}
+
+func isTableSeparator(trim string) bool {
+	if !isTableRow(trim) {
+		return false
+	}
+	cells := parseTableCells(trim)
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		c = strings.Trim(strings.TrimSpace(c), ":")
+		if c == "" || strings.Trim(c, "-") != "" {
+			return false
 		}
 	}
-	return "\x1b[37m" + line + "\x1b[0m"
+	return true
+}
+
+func parseTableCells(trim string) []string {
+	s := strings.TrimPrefix(trim, "|")
+	s = strings.TrimSuffix(s, "|")
+	parts := strings.Split(s, "|")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+func renderMarkdownTable(rows [][]string, maxWidth int) []string {
+	cols := 0
+	for _, r := range rows {
+		if len(r) > cols {
+			cols = len(r)
+		}
+	}
+	if cols == 0 {
+		return nil
+	}
+	widths := make([]int, cols)
+	for _, r := range rows {
+		for c := 0; c < cols; c++ {
+			cell := ""
+			if c < len(r) {
+				cell = r[c]
+			}
+			if w := DisplayWidth(cell); w > widths[c] {
+				widths[c] = w
+			}
+		}
+	}
+	// Shrink widest columns proportionally if total exceeds terminal width
+	totalW := cols*3 + 1
+	for _, w := range widths {
+		totalW += w
+	}
+	for totalW > maxWidth {
+		maxIdx := 0
+		for i := 1; i < cols; i++ {
+			if widths[i] > widths[maxIdx] {
+				maxIdx = i
+			}
+		}
+		if widths[maxIdx] <= 4 {
+			break
+		}
+		widths[maxIdx]--
+		totalW--
+	}
+
+	buildBorder := func(left, mid, right string) string {
+		var b strings.Builder
+		b.WriteString("\x1b[90m" + left)
+		for i, w := range widths {
+			b.WriteString(strings.Repeat("─", w+2))
+			if i < cols-1 {
+				b.WriteString(mid)
+			}
+		}
+		b.WriteString(right + "\x1b[0m")
+		return TruncateVisual(b.String(), maxWidth)
+	}
+
+	var out []string
+	out = append(out, buildBorder("┌", "┬", "┐"))
+	for rIdx, r := range rows {
+		var row strings.Builder
+		row.WriteString("\x1b[90m│\x1b[0m")
+		for c := 0; c < cols; c++ {
+			cell := ""
+			if c < len(r) {
+				cell = r[c]
+			}
+			vis := TruncateVisual(cell, widths[c])
+			pad := max(0, widths[c]-DisplayWidth(vis))
+			if rIdx == 0 {
+				row.WriteString(" \x1b[1;36m" + vis + "\x1b[0m" + strings.Repeat(" ", pad) + " \x1b[90m│\x1b[0m")
+			} else {
+				row.WriteString(" " + styleInline(vis) + strings.Repeat(" ", pad) + " \x1b[90m│\x1b[0m")
+			}
+		}
+		out = append(out, TruncateVisual(row.String(), maxWidth))
+		if rIdx == 0 {
+			out = append(out, buildBorder("├", "┼", "┤"))
+		}
+	}
+	out = append(out, buildBorder("└", "┴", "┘"))
+	return out
 }
 
 func styleInline(s string) string {
