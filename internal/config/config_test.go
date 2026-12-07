@@ -127,6 +127,34 @@ func TestModelCatalogPricingAndPresets(t *testing.T) {
 	}
 }
 
+func TestResolveProviderAPIKeyIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("OPENAI_API_KEY", "sk-oai-env")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("DEEPSEEK_API_KEY", "sk-ds-env")
+
+	if err := SaveCredential(tmp, "anthropic", "sk-ant-saved"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveProviderAPIKey(tmp, "openai"); got != "sk-oai-env" {
+		t.Fatalf("expected openai env key, got %q", got)
+	}
+	if got := ResolveProviderAPIKey(tmp, "anthropic"); got != "sk-ant-saved" {
+		t.Fatalf("expected anthropic saved credential, got %q", got)
+	}
+	if got := ResolveProviderAPIKey(tmp, "deepseek"); got != "sk-ds-env" {
+		t.Fatalf("expected deepseek env key, got %q", got)
+	}
+	if got := ResolveProviderAPIKey(tmp, "gemini"); got != "" {
+		t.Fatalf("expected empty key for unconfigured gemini, got %q", got)
+	}
+	for _, local := range []string{"demo", "mock", "ollama", ""} {
+		if got := ResolveProviderAPIKey(tmp, local); got != "" {
+			t.Fatalf("expected empty key for %q, got %q", local, got)
+		}
+	}
+}
+
 func containsString(s, sub string) bool {
 	return len(sub) > 0 && len(s) >= len(sub) && (s == sub || indexOf(s, sub) >= 0)
 }

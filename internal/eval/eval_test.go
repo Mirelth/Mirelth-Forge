@@ -3,6 +3,9 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,5 +156,160 @@ func TestCodingSuiteBuggySeedsFailBeforeFix(t *testing.T) {
 	}
 	if checked < 17 {
 		t.Fatalf("expected at least 17 Go coding seed cases, got %d", checked)
+	}
+}
+
+func TestCodingSuiteOpenAIHTTPMockEndToEnd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Stream   bool `json:"stream"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &req)
+
+		var prompt, lastTool string
+		toolCount := 0
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				prompt += "\n" + m.Content
+			}
+			if m.Role == "tool" {
+				toolCount++
+				lastTool = m.Content
+			}
+		}
+
+		// Non-streaming fallback / tool-call rounds use CallTools (stream=false).
+		type toolCall struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		}
+		sendTool := func(id, name string, args map[string]any) {
+			b, _ := json.Marshal(args)
+			tc := toolCall{ID: id, Type: "function"}
+			tc.Function.Name = name
+			tc.Function.Arguments = string(b)
+			resp := map[string]any{
+				"id": "chatcmpl-mock",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":       "assistant",
+						"content":    "",
+						"tool_calls": []toolCall{tc},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+		sendFinal := func(text string) {
+			if req.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				chunk, _ := json.Marshal(map[string]any{
+					"id": "chatcmpl-mock",
+					"choices": []map[string]any{{
+						"index":         0,
+						"delta":         map[string]any{"content": text},
+						"finish_reason": "stop",
+					}},
+				})
+				_, _ = io.WriteString(w, "data: "+string(chunk)+"\n\ndata: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-mock",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": text},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+
+		switch {
+		case strings.Contains(prompt, "page.go"):
+			if toolCount == 0 {
+				sendTool("c1", "read_file", map[string]any{"path": "page.go"})
+				return
+			}
+			if toolCount == 1 && strings.Contains(lastTool, "start + size - 1") {
+				sendTool("c2", "edit_file", map[string]any{
+					"path":    "page.go",
+					"old_str": "end := start + size - 1 // BUG: off-by-one omits last element",
+					"new_str": "end := start + size",
+				})
+				return
+			}
+			sendFinal("已通过 OpenAI HTTP API 修复 page.go。")
+		case strings.Contains(prompt, "repo.go"):
+			if toolCount == 0 {
+				sendTool("c1", "read_file", map[string]any{"path": "repo.go"})
+				return
+			}
+			if toolCount == 1 && strings.Contains(lastTool, "%v") {
+				sendTool("c2", "edit_file", map[string]any{
+					"path":    "repo.go",
+					"old_str": `return fmt.Errorf("load %s: %v", id, ErrNotFound) // BUG: %v breaks errors.Is`,
+					"new_str": `return fmt.Errorf("load %s: %w", id, ErrNotFound)`,
+				})
+				return
+			}
+			sendFinal("已通过 OpenAI HTTP API 修复 repo.go 错误链。")
+		case strings.Contains(prompt, "math.go"):
+			if toolCount == 0 {
+				sendTool("c1", "read_file", map[string]any{"path": "math.go"})
+				return
+			}
+			if toolCount == 1 && strings.Contains(lastTool, "return min + 1") {
+				sendTool("c2", "edit_file", map[string]any{
+					"path":    "math.go",
+					"old_str": "if v < min {\n\t\treturn min + 1 // BUG\n\t}\n\tif v > max {\n\t\treturn max - 1 // BUG\n\t}",
+					"new_str": "if v < min {\n\t\treturn min\n\t}\n\tif v > max {\n\t\treturn max\n\t}",
+				})
+				return
+			}
+			sendFinal("已通过 OpenAI HTTP API 修复 math.go 边界返回值。")
+		default:
+			sendFinal("ok")
+		}
+	}))
+	defer srv.Close()
+
+	byID := map[string]EvalCase{}
+	for _, tc := range CodingSuite() {
+		byID[tc.ID] = tc
+	}
+	selected := []EvalCase{
+		byID["bugfix-off-by-one"],
+		byID["error-wrapping-contract"],
+		byID["patch-multi-hunk"],
+	}
+
+	cfg := config.Load(config.Overrides{
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		Model:    "gpt-4o-mini",
+		APIKey:   "sk-http-e2e-mock",
+		Yes:      true,
+	})
+	rep := RunSuiteWithFactory(context.Background(), "openai-http-e2e", cfg, selected, nil)
+	if rep.Total != 3 || rep.Passed != 3 || rep.PassRate != 100 {
+		t.Fatalf("expected 3/3 OpenAI HTTP E2E pass, got %+v", rep)
+	}
+	for _, r := range rep.Results {
+		if r.ToolCalls < 2 {
+			t.Fatalf("expected >=2 tool calls for %s, got %+v", r.ID, r)
+		}
 	}
 }

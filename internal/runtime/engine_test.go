@@ -1,15 +1,19 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -391,5 +395,142 @@ func TestCompactUsageAndResumeSession(t *testing.T) {
 	}
 	if eng2.Tree.ID != savedID || len(eng2.Tree.ActiveContextPath()) == 0 {
 		t.Fatalf("expected resumed session %s, got %s", savedID, eng2.Tree.ID)
+	}
+}
+
+func TestSetProviderAndModelKeyIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Setenv("OPENAI_API_KEY", "sk-openai-123")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("DEEPSEEK_API_KEY", "sk-ds-456")
+
+	cfg := config.Load(config.Overrides{Provider: "openai", Cwd: tmp, DataDir: tmp, Yes: true})
+	eng, err := NewEngine(ctx, cfg, EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if eng.Cfg.APIKey != "sk-openai-123" {
+		t.Fatalf("expected initial openai key, got %q", eng.Cfg.APIKey)
+	}
+
+	if err := eng.SetProviderAndModel("anthropic", ""); err == nil {
+		t.Fatalf("expected error switching to anthropic without ANTHROPIC_API_KEY (must not leak openai key)")
+	}
+	if eng.Cfg.Provider != "openai" {
+		t.Fatalf("expected provider to remain openai after failed switch, got %q", eng.Cfg.Provider)
+	}
+
+	if err := eng.SetProviderAndModel("deepseek", ""); err != nil {
+		t.Fatalf("SetProviderAndModel(deepseek): %v", err)
+	}
+	if eng.Cfg.APIKey != "sk-ds-456" {
+		t.Fatalf("expected deepseek env key after switch, got %q", eng.Cfg.APIKey)
+	}
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-999")
+	if err := eng.SetProviderAndModel("anthropic", ""); err != nil {
+		t.Fatalf("SetProviderAndModel(anthropic with env key): %v", err)
+	}
+	if eng.Cfg.APIKey != "sk-ant-999" {
+		t.Fatalf("expected anthropic env key after switch, got %q", eng.Cfg.APIKey)
+	}
+}
+
+func TestConfigureLoggingSilentAndFile(t *testing.T) {
+	t.Setenv("FORGE_DEBUG_LOG", "")
+	cleanupSilent, err := ConfigureLogging("")
+	if err != nil {
+		t.Fatalf("ConfigureLogging silent: %v", err)
+	}
+	slog.Info("should be discarded")
+	cleanupSilent()
+
+	logFile := filepath.Join(t.TempDir(), "logs", "forge-debug.log")
+	cleanupFile, err := ConfigureLogging(logFile)
+	if err != nil {
+		t.Fatalf("ConfigureLogging file: %v", err)
+	}
+	slog.Debug("debug-entry-visible", "k", "v")
+	cleanupFile()
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil || !bytes.Contains(raw, []byte("debug-entry-visible")) {
+		t.Fatalf("expected debug log entry in %s, got err=%v raw=%q", logFile, err, string(raw))
+	}
+}
+
+func TestEngineUsageSnapshotConcurrentRace(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
+	eng, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	stop := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = eng.UsageSnapshot()
+					_, _, _ = eng.Tree.SnapshotMeta()
+					_ = eng.Tree.Branch()
+					_ = eng.Tree.NodeCount()
+					_ = eng.Snapshots.Count()
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 3; i++ {
+		if _, err := eng.RunTurn(ctx, "并发读取测试", nil, nil, nil, nil); err != nil {
+			close(stop)
+			readerWG.Wait()
+			t.Fatalf("RunTurn %d: %v", i, err)
+		}
+	}
+	close(stop)
+	readerWG.Wait()
+}
+
+func TestRepeatedPromptDoesNotReturnEmptyOnSharedSQLiteMemory(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cwd := filepath.Join(root, "work")
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(cwd, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: home, Yes: true})
+
+	eng1, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out1, err := eng1.RunTurn(ctx, "hello", nil, nil, nil, nil)
+	eng1.Close()
+	if err != nil || strings.TrimSpace(out1.Answer) == "" {
+		t.Fatalf("first RunTurn failed or empty: out=%+v err=%v", out1, err)
+	}
+
+	eng2, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := eng2.RunTurn(ctx, "hello", nil, nil, nil, nil)
+	eng2.Close()
+	if err != nil || strings.TrimSpace(out2.Answer) == "" {
+		t.Fatalf("second RunTurn with shared SQLite memory returned empty/error: out=%+v err=%v", out2, err)
 	}
 }

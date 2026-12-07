@@ -59,4 +59,23 @@ func TestRunDemoPrintAndSelftest(t *testing.T) {
 	if code := run([]string{"--selftest"}); code != 0 {
 		t.Fatalf("--selftest exited with %d", code)
 	}
+
+	// --debug-log writes internal slog diagnostics to file and --eval smoke produces valid JSON
+	logPath := filepath.Join(root, "debug.log")
+	evalPath := filepath.Join(root, "eval.json")
+	if code := run([]string{"--cwd", work, "--provider", "demo", "--debug-log", logPath, "--eval", "--eval-suite", "smoke", "--eval-json", evalPath}); code != 0 {
+		t.Fatalf("--eval smoke exited with %d", code)
+	}
+	if raw, err := os.ReadFile(evalPath); err != nil || len(raw) == 0 {
+		t.Fatalf("expected eval JSON output at %s, err=%v", evalPath, err)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("expected debug log file at %s: %v", logPath, err)
+	}
+	if code := run([]string{"--cwd", work, "--provider", "demo", "--eval", "--eval-suite", "nonexistent"}); code != 1 {
+		t.Fatalf("expected exit 1 for unknown eval suite, got %d", code)
+	}
+	if code := run([]string{"--debug-log"}); code != 1 {
+		t.Fatalf("expected exit 1 for missing --debug-log arg, got %d", code)
+	}
 }

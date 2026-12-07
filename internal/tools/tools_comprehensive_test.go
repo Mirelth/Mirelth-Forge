@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -618,6 +621,188 @@ func TestWebSearchParserSkillsAndTrustGatedHooks(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cwd, ".forge", "hooks.json"), []byte(hooksJSON+"\n "), 0o644)
 	if ProjectHooksTrusted(*guard.Cfg) {
 		t.Fatalf("tampered hooks.json should invalidate trust")
+	}
+}
+
+func TestGuardGlobalAndPathLockMutualExclusion(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := config.Load(config.Overrides{
+		Provider: "demo",
+		Cwd:      cwd,
+		DataDir:  cwd,
+		Mode:     config.ModeBuild,
+		Yes:      true,
+	})
+	guard := &Guard{
+		Cfg:    &cfg,
+		Policy: security.NewPolicy(cfg.Approval),
+		Locks:  synth.NewFileLockManager(),
+	}
+
+	var pathActive int32
+	var globalActive int32
+	var overlapErr atomic.Value
+
+	pathTool := &guardedTool{
+		readOnly: false,
+		guard:    guard,
+		inner: &simpleTool{
+			name:     "write_file",
+			readOnly: false,
+			fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {
+				atomic.AddInt32(&pathActive, 1)
+				defer atomic.AddInt32(&pathActive, -1)
+				if atomic.LoadInt32(&globalActive) != 0 {
+					overlapErr.Store("path write overlapped with global op")
+				}
+				time.Sleep(15 * time.Millisecond)
+				if atomic.LoadInt32(&globalActive) != 0 {
+					overlapErr.Store("path write overlapped with global op after sleep")
+				}
+				return synth.NewToolResult("ok"), nil
+			},
+		},
+	}
+
+	globalTool := &guardedTool{
+		readOnly: false,
+		guard:    guard,
+		inner: &simpleTool{
+			name:     "global_mutator",
+			readOnly: false,
+			fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {
+				cur := atomic.AddInt32(&globalActive, 1)
+				defer atomic.AddInt32(&globalActive, -1)
+				if cur != 1 || atomic.LoadInt32(&pathActive) != 0 {
+					overlapErr.Store("global op overlapped with another op")
+				}
+				time.Sleep(15 * time.Millisecond)
+				if atomic.LoadInt32(&globalActive) != 1 || atomic.LoadInt32(&pathActive) != 0 {
+					overlapErr.Store("global op overlapped after sleep")
+				}
+				return synth.NewToolResult("ok"), nil
+			},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for round := 0; round < 3; round++ {
+		for _, p := range []string{"a.txt", "b.txt"} {
+			pathArg := p
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				raw, _ := json.Marshal(map[string]any{"path": pathArg, "content": "x"})
+				if _, err := pathTool.Execute(context.Background(), raw); err != nil {
+					overlapErr.Store(err.Error())
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := globalTool.Execute(context.Background(), json.RawMessage(`{}`)); err != nil {
+				overlapErr.Store(err.Error())
+			}
+		}()
+	}
+	wg.Wait()
+	if v := overlapErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+}
+
+func TestBGTasksTodoMemoryAndOutputStore(t *testing.T) {
+	exec, guard, cwd, home := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Tasks = NewTaskManager()
+	guard.Todos = NewTodoStore()
+	guard.Outputs = NewOutputStore(home)
+	defer guard.Tasks.KillAll()
+
+	reg, err := RegisterAll(guard.Cfg, guard, nil, nil)
+	if err != nil {
+		t.Fatalf("RegisterAll: %v", err)
+	}
+	exec = synth.NewToolExecutor(reg)
+
+	// 1. TodoStore + todo_write
+	var updatedCount int
+	guard.Todos.SetOnUpdate(func(items []TodoItem) { updatedCount = len(items) })
+	tres := mustExec(t, exec, "todo_write", map[string]any{
+		"items": []map[string]any{
+			{"content": "Step 1", "status": "done"},
+			{"content": "Step 2", "status": "in_progress"},
+		},
+	})
+	if tres.IsError || updatedCount != 2 || !strings.Contains(tres.Content, "[1/2]") {
+		t.Fatalf("todo_write unexpected: res=%+v updated=%d", tres, updatedCount)
+	}
+
+	// 2. memory_save + memory_read
+	mreadEmpty := mustExec(t, exec, "memory_read", map[string]any{})
+	if mreadEmpty.IsError || !strings.Contains(mreadEmpty.Content, "尚无持久化") {
+		t.Fatalf("expected empty memory notice, got %+v", mreadEmpty)
+	}
+	msave := mustExec(t, exec, "memory_save", map[string]any{
+		"content": "Always run go test -race before release.",
+		"scope":   "project",
+	})
+	if msave.IsError || !strings.Contains(msave.Content, "project") {
+		t.Fatalf("memory_save failed: %+v", msave)
+	}
+	mread := mustExec(t, exec, "memory_read", map[string]any{})
+	if mread.IsError || !strings.Contains(mread.Content, "go test -race") {
+		t.Fatalf("memory_read missing saved memory: %+v", mread)
+	}
+
+	// 3. OutputStore + read_tool_output
+	var big strings.Builder
+	for i := 1; i <= 120; i++ {
+		if i == 77 {
+			big.WriteString("line-077 NEEDLE_MARKER\n")
+		} else {
+			big.WriteString("line-padding-content-for-offload-store-test\n")
+		}
+	}
+	off := guard.Outputs.FormatOffloaded("bash", big.String(), 300)
+	if !strings.Contains(off, `id="out-1"`) {
+		t.Fatalf("expected offloaded handle out-1, got %s", off)
+	}
+	rpage := mustExec(t, exec, "read_tool_output", map[string]any{"id": "out-1", "offset": 75, "limit": 5})
+	if rpage.IsError || !strings.Contains(rpage.Content, "NEEDLE_MARKER") {
+		t.Fatalf("read_tool_output pagination failed: %+v", rpage)
+	}
+	rgrep := mustExec(t, exec, "read_tool_output", map[string]any{"id": "out-1", "grep": "NEEDLE_.*"})
+	if rgrep.IsError || !strings.Contains(rgrep.Content, "NEEDLE_MARKER") {
+		t.Fatalf("read_tool_output grep failed: %+v", rgrep)
+	}
+
+	// 4. TaskManager Start/List/Output/Kill
+	cmdStr := "echo bg-hello && sleep 5"
+	if runtime.GOOS == "windows" {
+		cmdStr = "echo bg-hello & ping -n 6 127.0.0.1 >nul"
+	}
+	info, err := guard.Tasks.Start(guard.Cfg, cmdStr, false, nil)
+	if err != nil || info.ID == "" {
+		t.Fatalf("TaskManager.Start failed: info=%+v err=%v (cwd=%s)", info, err, cwd)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, out, oerr := guard.Tasks.Output(info.ID, 10)
+		if oerr == nil && strings.Contains(out, "bg-hello") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	_, out, oerr := guard.Tasks.Output(info.ID, 10)
+	if oerr != nil || !strings.Contains(out, "bg-hello") {
+		t.Fatalf("expected bg-hello in background output, got out=%q err=%v", out, oerr)
+	}
+	if sum := guard.Tasks.RenderSummary(); !strings.Contains(sum, info.ID) {
+		t.Fatalf("expected %s in RenderSummary: %s", info.ID, sum)
+	}
+	if err := guard.Tasks.Kill(info.ID); err != nil {
+		t.Fatalf("TaskManager.Kill failed: %v", err)
 	}
 }
 

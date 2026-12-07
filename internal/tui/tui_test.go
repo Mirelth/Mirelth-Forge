@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 )
@@ -284,5 +286,130 @@ func TestMultilineInputHighlightTableAndNewKeys(t *testing.T) {
 	}
 	if !strings.Contains(plain, "┌") || !strings.Contains(plain, "│ LSP") || !strings.Contains(plain, "就绪") {
 		t.Fatalf("expected Unicode bordered Markdown table, got:\n%s", plain)
+	}
+}
+
+func TestHandleKeyEventInteractiveFlows(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	var started []string
+	startTurn := func(p string) { started = append(started, p) }
+	startAsync := func(_, _ string) {}
+	refreshComp := func() {
+		kind, items := ComputeCompletions(eng.Cfg.Cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+
+	// 1. Ctrl+P / Shift+Tab toggle Plan/Build, Ctrl+T toggles thinking, Alt+M toggles mouse
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlP}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if eng.Cfg.Mode != config.ModePlan {
+		t.Fatalf("expected Plan mode after Ctrl+P, got %s", eng.Cfg.Mode)
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyShiftTab}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if eng.Cfg.Mode != config.ModeBuild {
+		t.Fatalf("expected Build mode after Shift+Tab, got %s", eng.Cfg.Mode)
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlT}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if !m.ShowThoughts {
+		t.Fatal("expected ShowThoughts=true after Ctrl+T")
+	}
+
+	// 2. Typing slash command opens completion popup; Enter accepts completion, second Enter runs /help
+	for _, r := range "/help" {
+		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyRune, Rune: r}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	}
+	if m.CompOpen {
+		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if len(m.Entries) == 0 {
+		t.Fatal("expected /help notice entry")
+	}
+	m.Input.Set("/clear")
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if len(m.Entries) != 0 {
+		t.Fatalf("expected transcript cleared, got %d entries", len(m.Entries))
+	}
+
+	// 3. Mid-turn steering while streaming
+	m.Streaming = true
+	m.Input.Set("改用并发方案")
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	steers := eng.DrainPendingSteer()
+	if len(steers) != 1 || steers[0] != "改用并发方案" {
+		t.Fatalf("expected queued mid-turn steer, got %#v", steers)
+	}
+	m.Streaming = false
+
+	// 4. Normal prompt triggers startTurn
+	m.Input.Set("解释入口")
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if len(started) != 1 || started[0] != "解释入口" {
+		t.Fatalf("expected startTurn called with prompt, got %#v", started)
+	}
+
+	// 5. Approval modal: scroll + y/n/a/s/Esc
+	for _, tc := range []struct {
+		key  KeyEvent
+		want tools.ApprovalChoice
+	}{
+		{KeyEvent{Kind: KeyRune, Rune: 'y'}, tools.ChoiceYes},
+		{KeyEvent{Kind: KeyRune, Rune: 'n'}, tools.ChoiceNo},
+		{KeyEvent{Kind: KeyRune, Rune: 'a'}, tools.ChoiceAlways},
+		{KeyEvent{Kind: KeyRune, Rune: 's'}, tools.ChoicePersist},
+		{KeyEvent{Kind: KeyEsc}, tools.ChoiceNo},
+	} {
+		reply := make(chan tools.ApprovalChoice, 1)
+		m.Modal = &ApprovalState{
+			Prompt: tools.ApprovalPrompt{ToolName: "write_file", Detail: "a.go", Preview: "+line"},
+			Reply:  reply,
+		}
+		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyDown}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyUp}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+		handleKeyEvent(ctx, eng, m, tc.key, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+		if got := <-reply; got != tc.want || m.Modal != nil {
+			t.Fatalf("approval key %+v: got %s modal=%v, want %s", tc.key, got, m.Modal, tc.want)
+		}
+	}
+
+	// 6. Setup modal open (Ctrl+G) and cancel (Ctrl+C)
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlG}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if m.Setup == nil {
+		t.Fatal("expected Setup modal after Ctrl+G")
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlC}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if m.Setup != nil {
+		t.Fatal("expected Setup modal closed after Ctrl+C")
+	}
+
+	// 7. Tree picker (/tree) -> fork ('f')
+	eng.Tree.Append("user", "u1", "", 0)
+	eng.Tree.Append("assistant", "a1", "", 0)
+	m.Input.Set("/tree")
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if m.Picker == nil || m.Picker.Kind != "tree" || len(m.Picker.Items) != 2 {
+		t.Fatalf("expected tree picker with 2 nodes, got %+v", m.Picker)
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyRune, Rune: 'f'}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if m.Picker != nil || !strings.HasPrefix(eng.Tree.Branch(), "fork-") {
+		t.Fatalf("expected forked branch after 'f', got branch=%q picker=%v", eng.Tree.Branch(), m.Picker)
+	}
+
+	// 8. Double Ctrl+C exits cleanly
+	if quit := handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlC}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner); quit {
+		t.Fatal("single Ctrl+C must not quit immediately")
+	}
+	if quit := handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlC}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner); !quit {
+		t.Fatal("second Ctrl+C within 1.5s should quit")
 	}
 }

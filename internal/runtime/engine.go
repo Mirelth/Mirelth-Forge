@@ -233,6 +233,9 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 	if mem == nil {
 		mem, _ = synth.WithInMemory()
 	}
+	if mem != nil {
+		mem = sessionOnlyMemory{Memory: mem}
+	}
 
 	mmProvider, _ := config.BuildMultimodalProvider(cfg)
 	costTracker := synth.NewCostTracker(config.SynthPricingMap(), nil)
@@ -282,6 +285,18 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		"branch":    eng.Tree.CurrentBranch,
 	})
 	return eng, nil
+}
+
+// sessionOnlyMemory delegates session episode storage to the underlying
+// synth.Memory while disabling cross-task Search recall so Synth's
+// tryMemorySolution fast-path never replays stale answers or drops
+// StreamEventComplete on repeated coding prompts.
+type sessionOnlyMemory struct {
+	synth.Memory
+}
+
+func (sessionOnlyMemory) Search(_ context.Context, _ string, _ *synth.SearchOptions) ([]*synth.Episode, error) {
+	return nil, nil
 }
 
 // MemorySessionID scopes Synth's persistent Memory to the active session branch
