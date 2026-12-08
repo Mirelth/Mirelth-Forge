@@ -104,7 +104,7 @@ func TestCodingSuiteStructureAndScriptedExecution(t *testing.T) {
 	}
 
 	name, all, serr := SuiteByName("all")
-	if serr != nil || name != "all" || len(all) != len(BuiltinSuite())+len(coding) {
+	if serr != nil || name != "all" || len(all) != len(BuiltinSuite())+len(coding)+len(SecuritySuite()) {
 		t.Fatalf("unexpected SuiteByName(all): name=%s len=%d err=%v", name, len(all), serr)
 	}
 	if _, _, berr := SuiteByName("invalid-suite"); berr == nil {

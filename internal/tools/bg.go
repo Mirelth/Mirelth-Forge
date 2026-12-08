@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -87,6 +88,7 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 		}
 	}
 	cmd.Dir = cfg.Cwd
+	cmd.Env = security.SanitizeChildEnv(os.Environ())
 	configureProcessTree(cmd)
 
 	stdout, err := cmd.StdoutPipe()
@@ -103,6 +105,14 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 		cancel()
 		return BGTaskInfo{}, err
 	}
+	cleanupJob := func() {}
+	if cmd.Process != nil {
+		cleanupJob = AssignProcessToKillJob(cmd.Process.Pid)
+	}
+	go func() {
+		<-runCtx.Done()
+		cleanupJob()
+	}()
 
 	m.mu.Lock()
 	m.seq++

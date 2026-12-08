@@ -269,8 +269,17 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 		fmt.Fprintf(&out, "✓ 已语义压缩 %d 条早期消息，释放约 %d tokens（完整历史已归档至 pre-compact-* 分支）。\n\n摘要预览：\n%s", n, saved, summary)
 	case "cost", "usage":
 		u := eng.UsageSnapshot()
-		fmt.Fprintf(&out, "Token 用量：输入 %d · 输出 %d · 合计 %d\n上下文窗口：约 %s / %s（%d%%）\n估算费用：$%.4f",
-			u.InputTokens, u.OutputTokens, u.InputTokens+u.OutputTokens,
+		fmt.Fprintf(&out, "Token 用量：输入 %d · 输出 %d · 合计 %d",
+			u.InputTokens, u.OutputTokens, u.InputTokens+u.OutputTokens)
+		if u.CacheReadTokens > 0 || u.CacheCreationTokens > 0 {
+			hitPct := 0
+			if u.InputTokens > 0 {
+				hitPct = (u.CacheReadTokens * 100) / u.InputTokens
+			}
+			fmt.Fprintf(&out, "\nPrompt Cache：命中 %d（%d%%）· 写入 %d",
+				u.CacheReadTokens, hitPct, u.CacheCreationTokens)
+		}
+		fmt.Fprintf(&out, "\n上下文窗口：约 %s / %s（%d%%）\n估算费用：$%.4f",
 			config.FormatContextLength(u.ContextTokens), config.FormatContextLength(u.ContextLimit), u.ContextPct, u.CostUSD)
 	case "resume", "sessions":
 		if argStr == "" {
@@ -642,6 +651,52 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 			out.WriteString("已按 SHA-256 信任项目 .forge/hooks.json（文件内容变更后信任将自动失效）。")
 		} else {
 			out.WriteString("没有待信任的项目 .forge/hooks.json 配置。")
+		}
+	case "instructions-trust":
+		if security.TrustProjectInstructions(eng.Cfg) {
+			_ = eng.RebuildAgent()
+			out.WriteString("已按 SHA-256 信任项目指令文件（AGENTS.md / FORGE.md / CLAUDE.md）并刷新系统提示词。")
+		} else {
+			out.WriteString("没有待信任的项目指令文件。")
+		}
+	case "audit":
+		limit := 15
+		if len(args) > 0 {
+			if n, err := strconv.Atoi(args[0]); err == nil && n > 0 && n <= 100 {
+				limit = n
+			}
+		}
+		if eng.Audit == nil || eng.Audit.Path() == "" {
+			out.WriteString("当前未启用安全审计日志。")
+		} else if raw, err := os.ReadFile(eng.Audit.Path()); err != nil {
+			out.WriteString("暂无审计记录（尚未执行工具调用）。")
+		} else {
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			start := 0
+			if len(lines) > limit {
+				start = len(lines) - limit
+			}
+			fmt.Fprintf(&out, "最近 %d 条安全审计日志（%s）：", len(lines)-start, eng.Audit.Path())
+			for _, l := range lines[start:] {
+				out.WriteString("\n  " + l)
+			}
+		}
+	case "feedback":
+		if len(args) == 0 {
+			out.WriteString("用法：/feedback <good|bad> [备注说明]")
+			return out.String(), false
+		}
+		rating := strings.ToLower(strings.TrimSpace(args[0]))
+		if rating != "good" && rating != "bad" {
+			out.WriteString("评分仅支持 good 或 bad，例如：/feedback bad 修改遗漏了边界测试")
+			return out.String(), false
+		}
+		note := strings.TrimSpace(strings.Join(args[1:], " "))
+		p, err := ExportHumanFeedback(eng, rating, note)
+		if err != nil {
+			fmt.Fprintf(&out, "保存人工反馈失败：%v", err)
+		} else {
+			fmt.Fprintf(&out, "✓ 已将脱敏后的对话轨迹与人工评分（%s）写入：%s", rating, p)
 		}
 	case "skills":
 		skills := tools.LoadSkills(eng.Cfg.Cwd, eng.Cfg.DataDir)

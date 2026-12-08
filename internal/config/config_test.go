@@ -189,8 +189,8 @@ func TestAnthropicNativeProviderToolCallingAndBaseURL(t *testing.T) {
 		}
 		raw, _ := io.ReadAll(r.Body)
 		var req struct {
-			Stream   bool   `json:"stream"`
-			System   string `json:"system"`
+			Stream   bool            `json:"stream"`
+			System   json.RawMessage `json:"system"`
 			Messages []struct {
 				Role    string `json:"role"`
 				Content []struct {

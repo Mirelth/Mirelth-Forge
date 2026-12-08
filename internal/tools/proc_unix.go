@@ -23,3 +23,6 @@ func configureProcessTree(cmd *exec.Cmd) {
 		return cmd.Process.Kill()
 	}
 }
+
+// AssignProcessToKillJob is a no-op on non-Windows platforms where Setpgid handles tree teardown.
+func AssignProcessToKillJob(_ int) func() { return func() {} }

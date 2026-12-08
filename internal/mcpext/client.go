@@ -176,6 +176,7 @@ func LoadServers(cfg config.Config) map[string]ServerConfig {
 
 type rpcResponse struct {
 	ID     int             `json:"id"`
+	Method string          `json:"method,omitempty"`
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
 		Code    int    `json:"code"`
@@ -184,17 +185,37 @@ type rpcResponse struct {
 }
 
 type Client struct {
-	mu         sync.Mutex
-	name       string
-	cfg        ServerConfig
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	isHTTP     bool
-	httpClient *http.Client
-	sessionID  string
-	nextID     int
-	pending    map[int]chan rpcResponse
-	closed     bool
+	mu             sync.Mutex
+	name           string
+	cfg            ServerConfig
+	cmd            *exec.Cmd
+	stdin          io.WriteCloser
+	isHTTP         bool
+	httpClient     *http.Client
+	sessionID      string
+	nextID         int
+	pending        map[int]chan rpcResponse
+	closed         bool
+	onToolsChanged func()
+}
+
+// SetOnToolsChanged registers a callback fired when the server emits
+// `notifications/tools/list_changed`.
+func (c *Client) SetOnToolsChanged(fn func()) {
+	c.mu.Lock()
+	c.onToolsChanged = fn
+	c.mu.Unlock()
+}
+
+// Reconnect closes any stale transport state and re-establishes the MCP session.
+func (c *Client) Reconnect(ctx context.Context) error {
+	_ = c.Close()
+	c.mu.Lock()
+	c.closed = false
+	c.sessionID = ""
+	c.pending = map[int]chan rpcResponse{}
+	c.mu.Unlock()
+	return c.Connect(ctx)
 }
 
 func NewClient(name string, cfg ServerConfig) *Client {
@@ -288,7 +309,18 @@ func (c *Client) readLoop(r io.Reader) {
 			continue
 		}
 		var resp rpcResponse
-		if json.Unmarshal([]byte(line), &resp) != nil || resp.ID == 0 {
+		if json.Unmarshal([]byte(line), &resp) != nil {
+			continue
+		}
+		if resp.ID == 0 {
+			if resp.Method == "notifications/tools/list_changed" {
+				c.mu.Lock()
+				cb := c.onToolsChanged
+				c.mu.Unlock()
+				if cb != nil {
+					go cb()
+				}
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -714,7 +746,7 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 		tools, _ := client.ListTools(ctx)
 		resources, _ := client.ListResources(ctx)
 		prompts, _ := client.ListPrompts(ctx)
-		m.Servers[name] = &ServerState{
+		st := &ServerState{
 			Name:      name,
 			Config:    sc,
 			Client:    client,
@@ -722,6 +754,19 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 			Resources: resources,
 			Prompts:   prompts,
 		}
+		srvName := name
+		client.SetOnToolsChanged(func() {
+			rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if updated, err := client.ListTools(rCtx); err == nil {
+				m.mu.Lock()
+				if cur, ok := m.Servers[srvName]; ok {
+					cur.Tools = updated
+				}
+				m.mu.Unlock()
+			}
+		})
+		m.Servers[name] = st
 		m.Status = append(m.Status, fmt.Sprintf("MCP %s 已连接（%d tools, %d resources, %d prompts）",
 			name, len(tools), len(resources), len(prompts)))
 	}
@@ -776,6 +821,12 @@ func (m *Manager) SynthTools() []ToolEntry {
 					params: params,
 					fn: func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
 						txt, isErr, err := srv.Client.CallTool(ctx, spec.Name, args)
+						if err != nil {
+							// Transparent one-shot reconnect on broken transport/disconnect.
+							if rerr := srv.Client.Reconnect(ctx); rerr == nil {
+								txt, isErr, err = srv.Client.CallTool(ctx, spec.Name, args)
+							}
+						}
 						if err != nil {
 							return synth.NewToolErrorResult(err.Error()), nil
 						}

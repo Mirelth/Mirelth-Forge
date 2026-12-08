@@ -85,11 +85,13 @@ forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 8. 运行内置 Coding Eval 基准评测（20 用例 coding 套件 / smoke / all + JSON 报告导出）
-forge --provider demo --eval --eval-suite smoke
+# 8. 运行内置 Coding Eval 基准评测（25 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
+forge --provider demo --eval --eval-suite security
+forge --eval --eval-suite all --eval-workers 4 --eval-judge --eval-json report.json
+forge --eval-compare baseline.json report.json
 ```
 
-> **实测基准（v0.3.1）**：在 `openkodo/deepseek-v4.1-flash-1017`（Anthropic Messages API）上实跑内置评测套件，取得 **`smoke` 2/2 (100.0%)** 与 **`coding` 19/20 (95.0%)**（`bugfix` 5/5、`concurrency` 2/2、`feature` 5/5、`refactor` 3/3、`safety` 2/2、`read` 1/1、`security` 1/2）。
+> **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 
@@ -149,6 +151,8 @@ forge --provider demo --eval --eval-suite smoke
 | `/image <路径>` / `/paste` | 挂载图片文件或直接粘贴剪贴板截图到下一条多模态消息 |
 | `/mcp` / `/mcp-trust` | 查看 MCP 工具/资源/提示词状态（支持 Stdio 与远程 Streamable HTTP/SSE），或按 SHA-256 信任项目级 `.forge/mcp.json` |
 | `/hooks` / `/hooks-trust` | 查看 `PreToolUse` / `PostToolUse` 钩子，或按 SHA-256 信任项目级 `.forge/hooks.json` |
+| `/instructions-trust` | 按 SHA-256 信任项目级 `AGENTS.md` / `FORGE.md` / `CLAUDE.md` 指令文件（默认隔离防间接注入） |
+| `/audit [条数]` / `/feedback <good\|bad>` | 查看安全审计日志（`audit.jsonl`），或脱敏导出人工评估反馈（`feedback.jsonl`） |
 | `/skills` | 查看 `~/.forge/skills` 与 `.forge/skills` 下已发现的 Agent Skills（按需 `use_skill` 加载） |
 | `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断） |
 | `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |

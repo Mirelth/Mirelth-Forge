@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -70,6 +71,7 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				}
 			}
 			cmd.Dir = cfg.Cwd
+			cmd.Env = security.SanitizeChildEnv(os.Environ())
 			configureProcessTree(cmd)
 
 			var stdoutBuf, stderrBuf bytes.Buffer
@@ -139,6 +141,10 @@ func runStreamingCmd(cmd *exec.Cmd, stdoutBuf, stderrBuf *bytes.Buffer, onLine f
 	}
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	if cmd.Process != nil {
+		cleanupJob := AssignProcessToKillJob(cmd.Process.Pid)
+		defer cleanupJob()
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup

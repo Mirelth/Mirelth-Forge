@@ -556,7 +556,19 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 	if rerr != nil {
 		return p, nil
 	}
+	if csp, ok := p.(CacheStatsProvider); ok {
+		return &cacheAwareProvider{Provider: rp, cache: csp}, nil
+	}
 	return rp, nil
+}
+
+type cacheAwareProvider struct {
+	synth.Provider
+	cache CacheStatsProvider
+}
+
+func (c *cacheAwareProvider) CacheStats() CacheStats {
+	return c.cache.CacheStats()
 }
 
 // BuildMultimodalProvider constructs a Synth v8.0 MultimodalProvider for turns

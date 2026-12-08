@@ -344,8 +344,31 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 	renderFrame()
 
+	buildExtraSlash := func() []CompletionItem {
+		var extras []CompletionItem
+		for _, cc := range runtime.ListCustomCommands(eng.Cfg.Cwd, eng.Cfg.DataDir) {
+			extras = append(extras, CompletionItem{
+				Insert: "/" + cc.Name,
+				Label:  "/" + cc.Name,
+				Detail: "[cmd:" + cc.Source + "] " + cc.Description,
+			})
+		}
+		if eng.MCP != nil {
+			for _, srv := range eng.MCP.Servers {
+				for _, p := range srv.Prompts {
+					extras = append(extras, CompletionItem{
+						Insert: "/mcp-prompt " + srv.Name + ":" + p.Name,
+						Label:  "/mcp-prompt " + srv.Name + ":" + p.Name,
+						Detail: "[mcp] " + p.Description,
+					})
+				}
+			}
+		}
+		return extras
+	}
+
 	refreshComp := func() {
-		kind, items := ComputeCompletions(eng.Cfg.Cwd, m.Input)
+		kind, items := ComputeCompletionsWithExtras(eng.Cfg.Cwd, m.Input, buildExtraSlash())
 		m.SetCompletions(kind, items)
 	}
 

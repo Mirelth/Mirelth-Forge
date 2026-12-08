@@ -46,6 +46,9 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/mcp-trust", Label: "/mcp-trust", Detail: "信任项目 .forge/mcp.json 并重连"},
 	{Insert: "/hooks", Label: "/hooks", Detail: "查看 PreToolUse / PostToolUse 工具钩子"},
 	{Insert: "/hooks-trust", Label: "/hooks-trust", Detail: "按 SHA-256 信任项目 .forge/hooks.json"},
+	{Insert: "/instructions-trust", Label: "/instructions-trust", Detail: "按 SHA-256 信任项目 AGENTS.md/CLAUDE.md 指令文件"},
+	{Insert: "/audit", Label: "/audit [条数]", Detail: "查看最近工具调用安全审计日志（audit.jsonl）"},
+	{Insert: "/feedback", Label: "/feedback <good|bad> [备注]", Detail: "记录人工评估反馈并脱敏导出为评测用例草稿"},
 	{Insert: "/skills", Label: "/skills", Detail: "查看已发现的 Agent Skills（use_skill）"},
 	{Insert: "/lsp", Label: "/lsp", Detail: "查看常驻多语言 LSP 支持矩阵"},
 	{Insert: "/wasm", Label: "/wasm", Detail: "查看 Ed25519 签名 WASM 沙箱插件"},
@@ -60,13 +63,28 @@ var SlashCatalog = []CompletionItem{
 
 // ComputeCompletions computes `/` slash or `@path` candidates for the current cursor.
 func ComputeCompletions(cwd string, ed *InputEditor) (kind string, items []CompletionItem) {
+	return ComputeCompletionsWithExtras(cwd, ed, nil)
+}
+
+// ComputeCompletionsWithExtras computes `/` slash (merging built-in catalog with
+// dynamic custom commands and MCP prompts) or `@path` candidates for the current cursor.
+func ComputeCompletionsWithExtras(cwd string, ed *InputEditor, extraSlash []CompletionItem) (kind string, items []CompletionItem) {
 	if ed == nil {
 		return "", nil
 	}
 	if prefix, ok := ed.ActiveSlashPrefix(); ok {
 		low := strings.ToLower(prefix)
+		seen := map[string]bool{}
 		for _, item := range SlashCatalog {
 			if strings.HasPrefix(strings.ToLower(item.Insert), low) {
+				seen[strings.ToLower(item.Insert)] = true
+				items = append(items, item)
+			}
+		}
+		for _, item := range extraSlash {
+			key := strings.ToLower(item.Insert)
+			if !seen[key] && strings.HasPrefix(key, low) {
+				seen[key] = true
 				items = append(items, item)
 			}
 		}

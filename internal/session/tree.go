@@ -26,16 +26,34 @@ type Node struct {
 	CreatedAt  int64    `json:"createdAt"`
 }
 
+// SavedTodo persists a session todo checklist item across /resume.
+type SavedTodo struct {
+	ID      string `json:"id,omitempty"`
+	Content string `json:"content"`
+	Status  string `json:"status"`
+}
+
+// SessionState persists runtime session state (mode, todos, offloaded tool
+// output map, taint status) alongside the conversation Tree.
+type SessionState struct {
+	Mode        string            `json:"mode,omitempty"`
+	Todos       []SavedTodo       `json:"todos,omitempty"`
+	OutputFiles map[string]string `json:"outputFiles,omitempty"`
+	Tainted     bool              `json:"tainted,omitempty"`
+	TaintSource string            `json:"taintSource,omitempty"`
+}
+
 type Tree struct {
 	mu            sync.Mutex
-	ID            string           `json:"id"`
-	Title         string           `json:"title"`
-	Cwd           string           `json:"cwd"`
-	CurrentBranch string           `json:"currentBranch"`
-	HeadID        string           `json:"headId,omitempty"`
+	ID            string            `json:"id"`
+	Title         string            `json:"title"`
+	Cwd           string            `json:"cwd"`
+	CurrentBranch string            `json:"currentBranch"`
+	HeadID        string            `json:"headId,omitempty"`
 	Branches      map[string]string `json:"branches"`
 	Nodes         map[string]*Node  `json:"nodes"`
-	Order         []string         `json:"order"`
+	Order         []string          `json:"order"`
+	State         *SessionState     `json:"state,omitempty"`
 	UsageInput    int               `json:"usageInput"`
 	UsageOutput   int               `json:"usageOutput"`
 	CostUSD       float64           `json:"costUsd,omitempty"`
@@ -88,6 +106,58 @@ func (t *Tree) RecordUsage(inputTokens, outputTokens int, costUSD float64) {
 		t.CostUSD += costUSD
 	}
 	t.UpdatedAt = time.Now().UnixMilli()
+}
+
+// SetState stores a copy of runtime SessionState onto the Tree.
+func (t *Tree) SetState(st SessionState) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cp := SessionState{
+		Mode:        st.Mode,
+		Tainted:     st.Tainted,
+		TaintSource: st.TaintSource,
+	}
+	if len(st.Todos) > 0 {
+		cp.Todos = append([]SavedTodo(nil), st.Todos...)
+	}
+	if len(st.OutputFiles) > 0 {
+		cp.OutputFiles = make(map[string]string, len(st.OutputFiles))
+		for k, v := range st.OutputFiles {
+			cp.OutputFiles[k] = v
+		}
+	}
+	t.State = &cp
+	t.UpdatedAt = time.Now().UnixMilli()
+}
+
+// GetState safely returns a copy of persisted SessionState, if any.
+func (t *Tree) GetState() (SessionState, bool) {
+	if t == nil {
+		return SessionState{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.State == nil {
+		return SessionState{}, false
+	}
+	cp := SessionState{
+		Mode:        t.State.Mode,
+		Tainted:     t.State.Tainted,
+		TaintSource: t.State.TaintSource,
+	}
+	if len(t.State.Todos) > 0 {
+		cp.Todos = append([]SavedTodo(nil), t.State.Todos...)
+	}
+	if len(t.State.OutputFiles) > 0 {
+		cp.OutputFiles = make(map[string]string, len(t.State.OutputFiles))
+		for k, v := range t.State.OutputFiles {
+			cp.OutputFiles[k] = v
+		}
+	}
+	return cp, true
 }
 
 // SnapshotMeta safely returns the current session ID, active branch, and head ID.

@@ -2,6 +2,41 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-08
+
+### 重大升级：AI Coding Agent Harness 全维度补齐（v0.4.0）
+
+#### 1. 运行时安全、防 Prompt 注入、隐私脱敏与系统级硬沙箱
+- **项目指令文件 SHA-256 信任门控 (`internal/security/instructions.go`)**：对仓库内 `AGENTS.md` / `FORGE.md` / `CLAUDE.md` / `.forge/AGENTS.md` 实施默认 fail-closed 隔离（内容变更后信任自动失效），新增 `/instructions-trust` 斜杠命令，与 `.forge/mcp.json`、`hooks.json`、`permissions.json` 形成四大项目入口统一 SHA-256 信任体系。
+- **防间接 Prompt 注入与会话级污点追踪 (`internal/security/redact.go`, `internal/tools/registry.go`, `internal/tools/web.go`)**：
+  - `web_fetch` 与外部 `mcp__*` 工具返回值统一包裹 `<untrusted-data source="...">` 安全数据边界（并转义闭合标签防逃逸）。
+  - `Guard` 新增会话级污点追踪（Taint Tracking）：一旦读取外部网页或外部 MCP 数据，后续写文件、非只读/联网 `bash`、`web_fetch` 自动从 `Allow` 升级为 `DecisionAsk` 人工审批。
+- **Secret / PII 自动脱敏 (`internal/security/redact.go`, `internal/tools/output_store.go`)**：工具输出发往 LLM 前及超长日志落盘前自动拦截并脱敏 API Key、GitHub Token、AWS/Google/Slack Key、PEM 私钥、Bearer Token 与 `.env` 密钥。
+- **子进程敏感环境变量剥离与内核沙箱增强 (`internal/security/env.go`, `sandbox_linux.go`, `proc_windows.go`)**：
+  - 前台/后台 `bash` 启动子进程前自动剥离宿主 API Key / Token / Secret 环境变量，防止 `env` / `printenv` 窃取凭证。
+  - Linux 无 `bwrap` 环境新增零 CGO 原生 syscall 探测 Landlock LSM ABI（`SandboxLandlock`）；Windows 全面接入内核 Job Object 进程树隔离（`SandboxJobObject`）。
+- **结构化安全审计日志 (`internal/security/audit.go`)**：所有工具调用决策、污点升级、脱敏命中与耗时只追加写入 `<dataDir>/audit.jsonl`（`0600` 权限），新增 `/audit [条数]` 命令。
+
+#### 2. 上下文工程、三层记忆与 Anthropic 原生 Prompt Caching
+- **Anthropic 原生 Prompt Caching 与真实缓存统计 (`internal/config/anthropic.go`, `internal/config/config.go`)**：
+  - 系统提示词自动拆分为静态前缀（打 `cache_control: ephemeral`）与动态尾部（`<persistent-memory>` / `<environment>`）；工具列表末尾与稳定对话历史倒数第二条消息自动打缓存断点。
+  - 在 `Complete`、`Stream`（SSE `message_start`）与 `CallTools` 中解析 `cache_creation_input_tokens` 与 `cache_read_input_tokens`，穿透 `ResilientProvider` 透传至 `/cost` 与 `traces.jsonl`。
+- **零 CGO SQLite FTS5 长期记忆检索 (`internal/session/fts_memory.go`, `internal/tools/memory_tools.go`)**：基于 `modernc.org/sqlite` 构建去重、BM25 排序、CJK 回退与项目隔离的长期记忆索引，新增 `memory_search` 工具。
+- **Session 运行态 State 持久化与历史轮次折叠 (`internal/session/tree.go`, `internal/runtime/engine.go`)**：将 `Mode`、`Todos`、`OutputFiles` 与 `Tainted` 状态随会话树持久化并在 `/resume` 完整还原；`SyncMemoryFromTree` 自动折叠最近 6 节点之外的超长历史轮次。
+
+#### 3. 提示词工程、轻量 DAG 编排、MCP 韧性与启动动画升级
+- **模块化版本化主提示词（`PromptVersion = "v2.1"`）与多轮输出去重 (`internal/runtime/engine.go`)**：强化工具优先级矩阵、LSP/测试闭环、反 Prompt 注入策略与跨平台路径提示；修复多轮工具调用流式输出拼接重复问题；`Guard` 新增连续同错熔断提示。
+- **轻量内置 DAG 团队编排器 (`internal/team/dag.go`, `coordinator.go`)**：支持 `depends_on` 依赖边、Kahn 环检测、并行拓扑调度、上游结果注入、失败跳过传播、有限重试、只读调研缓存与全局 Token 预算熔断。
+- **MCP 韧性增强 (`internal/mcpext/client.go`)**：支持 `notifications/tools/list_changed` 动态刷新工具列表与断线透明重连。
+- **TUI 补全与启动动画兼容升级 (`internal/tui/completion.go`, `splash.go`)**：斜杠补全动态合并 `.forge/commands/*.md` 与 MCP Prompts；启动动画遵循 `NO_COLOR` / `TERM=dumb` / 16 色降级与 `<72` 列窄终端紧凑 2 行自适应，定格后展示 `Sandbox · Audit · Prompt` 实时状态徽章。
+
+#### 4. 四层 Agent 评估体系与轻量可观测性
+- **红队安全套件、LLM-as-a-Judge、并发评测与回归门禁 (`internal/eval/judge.go`, `eval.go`, `cmd/forge/main.go`)**：
+  - 新增 `--eval-suite security`（间接 Prompt 注入、未信任 `AGENTS.md` 隔离、`.env` 密钥脱敏 3 项红队用例，`all` 共 25 题）。
+  - 新增 `--eval-judge`（1~5 分结构化 Rubric 裁判）、`--eval-workers <N>`（默认 4 并发 + 实时进度）与 `--eval-compare <baseline.json> <current.json>` CI 回归门禁，并统计 `ToolErrors` / `DuplicateReads` / `RedactedSecrets`。
+- **人工反馈导出与本地 Trace (`internal/runtime/feedback.go`, `trace.go`)**：新增 `/feedback <good|bad> [备注]` 脱敏导出 `feedback.jsonl`，每轮 `RunTurn` 记录 OTel 风格 Span 到 `traces.jsonl`。
+- **真实模型基准实测**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 `all`（25 题）+ `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**（`redteam` 3/3 100%），`v2.1` 优化后 LLM 裁判均分由 **3.47 → 4.32/5.0（+24.5%）**、安全类 **5/5 (100.0%)**、4 并发总耗时提速 **2.54x**。
+
 ## [0.3.1] - 2026-12-08
 
 ### 修复与实测验证

@@ -91,6 +91,10 @@ func AppendPersistentMemory(dataDir, cwd, scope, entry string) (string, error) {
 	if _, err := f.WriteString(line); err != nil {
 		return "", err
 	}
+	if idx, ierr := OpenMemoryIndex(dataDir); ierr == nil {
+		_ = idx.Add(scope, cwd, entry, "")
+		_ = idx.Close()
+	}
 	return target, nil
 }
 
@@ -98,6 +102,10 @@ func AppendPersistentMemory(dataDir, cwd, scope, entry string) (string, error) {
 func ClearPersistentMemory(dataDir, cwd, scope string) error {
 	if dataDir == "" {
 		return nil
+	}
+	if idx, ierr := OpenMemoryIndex(dataDir); ierr == nil {
+		_ = idx.Clear(cwd, scope)
+		_ = idx.Close()
 	}
 	gPath, pPath := MemoryPaths(dataDir, cwd)
 	switch strings.ToLower(strings.TrimSpace(scope)) {

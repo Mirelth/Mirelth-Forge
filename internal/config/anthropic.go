@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -20,13 +21,47 @@ const (
 	anthropicAPIVersionHeader = "2023-06-01"
 )
 
+// CacheStats reports cumulative provider-native prompt caching token counters.
+type CacheStats struct {
+	CacheReadTokens     int
+	CacheCreationTokens int
+}
+
+// CacheStatsProvider is implemented by providers that expose native prompt cache telemetry.
+type CacheStatsProvider interface {
+	CacheStats() CacheStats
+}
+
 // nativeAnthropicProvider implements synth.Provider for the Anthropic Messages API
-// with full tool_use / tool_result block conversion and json.RawMessage tool input parsing.
+// with full tool_use / tool_result block conversion, native ephemeral Prompt Caching
+// breakpoints (system prefix + tools tail + stable history), and cache token accounting.
 type nativeAnthropicProvider struct {
-	cfg        synth.Config
-	baseURL    string
-	httpClient *http.Client
-	streamHTTP *http.Client
+	cfg         synth.Config
+	baseURL     string
+	httpClient  *http.Client
+	streamHTTP  *http.Client
+	cacheMu     sync.Mutex
+	cacheRead   int
+	cacheCreate int
+}
+
+func (p *nativeAnthropicProvider) recordCacheUsage(creation, read int) {
+	if creation <= 0 && read <= 0 {
+		return
+	}
+	p.cacheMu.Lock()
+	p.cacheCreate += creation
+	p.cacheRead += read
+	p.cacheMu.Unlock()
+}
+
+func (p *nativeAnthropicProvider) CacheStats() CacheStats {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	return CacheStats{
+		CacheReadTokens:     p.cacheRead,
+		CacheCreationTokens: p.cacheCreate,
+	}
 }
 
 func newAnthropicProvider(cfg synth.Config) (synth.Provider, error) {
@@ -95,7 +130,7 @@ func (p *nativeAnthropicProvider) doJSON(ctx context.Context, payload map[string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", p.cfg.APIKey)
 	req.Header.Set("anthropic-version", anthropicAPIVersionHeader)
-	req.Header.Set("User-Agent", "forge-go/0.3.1")
+	req.Header.Set("User-Agent", "forge-go/0.4.0")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -129,8 +164,10 @@ type anthropicMessageResp struct {
 		Input json.RawMessage `json:"input,omitempty"`
 	} `json:"content"`
 	Usage struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 }
 
@@ -228,6 +265,63 @@ func convertAnthropicMessages(msgs []synth.ChatMessage) ([]map[string]any, strin
 	return out, strings.Join(sysParts, "\n\n")
 }
 
+// buildAnthropicSystemBlocks splits the system prompt into a byte-stable
+// cached prefix (base prompt + trusted project instructions + skill index)
+// and an uncached dynamic tail (<persistent-memory> / <environment>).
+func buildAnthropicSystemBlocks(sys string) []map[string]any {
+	sys = strings.TrimSpace(sys)
+	if sys == "" {
+		return nil
+	}
+	splitIdx := -1
+	for _, marker := range []string{"\n\n<persistent-memory>", "\n\n<environment>"} {
+		if idx := strings.Index(sys, marker); idx > 0 {
+			if splitIdx == -1 || idx < splitIdx {
+				splitIdx = idx
+			}
+		}
+	}
+	if splitIdx > 0 {
+		staticPart := strings.TrimSpace(sys[:splitIdx])
+		dynamicPart := strings.TrimSpace(sys[splitIdx:])
+		blocks := []map[string]any{
+			{
+				"type":          "text",
+				"text":          staticPart,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			},
+		}
+		if dynamicPart != "" {
+			blocks = append(blocks, map[string]any{
+				"type": "text",
+				"text": dynamicPart,
+			})
+		}
+		return blocks
+	}
+	return []map[string]any{
+		{
+			"type":          "text",
+			"text":          sys,
+			"cache_control": map[string]string{"type": "ephemeral"},
+		},
+	}
+}
+
+// applyHistoryCacheBreakpoint marks the last content block of the penultimate
+// message with an ephemeral cache breakpoint so multi-turn histories reuse cached KV.
+func applyHistoryCacheBreakpoint(msgs []map[string]any) {
+	if len(msgs) < 2 {
+		return
+	}
+	target := msgs[len(msgs)-2]
+	blocks, ok := target["content"].([]map[string]any)
+	if !ok || len(blocks) == 0 {
+		return
+	}
+	blocks[len(blocks)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+}
+
 func convertAnthropicTools(tools []synth.ToolDefinition) []map[string]any {
 	out := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
@@ -249,6 +343,9 @@ func convertAnthropicTools(tools []synth.ToolDefinition) []map[string]any {
 			"input_schema": schema,
 		})
 	}
+	if len(out) > 0 {
+		out[len(out)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+	}
 	return out
 }
 
@@ -265,13 +362,14 @@ func (p *nativeAnthropicProvider) resolveTemperature(override *float64) *float64
 
 func (p *nativeAnthropicProvider) Complete(ctx context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
+	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
 		"messages":   msgs,
 		"max_tokens": p.resolveMaxTokens(req.MaxTokens),
 	}
-	if sys != "" {
-		payload["system"] = sys
+	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
+		payload["system"] = sysBlocks
 	}
 	if temp := p.resolveTemperature(req.Temperature); temp != nil {
 		payload["temperature"] = *temp
@@ -285,6 +383,8 @@ func (p *nativeAnthropicProvider) Complete(ctx context.Context, req *synth.Compl
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("failed to parse anthropic response: %w", err)
 	}
+	p.recordCacheUsage(resp.Usage.CacheCreationInputTokens, resp.Usage.CacheReadInputTokens)
+	totalIn := resp.Usage.InputTokens + resp.Usage.CacheCreationInputTokens + resp.Usage.CacheReadInputTokens
 	var text strings.Builder
 	for _, b := range resp.Content {
 		if b.Type == "text" {
@@ -297,23 +397,24 @@ func (p *nativeAnthropicProvider) Complete(ctx context.Context, req *synth.Compl
 		Role:    resp.Role,
 		Content: text.String(),
 		Usage: synth.Usage{
-			PromptTokens:     resp.Usage.InputTokens,
+			PromptTokens:     totalIn,
 			CompletionTokens: resp.Usage.OutputTokens,
-			TotalTokens:      resp.Usage.InputTokens + resp.Usage.OutputTokens,
+			TotalTokens:      totalIn + resp.Usage.OutputTokens,
 		},
 	}, nil
 }
 
 func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
+	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
 		"messages":   msgs,
 		"max_tokens": p.resolveMaxTokens(req.MaxTokens),
 		"stream":     true,
 	}
-	if sys != "" {
-		payload["system"] = sys
+	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
+		payload["system"] = sysBlocks
 	}
 	if temp := p.resolveTemperature(req.Temperature); temp != nil {
 		payload["temperature"] = *temp
@@ -372,7 +473,9 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 				Type    string `json:"type"`
 				Message struct {
 					Usage struct {
-						InputTokens int `json:"input_tokens"`
+						InputTokens              int `json:"input_tokens"`
+						CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+						CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 					} `json:"usage"`
 				} `json:"message"`
 				Delta struct {
@@ -391,7 +494,9 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			}
 			switch evt.Type {
 			case "message_start":
-				inputTokens = evt.Message.Usage.InputTokens
+				u := evt.Message.Usage
+				p.recordCacheUsage(u.CacheCreationInputTokens, u.CacheReadInputTokens)
+				inputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
 			case "content_block_delta":
 				if evt.Delta.Type == "text_delta" && evt.Delta.Text != "" {
 					if !send(synth.Chunk{Content: evt.Delta.Text}) {
@@ -432,13 +537,14 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 
 func (p *nativeAnthropicProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
+	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
 		"messages":   msgs,
 		"max_tokens": p.resolveMaxTokens(0),
 	}
-	if sys != "" {
-		payload["system"] = sys
+	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
+		payload["system"] = sysBlocks
 	}
 	if len(req.Tools) > 0 {
 		payload["tools"] = convertAnthropicTools(req.Tools)
@@ -455,12 +561,14 @@ func (p *nativeAnthropicProvider) CallTools(ctx context.Context, req *synth.Tool
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("failed to parse anthropic response: %w", err)
 	}
+	p.recordCacheUsage(resp.Usage.CacheCreationInputTokens, resp.Usage.CacheReadInputTokens)
+	totalIn := resp.Usage.InputTokens + resp.Usage.CacheCreationInputTokens + resp.Usage.CacheReadInputTokens
 
 	out := &synth.ToolCallResponse{
 		Usage: synth.Usage{
-			PromptTokens:     resp.Usage.InputTokens,
+			PromptTokens:     totalIn,
 			CompletionTokens: resp.Usage.OutputTokens,
-			TotalTokens:      resp.Usage.InputTokens + resp.Usage.OutputTokens,
+			TotalTokens:      totalIn + resp.Usage.OutputTokens,
 		},
 	}
 	var text strings.Builder

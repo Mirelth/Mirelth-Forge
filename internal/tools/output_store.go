@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -31,6 +32,43 @@ func NewOutputStore(dataDir string) *OutputStore {
 	return &OutputStore{
 		dir:   dir,
 		files: map[string]string{},
+	}
+}
+
+// SnapshotFiles returns a copy of the ID -> file path map for session persistence.
+func (s *OutputStore) SnapshotFiles() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.files) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(s.files))
+	for k, v := range s.files {
+		out[k] = v
+	}
+	return out
+}
+
+// RestoreFiles merges persisted output IDs back into the OutputStore on /resume.
+func (s *OutputStore) RestoreFiles(files map[string]string) {
+	if s == nil || len(files) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.files == nil {
+		s.files = map[string]string{}
+	}
+	for k, v := range files {
+		if _, err := os.Stat(v); err == nil {
+			s.files[k] = v
+			if len(s.files) > s.seq {
+				s.seq = len(s.files)
+			}
+		}
 	}
 }
 
@@ -57,13 +95,14 @@ func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 		return '_'
 	}, toolName)
 	dst := filepath.Join(dir, fmt.Sprintf("%s-%s.log", id, safeName))
-	if err := os.WriteFile(dst, []byte(fullText), 0o600); err != nil {
-		return "", len(fullText), err
+	sanitized, _ := security.RedactSecrets(fullText)
+	if err := os.WriteFile(dst, []byte(sanitized), 0o600); err != nil {
+		return "", len(sanitized), err
 	}
 	s.mu.Lock()
 	s.files[id] = dst
 	s.mu.Unlock()
-	return id, len(fullText), nil
+	return id, len(sanitized), nil
 }
 
 // FormatOffloaded returns fullText unchanged if <= maxInlineBytes, otherwise saves

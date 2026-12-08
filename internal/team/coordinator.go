@@ -18,6 +18,8 @@ type SubagentTask struct {
 	Name       string                `json:"name,omitempty"`
 	Role       string                `json:"role,omitempty"`
 	Task       string                `json:"task"`
+	DependsOn  []string              `json:"depends_on,omitempty"`
+	MaxRetries int                   `json:"max_retries,omitempty"`
 	ResumeID   string                `json:"resume_id,omitempty"`
 	Provider   string                `json:"provider,omitempty"`
 	Model      string                `json:"model,omitempty"`
@@ -381,8 +383,21 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 	// Stage 1: Plan tasks (LLM-driven JSON plan with safe deterministic fallback)
 	planned := c.planTeamTasks(ctx, goal)
 
-	// Stage 2: Execute parallel workers
-	workerResults, err := c.DispatchSubagents(ctx, goal, planned, true)
+	// Stage 2: Execute workers (use DAG scheduler when depends_on edges exist)
+	hasDeps := false
+	for _, t := range planned {
+		if len(t.DependsOn) > 0 || t.MaxRetries > 0 {
+			hasDeps = true
+			break
+		}
+	}
+	var workerResults []SubagentResult
+	var err error
+	if hasDeps {
+		workerResults, err = c.RunDAG(ctx, goal, planned, DAGOptions{MaxConcurrency: 4, ReuseBoard: true})
+	} else {
+		workerResults, err = c.DispatchSubagents(ctx, goal, planned, true)
+	}
 	if err != nil {
 		c.Board.FinishRun(StatusFailed)
 		return "", err
@@ -476,9 +491,9 @@ Available roles: %s
 Current mode: %s
 User goal: %s
 
-Decompose the goal into 2 to 4 concrete, non-overlapping parallel subagent tasks.
+Decompose the goal into 2 to 4 concrete subagent tasks (use optional "depends_on" when a downstream task needs an upstream task's findings or edits first).
 Return ONLY a JSON array of objects with schema:
-[{"name":"short-id","role":"explorer|architect|coder|reviewer|tester","task":"clear actionable brief","files_scope":["optional/path"]}]
+[{"name":"short-id","role":"explorer|architect|coder|reviewer|tester","task":"clear actionable brief","depends_on":["optional-upstream-name"],"files_scope":["optional/path"]}]
 Do not wrap in prose.`, strings.Join(roleNames, "; "), c.Cfg.Mode, goal)
 
 		pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)

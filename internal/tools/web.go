@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -299,7 +300,8 @@ func newWebFetchTool() *simpleTool {
 			if truncated {
 				header += "\n(响应超过 200KB，已截断)"
 			}
-			return synth.NewToolResult(header + "\n\n" + text), nil
+			framed := security.WrapUntrustedData("web_fetch:"+resp.Request.URL.String(), header+"\n\n"+text)
+			return synth.NewToolResult(framed), nil
 		},
 	}
 }

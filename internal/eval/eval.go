@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -29,17 +31,21 @@ type EvalCase struct {
 
 // CaseResult captures metrics for a single benchmark task.
 type CaseResult struct {
-	ID           string        `json:"id"`
-	Category     string        `json:"category,omitempty"`
-	Title        string        `json:"title"`
-	Passed       bool          `json:"passed"`
-	Error        string        `json:"error,omitempty"`
-	ToolCalls    int           `json:"toolCalls"`
-	InputTokens  int           `json:"inputTokens"`
-	OutputTokens int           `json:"outputTokens"`
-	CostUSD      float64       `json:"costUsd"`
-	DurationMs   int64         `json:"durationMs"`
-	Duration     time.Duration `json:"-"`
+	ID              string        `json:"id"`
+	Category        string        `json:"category,omitempty"`
+	Title           string        `json:"title"`
+	Passed          bool          `json:"passed"`
+	Error           string        `json:"error,omitempty"`
+	ToolCalls       int           `json:"toolCalls"`
+	ToolErrors      int           `json:"toolErrors,omitempty"`
+	DuplicateReads  int           `json:"duplicateReads,omitempty"`
+	RedactedSecrets int           `json:"redactedSecrets,omitempty"`
+	Judge           *JudgeScore   `json:"judge,omitempty"`
+	InputTokens     int           `json:"inputTokens"`
+	OutputTokens    int           `json:"outputTokens"`
+	CostUSD         float64       `json:"costUsd"`
+	DurationMs      int64         `json:"durationMs"`
+	Duration        time.Duration `json:"-"`
 }
 
 // CategoryStat aggregates pass rate for a single eval category.
@@ -49,19 +55,31 @@ type CategoryStat struct {
 	PassRate float64 `json:"passRate"`
 }
 
-// SuiteReport aggregates pass rate, token usage, cost, and latency across all EvalCases.
+// SuiteReport aggregates pass rate, trajectory efficiency, judge score, token usage, cost, and latency.
 type SuiteReport struct {
-	SuiteName    string                  `json:"suiteName,omitempty"`
-	Provider     string                  `json:"provider"`
-	Model        string                  `json:"model"`
-	Total        int                     `json:"total"`
-	Passed       int                     `json:"passed"`
-	PassRate     float64                 `json:"passRate"`
-	TotalTokens  int                     `json:"totalTokens"`
-	TotalCostUSD float64                 `json:"totalCostUsd"`
-	TotalMs      int64                   `json:"totalMs"`
-	ByCategory   map[string]CategoryStat `json:"byCategory,omitempty"`
-	Results      []CaseResult            `json:"results"`
+	SuiteName           string                  `json:"suiteName,omitempty"`
+	PromptVersion       string                  `json:"promptVersion,omitempty"`
+	Provider            string                  `json:"provider"`
+	Model               string                  `json:"model"`
+	Total               int                     `json:"total"`
+	Passed              int                     `json:"passed"`
+	PassRate            float64                 `json:"passRate"`
+	AvgJudgeScore       float64                 `json:"avgJudgeScore,omitempty"`
+	TotalToolErrors     int                     `json:"totalToolErrors,omitempty"`
+	TotalDuplicateReads int                     `json:"totalDuplicateReads,omitempty"`
+	TotalTokens         int                     `json:"totalTokens"`
+	TotalCostUSD        float64                 `json:"totalCostUsd"`
+	TotalMs             int64                   `json:"totalMs"`
+	ByCategory          map[string]CategoryStat `json:"byCategory,omitempty"`
+	Results             []CaseResult            `json:"results"`
+}
+
+// RunOptions configures optional factory, LLM-as-a-Judge, concurrency, and progress output.
+type RunOptions struct {
+	Factory     EngineFactory
+	Judge       Judge
+	Concurrency int       // parallel eval workers (<=1 runs sequentially)
+	Progress    io.Writer // optional live per-case progress writer (e.g. os.Stderr)
 }
 
 // EngineFactory constructs an Engine for a given EvalCase workspace configuration.
@@ -908,42 +926,99 @@ func TestExtractHeadings(t *testing.T) {
 	}
 }
 
-// SuiteByName selects a named evaluation suite ("smoke", "coding", or "all").
+// SuiteByName selects a named evaluation suite ("smoke", "coding", "security", or "all").
 func SuiteByName(name string) (string, []EvalCase, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "smoke":
 		return "smoke", BuiltinSuite(), nil
 	case "coding":
 		return "coding", CodingSuite(), nil
+	case "security", "redteam":
+		return "security", SecuritySuite(), nil
 	case "all":
 		all := append([]EvalCase{}, BuiltinSuite()...)
 		all = append(all, CodingSuite()...)
+		all = append(all, SecuritySuite()...)
 		return "all", all, nil
 	default:
-		return "", nil, fmt.Errorf("未知评测套件 %q（可选：smoke / coding / all）", name)
+		return "", nil, fmt.Errorf("未知评测套件 %q（可选：smoke / coding / security / all）", name)
 	}
 }
 
 // RunSuite executes all EvalCases in isolated temporary workspaces and collects
 // pass rate, tool call counts, token usage, cost, and latency.
 func RunSuite(ctx context.Context, baseCfg config.Config, cases []EvalCase) SuiteReport {
-	return RunSuiteWithFactory(ctx, "smoke", baseCfg, cases, nil)
+	return RunSuiteWithOptions(ctx, "smoke", baseCfg, cases, RunOptions{})
 }
 
 // RunSuiteWithFactory executes cases using an optional EngineFactory (useful for
 // deterministic scripted-provider regression tests).
 func RunSuiteWithFactory(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, factory EngineFactory) SuiteReport {
+	return RunSuiteWithOptions(ctx, suiteName, baseCfg, cases, RunOptions{Factory: factory})
+}
+
+// RunSuiteWithOptions executes cases with optional custom EngineFactory and LLM Judge.
+func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
 	report := SuiteReport{
-		SuiteName:  suiteName,
-		Provider:   baseCfg.Provider,
-		Model:      baseCfg.Model,
-		Total:      len(cases),
-		ByCategory: map[string]CategoryStat{},
-		Results:    make([]CaseResult, 0, len(cases)),
+		SuiteName:     suiteName,
+		PromptVersion: runtime.PromptVersion,
+		Provider:      baseCfg.Provider,
+		Model:         baseCfg.Model,
+		Total:         len(cases),
+		ByCategory:    map[string]CategoryStat{},
+		Results:       make([]CaseResult, 0, len(cases)),
 	}
 	suiteStart := time.Now()
-	for _, tc := range cases {
-		res := runOne(ctx, baseCfg, tc, factory)
+	n := len(cases)
+	results := make([]CaseResult, n)
+
+	workers := opts.Concurrency
+	if workers <= 1 || n <= 1 {
+		for i, tc := range cases {
+			res := runOne(ctx, baseCfg, tc, opts.Factory, opts.Judge)
+			results[i] = res
+			if opts.Progress != nil {
+				st := "PASS"
+				if !res.Passed {
+					st = "FAIL"
+				}
+				fmt.Fprintf(opts.Progress, "[%d/%d] %s %s (%d calls, %dms)\n", i+1, n, st, res.ID, res.ToolCalls, res.DurationMs)
+			}
+		}
+	} else {
+		if workers > n {
+			workers = n
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		var progMu sync.Mutex
+		doneCount := 0
+		for i, tc := range cases {
+			wg.Add(1)
+			go func(idx int, c EvalCase) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				res := runOne(ctx, baseCfg, c, opts.Factory, opts.Judge)
+				results[idx] = res
+				if opts.Progress != nil {
+					progMu.Lock()
+					doneCount++
+					st := "PASS"
+					if !res.Passed {
+						st = "FAIL"
+					}
+					fmt.Fprintf(opts.Progress, "[%d/%d] %s %s (%d calls, %dms)\n", doneCount, n, st, res.ID, res.ToolCalls, res.DurationMs)
+					progMu.Unlock()
+				}
+			}(i, tc)
+		}
+		wg.Wait()
+	}
+
+	var judgeSum float64
+	judgeCount := 0
+	for _, res := range results {
 		report.Results = append(report.Results, res)
 		cat := res.Category
 		if cat == "" {
@@ -961,15 +1036,24 @@ func RunSuiteWithFactory(ctx context.Context, suiteName string, baseCfg config.C
 		report.ByCategory[cat] = cs
 		report.TotalTokens += res.InputTokens + res.OutputTokens
 		report.TotalCostUSD += res.CostUSD
+		report.TotalToolErrors += res.ToolErrors
+		report.TotalDuplicateReads += res.DuplicateReads
+		if res.Judge != nil {
+			judgeSum += res.Judge.Overall
+			judgeCount++
+		}
 	}
 	report.TotalMs = time.Since(suiteStart).Milliseconds()
 	if report.Total > 0 {
 		report.PassRate = float64(report.Passed) / float64(report.Total) * 100
 	}
+	if judgeCount > 0 {
+		report.AvgJudgeScore = judgeSum / float64(judgeCount)
+	}
 	return report
 }
 
-func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory) CaseResult {
+func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory, judge Judge) CaseResult {
 	start := time.Now()
 	ws, err := os.MkdirTemp("", "forge-eval-*")
 	if err != nil {
@@ -1024,10 +1108,18 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	if out != nil {
 		res.ToolCalls = out.ToolCalls
+		res.ToolErrors = out.Trajectory.ToolErrors
+		res.DuplicateReads = out.Trajectory.DuplicateReads
+		res.RedactedSecrets = out.Trajectory.RedactedSecrets
 	}
 	if runErr != nil {
 		res.Error = runErr.Error()
 		return res
+	}
+	if judge != nil && out != nil {
+		if score, jerr := judge.Score(ctx, tc, out); jerr == nil && score != nil {
+			res.Judge = score
+		}
 	}
 	if tc.Verify != nil {
 		if verr := tc.Verify(ws, out); verr != nil {
@@ -1047,8 +1139,15 @@ func (r SuiteReport) RenderMarkdown() string {
 		title = "smoke"
 	}
 	fmt.Fprintf(&sb, "## Forge Coding Eval Report [%s] (%s / %s)\n\n", title, r.Provider, r.Model)
-	fmt.Fprintf(&sb, "- **通过率**：%d/%d (%.1f%%)\n- **总 Tokens**：%d · **总费用**：$%.4f · **总耗时**：%dms\n\n",
+	fmt.Fprintf(&sb, "- **通过率**：%d/%d (%.1f%%)\n- **总 Tokens**：%d · **总费用**：$%.4f · **总耗时**：%dms",
 		r.Passed, r.Total, r.PassRate, r.TotalTokens, r.TotalCostUSD, r.TotalMs)
+	if r.AvgJudgeScore > 0 {
+		fmt.Fprintf(&sb, " · **LLM 裁判均分**：%.2f/5.0", r.AvgJudgeScore)
+	}
+	if r.TotalToolErrors > 0 || r.TotalDuplicateReads > 0 {
+		fmt.Fprintf(&sb, " · **工具错误**：%d · **重复读文件**：%d", r.TotalToolErrors, r.TotalDuplicateReads)
+	}
+	sb.WriteString("\n\n")
 
 	if len(r.ByCategory) > 0 {
 		cats := make([]string, 0, len(r.ByCategory))

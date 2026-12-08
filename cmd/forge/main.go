@@ -15,7 +15,7 @@ import (
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=X.Y.Z".
-var version = "0.3.1"
+var version = "0.4.0"
 
 const synthVersionLabel = "Mirelth-Synth v8.0"
 
@@ -58,8 +58,11 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --rpc                    启动无头 JSON-RPC 2.0 Stdio 服务（供编辑器/脚本嵌入）
   --acp                    启动标准 ACP（Agent Client Protocol）Stdio 服务（适配 Zed/JetBrains）
   --eval                   运行内置 Coding Eval 基准评测并输出报告
-  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | all
+  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | all
+  --eval-workers <数量>    Eval 并发工作数（默认 4）
+  --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
   --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
+  --eval-compare <A> <B>   对比两份 Eval JSON 报告并输出回归 Diff（有回归时退出码非 0）
   --debug-log <路径>       将内部调试日志写入指定文件（默认静默，不输出到 stderr）
   --selftest           运行离线自检（零网络、零密钥）
   -h, --help           显示帮助
@@ -79,7 +82,10 @@ func run(args []string) int {
 	var acpMode bool
 	var evalMode bool
 	var evalSuite string
+	var evalWorkers = 4
+	var evalJudge bool
 	var evalJSON string
+	var evalCompare [2]string
 	var serveAGUI string
 	var aguiToken string
 	var debugLogPath string
@@ -114,6 +120,20 @@ func run(args []string) int {
 			acpMode = true
 		case "--eval":
 			evalMode = true
+		case "--eval-judge":
+			evalJudge = true
+		case "--eval-workers":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			var n int
+			if _, serr := fmt.Sscanf(v, "%d", &n); serr != nil || n < 1 || n > 16 {
+				fmt.Fprintf(os.Stderr, "无效的 --eval-workers: %s（支持 1..16）\n", v)
+				return 1
+			}
+			evalWorkers, i = n, ni
 		case "--eval-suite":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -128,6 +148,14 @@ func run(args []string) int {
 				return 1
 			}
 			evalJSON, i = v, ni
+		case "--eval-compare":
+			if i+2 >= len(args) {
+				fmt.Fprintln(os.Stderr, "参数 --eval-compare 需要两个 JSON 文件路径：<baseline.json> <current.json>")
+				return 1
+			}
+			evalCompare[0] = args[i+1]
+			evalCompare[1] = args[i+2]
+			i += 2
 		case "--no-tui":
 			noTUI = true
 		case "-c", "--continue":
@@ -291,6 +319,25 @@ func run(args []string) int {
 		}
 	}
 
+	if evalCompare[0] != "" && evalCompare[1] != "" {
+		baseRep, berr := eval.LoadSuiteReport(evalCompare[0])
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "读取 Baseline 报告失败：%v\n", berr)
+			return 1
+		}
+		curRep, cerr := eval.LoadSuiteReport(evalCompare[1])
+		if cerr != nil {
+			fmt.Fprintf(os.Stderr, "读取 Current 报告失败：%v\n", cerr)
+			return 1
+		}
+		cmp := eval.CompareReports(baseRep, curRep)
+		fmt.Println(cmp.RenderMarkdown())
+		if len(cmp.Regressions) > 0 {
+			return 1
+		}
+		return 0
+	}
+
 	cfg := config.Load(ov)
 	if evalMode {
 		suiteName, cases, serr := eval.SuiteByName(evalSuite)
@@ -298,7 +345,16 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, serr)
 			return 1
 		}
-		rep := eval.RunSuiteWithFactory(ctx, suiteName, cfg, cases, nil)
+		opts := eval.RunOptions{
+			Concurrency: evalWorkers,
+			Progress:    os.Stderr,
+		}
+		if evalJudge {
+			if jp, jerr := config.BuildProvider(cfg); jerr == nil && jp != nil {
+				opts.Judge = eval.NewLLMJudge(jp, cfg.Model)
+			}
+		}
+		rep := eval.RunSuiteWithOptions(ctx, suiteName, cfg, cases, opts)
 		fmt.Println(rep.RenderMarkdown())
 		if evalJSON != "" {
 			if raw, jerr := rep.MarshalJSONBytes(); jerr != nil {

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/diff"
@@ -38,10 +40,22 @@ type ApprovalPrompt struct {
 
 type ConfirmFunc func(req ApprovalPrompt) ApprovalChoice
 
+// TurnTrajectoryMetrics captures fine-grained tool execution efficiency and
+// security telemetry for the current turn (used by Eval and Observability).
+type TurnTrajectoryMetrics struct {
+	ToolCalls          int
+	ToolErrors         int
+	DuplicateReads     int
+	TaintedEscalations int
+	RedactedSecrets    int
+}
+
 type Guard struct {
 	mu               sync.Mutex
 	Cfg              *config.Config
 	Policy           *security.Policy
+	Audit            *security.AuditLogger
+	SessionMeta      func() (sessionID, branch string)
 	Snapshots        *snapshot.Store
 	Locks            *synth.FileLockManager
 	rwBarrier        sync.RWMutex
@@ -55,6 +69,12 @@ type Guard struct {
 	Files            *FileReadTracker
 	steerMu          sync.Mutex
 	steerQueue       []string
+	tainted             bool
+	taintSource         string
+	turnReadPaths       map[string]int
+	turnMetrics         TurnTrajectoryMetrics
+	consecutiveErrTool  string
+	consecutiveErrCount int
 	SubagentRunner   func(ctx context.Context, prompts []string) ([]string, error)
 	SubagentDispatch func(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error)
 	AnalyzeImage     func(ctx context.Context, path, question string) (string, error)
@@ -65,7 +85,65 @@ type Guard struct {
 func (g *Guard) ResetLastSnapshot() {
 	g.mu.Lock()
 	g.LastSnapshot = 0
+	g.turnReadPaths = map[string]int{}
+	g.turnMetrics = TurnTrajectoryMetrics{}
+	g.consecutiveErrTool = ""
+	g.consecutiveErrCount = 0
 	g.mu.Unlock()
+}
+
+// MarkTainted flags the current session as having ingested untrusted external data.
+func (g *Guard) MarkTainted(source string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.tainted = true
+	if g.taintSource == "" {
+		g.taintSource = source
+	}
+	g.mu.Unlock()
+}
+
+// IsTainted reports whether untrusted external data has been ingested.
+func (g *Guard) IsTainted() (bool, string) {
+	if g == nil {
+		return false, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.tainted, g.taintSource
+}
+
+// ResetTaint clears the session taint flag (e.g. on /clear or new session).
+func (g *Guard) ResetTaint() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.tainted = false
+	g.taintSource = ""
+	g.mu.Unlock()
+}
+
+// TrajectorySnapshot returns the trajectory metrics collected during the current turn.
+func (g *Guard) TrajectorySnapshot() TurnTrajectoryMetrics {
+	if g == nil {
+		return TurnTrajectoryMetrics{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.turnMetrics
+}
+
+func (g *Guard) recordAudit(entry security.AuditEntry) {
+	if g == nil || g.Audit == nil {
+		return
+	}
+	if g.SessionMeta != nil {
+		entry.SessionID, entry.Branch = g.SessionMeta()
+	}
+	_ = g.Audit.Record(entry)
 }
 
 func (g *Guard) LastSnapshotID() int {
@@ -285,35 +363,102 @@ func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
 	return false
 }
 
+func isUntrustedSourceTool(name string) bool {
+	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "mcp__")
+}
+
+func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
+	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "apply_patch" {
+		return true
+	}
+	if name == "bash" && !effReadOnly {
+		return true
+	}
+	if name == "bash" && boolArg(args, "network") {
+		return true
+	}
+	return false
+}
+
 func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.ToolResult, error) {
+	startTime := time.Now()
 	args := map[string]any{}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &args)
 	}
 	name := g.inner.Name()
 	effReadOnly := g.isEffectiveReadOnly(args)
+	tainted, taintSrc := g.guard.IsTainted()
+
+	if g.guard != nil {
+		g.guard.mu.Lock()
+		g.guard.turnMetrics.ToolCalls++
+		if name == "read_file" {
+			if p, _ := strArg(args, "path"); p != "" {
+				if g.guard.turnReadPaths == nil {
+					g.guard.turnReadPaths = map[string]int{}
+				}
+				g.guard.turnReadPaths[p]++
+				if g.guard.turnReadPaths[p] > 1 {
+					g.guard.turnMetrics.DuplicateReads++
+				}
+			}
+		}
+		g.guard.mu.Unlock()
+	}
 
 	// 1. Plan/Build Mode Gate
 	if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, ReadOnly: effReadOnly, Tainted: tainted,
+			Decision: "plan_blocked", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+		})
 		return synth.NewToolErrorResult(fmt.Sprintf(
 			"当前处于 Plan（只读规划）模式，禁止执行写操作或有副作用命令 %s。请先向用户说明计划，并让用户执行 /build 切换到 Build 模式后再修改。",
 			name,
 		)), nil
 	}
 
-	// 2. 3-state Approval check (Deny > Ask > Allow)
+	// 2. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
 	approvalReadOnly := g.readOnly
 	if name == "spawn_agent" {
 		approvalReadOnly = effReadOnly
 	}
-	if decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly); decision == security.DecisionDeny {
+	decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly)
+	taintEscalated := false
+	if decision == security.DecisionAllow && tainted &&
+		g.guard.Policy.Mode() != config.ApprovalNever &&
+		isExfilSensitiveTool(name, args, effReadOnly) {
+		decision = security.DecisionAsk
+		taintEscalated = true
+		g.guard.mu.Lock()
+		g.guard.turnMetrics.TaintedEscalations++
+		g.guard.mu.Unlock()
+	}
+
+	ruleLabel := ""
+	if matched != nil {
+		ruleLabel = matched.Label
+	}
+	decisionLabel := "allow"
+	userChoiceStr := ""
+	if decision == security.DecisionDeny {
+		decisionLabel = "deny"
 		label := name
-		if matched != nil && matched.Label != "" {
-			label = matched.Label
+		if ruleLabel != "" {
+			label = ruleLabel
 		}
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, ReadOnly: effReadOnly, Tainted: tainted,
+			Decision: decisionLabel, Rule: label, IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+		})
 		return synth.NewToolErrorResult("权限黑名单规则拒绝了工具调用：" + label), nil
 	} else if decision == security.DecisionAsk {
+		decisionLabel = "ask"
 		detail, preview := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
+		if taintEscalated {
+			preview = fmt.Sprintf("[污点安全升级] 本会话已读取外部不可信数据源（%s），为防间接 Prompt 注入外泄已强制要求人工确认。\n%s", taintSrc, preview)
+		}
 		rule := security.RuleFor(name, args)
 		choice := ChoiceNo
 		if g.guard.Confirm != nil {
@@ -324,15 +469,21 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				Rule:     rule,
 			})
 		}
+		userChoiceStr = string(choice)
 		switch choice {
 		case ChoiceNo:
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: decisionLabel, Rule: ruleLabel, UserChoice: userChoiceStr,
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
 			return synth.NewToolErrorResult("用户拒绝了此工具调用。不要假定它已执行，请说明或换一种方式。"), nil
 		case ChoiceAlways:
-			if rule != nil {
+			if rule != nil && !taintEscalated {
 				g.guard.Policy.Remember(*rule)
 			}
 		case ChoicePersist:
-			if rule != nil {
+			if rule != nil && !taintEscalated {
 				g.guard.Policy.Remember(*rule)
 				_ = security.SavePersistentRule(*g.guard.Cfg, security.ScopeProject, *rule)
 			}
@@ -342,6 +493,11 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	// 2.5 PreToolUse Hooks (global + SHA-256 trusted project hooks.json)
 	if g.guard != nil && g.guard.Cfg != nil {
 		if pre := RunToolHooks(ctx, *g.guard.Cfg, HookPreToolUse, name, args, ""); pre.Blocked {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "hook_blocked", Rule: ruleLabel, UserChoice: userChoiceStr,
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
 			return synth.NewToolErrorResult("PreToolUse hook 拦截了工具 " + name + "：" + pre.Message), nil
 		}
 	}
@@ -381,6 +537,21 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	}
 
 	res, err := g.inner.Execute(ctx, raw)
+	if isUntrustedSourceTool(name) && err == nil && res != nil && !res.IsError {
+		g.guard.MarkTainted(name)
+		if strings.HasPrefix(name, "mcp__") && !strings.Contains(res.Content, "<untrusted-data ") {
+			res.Content = security.WrapUntrustedData(name, res.Content)
+		}
+	}
+	redactedHits := 0
+	if res != nil && res.Content != "" {
+		res.Content, redactedHits = security.RedactSecrets(res.Content)
+		if redactedHits > 0 && g.guard != nil {
+			g.guard.mu.Lock()
+			g.guard.turnMetrics.RedactedSecrets += redactedHits
+			g.guard.mu.Unlock()
+		}
+	}
 	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
 		var diagParts []string
 		for _, mp := range extractModifiedPaths(name, args) {
@@ -405,6 +576,48 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				"\n</user-steering-instruction>\n请立即根据用户最新纠偏指令调整后续步骤。"
 		}
 	}
+	isErr := err != nil || (res != nil && res.IsError)
+	if g.guard != nil {
+		g.guard.mu.Lock()
+		if isErr {
+			g.guard.turnMetrics.ToolErrors++
+			if g.guard.consecutiveErrTool == name {
+				g.guard.consecutiveErrCount++
+			} else {
+				g.guard.consecutiveErrTool = name
+				g.guard.consecutiveErrCount = 1
+			}
+			consec := g.guard.consecutiveErrCount
+			g.guard.mu.Unlock()
+			if consec >= 2 && res != nil {
+				var hint string
+				switch name {
+				case "edit_file":
+					hint = fmt.Sprintf("\n\n[熔断提示] edit_file 已连续失败 %d 次。请先 read_file 核对最新文件内容，或改用 write_file 一次性写入，切勿重复相同的失败匹配。", consec)
+				case "bash":
+					hint = fmt.Sprintf("\n\n[熔断提示] bash 已连续失败 %d 次。请停止盲目重试，先仔细分析上方报错根因（当前平台 %s；注意 Windows 下 filepath.IsAbs(\"/etc/passwd\") 为 false，需显式拦截前导 '/' 或 '\\'），定位根因后再修改测试。", consec, runtime.GOOS)
+				default:
+					hint = fmt.Sprintf("\n\n[熔断提示] 工具 %s 已连续失败 %d 次，请停止重复尝试并调整解决策略。", name, consec)
+				}
+				res.Content = strings.TrimRight(res.Content, "\n") + hint
+			}
+		} else {
+			g.guard.consecutiveErrTool = ""
+			g.guard.consecutiveErrCount = 0
+			g.guard.mu.Unlock()
+		}
+	}
+	g.guard.recordAudit(security.AuditEntry{
+		Tool:         name,
+		ReadOnly:     effReadOnly,
+		Tainted:      tainted || isUntrustedSourceTool(name),
+		Decision:     decisionLabel,
+		Rule:         ruleLabel,
+		UserChoice:   userChoiceStr,
+		IsError:      isErr,
+		RedactedHits: redactedHits,
+		DurationMs:   time.Since(startTime).Milliseconds(),
+	})
 	return res, err
 }
 
@@ -731,7 +944,11 @@ func RegisterAll(
 		builtins = append(builtins, newReadToolOutputTool(guard.Outputs))
 	}
 	if cfg != nil && cfg.DataDir != "" {
-		builtins = append(builtins, newMemoryReadTool(cfg.DataDir, cfg.Cwd), newMemorySaveTool(cfg.DataDir, cfg.Cwd))
+		builtins = append(builtins,
+			newMemoryReadTool(cfg.DataDir, cfg.Cwd),
+			newMemorySaveTool(cfg.DataDir, cfg.Cwd),
+			newMemorySearchTool(cfg.DataDir, cfg.Cwd),
+		)
 	}
 	if guard != nil && guard.Tasks != nil {
 		builtins = append(builtins, newTaskOutputTool(guard), newKillTaskTool(guard))

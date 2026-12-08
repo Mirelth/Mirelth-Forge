@@ -56,3 +56,40 @@ func newMemorySaveTool(dataDir, cwd string) *simpleTool {
 		},
 	}
 }
+
+func newMemorySearchTool(dataDir, cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "memory_search",
+		desc:     "使用零 CGO SQLite FTS5 全文检索跨会话长期记忆（按 BM25 相关性排序，支持项目与全局记忆检索，避免截断遗漏）。",
+		readOnly: true,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"query":{"type":"string","description":"检索关键词（留空则返回最近记忆）"},
+				"limit":{"type":"integer","description":"最多返回条数（默认 10，最大 50）"}
+			}
+		}`),
+		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+			query, _ := strArg(args, "query")
+			limit := intArg(args, "limit", 10)
+			recs, err := session.SearchPersistentMemory(dataDir, cwd, query, limit)
+			if err != nil {
+				return synth.NewToolErrorResult("检索长期记忆失败：" + err.Error()), nil
+			}
+			if len(recs) == 0 {
+				return synth.NewToolResult("(未检索到匹配的长期记忆)"), nil
+			}
+			var sb strings.Builder
+			for i, r := range recs {
+				if i > 0 {
+					sb.WriteByte('\n')
+				}
+				fmt.Fprintf(&sb, "- [%s] %s", r.Scope, r.Content)
+				if r.Tags != "" {
+					fmt.Fprintf(&sb, " (tags: %s)", r.Tags)
+				}
+			}
+			return synth.NewToolResult(sb.String()), nil
+		},
+	}
+}

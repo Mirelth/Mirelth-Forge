@@ -24,6 +24,8 @@ type SandboxKind string
 const (
 	SandboxSeatbelt    SandboxKind = "seatbelt"
 	SandboxBubblewrap  SandboxKind = "bubblewrap"
+	SandboxLandlock    SandboxKind = "landlock"
+	SandboxJobObject   SandboxKind = "jobobject"
 	SandboxUnsupported SandboxKind = "unsupported"
 )
 
@@ -123,6 +125,11 @@ func DetectSandbox() SandboxKind {
 		if _, err := exec.LookPath("bwrap"); err == nil {
 			return SandboxBubblewrap
 		}
+		if DetectLandlockABI() >= 1 {
+			return SandboxLandlock
+		}
+	case "windows":
+		return SandboxJobObject
 	}
 	return SandboxUnsupported
 }
@@ -221,16 +228,20 @@ func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
 			Args: args,
 			Note: fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel),
 		}
-	default:
-		if runtime.GOOS == "windows" {
-			return SandboxPlan{
-				Kind: SandboxUnsupported,
-				Note: "无 OS 沙箱：Windows 暂无等价轻量内核机制，命令安全依赖审批、快照与 WASM 沙箱",
-			}
+	case SandboxLandlock:
+		return SandboxPlan{
+			Kind: kind,
+			Note: fmt.Sprintf("OS 沙箱：Linux Landlock LSM (ABI v%d) 就绪 + 敏感环境变量剥离（未检测到 bwrap，命令安全结合审批与快照）", DetectLandlockABI()),
 		}
+	case SandboxJobObject:
+		return SandboxPlan{
+			Kind: kind,
+			Note: "OS 沙箱：Windows Job Object 进程树隔离 + 敏感环境变量剥离（文件写入依赖路径沙箱、审批与快照）",
+		}
+	default:
 		return SandboxPlan{
 			Kind: SandboxUnsupported,
-			Note: "无 OS 沙箱：未检测到 sandbox-exec / bwrap，命令安全依赖审批与快照",
+			Note: "无 OS 沙箱：未检测到 sandbox-exec / bwrap / Landlock，已启用敏感环境变量剥离，命令安全依赖审批与快照",
 		}
 	}
 }
