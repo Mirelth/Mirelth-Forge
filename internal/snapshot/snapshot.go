@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	maxCopyFileBytes  = 2 * 1024 * 1024
-	maxCopyFiles      = 5000
-	manifestMaxFiles  = 200_000
-	manifestMaxDepth  = 64
-	manifestFileName  = ".forge-manifest.json"
+	maxCopyFileBytes = 2 * 1024 * 1024
+	maxCopyFiles     = 5000
+	manifestMaxFiles = 200_000
+	manifestMaxDepth = 64
+	manifestFileName = ".forge-manifest.json"
 )
 
 var ignoredDirs = map[string]bool{

@@ -1,0 +1,77 @@
+name: computer-use
+
+# Cross-platform verification for the computer-use backend.
+#   linux: real X input/screenshot round-trip under Xvfb (fully exercised)
+#   macOS: environment smoke test; hosted runners usually lack screen-recording
+#          and accessibility TCC grants, so the test skips with a clear reason
+#   windows: unit tests only; real input verification is the manual test
+#          `go test -tags manual -run TestManualWindowsInputRoundTrip ./internal/computeruse`
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'internal/computeruse/**'
+      - 'internal/tools/computer*.go'
+      - 'internal/config/config.go'
+      - '.github/workflows/computeruse.yml'
+  pull_request:
+    paths:
+      - 'internal/computeruse/**'
+      - 'internal/tools/computer*.go'
+      - 'internal/config/config.go'
+      - '.github/workflows/computeruse.yml'
+
+jobs:
+  linux-xvfb:
+    name: linux xvfb e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Install X tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool xterm x11-utils imagemagick xfonts-base fonts-dejavu-core
+      - name: Manual E2E under Xvfb (zero-CGO)
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" \
+            go test -tags manual -count=1 -v \
+            -run 'TestManualLinuxInputRoundTrip|TestManualRealCapture' \
+            ./internal/computeruse
+
+  darwin-smoke:
+    name: macOS environment smoke
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Backend smoke (skips without GUI/TCC permissions)
+        env:
+          CGO_ENABLED: '0'
+        run: go test -tags manual -count=1 -v -run TestManualDarwinEnvironment ./internal/computeruse
+
+  windows-unit:
+    name: windows unit
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Computer-use unit tests
+        env:
+          CGO_ENABLED: '0'
+        run: go test -count=1 ./internal/computeruse ./internal/tools

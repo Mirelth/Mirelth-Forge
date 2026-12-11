@@ -4,6 +4,7 @@ bin/
 dist-release/
 go.work
 go.work.sum
+.tmp/
 .forge/
 *.log
 forge-selftest.txt
@@ -11,3 +12,4 @@ forge-selftest.txt
 .DS_Store
 legacy-ts/node_modules/
 legacy-ts/dist/
+dist-docs/

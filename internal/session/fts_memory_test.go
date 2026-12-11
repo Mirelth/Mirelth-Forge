@@ -1,6 +1,8 @@
 package session
 
 import (
+	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -76,5 +78,99 @@ func TestSessionTreeStatePersistence(t *testing.T) {
 	}
 	if st.Mode != "build" || !st.Tainted || st.TaintSource != "web_fetch" || len(st.Todos) != 1 || st.OutputFiles["out-1"] != "/tmp/out-1.log" {
 		t.Fatalf("unexpected restored state: %+v", st)
+	}
+}
+
+func TestMemoryLifecycleExpiryDecayAndTouch(t *testing.T) {
+	dataDir := t.TempDir()
+	cwd := filepath.Join(dataDir, "proj")
+
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if err := idx.Add("project", cwd, "prefer table-driven tests", "tests"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Add("project", cwd, "prefer   table-driven tests", "tests"); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := idx.Search(cwd, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("dedup failed, got %d records", len(recs))
+	}
+	if recs[0].UseCount == 0 || recs[0].LastUsedAt == 0 {
+		t.Fatalf("search should touch the record: %+v", recs[0])
+	}
+
+	// Expired entries disappear from results.
+	if _, err := idx.db.Exec(`UPDATE memories SET expires_at=? WHERE id=?`, 1, recs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = idx.Search(cwd, "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("expired memory should be filtered, got %+v", recs)
+	}
+
+	now := int64(100 * 24 * 60 * 60 * 1000)
+	fresh := MemoryDecayFactor(now, 0, now)
+	old := MemoryDecayFactor(0, 0, now)
+	if fresh != 1 || old < 0.25 || old > 0.3 {
+		t.Fatalf("unexpected decay factors: fresh=%v old=%v", fresh, old)
+	}
+	if MemoryDecayFactor(now-60_000, now, now) != 1 {
+		t.Fatal("recently used memory must not decay")
+	}
+}
+
+func TestMemorySchemaMigratesOldIndex(t *testing.T) {
+	dataDir := t.TempDir()
+	dir := filepath.Join(dataDir, "memory")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := `CREATE TABLE memories (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		scope TEXT NOT NULL,
+		project_key TEXT NOT NULL DEFAULT '',
+		content TEXT NOT NULL,
+		norm_content TEXT NOT NULL,
+		tags TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	);`
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at)
+		VALUES('global','','legacy fact','legacy fact','',123)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	for _, col := range []string{"importance", "last_used_at", "use_count", "expires_at"} {
+		ok, err := memoryColumnExists(idx.db, col)
+		if err != nil || !ok {
+			t.Fatalf("column %s missing after migration (err=%v)", col, err)
+		}
+	}
+	recs, err := idx.Search(filepath.Join(dataDir, "proj"), "legacy", 5)
+	if err != nil || len(recs) != 1 || recs[0].Importance != 1 {
+		t.Fatalf("legacy record not readable after migration: recs=%+v err=%v", recs, err)
 	}
 }

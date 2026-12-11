@@ -39,11 +39,11 @@ type BGTaskInfo struct {
 }
 
 type bgTask struct {
-	mu         sync.Mutex
-	info       BGTaskInfo
-	cancel     context.CancelFunc
-	buf        []byte
-	done       chan struct{}
+	mu     sync.Mutex
+	info   BGTaskInfo
+	cancel context.CancelFunc
+	buf    []byte
+	done   chan struct{}
 }
 
 func (t *bgTask) appendOutput(chunk []byte) {

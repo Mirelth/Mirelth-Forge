@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -31,6 +32,7 @@ type ServerConfig struct {
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Trust   string            `json:"trust,omitempty"` // "read" | "all"
+	OAuth   *OAuthSettings    `json:"oauth,omitempty"`
 }
 
 type mcpFile struct {
@@ -193,6 +195,7 @@ type Client struct {
 	isHTTP         bool
 	httpClient     *http.Client
 	sessionID      string
+	bearerToken    string
 	nextID         int
 	pending        map[int]chan rpcResponse
 	closed         bool
@@ -240,7 +243,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		if _, err := c.call(ctx, "initialize", map[string]any{
 			"protocolVersion": protocolVersion,
 			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "forge-go", "version": "0.3.0"},
+			"clientInfo":      map[string]any{"name": "forge-go", "version": forgeversion.Get()},
 		}); err != nil {
 			_ = c.Close()
 			return err
@@ -281,7 +284,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if _, err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "forge-go", "version": "0.3.0"},
+		"clientInfo":      map[string]any{"name": "forge-go", "version": forgeversion.Get()},
 	}); err != nil {
 		_ = c.Close()
 		return err
@@ -352,6 +355,14 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 	return err
 }
 
+// SetBearerToken installs an OAuth access token used unless config.Headers
+// already supplies an Authorization header.
+func (c *Client) SetBearerToken(token string) {
+	c.mu.Lock()
+	c.bearerToken = strings.TrimSpace(token)
+	c.mu.Unlock()
+}
+
 func (c *Client) applyHTTPHeaders(req *http.Request, sessionID string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -362,6 +373,9 @@ func (c *Client) applyHTTPHeaders(req *http.Request, sessionID string) {
 		if strings.TrimSpace(k) != "" {
 			req.Header.Set(k, v)
 		}
+	}
+	if c.bearerToken != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
 	}
 }
 
@@ -480,6 +494,9 @@ func (c *Client) callHTTP(ctx context.Context, method string, params any) (json.
 	}
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, fmt.Errorf("MCP %s 需要 OAuth 授权（HTTP 401）。请运行 `forge mcp auth %s` 后重启 Forge：%s", c.name, c.name, strings.TrimSpace(string(b)))
+		}
 		return nil, fmt.Errorf("MCP %s HTTP %d: %s", c.name, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
@@ -739,6 +756,27 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 	configs := LoadServers(cfg)
 	for name, sc := range configs {
 		client := NewClient(name, sc)
+		if sc.URL != "" && sc.OAuth != nil {
+			if tok, ok := LoadOAuthToken(cfg.DataDir, name, sc.URL); ok {
+				if tok.Expired(time.Now()) && tok.RefreshToken != "" {
+					resource := strings.TrimSpace(sc.OAuth.Resource)
+					if resource == "" {
+						resource = sc.URL
+					}
+					if fresh, rerr := RefreshOAuthToken(ctx, *sc.OAuth, tok.RefreshToken, resource); rerr == nil {
+						_ = SaveOAuthToken(cfg.DataDir, name, sc.URL, fresh)
+						tok = fresh
+					} else {
+						m.Status = append(m.Status, fmt.Sprintf("MCP %s OAuth token 刷新失败：%v；请运行 forge mcp auth %s", name, rerr, name))
+					}
+				}
+				if !tok.Expired(time.Now()) {
+					client.SetBearerToken(tok.AccessToken)
+				}
+			} else {
+				m.Status = append(m.Status, fmt.Sprintf("MCP %s 需要 OAuth 授权：运行 forge mcp auth %s", name, name))
+			}
+		}
 		if err := client.Connect(ctx); err != nil {
 			m.Status = append(m.Status, fmt.Sprintf("MCP %s 连接失败：%v", name, err))
 			continue

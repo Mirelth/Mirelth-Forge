@@ -2,6 +2,83 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+暂无。
+
+## [0.5.0] - 2026-12-12
+
+### 新增：单请求工具调用、发布工程与文档站生成器（第六批）
+
+- **单请求工具调用（消除 2× 请求）**：新增 `internal/config/streamtools.go` 与 OpenAI/Anthropic SSE 客户端。工具开启的回合只发一次请求：流式请求携带工具 schema，捕获的内容与 `tool_call` 增量缓存后，紧接着的 `CallTools` 直接命中缓存，不再二次计费。Anthropic 与 OpenAI 兼容端点走原生 SSE；Gemini/Cohere/Ollama 走单次非流式 `CallTools` 并把内容切块回放。`FORGE_STREAM_TOOLS=0` 可退回旧路径。
+- **端到端验证**：新增 `TestEngineUsesSingleRequestPerTurn`，用 fake SSE 端点断言一次回合只有 1 个 HTTP 请求且请求体携带 `tools`；协议层另有 OpenAI/Anthropic/合成流、缓存命中/失效、开关回退等单元测试。
+- **格式化伪影净化**：Synth v8.0 在 HITL 超时时用 `%w` 包装 nil `ctx.Err()`，会输出 `%!w(<nil>)`。新增 `textutil.SanitizeFmtArtifacts`，在引擎回合错误、TUI 错误条目、trace 错误三个边界统一净化，并加单元测试；根因仍在上游（已记录）。
+- **发布签名工程**：新增 `scripts/sign_artifacts.sh`，支持 Windows Authenticode、macOS codesign/notarytool 与 Linux GPG 分离签名，缺凭据时明确跳过并重算校验和；`--check` 报告本机就绪度。
+- **包管理器上架**：新增 `scripts/publish_packages.sh` 与 `.github/workflows/publish-packages.yml`，按 secret 是否配置分别推送 winget PR、Homebrew tap、Scoop bucket。
+- **文档站生成器**：新增零依赖 `scripts/docs_site`，把 `docs/**/*.md` 渲染为带侧栏、深色模式与表格/代码块的静态站；`.github/workflows/docs.yml` 改为用该生成器构建并部署 Pages。
+- **发布说明**：新增 `scripts/release_notes.sh`，从 CHANGELOG 或 git 历史生成 `dist-release/RELEASE_NOTES.md` 并附校验和；release 工作流自动调用。
+
+### 新增：中英双语界面与运行时语言切换（第五批）
+
+- **`internal/i18n` 运行时本地化层**：以中文原文为键，`zh-CN`（恒等映射，同时作为字符串清单）与 `en-US` 两个 locale 目录嵌入二进制；未收录字符串回退中文，`i18n.T` 支持格式化参数，`i18n.Block` 按行翻译 `/help` 文本。
+- **TUI 全量抽取**：`internal/tui` 的启动画面、状态栏、配置向导、补全弹窗、会话/模型选择器、审批弹窗、错误提示全部接入；`internal/runtime` 的交互命令输出与引擎回显事件同步覆盖，共 431 条中英条目。
+- **语言切换不重启**：`/language [zh|en|auto]` 立即生效；`forge language [zh|en|auto|status]` 用于脚本；选择写入 `~/.forge/language.json`（0600），`FORGE_LANG` 可临时覆盖，`auto` 跟随 `LC_ALL`/`LC_MESSAGES`/`LANG`。
+- **模型选择器键盘全流程**：`/model` 无参数打开键盘选择器，输入即筛选、Backspace 回退、↑/↓ 移动、Enter 切换、Esc 关闭，并高亮当前模型与上下文/价格信息。
+- **翻译守卫测试**：新增目录一致性、格式动词一致性、源字符串覆盖三类测试；界面新增中文文案但没补英文时 `go test ./internal/i18n/` 直接失败。
+- **文档**：新增 `docs/i18n.md`（优先级、覆盖范围、未覆盖项、新增字符串流程）。
+
+### 新增：能力位、异步记忆、会话检索、OAuth、插件市场与浏览器（第四批）
+
+- **Provider 能力位联动**：`ModelSpec.ToolCall` 与 `ModelSupports(model, cap)` 现在真正影响请求构建——不支持工具调用的模型不再收到 toolkit，不支持视觉的模型不会收到图片负载（引擎改为文本降级并给出 warning），未知自定义模型保持全部能力。
+- **提示词黄金矩阵**：新增 `build/plan × tui/acp/agui × default/explore/worker/verifier` 共 24 组断言，校验每维标记、拼接顺序、无残留占位符与互斥 mode 片段。
+- **记忆自动提取/合并/领域拆分**：新增 `internal/session/memory_extract.go`；在轮次结束后异步、尽力而为地提取显式偏好/约束/约定/决策，跳过问题与密钥类语句，按项目/全局推断 scope，并根据“今天/本周/暂时”等词设置 TTL。近重复记忆按中英混排 token Jaccard 相似度合并（保留更长内容、合并 tags、提升 importance），避免并行重复行。`/memory auto on|off` 与 `FORGE_AUTO_MEMORY` 可控制，默认开启。
+- **会话全文检索与 100+ 会话性能**：`/resume search <关键词>` 搜索标题与对话内容并返回上下文片段；`ListSessions`/`SearchSessions` 使用 `sessions/.summaries/` 侧车缓存（按 mtime+size 失效），100 个会话重复检索不再反复解析完整 JSON。
+- **媒体增强**：`EstimateImageCostUSD`（gpt-image-1 / DALL·E 2/3 按尺寸估算）、`StoreImage` 内容寻址存储（`media/images/<sha[:2]>/<sha>.<ext>`）、`Client.DownloadImage` 限制 HTTPS/回环与 64 MB；新增 `generate_image` / `edit_image` / `transcribe_audio` 工具，仅在设置 `FORGE_MEDIA_API_KEY` 时注册，属于付费外部调用并走审批。`edit_image` 支持工作区内源图与可选 PNG 蒙版（multipart `/images/edits`）。
+- **插件检索与升级**：`forge plugin search` 在验签索引中按名称/描述过滤，`forge plugin update [名称]` 按语义化版本升级并重新校验 SHA-256 与 WASM 签名。
+- **本地匿名遥测（opt-in）**：新增 `internal/telemetry` 与 `forge telemetry status|on|off|show|export|clear`、`/telemetry`；默认关闭、绝不上传，事件仅含计数/耗时/版本/OS 等白名单字段，敏感键与长文本在写入前丢弃，文件 `0600` 且 5 MB 轮转。
+- **MCP OAuth 2.1 + PKCE**：HTTP MCP 服务器新增 `oauth` 配置与 `forge mcp auth <server>`；实现 S256 PKCE、`state` 校验、回环回调、RFC 8707 `resource`、token 持久化与自动 refresh。401 时会明确提示重新授权。
+- **签名插件索引与安装**：新增 `internal/plugins` 与 `forge plugin list|search|install|update|remove|index`；索引 `schema+plugins` 由 Ed25519 签名，产物须同时通过索引 SHA-256 与自身签名校验，名称做字符/路径校验，未钉扎公钥的全局插件不会加载；支持 `--project`、`--trust`、`--force`。引擎同时扫描 `~/.forge/wasm` 与 `.forge/wasm`。
+- **RPC 回合竞态修复**：prompt 回合在发送响应前先释放 busy 标志与 abort 通道，客户端紧接着发起下一轮时不再偶发收到 `a prompt turn is already in progress`。
+- **无头浏览器工具（CDP + 域名沙箱）**：新增 `internal/browser`（零依赖最小 WebSocket/CDP 客户端）与 `browser_open|extract|click|type|screenshot`，显式 `--browser`/`browserUse`/`FORGE_BROWSER` 启用；通过 `Fetch.enable` 拦截每个请求，只允许公网 http/https，拒绝回环/私有/链路本地/NAT64/云元数据地址，导航额外拒绝 `file:`/`javascript:`/`data:`/`about:`；输出标记会话污点，截图内容寻址保存。
+- **文档**：新增 `docs/plugins.md`、`docs/browser.md`、`docs/telemetry.md`，并在 `docs/mcp.md` 补充 OAuth 配置与授权流程。
+
+### 新增：分发、技能、Agent、MCP、导出与记忆生命周期（第三批）
+
+- **自更新与分发工程**：新增 `internal/upgrade` 与 `forge upgrade [--check] [--yes]`，只允许 HTTPS/GitHub 主机、强制 SHA-256 校验、同目录临时文件原子替换；新增 `.goreleaser.yml`、`scripts/gen_packaging.mjs`（Scoop / Homebrew / winget 清单）。
+- **内置技能库**：`internal/tools/builtin_skills/` 内置 18 个 `SKILL.md`（代码审查、测试生成、缺陷定位、重构、迁移、安全审计、性能、Go 并发等），新增 `forge skills list|init|show` 与 `/skills init [--project] [--force]`。
+- **Agent 预设**：新增 `--agent default|explore|worker|verifier` 与 `/agent`；`explore` 强制 Plan 模式，由工具守卫真正阻止写操作；预设持久化到 `config.json`。
+- **MCP server 模式**：新增 `forge mcp serve`，以 stdio JSON-RPC 暴露 `tools/list` / `tools/call`；默认拒绝需要审批的工具，`--yes` 才放开写操作。
+- **会话导出与跨工作区恢复**：新增 `/export [md|json] [路径]`（当前分支、密钥自动脱敏、路径限制在工作区）与 `/resume all` 跨工作区列表。
+- **记忆 v2 生命周期**：SQLite 记忆表新增 `importance` / `last_used_at` / `use_count` / `expires_at` 列与迁移；检索时过滤过期、按重要度与时间衰减重排、召回后 `touch`；保留原有去重与项目隔离。
+- **本地可观测性**：新增 `/trace [条数]` 查看最近 trace（状态、耗时、错误），输出自动脱敏。
+- **媒体适配**：新增 `internal/media`（OpenAI 兼容图片生成 / Whisper 转写）与 `forge media image|transcribe`，仅允许 HTTPS（本机回环除外）。
+- **文档与社区**：新增 `docs/` 10 篇 cookbook、`SECURITY.md` 与 Bug/Feature issue 模板。
+
+### 新增：模型目录、提示词组合与版本统一（0.4.x 追平批次）
+
+- **models.dev 离线模型目录 (`internal/config/catalog.go`, `models_catalog.json`)**：内置 203 个 provider / 7,352 个模型的快照（`go:embed`，无联网依赖），新增 `forge models [关键词] [--limit N]` 命令；`LookupModel` 在本地预设未命中时自动回退到目录，未知模型也能得到正确的上下文窗口与定价。
+- **Provider 工厂注册表 (`internal/config/config.go`)**：把 OpenAI/Anthropic/Gemini/Ollama/DeepSeek/Qwen/GLM/Mistral/Cohere/OpenRouter/SiliconFlow 的构造统一为 `providerFactories`；未知 provider 自动按 OpenAI 兼容端点构建，新增注册表完整性测试。
+- **模块化提示词包 (`internal/runtime/prompts.go`, `prompts/*.md`)**：主提示词拆分为 `base` + `modes/{build,plan}` + `agents/{default,explore,worker,verifier}` + `surfaces/{tui,acp,agui}`，按固定顺序拼接以保持 Prompt Caching 静态前缀稳定；ACP/AG-UI 服务自动选择对应 surface，未知 pack 名回退默认包，拒绝路径穿越。
+- **版本号单一来源 (`internal/version`)**：`--version`、ACP `initialize`、MCP `clientInfo` 与 HTTP `User-Agent` 统一读取运行时版本，修复 ACP 仍上报 `0.3.0` 的漂移。
+- **本地发布脚本 (`scripts/build_release.sh`)**：与 `release.yml` 对齐，一条命令生成 `linux/darwin/windows × amd64/arm64` 六个零 CGO 归档与 `SHA256SUMS.txt`；本次已产出 `0.4.0` 全套产物并通过 Windows 二进制 `--selftest` 10/10。
+
+### 新增：Computer Use 桌面控制（显式 opt-in）
+
+- **零 CGO 跨平台桌面自动化 (`internal/computeruse`)**：新增 `computer_screenshot` / `computer_displays` / `computer_windows` / `computer_focus` / `computer_move` / `computer_click` / `computer_drag` / `computer_type` / `computer_key` / `computer_scroll` 十个工具，支持「截屏 → 视觉分析 → 操作 → 再截屏确认」闭环；视觉模型可用时截屏默认自动分析（`analyze=false` 关闭）。
+  - Windows：PowerShell + GDI `CopyFromScreen` 截屏（DPI-aware），`SetCursorPos` / `mouse_event` / `SendKeys` 输入；无需额外依赖。后端复用**常驻 PowerShell helper**（JSON 行协议，首次 `Add-Type` 后保持进程），单次动作实测平均约 **5ms**，不再是每次拉起进程的 0.5~1s；滚轮负向增量按二补码传递给 `mouse_event`，修复向下/向左滚动被 `UInt32` 转换拒绝的问题。
+  - macOS：`screencapture` + `osascript`，`cliclick` 可选增强鼠标移动/拖拽/右键；窗口枚举使用 System Events（需辅助功能权限）。
+  - Linux：自动探测 `grim` / `gnome-screenshot` / ImageMagick `import` / `scrot` 截屏，`xdotool` 输入；窗口 focus 在无窗口管理器的 Xvfb 下自动回退到 `windowfocus`。
+- **多显示器与窗口定向**：新增显示器/窗口枚举与 focus；`computer_screenshot` 支持 `display` / `window` / `region`（三者互斥），窗口与显示器截图返回 `origin`；坐标使用虚拟桌面绝对坐标，支持副屏位于负坐标区域；HiDPI 下像素坐标自动换算为原生输入单位。
+- **授权范围与确认粒度**：新增 `--computer-use-scope <capture|control|full>`（截屏枚举 / +鼠标 / +键盘）与 `--computer-use-confirm <session|always>`（首次授权 / 每次截屏或输入动作单独确认）；仅 `computer_displays` / `computer_windows` 枚举在 `always` 模式下免于重复确认。
+- **安全门控**：工具默认不注册，需 `--computer-use` 或 `config.json` 的 `computerUse` 启用；首次授权拒绝后会话内粘性拒绝；截屏标记会话污点并以 `<untrusted-data>` 包裹视觉分析；Plan 模式拦截输入型工具；`computer_type` 审计仅记录字符数；截图限制在 `<dataDir>/computer/screenshots/` 并保留最近 50 张；子代理不继承桌面工具。
+- **配置与 CLI**：新增 `--computer-use`、`--computer-use-scope`、`--computer-use-confirm` 参数及对应 `Config` 字段与持久化（`config.json` 仅存非敏感项）。
+- **测试与 CI**：新增跨平台键位解析、HiDPI 坐标换算、截图环形清理、授权一次性/粘性拒绝、scope 过滤、每动作确认、窗口/显示器截图、审计脱敏与 Plan 门控单元测试。
+  - Windows 真机 manual E2E：临时 WinForms 窗口完成 move → click → Unicode type → home/end/backspace → click，并校验结果文件。
+  - Linux manual E2E：Xvfb 下完成指针移动、窗口枚举、focus、type、Enter 与截图尺寸校验。
+  - 新增 `.github/workflows/computeruse.yml`：Ubuntu 用 Xvfb + xdotool + xterm + ImageMagick 跑全链路；macOS 跑环境冒烟（无 TCC 权限时明确 skip）；Windows 跑单元测试。
+  - 已知限制：WinForms 的 `Ctrl+A`（应用级 `ProcessCmdKey` 快捷键）不响应合成按键，原生编辑控件快捷键（`Ctrl+V`/`Home`/`End`/`Backspace`）正常；E2E 因此用命名键验证按键链路。
+- **版本号零漂移**：`--version`、ACP `initialize`、MCP `clientInfo`、HTTP `User-Agent`（含 Anthropic 直连与 web/web_search）与 TUI 启动画面兜底值全部读 `internal/version`，不再残留硬编码版本字符串；新增测试可从任一版本号推进，README/RELEASING/docs 示例同步到 `0.5.0`。
+
 ## [0.4.0] - 2026-12-08
 
 ### 重大升级：AI Coding Agent Harness 全维度补齐（v0.4.0）

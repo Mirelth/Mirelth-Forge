@@ -1,0 +1,47 @@
+# Agent Skills
+
+技能是可按需加载的 Markdown 指令包。模型在系统提示词里只看到名称与描述，匹配任务时调用 `use_skill` 读取完整正文。
+
+## 安装内置技能
+
+```bash
+forge skills init            # 安装到 ~/.forge/skills
+forge skills init --project  # 安装到 <cwd>/.forge/skills
+forge skills init --force    # 覆盖同名技能
+forge skills list
+forge skills show code-review
+```
+
+TUI / REPL 中同样可用：`/skills init --project`、`/skills`、`/skills show code-review`。
+
+内置 18 个技能，覆盖代码审查、测试生成、缺陷定位、重构、迁移、API 设计、发布说明、文档、安全审计、性能分析、Git 规范、Go 并发、TypeScript、Python 打包、SQL 迁移、依赖升级与事故复盘。
+
+## 自定义技能
+
+目录形式（可附带引用资源）：
+
+```text
+.forge/skills/my-skill/
+├── SKILL.md
+└── refs/checklist.md
+```
+
+`SKILL.md`：
+
+```markdown
+---
+name: my-skill
+description: One line describing when to use this skill.
+---
+# My Skill
+
+Steps the model should follow...
+```
+
+单文件形式也支持：`.forge/skills/my-skill.md`。技能名只允许 `[a-z0-9_-]`，项目技能覆盖同名全局技能。
+
+## 设计建议
+
+- 描述要写“何时使用”，不要写营销文案。
+- 正文给可执行步骤和验收标准，避免泛泛而谈。
+- 大段参考资料放 `refs/`，用 `use_skill` 的 `resource` 参数按需读取。

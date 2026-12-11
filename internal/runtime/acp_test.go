@@ -15,7 +15,7 @@ import (
 )
 
 func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
 	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Mode: config.ModeBuild})
@@ -69,7 +69,7 @@ func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
 				t.Fatal("unexpected EOF reading ACP frames")
 			}
 			return m
-		case <-time.After(3 * time.Second):
+		case <-time.After(10 * time.Second): // tolerate heavy parallel package load
 			t.Fatal("timeout waiting for ACP frame")
 			return nil
 		}

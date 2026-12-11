@@ -70,6 +70,8 @@ type SessionSummary struct {
 	CurrentBranch string `json:"currentBranch"`
 	NodeCount     int    `json:"nodeCount"`
 	UpdatedAt     int64  `json:"updatedAt"`
+	// Snippet carries a matched excerpt for SearchSessions; it is not persisted.
+	Snippet string `json:"snippet,omitempty"`
 }
 
 // EstimateTokens provides a fast, CJK-aware token estimate for context budgeting.
@@ -637,25 +639,18 @@ func ListSessions(dataDir, cwdFilter string, limit int) ([]SessionSummary, error
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		var t Tree
-		if err := json.Unmarshal(raw, &t); err != nil || t.ID == "" {
+		summary, _, ok := loadSessionSummaryAndText(dataDir, filepath.Join(dir, e.Name()), info)
+		if !ok {
 			continue
 		}
-		if normFilter != "" && !strings.EqualFold(filepath.Clean(t.Cwd), normFilter) {
+		if normFilter != "" && !strings.EqualFold(filepath.Clean(summary.Cwd), normFilter) {
 			continue
 		}
-		out = append(out, SessionSummary{
-			ID:            t.ID,
-			Title:         t.Title,
-			Cwd:           t.Cwd,
-			CurrentBranch: t.CurrentBranch,
-			NodeCount:     len(t.Nodes),
-			UpdatedAt:     t.UpdatedAt,
-		})
+		out = append(out, summary)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt

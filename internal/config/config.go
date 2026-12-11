@@ -18,6 +18,30 @@ const (
 	ModePlan  Mode = "plan"
 )
 
+// Agent presets map directly to the embedded prompt packs in
+// internal/runtime/prompts/agents. "explore" is paired with Plan mode so the
+// read-only promise is enforced by the tool guard, not just the prompt.
+const (
+	AgentDefault  = "default"
+	AgentExplore  = "explore"
+	AgentWorker   = "worker"
+	AgentVerifier = "verifier"
+)
+
+// AgentPresets lists the supported top-level agent presets.
+var AgentPresets = []string{AgentDefault, AgentExplore, AgentWorker, AgentVerifier}
+
+// NormalizeAgentPreset returns a valid preset name, or "" when unknown.
+func NormalizeAgentPreset(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	for _, p := range AgentPresets {
+		if v == p {
+			return v
+		}
+	}
+	return ""
+}
+
 type ApprovalMode string
 
 const (
@@ -127,13 +151,13 @@ type Preset struct {
 }
 
 var Presets = map[string]Preset{
-	"openai":    {BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", KeyEnv: "OPENAI_API_KEY"},
-	"anthropic": {BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", KeyEnv: "ANTHROPIC_API_KEY"},
-	"gemini":    {BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", KeyEnv: "GEMINI_API_KEY"},
-	"deepseek":  {BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", KeyEnv: "DEEPSEEK_API_KEY"},
-	"qwen":      {BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus", KeyEnv: "DASHSCOPE_API_KEY"},
-	"glm":       {BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4", KeyEnv: "ZHIPU_API_KEY"},
-	"ollama":    {BaseURL: "http://localhost:11434", Model: "qwen2.5-coder:7b", KeyEnv: ""},
+	"openai":      {BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", KeyEnv: "OPENAI_API_KEY"},
+	"anthropic":   {BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", KeyEnv: "ANTHROPIC_API_KEY"},
+	"gemini":      {BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", KeyEnv: "GEMINI_API_KEY"},
+	"deepseek":    {BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", KeyEnv: "DEEPSEEK_API_KEY"},
+	"qwen":        {BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus", KeyEnv: "DASHSCOPE_API_KEY"},
+	"glm":         {BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4", KeyEnv: "ZHIPU_API_KEY"},
+	"ollama":      {BaseURL: "http://localhost:11434", Model: "qwen2.5-coder:7b", KeyEnv: ""},
 	"mistral":     {BaseURL: "https://api.mistral.ai/v1", Model: "mistral-large-latest", KeyEnv: "MISTRAL_API_KEY"},
 	"cohere":      {BaseURL: "https://api.cohere.ai/v2", Model: "command-r-plus", KeyEnv: "COHERE_API_KEY"},
 	"openrouter":  {BaseURL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", KeyEnv: "OPENROUTER_API_KEY"},
@@ -143,59 +167,81 @@ var Presets = map[string]Preset{
 }
 
 type Config struct {
-	Provider          string         `json:"provider"`
-	BaseURL           string         `json:"baseURL"`
-	APIKey            string         `json:"-"`
-	Model             string         `json:"model"`
-	ContextLength     int            `json:"contextLength"`
-	ThinkingEffort    ThinkingEffort `json:"thinkingEffort"`
-	MaxTurns          int            `json:"maxTurns"`
-	MaxTokens         int            `json:"maxTokens,omitempty"`
-	Temperature       float64        `json:"temperature"`
-	Mode              Mode           `json:"mode"`
-	Approval          ApprovalMode   `json:"approval"`
-	Cwd               string         `json:"-"`
-	DataDir           string         `json:"-"`
-	Sandbox           bool           `json:"sandbox"`
-	SandboxNetwork    bool           `json:"sandboxNetwork"`
-	MemoryPath        string         `json:"memoryPath,omitempty"`
-	SystemPromptExtra string         `json:"systemPrompt,omitempty"`
-	ResumeSession     string         `json:"-"`
+	Provider       string         `json:"provider"`
+	BaseURL        string         `json:"baseURL"`
+	APIKey         string         `json:"-"`
+	Model          string         `json:"model"`
+	ContextLength  int            `json:"contextLength"`
+	ThinkingEffort ThinkingEffort `json:"thinkingEffort"`
+	MaxTurns       int            `json:"maxTurns"`
+	MaxTokens      int            `json:"maxTokens,omitempty"`
+	Temperature    float64        `json:"temperature"`
+	Mode           Mode           `json:"mode"`
+	Approval       ApprovalMode   `json:"approval"`
+	Cwd            string         `json:"-"`
+	DataDir        string         `json:"-"`
+	Sandbox        bool           `json:"sandbox"`
+	SandboxNetwork bool           `json:"sandboxNetwork"`
+	ComputerUse    bool           `json:"computerUse"`
+	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
+	BrowserUse         bool   `json:"browserUse"`
+	ComputerUseScope   string `json:"computerUseScope"`
+	ComputerUseConfirm string `json:"computerUseConfirm"`
+	MemoryPath         string `json:"memoryPath,omitempty"`
+	// AutoMemory enables asynchronous heuristic memory extraction after turns.
+	AutoMemory        bool   `json:"autoMemory"`
+	SystemPromptExtra string `json:"systemPrompt,omitempty"`
+	ResumeSession     string `json:"-"`
+	// PromptSurface selects the surface prompt pack: tui (default), acp, agui.
+	PromptSurface string `json:"-"`
+	// PromptAgent selects the agent prompt pack: default, explore, worker, verifier.
+	PromptAgent string `json:"-"`
 }
 
 type Overrides struct {
-	Provider       string
-	BaseURL        string
-	Model          string
-	APIKey         string
-	ContextLength  int
-	ThinkingEffort ThinkingEffort
-	MaxTurns       int
-	MaxTokens      int
-	Mode           Mode
-	Approval       ApprovalMode
-	Cwd            string
-	DataDir        string
-	MemoryPath     string
-	Yes            bool
-	ResumeSession  string
+	Provider           string
+	BaseURL            string
+	Model              string
+	APIKey             string
+	ContextLength      int
+	ThinkingEffort     ThinkingEffort
+	MaxTurns           int
+	MaxTokens          int
+	Mode               Mode
+	Approval           ApprovalMode
+	Cwd                string
+	DataDir            string
+	MemoryPath         string
+	Yes                bool
+	ComputerUse        bool
+	BrowserUse         bool
+	ComputerUseScope   string
+	ComputerUseConfirm string
+	ResumeSession      string
+	PromptAgent        string
 }
 
 type fileConfig struct {
-	Provider       string         `json:"provider"`
-	BaseURL        string         `json:"baseURL"`
-	Model          string         `json:"model"`
-	ContextLength  int            `json:"contextLength,omitempty"`
-	ThinkingEffort ThinkingEffort `json:"thinkingEffort,omitempty"`
-	MaxTurns       int            `json:"maxTurns"`
-	MaxTokens      int            `json:"maxTokens"`
-	Temperature    *float64       `json:"temperature"`
-	Mode           Mode           `json:"mode"`
-	Approval       ApprovalMode   `json:"approval"`
-	Sandbox        *bool          `json:"sandbox"`
-	SandboxNetwork *bool          `json:"sandboxNetwork"`
-	MemoryPath     string         `json:"memoryPath"`
-	SystemPrompt   string         `json:"systemPrompt"`
+	Provider           string         `json:"provider"`
+	BaseURL            string         `json:"baseURL"`
+	Model              string         `json:"model"`
+	ContextLength      int            `json:"contextLength,omitempty"`
+	ThinkingEffort     ThinkingEffort `json:"thinkingEffort,omitempty"`
+	MaxTurns           int            `json:"maxTurns"`
+	MaxTokens          int            `json:"maxTokens"`
+	Temperature        *float64       `json:"temperature"`
+	Mode               Mode           `json:"mode"`
+	Approval           ApprovalMode   `json:"approval"`
+	Sandbox            *bool          `json:"sandbox"`
+	SandboxNetwork     *bool          `json:"sandboxNetwork"`
+	ComputerUse        *bool          `json:"computerUse,omitempty"`
+	BrowserUse         *bool          `json:"browserUse,omitempty"`
+	ComputerUseScope   string         `json:"computerUseScope,omitempty"`
+	ComputerUseConfirm string         `json:"computerUseConfirm,omitempty"`
+	MemoryPath         string         `json:"memoryPath"`
+	AutoMemory         *bool          `json:"autoMemory,omitempty"`
+	Agent              string         `json:"agent,omitempty"`
+	SystemPrompt       string         `json:"systemPrompt"`
 }
 
 type credentialsFile struct {
@@ -296,6 +342,43 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// Computer-use scope controls which desktop tools are registered:
+// capture (screenshot/monitors/windows), control (+ mouse), or full (+ keyboard).
+const (
+	ComputerScopeCapture = "capture"
+	ComputerScopeControl = "control"
+	ComputerScopeFull    = "full"
+
+	ComputerConfirmSession = "session"
+	ComputerConfirmAlways  = "always"
+)
+
+// NormalizeComputerScope returns a valid scope, defaulting to full.
+func NormalizeComputerScope(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case ComputerScopeCapture:
+		return ComputerScopeCapture
+	case ComputerScopeControl:
+		return ComputerScopeControl
+	case ComputerScopeFull, "":
+		return ComputerScopeFull
+	default:
+		return ""
+	}
+}
+
+// NormalizeComputerConfirm returns a valid confirmation mode, defaulting to session.
+func NormalizeComputerConfirm(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case ComputerConfirmAlways:
+		return ComputerConfirmAlways
+	case ComputerConfirmSession, "":
+		return ComputerConfirmSession
+	default:
+		return ""
+	}
 }
 
 func Load(ov Overrides) Config {
@@ -421,6 +504,15 @@ func Load(ov Overrides) Config {
 	if ov.Mode == ModePlan || ov.Mode == ModeBuild {
 		mode = ov.Mode
 	}
+	agent := NormalizeAgentPreset(firstNonEmpty(ov.PromptAgent, fc.Agent, AgentDefault))
+	if agent == "" {
+		agent = AgentDefault
+	}
+	if agent == AgentExplore {
+		// The explore preset is read-only by contract; enforce it even when
+		// the saved config says build.
+		mode = ModePlan
+	}
 
 	approval := ApprovalWrites
 	if fc.Approval == ApprovalAll || fc.Approval == ApprovalWrites || fc.Approval == ApprovalNever {
@@ -442,27 +534,83 @@ func Load(ov Overrides) Config {
 		sandboxNet = *fc.SandboxNetwork
 	}
 
+	computerUse := false
+	if fc.ComputerUse != nil {
+		computerUse = *fc.ComputerUse
+	}
+	if ov.ComputerUse {
+		computerUse = true
+	}
+	browserUse := false
+	if fc.BrowserUse != nil {
+		browserUse = *fc.BrowserUse
+	}
+	if ov.BrowserUse {
+		browserUse = true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_BROWSER"))) {
+	case "1", "on", "true", "yes":
+		browserUse = true
+	case "0", "off", "false", "no":
+		browserUse = false
+	}
+	computerScope := NormalizeComputerScope(fc.ComputerUseScope)
+	if computerScope == "" {
+		computerScope = ComputerScopeFull
+	}
+	if ov.ComputerUseScope != "" {
+		if v := NormalizeComputerScope(ov.ComputerUseScope); v != "" {
+			computerScope = v
+		}
+	}
+	computerConfirm := NormalizeComputerConfirm(fc.ComputerUseConfirm)
+	if computerConfirm == "" {
+		computerConfirm = ComputerConfirmSession
+	}
+	if ov.ComputerUseConfirm != "" {
+		if v := NormalizeComputerConfirm(ov.ComputerUseConfirm); v != "" {
+			computerConfirm = v
+		}
+	}
+
 	memPath := firstNonEmpty(ov.MemoryPath, fc.MemoryPath, filepath.Join(dataDir, "memory.db"))
 
+	autoMemory := true
+	if fc.AutoMemory != nil {
+		autoMemory = *fc.AutoMemory
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_AUTO_MEMORY"))) {
+	case "0", "off", "false", "no":
+		autoMemory = false
+	case "1", "on", "true", "yes":
+		autoMemory = true
+	}
+
 	return Config{
-		Provider:          provider,
-		BaseURL:           baseURL,
-		APIKey:            apiKey,
-		Model:             model,
-		ContextLength:     contextLength,
-		ThinkingEffort:    thinking,
-		MaxTurns:          maxTurns,
-		MaxTokens:         maxTokens,
-		Temperature:       temp,
-		Mode:              mode,
-		Approval:          approval,
-		Cwd:               cwd,
-		DataDir:           dataDir,
-		Sandbox:           sandbox,
-		SandboxNetwork:    sandboxNet,
-		MemoryPath:        memPath,
-		SystemPromptExtra: fc.SystemPrompt,
-		ResumeSession:     ov.ResumeSession,
+		Provider:           provider,
+		BaseURL:            baseURL,
+		APIKey:             apiKey,
+		Model:              model,
+		ContextLength:      contextLength,
+		ThinkingEffort:     thinking,
+		MaxTurns:           maxTurns,
+		MaxTokens:          maxTokens,
+		Temperature:        temp,
+		Mode:               mode,
+		Approval:           approval,
+		Cwd:                cwd,
+		DataDir:            dataDir,
+		Sandbox:            sandbox,
+		SandboxNetwork:     sandboxNet,
+		ComputerUse:        computerUse,
+		BrowserUse:         browserUse,
+		ComputerUseScope:   computerScope,
+		ComputerUseConfirm: computerConfirm,
+		MemoryPath:         memPath,
+		AutoMemory:         autoMemory,
+		SystemPromptExtra:  fc.SystemPrompt,
+		PromptAgent:        agent,
+		ResumeSession:      ov.ResumeSession,
 	}
 }
 
@@ -472,20 +620,26 @@ func SaveNonSensitive(cfg Config) error {
 		return err
 	}
 	fc := fileConfig{
-		Provider:       cfg.Provider,
-		BaseURL:        cfg.BaseURL,
-		Model:          cfg.Model,
-		ContextLength:  cfg.ContextLength,
-		ThinkingEffort: cfg.ThinkingEffort,
-		MaxTurns:       cfg.MaxTurns,
-		MaxTokens:      cfg.MaxTokens,
-		Temperature:    &cfg.Temperature,
-		Mode:           cfg.Mode,
-		Approval:       cfg.Approval,
-		Sandbox:        &cfg.Sandbox,
-		SandboxNetwork: &cfg.SandboxNetwork,
-		MemoryPath:     cfg.MemoryPath,
-		SystemPrompt:   cfg.SystemPromptExtra,
+		Provider:           cfg.Provider,
+		BaseURL:            cfg.BaseURL,
+		Model:              cfg.Model,
+		ContextLength:      cfg.ContextLength,
+		ThinkingEffort:     cfg.ThinkingEffort,
+		MaxTurns:           cfg.MaxTurns,
+		MaxTokens:          cfg.MaxTokens,
+		Temperature:        &cfg.Temperature,
+		Mode:               cfg.Mode,
+		Approval:           cfg.Approval,
+		Sandbox:            &cfg.Sandbox,
+		SandboxNetwork:     &cfg.SandboxNetwork,
+		ComputerUse:        &cfg.ComputerUse,
+		BrowserUse:         &cfg.BrowserUse,
+		ComputerUseScope:   cfg.ComputerUseScope,
+		ComputerUseConfirm: cfg.ComputerUseConfirm,
+		MemoryPath:         cfg.MemoryPath,
+		AutoMemory:         &cfg.AutoMemory,
+		Agent:              cfg.PromptAgent,
+		SystemPrompt:       cfg.SystemPromptExtra,
 	}
 	raw, err := json.MarshalIndent(fc, "", "  ")
 	if err != nil {
@@ -493,6 +647,46 @@ func SaveNonSensitive(cfg Config) error {
 	}
 	target := filepath.Join(cfg.DataDir, "config.json")
 	return os.WriteFile(target, append(raw, '\n'), 0o600)
+}
+
+type providerFactory func(synth.Config) (synth.Provider, error)
+
+// providerFactories is the single place that maps a provider name to its
+// constructor. OpenAI-compatible providers (including openrouter and
+// siliconflow) share the OpenAI constructor; unknown names also fall back to
+// it so a custom endpoint only needs a --base-url and a model name.
+var providerFactories = map[string]providerFactory{
+	"ollama": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewOllamaProvider(c)
+	},
+	"anthropic": newAnthropicProvider,
+	"gemini": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewGeminiProvider(c)
+	},
+	"deepseek": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewDeepSeekProvider(c)
+	},
+	"qwen": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewQwenProvider(c)
+	},
+	"glm": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewGLMProvider(c)
+	},
+	"mistral": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewMistralProvider(c)
+	},
+	"cohere": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewCohereProvider(c)
+	},
+	"openai": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewOpenAIProvider(c)
+	},
+	"openrouter": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewOpenAIProvider(c)
+	},
+	"siliconflow": func(c synth.Config) (synth.Provider, error) {
+		return synth.NewOpenAIProvider(c)
+	},
 }
 
 // BuildProvider constructs a Synth v8.0 LLM Provider wrapped in ResilientProvider for remote calls.
@@ -518,48 +712,35 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 		Extra:       extra,
 	}
 
-	var p synth.Provider
-	var err error
-	switch cfg.Provider {
-	case "demo", "mock":
-		return synth.NewDemoProvider(), nil
-	case "ollama":
-		p, err = synth.NewOllamaProvider(llmCfg)
-		if err != nil {
-			return nil, err
-		}
-		return p, nil
-	case "anthropic":
-		p, err = newAnthropicProvider(llmCfg)
-	case "gemini":
-		p, err = synth.NewGeminiProvider(llmCfg)
-	case "deepseek":
-		p, err = synth.NewDeepSeekProvider(llmCfg)
-	case "qwen":
-		p, err = synth.NewQwenProvider(llmCfg)
-	case "glm":
-		p, err = synth.NewGLMProvider(llmCfg)
-	case "mistral":
-		p, err = synth.NewMistralProvider(llmCfg)
-	case "cohere":
-		p, err = synth.NewCohereProvider(llmCfg)
-	case "openai", "":
-		p, err = synth.NewOpenAIProvider(llmCfg)
-	default:
-		// Treat unknown custom provider names as OpenAI-compatible endpoints
-		p, err = synth.NewOpenAIProvider(llmCfg)
+	if cfg.Provider == "" {
+		cfg.Provider = "openai"
 	}
+	if cfg.Provider == "demo" || cfg.Provider == "mock" {
+		return synth.NewDemoProvider(), nil
+	}
+	factory := providerFactories[cfg.Provider]
+	if factory == nil {
+		// Unknown custom provider names are OpenAI-compatible endpoints.
+		factory = func(c synth.Config) (synth.Provider, error) {
+			return synth.NewOpenAIProvider(c)
+		}
+	}
+	p, err := factory(llmCfg)
 	if err != nil {
 		return nil, err
 	}
-	rp, rerr := synth.NewResilientProvider(p, synth.DefaultResilientConfig())
-	if rerr != nil {
-		return p, nil
+	direct, hasCacheStats := p.(CacheStatsProvider)
+	if rp, rerr := synth.NewResilientProvider(p, synth.DefaultResilientConfig()); rerr == nil {
+		p = rp
 	}
-	if csp, ok := p.(CacheStatsProvider); ok {
-		return &cacheAwareProvider{Provider: rp, cache: csp}, nil
+	if hasCacheStats {
+		// Keep the original provider as the cache-stats source: the resilient
+		// wrapper does not forward optional interfaces.
+		p = &cacheAwareProvider{Provider: p, cache: direct}
 	}
-	return rp, nil
+	// Single-request tool calls: stream with tool schemas and answer the
+	// following CallTools from the captured result (see streamtools.go).
+	return newToolStreamProvider(p, cfg), nil
 }
 
 type cacheAwareProvider struct {
@@ -583,6 +764,11 @@ func BuildMultimodalProvider(cfg Config) (synth.MultimodalProvider, error) {
 		strings.HasPrefix(lower, "http://127.0.0.1") ||
 		strings.HasPrefix(lower, "http://[::1]")
 	if cfg.APIKey == "" && !isLocalhost {
+		return nil, nil
+	}
+	// A model explicitly catalogued without vision must not receive image
+	// payloads; the engine falls back to text and warns instead.
+	if !ModelSupports(cfg.Model, "vision") {
 		return nil, nil
 	}
 	llmCfg := synth.Config{

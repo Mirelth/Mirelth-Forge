@@ -4,6 +4,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,5 +57,5 @@ close access f`, dst)
 		}
 	}
 	_ = os.Remove(dst)
-	return "", fmt.Errorf("未检测到剪贴板图片（macOS 可装 pngpaste，Linux 可装 wl-paste/xclip）")
+	return "", fmt.Errorf(i18n.T("未检测到剪贴板图片（macOS 可装 pngpaste，Linux 可装 wl-paste/xclip）"))
 }

@@ -16,11 +16,13 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 )
 
 // ServeACP runs a standard Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio
 // compatible with Zed, JetBrains, Neovim, and external ACP orchestrators.
 func ServeACP(ctx context.Context, cfg config.Config) int {
+	cfg.PromptSurface = "acp"
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(_ tools.ApprovalPrompt) tools.ApprovalChoice { return tools.ChoiceNo },
 	})
@@ -305,7 +307,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					"agentInfo": map[string]any{
 						"name":    "forge",
 						"title":   "Forge (Mirelth-Synth v8.0)",
-						"version": "0.3.0",
+						"version": forgeversion.Get(),
 					},
 					"agentCapabilities": map[string]any{
 						"loadSession": true,

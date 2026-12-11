@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -124,7 +125,7 @@ func guardedSearchHTTP(ctx context.Context, targetURL string, headers map[string
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; forge-go/0.3.0)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; forge-go/"+forgeversion.Get()+")")
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

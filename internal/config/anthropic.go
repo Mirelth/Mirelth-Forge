@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -130,7 +131,7 @@ func (p *nativeAnthropicProvider) doJSON(ctx context.Context, payload map[string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", p.cfg.APIKey)
 	req.Header.Set("anthropic-version", anthropicAPIVersionHeader)
-	req.Header.Set("User-Agent", "forge-go/0.4.0")
+	req.Header.Set("User-Agent", "forge-go/"+forgeversion.Get())
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {

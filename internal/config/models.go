@@ -17,8 +17,51 @@ type ModelSpec struct {
 	PromptPricePer1M     float64
 	CompletionPricePer1M float64
 	CacheReadPer1M       float64
+	ToolCall             bool
 	Vision               bool
 	Reasoning            bool
+}
+
+// Capabilities returns the model's advertised capability labels for /model and
+// the catalog. "cache" means a discounted cache-read price is known.
+// ModelSupports reports whether the named model advertises the given capability
+// ("tools", "thinking", "vision", "cache"). Models outside both the curated and
+// embedded catalogs are assumed capable so custom endpoints keep every feature
+// unless their metadata says otherwise.
+func ModelSupports(model, capability string) bool {
+	spec, ok := LookupModel(model)
+	if !ok {
+		return true
+	}
+	switch capability {
+	case "tools":
+		return spec.ToolCall
+	case "thinking":
+		return spec.Reasoning
+	case "vision":
+		return spec.Vision
+	case "cache":
+		return spec.CacheReadPer1M > 0
+	default:
+		return false
+	}
+}
+
+func (m ModelSpec) Capabilities() []string {
+	var out []string
+	if m.ToolCall {
+		out = append(out, "tools")
+	}
+	if m.Reasoning {
+		out = append(out, "thinking")
+	}
+	if m.Vision {
+		out = append(out, "vision")
+	}
+	if m.CacheReadPer1M > 0 {
+		out = append(out, "cache")
+	}
+	return out
 }
 
 var ModelCatalog = []ModelSpec{
@@ -68,6 +111,7 @@ func LookupModel(model string) (ModelSpec, bool) {
 	}
 	for _, m := range ModelCatalog {
 		if strings.ToLower(m.ID) == low {
+			m.ToolCall = true
 			return m, true
 		}
 	}
@@ -76,6 +120,7 @@ func LookupModel(model string) (ModelSpec, bool) {
 		tail := low[idx+1:]
 		for _, m := range ModelCatalog {
 			if strings.ToLower(m.ID) == tail {
+				m.ToolCall = true
 				return m, true
 			}
 		}
@@ -91,7 +136,14 @@ func LookupModel(model string) (ModelSpec, bool) {
 		}
 	}
 	if bestIdx >= 0 {
-		return ModelCatalog[bestIdx], true
+		m := ModelCatalog[bestIdx]
+		m.ToolCall = true
+		return m, true
+	}
+	// Fall back to the embedded models.dev directory for context/pricing of
+	// providers and models not in the curated table.
+	if m, ok := LookupCatalogModel(model); ok {
+		return m.Spec(), true
 	}
 	return ModelSpec{}, false
 }

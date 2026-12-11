@@ -14,6 +14,7 @@ type AuditEntry struct {
 	SessionID    string `json:"sessionId,omitempty"`
 	Branch       string `json:"branch,omitempty"`
 	Tool         string `json:"tool"`
+	Target       string `json:"target,omitempty"` // file path, command, or URL (redacted, truncated)
 	ReadOnly     bool   `json:"readOnly"`
 	Tainted      bool   `json:"tainted,omitempty"`
 	Decision     string `json:"decision"` // allow | ask | deny | plan_blocked | hook_blocked

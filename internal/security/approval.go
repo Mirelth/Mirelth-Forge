@@ -162,6 +162,8 @@ func RuleFor(name string, args map[string]any) *ApprovalRule {
 		return &ApprovalRule{Tool: "write", Pattern: pat, Label: "write:" + pat, Scope: ScopeSession}
 	case strings.HasPrefix(name, "mcp__"):
 		return &ApprovalRule{Tool: "mcp", Pattern: name, Label: "mcp:" + name, Scope: ScopeSession}
+	case strings.HasPrefix(name, "computer_"):
+		return &ApprovalRule{Tool: "computer", Pattern: "*", Label: "computer:*", Scope: ScopeSession}
 	default:
 		return &ApprovalRule{Tool: name, Pattern: "*", Label: name + ":*", Scope: ScopeSession}
 	}
@@ -218,6 +220,13 @@ func ruleToolMatches(ruleTool, name string) bool {
 	}
 	if ruleTool == "mcp" {
 		return strings.HasPrefix(name, "mcp__")
+	}
+	if ruleTool == "computer" {
+		return strings.HasPrefix(name, "computer_")
+	}
+	if ruleTool == "computer_action" {
+		return strings.HasPrefix(name, "computer_") &&
+			name != "computer_displays" && name != "computer_windows"
 	}
 	return false
 }

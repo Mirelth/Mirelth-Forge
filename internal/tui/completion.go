@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 )
 
 type CompletionItem struct {
@@ -57,6 +58,7 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/models", Label: "/models [服务商]", Detail: "查看内置模型目录、上下文与价格"},
 	{Insert: "/provider", Label: "/provider <名称>", Detail: "切换 Synth LLM 服务商"},
 	{Insert: "/clear", Label: "/clear", Detail: "清空屏幕对话视图（保留会话树）"},
+	{Insert: "/language", Label: "/language [zh|en]", Detail: "切换界面语言（zh / en），立即生效并记住选择"},
 	{Insert: "/help", Label: "/help", Detail: "显示全部斜杠命令与快捷键"},
 	{Insert: "/quit", Label: "/quit", Detail: "退出 Forge"},
 }
@@ -78,6 +80,8 @@ func ComputeCompletionsWithExtras(cwd string, ed *InputEditor, extraSlash []Comp
 		for _, item := range SlashCatalog {
 			if strings.HasPrefix(strings.ToLower(item.Insert), low) {
 				seen[strings.ToLower(item.Insert)] = true
+				item.Label = i18n.T(item.Label)
+				item.Detail = i18n.T(item.Detail)
 				items = append(items, item)
 			}
 		}

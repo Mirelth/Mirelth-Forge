@@ -303,3 +303,27 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+func TestAgentPresetNormalizationAndMode(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Load(Overrides{DataDir: dir, Cwd: dir, PromptAgent: "explore", Mode: ModeBuild})
+	if cfg.PromptAgent != AgentExplore {
+		t.Fatalf("PromptAgent = %q, want explore", cfg.PromptAgent)
+	}
+	if cfg.Mode != ModePlan {
+		t.Fatalf("explore preset must force Plan mode, got %q", cfg.Mode)
+	}
+
+	cfg = Load(Overrides{DataDir: dir, Cwd: dir, PromptAgent: "worker", Mode: ModeBuild})
+	if cfg.PromptAgent != AgentWorker || cfg.Mode != ModeBuild {
+		t.Fatalf("worker preset = %q/%q, want worker/build", cfg.PromptAgent, cfg.Mode)
+	}
+
+	cfg = Load(Overrides{DataDir: dir, Cwd: dir, PromptAgent: "not-a-preset"})
+	if cfg.PromptAgent != AgentDefault {
+		t.Fatalf("unknown preset should fall back to default, got %q", cfg.PromptAgent)
+	}
+	if NormalizeAgentPreset("VERIFIER") != AgentVerifier {
+		t.Fatal("NormalizeAgentPreset should be case-insensitive")
+	}
+}

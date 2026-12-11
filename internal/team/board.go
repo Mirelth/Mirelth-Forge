@@ -18,24 +18,24 @@ const (
 )
 
 type WorkerState struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Role          string        `json:"role"`
-	Model         string        `json:"model"`
-	Thinking      string        `json:"thinking,omitempty"`
-	ReadOnly      bool          `json:"readOnly"`
-	WorktreePath  string        `json:"worktreePath,omitempty"`
-	ChangedFiles  []string      `json:"changedFiles,omitempty"`
-	PatchText     string        `json:"patchText,omitempty"`
-	PatchApplied  bool          `json:"patchApplied,omitempty"`
-	Task          string        `json:"task"`
-	Status        WorkerStatus  `json:"status"`
-	StartedAt     time.Time     `json:"startedAt,omitempty"`
-	FinishedAt    time.Time     `json:"finishedAt,omitempty"`
-	Duration      time.Duration `json:"duration,omitempty"`
-	Summary       string        `json:"summary,omitempty"`
-	FullOutput    string        `json:"fullOutput,omitempty"`
-	Error         string        `json:"error,omitempty"`
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	Role         string        `json:"role"`
+	Model        string        `json:"model"`
+	Thinking     string        `json:"thinking,omitempty"`
+	ReadOnly     bool          `json:"readOnly"`
+	WorktreePath string        `json:"worktreePath,omitempty"`
+	ChangedFiles []string      `json:"changedFiles,omitempty"`
+	PatchText    string        `json:"patchText,omitempty"`
+	PatchApplied bool          `json:"patchApplied,omitempty"`
+	Task         string        `json:"task"`
+	Status       WorkerStatus  `json:"status"`
+	StartedAt    time.Time     `json:"startedAt,omitempty"`
+	FinishedAt   time.Time     `json:"finishedAt,omitempty"`
+	Duration     time.Duration `json:"duration,omitempty"`
+	Summary      string        `json:"summary,omitempty"`
+	FullOutput   string        `json:"fullOutput,omitempty"`
+	Error        string        `json:"error,omitempty"`
 }
 
 type BoardMessage struct {

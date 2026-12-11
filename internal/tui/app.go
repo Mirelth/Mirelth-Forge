@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,6 +52,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	inFD := int(os.Stdin.Fd())
 	outFD := int(os.Stdout.Fd())
 
+	i18n.Init(cfg.DataDir)
+
 	msgCh := make(chan tuiMsg, 128)
 	var eng *runtime.Engine
 
@@ -75,7 +78,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		AllowUnconfigured: true,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "启动失败：%v\n", err)
+		fmt.Fprintf(os.Stderr, i18n.T("启动失败：%v\n"), err)
 		return 1
 	}
 	defer eng.Close()
@@ -108,7 +111,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	m.PendingImages = append(m.PendingImages, initialImages...)
 	wantSetupOnStart := openSetup || config.NeedsOnboarding(eng.Cfg)
 	if notice := mcpext.PendingProjectNotice(eng.Cfg); notice != "" {
-		m.AppendEntry(RoleNotice, "", "[mcp] "+notice+"（可用 /mcp-trust 信任）")
+		m.AppendEntry(RoleNotice, "", "[mcp] "+notice+i18n.T("（可用 /mcp-trust 信任）"))
 	}
 	if hnotice := tools.PendingHooksNotice(eng.Cfg); hnotice != "" {
 		m.AppendEntry(RoleNotice, "", "[hooks] "+hnotice)
@@ -119,14 +122,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	refreshBanner := func() {
 		if eng.Cfg.Provider == "demo" || eng.Cfg.Provider == "mock" {
 			m.Banner = &BannerCard{
-				Title: "当前处于离线演示模式（DemoProvider）",
-				Body:  "输入 /setup 或按 Ctrl+G 可配置服务商、API Key、接口地址、上下文长度与思考强度，立即接入真实模型。",
+				Title: i18n.T("当前处于离线演示模式（DemoProvider）"),
+				Body:  i18n.T("输入 /setup 或按 Ctrl+G 可配置服务商、API Key、接口地址、上下文长度与思考强度，立即接入真实模型。"),
 				Hint:  "esc to dismiss",
 			}
 		} else if warn := config.Warning(eng.Cfg); warn != "" {
 			m.Banner = &BannerCard{
-				Title: "尚未完成模型环境配置",
-				Body:  warn + " 输入 /setup 或按 Ctrl+G 可直接交互填写。",
+				Title: i18n.T("尚未完成模型环境配置"),
+				Body:  warn + i18n.T(" 输入 /setup 或按 Ctrl+G 可直接交互填写。"),
 				Hint:  "esc to dismiss",
 			}
 		} else {
@@ -174,11 +177,11 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			case "assistant":
 				m.AppendEntry(RoleAssistant, "", n.Content)
 			case "summary":
-				m.AppendEntry(RoleNotice, "上下文压缩摘要", n.Content)
+				m.AppendEntry(RoleNotice, i18n.T("上下文压缩摘要"), n.Content)
 			}
 		}
 		sid, br, _ := eng.Tree.SnapshotMeta()
-		m.StatusNote = fmt.Sprintf("已恢复会话 %s（%s）", sid, br)
+		m.StatusNote = fmt.Sprintf(i18n.T("已恢复会话 %s（%s）"), sid, br)
 	}
 
 	// Startup splash animation driver (~630ms, skippable on any keypress)
@@ -507,7 +510,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 					m.AppendEntry(RoleNotice, "", "[ref] "+wmsg)
 				}
 				if ev.out.SnapshotID > 0 {
-					m.AppendEntry(RoleNotice, "", fmt.Sprintf("✓ 已建快照 #%d（/undo %d 可回滚文件与对话）", ev.out.SnapshotID, ev.out.SnapshotID))
+					m.AppendEntry(RoleNotice, "", fmt.Sprintf(i18n.T("✓ 已建快照 #%d（/undo %d 可回滚文件与对话）"), ev.out.SnapshotID, ev.out.SnapshotID))
 				}
 			}
 			if ev.err != nil {
@@ -641,7 +644,7 @@ func handleKeyEvent(
 	if m.Setup != nil {
 		if k.Kind == KeyCtrlC {
 			m.Setup = nil
-			m.StatusNote = "已取消配置向导（随时输入 /setup 或按 Ctrl+G 重新打开）"
+			m.StatusNote = i18n.T("已取消配置向导（随时输入 /setup 或按 Ctrl+G 重新打开）")
 			return false
 		}
 		saved, closed := m.Setup.HandleKey(k, eng.Cfg.DataDir)
@@ -649,22 +652,22 @@ func handleKeyEvent(
 			nextCfg := m.Setup.BuildConfig(eng.Cfg)
 			saveCred := m.Setup.SaveCredential
 			if err := eng.ApplyConfig(nextCfg, true, saveCred); err != nil {
-				m.Setup.ErrMsg = "应用配置失败：" + err.Error()
+				m.Setup.ErrMsg = i18n.T("应用配置失败：") + err.Error()
 				return false
 			}
 			m.Setup = nil
 			refreshBanner()
-			m.StatusNote = fmt.Sprintf("已更新配置：%s / %s · %s · %s",
+			m.StatusNote = fmt.Sprintf(i18n.T("已更新配置：%s / %s · %s · %s"),
 				eng.Cfg.Provider, eng.Cfg.Model, eng.Cfg.ThinkingEffort, config.FormatContextLength(eng.Cfg.ContextLength))
 			m.AppendEntry(RoleNotice, "", fmt.Sprintf(
-				"✓ 环境配置已生效并保存（服务商: %s · 模型: %s · 上下文: %s · 思考强度: %s）",
+				i18n.T("✓ 环境配置已生效并保存（服务商: %s · 模型: %s · 上下文: %s · 思考强度: %s）"),
 				eng.Cfg.Provider, eng.Cfg.Model, config.FormatContextLength(eng.Cfg.ContextLength), eng.Cfg.ThinkingEffort,
 			))
 			return false
 		}
 		if closed {
 			m.Setup = nil
-			m.StatusNote = "已跳过配置向导（输入 /setup 或按 Ctrl+G 可随时配置）"
+			m.StatusNote = i18n.T("已跳过配置向导（输入 /setup 或按 Ctrl+G 可随时配置）")
 		}
 		return false
 	}
@@ -690,40 +693,56 @@ func handleKeyEvent(
 				switch kind {
 				case "tree":
 					if err := eng.Tree.Checkout(sel.ID); err != nil {
-						m.AppendEntry(RoleError, "", "切换节点失败："+err.Error())
+						m.AppendEntry(RoleError, "", i18n.T("切换节点失败：")+err.Error())
 					} else {
 						_ = eng.RebuildAgent()
 						_ = eng.SyncMemoryFromTree(ctx)
 						hydrateFromTree(eng, m)
 						_, br, head := eng.Tree.SnapshotMeta()
-						m.StatusNote = fmt.Sprintf("已切换到分支 %s (HEAD=%s)", br, head)
+						m.StatusNote = fmt.Sprintf(i18n.T("已切换到分支 %s (HEAD=%s)"), br, head)
 					}
+				case "model":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/model "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
 				case "resume":
 					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
 					if err != nil {
-						m.AppendEntry(RoleError, "", "加载会话失败："+err.Error())
+						m.AppendEntry(RoleError, "", i18n.T("加载会话失败：")+err.Error())
 					} else if err := eng.ResumeSession(ctx, loaded); err != nil {
-						m.AppendEntry(RoleError, "", "恢复会话失败："+err.Error())
+						m.AppendEntry(RoleError, "", i18n.T("恢复会话失败：")+err.Error())
 					} else {
 						hydrateFromTree(eng, m)
-						m.StatusNote = fmt.Sprintf("已恢复会话 %s (%s)", loaded.ID, loaded.CurrentBranch)
+						m.StatusNote = fmt.Sprintf(i18n.T("已恢复会话 %s (%s)"), loaded.ID, loaded.CurrentBranch)
 					}
 				}
 			} else {
 				m.Picker = nil
 			}
+		case KeyBackspace:
+			if m.Picker.Kind == "model" && len(m.Picker.Filter) > 0 {
+				rs := []rune(m.Picker.Filter)
+				m.Picker.Filter = string(rs[:len(rs)-1])
+				filterModelPicker(m.Picker)
+			}
 		case KeyRune:
+			if m.Picker.Kind == "model" {
+				m.Picker.Filter += string(k.Rune)
+				filterModelPicker(m.Picker)
+				return false
+			}
 			if m.Picker.Kind == "tree" && (k.Rune == 'f' || k.Rune == 'F') && len(m.Picker.Items) > 0 {
 				sel := m.Picker.Items[m.Picker.Idx]
 				m.Picker = nil
 				branchName := fmt.Sprintf("fork-%s-%d", sel.ID, time.Now().Unix()%1000)
 				if err := eng.Tree.Fork(branchName, sel.ID); err != nil {
-					m.AppendEntry(RoleError, "", "分叉失败："+err.Error())
+					m.AppendEntry(RoleError, "", i18n.T("分叉失败：")+err.Error())
 				} else {
 					_ = eng.RebuildAgent()
 					_ = eng.SyncMemoryFromTree(ctx)
 					hydrateFromTree(eng, m)
-					m.StatusNote = fmt.Sprintf("已从 %s 分叉新分支 %s", sel.ID, branchName)
+					m.StatusNote = fmt.Sprintf(i18n.T("已从 %s 分叉新分支 %s"), sel.ID, branchName)
 				}
 			}
 		}
@@ -735,13 +754,13 @@ func handleKeyEvent(
 	case KeyCtrlC:
 		if m.Streaming && *turnCancel != nil {
 			(*turnCancel)()
-			m.StatusNote = "正在中止当前推理..."
+			m.StatusNote = i18n.T("正在中止当前推理...")
 			return false
 		}
 		if m.Input.Len() > 0 {
 			m.Input.Clear()
 			m.CloseCompletions()
-			m.StatusNote = "已清空输入（再按 Ctrl+C 退出）"
+			m.StatusNote = i18n.T("已清空输入（再按 Ctrl+C 退出）")
 			m.LastCtrlC = time.Now()
 			return false
 		}
@@ -750,7 +769,7 @@ func handleKeyEvent(
 			return true
 		}
 		m.LastCtrlC = time.Now()
-		m.StatusNote = "再按一次 Ctrl+C 退出"
+		m.StatusNote = i18n.T("再按一次 Ctrl+C 退出")
 		return false
 	case KeyCtrlD:
 		if m.Input.Len() == 0 && !m.Streaming {
@@ -766,7 +785,7 @@ func handleKeyEvent(
 		return false
 	case KeyCtrlL:
 		m.ClearTranscript()
-		m.StatusNote = "已清屏（会话树保留）"
+		m.StatusNote = i18n.T("已清屏（会话树保留）")
 		return false
 	case KeyCtrlT:
 		m.ToggleThoughts()
@@ -779,16 +798,16 @@ func handleKeyEvent(
 			m.StatusNote = perr.Error()
 		} else {
 			m.PendingImages = append(m.PendingImages, imgPath)
-			m.StatusNote = "已从剪贴板贴图：" + filepath.Base(imgPath)
+			m.StatusNote = i18n.T("已从剪贴板贴图：") + filepath.Base(imgPath)
 		}
 		return false
 	case KeyCtrlX:
 		if !m.Streaming {
 			if txt, ok, eerr := openExternalEditor(m.Input.Text()); eerr != nil {
-				m.StatusNote = "外部编辑器失败：" + eerr.Error()
+				m.StatusNote = i18n.T("外部编辑器失败：") + eerr.Error()
 			} else if ok {
 				m.Input.Set(txt)
-				m.StatusNote = "已从外部编辑器载入内容"
+				m.StatusNote = i18n.T("已从外部编辑器载入内容")
 			}
 		}
 		return false
@@ -808,7 +827,7 @@ func handleKeyEvent(
 		}
 		if m.Streaming && *turnCancel != nil {
 			(*turnCancel)()
-			m.StatusNote = "已发送中止信号"
+			m.StatusNote = i18n.T("已发送中止信号")
 			return false
 		}
 		if m.ShowTeamPanel {
@@ -872,8 +891,8 @@ func handleKeyEvent(
 		if m.Streaming {
 			m.Input.PushHistory(line)
 			eng.Steer(line)
-			m.AppendEntry(RoleNotice, "", "⚡ 已注入实时纠偏指令："+line)
-			m.StatusNote = "⚡ 已注入实时纠偏指令（将在当前工具完成后生效）"
+			m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已注入实时纠偏指令：")+line)
+			m.StatusNote = i18n.T("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）")
 			return false
 		}
 		if strings.HasPrefix(line, "!") {
@@ -883,7 +902,7 @@ func handleKeyEvent(
 				m.AppendEntry(RoleUser, "", line)
 				res := runtime.RunQuickShell(ctx, eng, cmdText)
 				m.AppendEntry(RoleTool, "! "+cmdText, res)
-				m.StatusNote = "本地命令输出已注入上下文"
+				m.StatusNote = i18n.T("本地命令输出已注入上下文")
 			}
 			return false
 		}
@@ -893,7 +912,7 @@ func handleKeyEvent(
 			firstCmd := strings.ToLower(fields[0])
 			if firstCmd == "/clear" {
 				m.ClearTranscript()
-				m.StatusNote = "已清空屏幕显示"
+				m.StatusNote = i18n.T("已清空屏幕显示")
 				return false
 			}
 			if firstCmd == "/setup" || firstCmd == "/config" {
@@ -910,21 +929,25 @@ func handleKeyEvent(
 					m.AppendEntry(RoleError, "", perr.Error())
 				} else {
 					m.PendingImages = append(m.PendingImages, imgPath)
-					m.StatusNote = "已从剪贴板贴图：" + filepath.Base(imgPath)
+					m.StatusNote = i18n.T("已从剪贴板贴图：") + filepath.Base(imgPath)
 				}
 				return false
 			}
 			if firstCmd == "/editor" {
 				if txt, ok, eerr := openExternalEditor(""); eerr != nil {
-					m.AppendEntry(RoleError, "", "外部编辑器失败："+eerr.Error())
+					m.AppendEntry(RoleError, "", i18n.T("外部编辑器失败：")+eerr.Error())
 				} else if ok {
 					m.Input.Set(txt)
-					m.StatusNote = "已从外部编辑器载入内容"
+					m.StatusNote = i18n.T("已从外部编辑器载入内容")
 				}
 				return false
 			}
 			if firstCmd == "/mouse" {
 				toggleMouseCapture(m)
+				return false
+			}
+			if firstCmd == "/model" && len(fields) == 1 {
+				m.Picker = buildModelPicker(eng.Cfg)
 				return false
 			}
 			if (firstCmd == "/resume" || firstCmd == "/sessions") && len(fields) == 1 {
@@ -948,7 +971,7 @@ func handleKeyEvent(
 				}
 			}
 			if cmdSpec, expanded, ok := runtime.ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
-				m.StatusNote = fmt.Sprintf("执行自定义命令 /%s (%s)", cmdSpec.Name, cmdSpec.Source)
+				m.StatusNote = fmt.Sprintf(i18n.T("执行自定义命令 /%s (%s)"), cmdSpec.Name, cmdSpec.Source)
 				startTurn(expanded)
 				return false
 			}
@@ -970,7 +993,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				"快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出")
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""
@@ -1029,10 +1052,10 @@ func toggleMouseCapture(m *Model) {
 	m.MouseCapture = !m.MouseCapture
 	if m.MouseCapture {
 		_, _ = os.Stdout.WriteString("\x1b[?1000h\x1b[?1006h")
-		m.StatusNote = "已开启鼠标滚轮捕获（Alt+M 可切回终端原生划选复制）"
+		m.StatusNote = i18n.T("已开启鼠标滚轮捕获（Alt+M 可切回终端原生划选复制）")
 	} else {
 		_, _ = os.Stdout.WriteString("\x1b[?1000l\x1b[?1006l")
-		m.StatusNote = "已关闭鼠标捕获（可直接拖选复制文本，Alt+M 恢复滚轮）"
+		m.StatusNote = i18n.T("已关闭鼠标捕获（可直接拖选复制文本，Alt+M 恢复滚轮）")
 	}
 }
 
@@ -1079,10 +1102,10 @@ func openExternalEditor(initial string) (string, bool, error) {
 func togglePlanBuild(eng *runtime.Engine, m *Model) {
 	if eng.Cfg.Mode == config.ModePlan {
 		eng.Cfg.Mode = config.ModeBuild
-		m.StatusNote = "已切换到 Build 模式"
+		m.StatusNote = i18n.T("已切换到 Build 模式")
 	} else {
 		eng.Cfg.Mode = config.ModePlan
-		m.StatusNote = "已切换到 Plan（只读规划）模式"
+		m.StatusNote = i18n.T("已切换到 Plan（只读规划）模式")
 	}
 	_ = eng.RebuildAgent()
 }
@@ -1102,7 +1125,7 @@ func hydrateFromTree(eng *runtime.Engine, m *Model) {
 		case "assistant":
 			m.AppendEntry(RoleAssistant, "", n.Content)
 		case "summary":
-			m.AppendEntry(RoleNotice, "上下文压缩摘要", n.Content)
+			m.AppendEntry(RoleNotice, i18n.T("上下文压缩摘要"), n.Content)
 		}
 	}
 }
@@ -1111,8 +1134,8 @@ func buildTreePicker(tree *session.Tree) *PickerState {
 	_, br, head := tree.SnapshotMeta()
 	p := &PickerState{
 		Kind:  "tree",
-		Title: fmt.Sprintf("会话分支树（当前分支: %s · HEAD: %s）", br, head),
-		Hint:  "Enter 切换节点 · f 从节点分叉 · Esc 关闭",
+		Title: fmt.Sprintf(i18n.T("会话分支树（当前分支: %s · HEAD: %s）"), br, head),
+		Hint:  i18n.T("Enter 切换节点 · f 从节点分叉 · Esc 关闭"),
 	}
 	for i := len(tree.Order) - 1; i >= 0; i-- {
 		id := tree.Order[i]
@@ -1147,20 +1170,63 @@ func buildResumePicker(eng *runtime.Engine) *PickerState {
 	}
 	p := &PickerState{
 		Kind:  "resume",
-		Title: "恢复历史会话",
-		Hint:  "↑/↓ 选择 · Enter 恢复 · Esc 关闭",
+		Title: i18n.T("恢复历史会话"),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 恢复 · Esc 关闭"),
 	}
 	curID, _, _ := eng.Tree.SnapshotMeta()
 	for _, s := range list {
 		mark := ""
 		if curID != "" && s.ID == curID {
-			mark = " (当前)"
+			mark = i18n.T(" (当前)")
 		}
 		p.Items = append(p.Items, PickerItem{
 			ID:     s.ID,
 			Label:  fmt.Sprintf("%-18s %s%s", s.ID, time.UnixMilli(s.UpdatedAt).Format("01-02 15:04"), mark),
-			Detail: fmt.Sprintf("[%s|%d条] %s", s.CurrentBranch, s.NodeCount, s.Title),
+			Detail: fmt.Sprintf(i18n.T("[%s|%d条] %s"), s.CurrentBranch, s.NodeCount, s.Title),
 		})
 	}
 	return p
+}
+
+// buildModelPicker opens a keyboard-driven model chooser for the active
+// provider. Typing filters, ↑/↓ moves, Enter applies, Esc cancels.
+func buildModelPicker(cfg config.Config) *PickerState {
+	models := config.SearchCatalog("", cfg.Provider, 300)
+	if len(models) == 0 {
+		models = config.SearchCatalog("", "", 300)
+	}
+	p := &PickerState{
+		Kind:  "model",
+		Title: fmt.Sprintf(i18n.T("选择模型（服务商: %s）"), cfg.Provider),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 切换 · Esc 关闭"),
+	}
+	for _, m := range models {
+		detail := fmt.Sprintf("%s · %s", m.Provider, config.FormatContextLength(m.Context))
+		if m.Input > 0 || m.OutputCost > 0 {
+			detail += fmt.Sprintf(i18n.T(" · $%.2f/$%.2f 每 1M"), m.Input, m.OutputCost)
+		}
+		if m.ID == cfg.Model {
+			detail += i18n.T(" (当前)")
+		}
+		p.Items = append(p.Items, PickerItem{ID: m.ID, Label: m.ID, Detail: detail})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func filterModelPicker(p *PickerState) {
+	if p == nil || p.Kind != "model" {
+		return
+	}
+	needle := strings.ToLower(strings.TrimSpace(p.Filter))
+	p.Items = p.All[:0:0]
+	for _, it := range p.All {
+		if needle == "" || strings.Contains(strings.ToLower(it.ID), needle) ||
+			strings.Contains(strings.ToLower(it.Detail), needle) {
+			p.Items = append(p.Items, it)
+		}
+	}
+	if p.Idx >= len(p.Items) {
+		p.Idx = max(0, len(p.Items)-1)
+	}
 }

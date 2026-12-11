@@ -1,0 +1,44 @@
+name: publish-packages
+
+# Publish the already-generated package-manager manifests. Every target is
+# skipped unless its secret is configured, so this workflow is safe to run
+# before the accounts exist.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '已发布版本号（例如 0.5.0）'
+        required: true
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.event.inputs.version || github.event.release.tag_name }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      HOMEBREW_TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      SCOOP_BUCKET_REPO: ${{ secrets.SCOOP_BUCKET_REPO }}
+      SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Download release artifacts
+        uses: robinraju/release-downloader@v1
+        with:
+          tag: ${{ env.VERSION }}
+          fileName: '*'
+          out-file-path: dist-release
+      - name: Regenerate manifests from published checksums
+        run: |
+          VERSION="${VERSION#v}"
+          node scripts/gen_packaging.mjs "$VERSION"
+      - name: Publish
+        run: bash scripts/publish_packages.sh "${VERSION#v}"

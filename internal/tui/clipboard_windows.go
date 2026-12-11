@@ -4,6 +4,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,10 +25,10 @@ func PasteClipboardImage(dataDir string) (string, error) {
 	script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png)`, dst)
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("剪贴板中未检测到图片 (%v: %s)", err, string(out))
+		return "", fmt.Errorf(i18n.T("剪贴板中未检测到图片 (%v: %s)"), err, string(out))
 	}
 	if info, err := os.Stat(dst); err != nil || info.Size() == 0 {
-		return "", fmt.Errorf("剪贴板图片保存失败")
+		return "", fmt.Errorf("%s", i18n.T("剪贴板图片保存失败"))
 	}
 	return dst, nil
 }

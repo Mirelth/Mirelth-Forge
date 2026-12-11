@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 )
 
@@ -64,11 +66,13 @@ type PickerItem struct {
 }
 
 type PickerState struct {
-	Kind  string // "tree" | "resume"
-	Title string
-	Hint  string
-	Items []PickerItem
-	Idx   int
+	Kind   string // "tree" | "resume" | "model"
+	Title  string
+	Hint   string
+	Items  []PickerItem
+	Idx    int
+	All    []PickerItem // unfiltered items, used by the model picker
+	Filter string
 }
 
 type Model struct {
@@ -121,6 +125,9 @@ func NewModel(w, h int) *Model {
 }
 
 func (m *Model) AppendEntry(role EntryRole, title, body string) {
+	if role == RoleError {
+		body = textutil.SanitizeFmtArtifacts(body)
+	}
 	m.Entries = append(m.Entries, Entry{Role: role, Title: title, Body: body})
 	if len(m.Entries) > 400 {
 		m.Entries = m.Entries[len(m.Entries)-400:]
@@ -135,9 +142,9 @@ func (m *Model) ClearTranscript() {
 func (m *Model) ToggleThoughts() {
 	m.ShowThoughts = !m.ShowThoughts
 	if m.ShowThoughts {
-		m.StatusNote = "已展开思考过程（Ctrl+T 收起）"
+		m.StatusNote = i18n.T("已展开思考过程（Ctrl+T 收起）")
 	} else {
-		m.StatusNote = "已收起思考过程（Ctrl+T 展开）"
+		m.StatusNote = i18n.T("已收起思考过程（Ctrl+T 展开）")
 	}
 }
 

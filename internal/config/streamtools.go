@@ -1,0 +1,449 @@
+package config
+
+// Single-request tool calls.
+//
+// Synth v8's Provider interface cannot carry tool_call deltas on a stream
+// (llm.Chunk has no tool_calls field), so the agent streams the text once and
+// then issues a second non-streaming CallTools request — on every tool-enabled
+// turn, even when the model never calls a tool.
+//
+// This wrapper removes that second request without forking Synth: the first
+// stream is sent with the tool schemas attached, tool_call deltas are captured,
+// and the immediately following CallTools for the same conversation is answered
+// from that captured result. Anthropic and OpenAI-compatible providers are
+// streamed over native SSE; other protocols fall back to a single non-streaming
+// CallTools call whose content is re-emitted as a stream.
+//
+// Set FORGE_STREAM_TOOLS=0 to restore the legacy two-request behaviour.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+	"strings"
+	"sync"
+
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// toolCallDelta is one incremental tool-call fragment from a provider stream.
+type toolCallDelta struct {
+	Index     int
+	ID        string
+	Name      string
+	Arguments string
+}
+
+// toolStreamEvent is the protocol-neutral event produced by the streaming
+// clients in this package.
+type toolStreamEvent struct {
+	Content string
+	Calls   []toolCallDelta
+	Usage   *synth.Usage
+	Done    bool
+	Error   string
+}
+
+// toolCallAccumulator merges deltas by index, mirroring the OpenAI streaming
+// contract (first fragment carries id/name, later fragments append arguments).
+type toolCallAccumulator struct {
+	byIndex map[int]*synth.FunctionCall
+	order   []int
+}
+
+func newToolCallAccumulator() *toolCallAccumulator {
+	return &toolCallAccumulator{byIndex: map[int]*synth.FunctionCall{}}
+}
+
+func (a *toolCallAccumulator) add(d toolCallDelta) {
+	call, ok := a.byIndex[d.Index]
+	if !ok || (d.ID != "" && call.ID != "" && d.ID != call.ID) {
+		if !ok {
+			a.order = append(a.order, d.Index)
+		} else {
+			a.order = append(a.order, d.Index)
+		}
+		call = &synth.FunctionCall{}
+		a.byIndex[d.Index] = call
+	}
+	if d.ID != "" {
+		call.ID = d.ID
+	}
+	if d.Name != "" {
+		call.Name = d.Name
+	}
+	call.Arguments += d.Arguments
+}
+
+func (a *toolCallAccumulator) result() []synth.FunctionCall {
+	out := make([]synth.FunctionCall, 0, len(a.order))
+	for _, idx := range a.order {
+		if c := a.byIndex[idx]; c != nil {
+			out = append(out, *c)
+		}
+	}
+	return out
+}
+
+type cachedToolResult struct {
+	key  string
+	resp *synth.ToolCallResponse
+}
+
+// toolStreamProvider decorates any Synth provider with the single-request
+// behaviour described above.
+type toolStreamProvider struct {
+	synth.Provider
+	cfg Config
+
+	mu     sync.Mutex
+	tools  []synth.ToolDefinition
+	cached *cachedToolResult
+
+	cacheMu     sync.Mutex
+	cacheRead   int
+	cacheCreate int
+}
+
+func newToolStreamProvider(base synth.Provider, cfg Config) synth.Provider {
+	return &toolStreamProvider{Provider: base, cfg: cfg}
+}
+
+// SetToolDefinitions publishes the tool schemas the agent is about to use. The
+// engine refreshes this whenever it rebuilds the agent (mode/agent/toolkit
+// changes).
+func (p *toolStreamProvider) SetToolDefinitions(defs []synth.ToolDefinition) {
+	p.mu.Lock()
+	p.tools = append([]synth.ToolDefinition(nil), defs...)
+	p.mu.Unlock()
+}
+
+func (p *toolStreamProvider) currentTools() []synth.ToolDefinition {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tools
+}
+
+func (p *toolStreamProvider) storeCached(key string, resp *synth.ToolCallResponse) {
+	if resp == nil {
+		return
+	}
+	cp := *resp
+	// The stream already reported usage; reporting it again from the synthetic
+	// CallTools would double-count it in the agent's accounting.
+	cp.Usage = synth.Usage{}
+	p.mu.Lock()
+	p.cached = &cachedToolResult{key: key, resp: &cp}
+	p.mu.Unlock()
+}
+
+func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cached != nil && p.cached.key == key {
+		resp := p.cached.resp
+		p.cached = nil
+		return resp
+	}
+	return nil
+}
+
+// Stream streams a turn with tools attached and caches the resulting tool calls
+// for the CallTools call that follows.
+func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	tools := p.currentTools()
+	if len(tools) == 0 || !p.streamToolsEnabled() {
+		return p.Provider.Stream(ctx, req)
+	}
+	p.mu.Lock()
+	p.cached = nil
+	p.mu.Unlock()
+
+	key := requestFingerprint(req.Messages, tools)
+	switch streamToolsProtocol(p.cfg) {
+	case "anthropic":
+		return p.streamAnthropicTools(ctx, req, tools, key)
+	case "openai":
+		return p.streamOpenAITools(ctx, req, tools, key)
+	default:
+		return p.streamSyntheticTools(ctx, req, tools, key)
+	}
+}
+
+// CallTools answers from the captured stream when the conversation matches,
+// otherwise it delegates to the wrapped provider.
+func (p *toolStreamProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	if len(req.Tools) > 0 {
+		if resp := p.takeCached(requestFingerprint(req.Messages, req.Tools)); resp != nil {
+			return resp, nil
+		}
+	}
+	return p.Provider.CallTools(ctx, req)
+}
+
+// CacheStats forwards prompt-cache telemetry to the wrapped provider.
+func (p *toolStreamProvider) CacheStats() CacheStats {
+	out := CacheStats{}
+	if csp, ok := p.Provider.(CacheStatsProvider); ok {
+		out = csp.CacheStats()
+	}
+	p.cacheMu.Lock()
+	out.CacheReadTokens += p.cacheRead
+	out.CacheCreationTokens += p.cacheCreate
+	p.cacheMu.Unlock()
+	return out
+}
+
+func (p *toolStreamProvider) addCacheStats(creation, read int) {
+	if creation <= 0 && read <= 0 {
+		return
+	}
+	p.cacheMu.Lock()
+	p.cacheCreate += creation
+	p.cacheRead += read
+	p.cacheMu.Unlock()
+}
+
+func (p *toolStreamProvider) streamToolsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(envString("FORGE_STREAM_TOOLS"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	if p.cfg.Provider == "demo" || p.cfg.Provider == "mock" {
+		return false
+	}
+	// Protocols we do not know how to stream with tools fall back to a single
+	// non-streaming CallTools call, which still removes the duplicate request.
+	return true
+}
+
+// streamToolsProtocol classifies the endpoint. Unknown provider names are
+// treated as OpenAI-compatible, matching BuildProvider's behaviour.
+func streamToolsProtocol(cfg Config) string {
+	switch cfg.Provider {
+	case "anthropic":
+		return "anthropic"
+	case "gemini", "cohere", "ollama":
+		// Gemini/Cohere use different wire formats; the synthetic path is
+		// always correct and still single-request. Ollama is OpenAI-compatible
+		// but often runs without auth, so keep it on the simple path.
+		return "synthetic"
+	}
+	return "openai"
+}
+
+// streamSyntheticTools issues one non-streaming CallTools request and replays
+// its content as chunks. Used for protocols without a native SSE implementation
+// here (Gemini, Cohere) and keeps the one-request guarantee.
+func (p *toolStreamProvider) streamSyntheticTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
+	resp, err := p.Provider.CallTools(ctx, &synth.ToolCallRequest{Messages: req.Messages, Tools: tools})
+	if err != nil {
+		return nil, err
+	}
+	p.storeCached(key, resp)
+	ch := make(chan synth.Chunk, 16)
+	go func() {
+		defer close(ch)
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		runes := []rune(resp.Content)
+		for len(runes) > 0 {
+			n := 120
+			if len(runes) < n {
+				n = len(runes)
+			}
+			if !send(synth.Chunk{Content: string(runes[:n])}) {
+				return
+			}
+			runes = runes[n:]
+		}
+		usage := resp.Usage
+		send(synth.Chunk{Done: true, Usage: &usage})
+	}()
+	return ch, nil
+}
+
+// forwardEvents converts protocol events into Synth chunks, caching the final
+// result so the following CallTools is free.
+func (p *toolStreamProvider) forwardEvents(ctx context.Context, events <-chan toolStreamEvent, key string) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, 64)
+	go func() {
+		defer close(ch)
+		acc := newToolCallAccumulator()
+		var content strings.Builder
+		var usage synth.Usage
+		gotUsage := false
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for ev := range events {
+			if ev.Content != "" {
+				content.WriteString(ev.Content)
+				if !send(synth.Chunk{Content: ev.Content}) {
+					return
+				}
+			}
+			for _, d := range ev.Calls {
+				acc.add(d)
+			}
+			if ev.Usage != nil {
+				usage = *ev.Usage
+				gotUsage = true
+			}
+			if ev.Error != "" {
+				_ = send(synth.Chunk{Error: ev.Error})
+				return
+			}
+			if ev.Done {
+				p.storeCached(key, &synth.ToolCallResponse{
+					Content:   content.String(),
+					ToolCalls: acc.result(),
+				})
+				var usagePtr *synth.Usage
+				if gotUsage {
+					usagePtr = &usage
+				}
+				_ = send(synth.Chunk{Done: true, Usage: usagePtr})
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+// requestFingerprint identifies a conversation + tool set. Only names are
+// included for tools: their schemas are static for the lifetime of an agent.
+func requestFingerprint(msgs []synth.ChatMessage, tools []synth.ToolDefinition) string {
+	h := sha256.New()
+	for _, m := range msgs {
+		h.Write([]byte(m.Role))
+		h.Write([]byte{0})
+		h.Write([]byte(m.Content))
+		h.Write([]byte{0})
+		h.Write([]byte(m.ToolCallID))
+		h.Write([]byte{0})
+		for _, tc := range m.ToolCalls {
+			h.Write([]byte(tc.ID))
+			h.Write([]byte{0})
+			h.Write([]byte(tc.Name))
+			h.Write([]byte{0})
+			h.Write([]byte(tc.Arguments))
+			h.Write([]byte{0})
+		}
+		h.Write([]byte{1})
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		names = append(names, t.Function.Name)
+	}
+	sort.Strings(names)
+	h.Write([]byte(strings.Join(names, ",")))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ToolDefinitionsFromRegistry converts the toolkit's map-based definitions into
+// the typed form the provider wrapper and StreamToolCalls need.
+func ToolDefinitionsFromRegistry(defs []map[string]any) []synth.ToolDefinition {
+	out := make([]synth.ToolDefinition, 0, len(defs))
+	for _, def := range defs {
+		typ, _ := def["type"].(string)
+		fn, _ := def["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		td := synth.ToolDefinition{
+			Type: typ,
+			Function: synth.FunctionDefinition{
+				Name:        stringField(fn, "name"),
+				Description: stringField(fn, "description"),
+			},
+		}
+		if params, ok := fn["parameters"].(map[string]any); ok {
+			td.Function.Parameters = params
+		}
+		if td.Type == "" {
+			td.Type = "function"
+		}
+		if td.Function.Name != "" {
+			out = append(out, td)
+		}
+	}
+	return out
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return v
+}
+
+// openAIToolPayload renders tools in the OpenAI function-calling shape.
+func openAIToolPayload(tools []synth.ToolDefinition) []map[string]any {
+	out := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		fn := map[string]any{"name": t.Function.Name}
+		if t.Function.Description != "" {
+			fn["description"] = t.Function.Description
+		}
+		if t.Function.Parameters != nil {
+			fn["parameters"] = t.Function.Parameters
+		}
+		out = append(out, map[string]any{"type": "function", "function": fn})
+	}
+	return out
+}
+
+// openAIMessages converts Synth messages into the OpenAI wire format.
+func openAIMessages(msgs []synth.ChatMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		switch m.Role {
+		case "tool":
+			out = append(out, map[string]any{
+				"role":         "tool",
+				"tool_call_id": m.ToolCallID,
+				"content":      m.Content,
+			})
+		case "assistant":
+			msg := map[string]any{"role": "assistant", "content": m.Content}
+			if len(m.ToolCalls) > 0 {
+				calls := make([]map[string]any, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					args := tc.Arguments
+					if strings.TrimSpace(args) == "" {
+						args = "{}"
+					}
+					calls = append(calls, map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": args,
+						},
+					})
+				}
+				msg["tool_calls"] = calls
+			}
+			out = append(out, msg)
+		case "system":
+			out = append(out, map[string]any{"role": "system", "content": m.Content})
+		default:
+			out = append(out, map[string]any{"role": "user", "content": m.Content})
+		}
+	}
+	return out
+}
+
+func marshalJSON(v any) ([]byte, error) { return json.Marshal(v) }

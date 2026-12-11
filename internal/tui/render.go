@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"path/filepath"
 	"strings"
 
@@ -42,7 +43,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		bottomLines = append(bottomLines, renderTodoBar(m.Todos, w))
 	}
 	if len(m.QueuedPrompts) > 0 {
-		qLine := fmt.Sprintf(" \x1b[38;2;255;180;70m⏳ 已排队 %d 条追问\x1b[0m \x1b[90m(本轮结束后自动发送；下一条: %s)\x1b[0m",
+		qLine := fmt.Sprintf(i18n.T(" \x1b[38;2;255;180;70m⏳ 已排队 %d 条追问\x1b[0m \x1b[90m(本轮结束后自动发送；下一条: %s)\x1b[0m"),
 			len(m.QueuedPrompts), TruncateVisual(m.QueuedPrompts[0], max(16, w-42)))
 		bottomLines = append(bottomLines, TruncateVisual(qLine, w))
 	}
@@ -51,7 +52,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		for _, p := range m.PendingImages {
 			names = append(names, filepath.Base(p))
 		}
-		imgLine := fmt.Sprintf(" \x1b[35m🖼 待发送图片 (%d):\x1b[0m %s", len(names), strings.Join(names, ", "))
+		imgLine := fmt.Sprintf(i18n.T(" \x1b[35m🖼 待发送图片 (%d):\x1b[0m %s"), len(names), strings.Join(names, ", "))
 		bottomLines = append(bottomLines, TruncateVisual(imgLine, w))
 	}
 
@@ -81,9 +82,9 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	cursorLineOffsetFromEnd := 0
 
 	if m.Input.Len() == 0 && !m.Streaming && m.Setup == nil && m.Modal == nil {
-		placeholder := fmt.Sprintf("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换 · Shift+Enter 换行 · Ctrl+V 贴图）", strings.ToUpper(string(meta.Mode)))
+		placeholder := fmt.Sprintf(i18n.T("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换 · Shift+Enter 换行 · Ctrl+V 贴图）"), strings.ToUpper(string(meta.Mode)))
 		if meta.Mode == config.ModePlan {
-			placeholder = "PLAN 只读规划模式：分析与制定方案，拦截写入（Shift+Tab 切回 Build）"
+			placeholder = i18n.T("PLAN 只读规划模式：分析与制定方案，拦截写入（Shift+Tab 切回 Build）")
 		}
 		inputLine := promptPrefixStyled + "\x1b[38;2;104;112;128m" + TruncateVisual(placeholder, availInputW) + "\x1b[0m"
 		bottomLines = append(bottomLines, TruncateVisual(inputLine, w))
@@ -110,15 +111,15 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	bottomLines = append(bottomLines, rule)
 
 	// Bottom status bar (left shortcuts / streaming spinner; right mode · model · thinking · ctx)
-	leftStatus := " \x1b[38;2;120;128;145m? 快捷键 · /setup 配置环境 · Tab 补全\x1b[0m"
+	leftStatus := i18n.T(" \x1b[38;2;120;128;145m? 快捷键 · /setup 配置环境 · Tab 补全\x1b[0m")
 	if m.StatusNote != "" {
 		leftStatus = fmt.Sprintf(" \x1b[38;2;92;156;255m%s\x1b[0m", m.StatusNote)
 	}
 	if m.Streaming {
 		sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
-		leftStatus = fmt.Sprintf(" \x1b[38;2;92;156;255m%s\x1b[0m \x1b[38;2;190;198;212mSynth 推理/工具执行中...\x1b[0m \x1b[90m(直接输入回车可实时纠偏 · Esc 中止)\x1b[0m", sp)
+		leftStatus = fmt.Sprintf(i18n.T(" \x1b[38;2;92;156;255m%s\x1b[0m \x1b[38;2;190;198;212mSynth 推理/工具执行中...\x1b[0m \x1b[90m(直接输入回车可实时纠偏 · Esc 中止)\x1b[0m"), sp)
 	} else if m.Setup != nil {
-		leftStatus = " \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m"
+		leftStatus = i18n.T(" \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m")
 	}
 
 	modeColor := "\x1b[1;38;2;255;156;54m" // warm amber for build (like agy's "auto")
@@ -169,7 +170,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		visible = append(visible, " "+TruncateVisual(l, w-1))
 	}
 	if m.ScrollOffset > 0 && len(visible) > 0 {
-		ind := fmt.Sprintf("\x1b[43;30m ↓ 还有 %d 行（End / PgDn 回到最新） \x1b[0m", m.ScrollOffset)
+		ind := fmt.Sprintf(i18n.T("\x1b[43;30m ↓ 还有 %d 行（End / PgDn 回到最新） \x1b[0m"), m.ScrollOffset)
 		visible[len(visible)-1] = " " + TruncateVisual(ind, w-1)
 	}
 	for len(visible) < bodyHeight {
@@ -265,9 +266,9 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 			}
 			rawLines := strings.Split(strings.TrimRight(e.Body, "\n"), "\n")
 			if !m.ShowThoughts {
-				lines = append(lines, fmt.Sprintf("\x1b[90m  └ ▸ 思考过程（%d 行，按 Ctrl+T 展开）\x1b[0m", len(rawLines)))
+				lines = append(lines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 思考过程（%d 行，按 Ctrl+T 展开）\x1b[0m"), len(rawLines)))
 			} else {
-				lines = append(lines, "\x1b[90m  └ ▾ 思考过程：\x1b[0m")
+				lines = append(lines, i18n.T("\x1b[90m  └ ▾ 思考过程：\x1b[0m"))
 				for _, l := range WrapText(e.Body, max(10, contentW-6)) {
 					lines = append(lines, "\x1b[90m    │ "+l+"\x1b[0m")
 				}
@@ -299,7 +300,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 		if m.StreamThought != "" {
 			tLines := strings.Split(strings.TrimRight(m.StreamThought, "\n"), "\n")
 			if !m.ShowThoughts {
-				lines = append(lines, fmt.Sprintf("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m", len(tLines)))
+				lines = append(lines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m"), len(tLines)))
 			} else {
 				for _, l := range WrapText(m.StreamThought, max(10, contentW-6)) {
 					lines = append(lines, "\x1b[90m    │ "+l+"\x1b[0m")
@@ -310,7 +311,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 			lines = append(lines, RenderMarkdown(m.StreamAnswer, contentW)...)
 		} else {
 			sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
-			lines = append(lines, fmt.Sprintf("\x1b[38;2;92;156;255m  %s\x1b[0m \x1b[90m等待模型响应...\x1b[0m", sp))
+			lines = append(lines, fmt.Sprintf(i18n.T("\x1b[38;2;92;156;255m  %s\x1b[0m \x1b[90m等待模型响应...\x1b[0m"), sp))
 		}
 	}
 	return lines
@@ -328,7 +329,7 @@ func renderTodoBar(items []tools.TodoItem, w int) string {
 	}
 	if activeText == "" {
 		if done == len(items) {
-			activeText = "全部步骤已完成"
+			activeText = i18n.T("全部步骤已完成")
 		} else {
 			for _, it := range items {
 				if it.Status != "done" {
@@ -338,7 +339,7 @@ func renderTodoBar(items []tools.TodoItem, w int) string {
 			}
 		}
 	}
-	line := fmt.Sprintf(" \x1b[38;2;64;214;178m☑ [%d/%d]\x1b[0m \x1b[38;2;205;212;224m%s\x1b[0m \x1b[90m(/todo 查看全部)\x1b[0m", done, len(items), activeText)
+	line := fmt.Sprintf(i18n.T(" \x1b[38;2;64;214;178m☑ [%d/%d]\x1b[0m \x1b[38;2;205;212;224m%s\x1b[0m \x1b[90m(/todo 查看全部)\x1b[0m"), done, len(items), activeText)
 	return TruncateVisual(line, w)
 }
 
@@ -346,6 +347,9 @@ func renderPickerModal(p *PickerState, w int) []string {
 	var out []string
 	header := fmt.Sprintf("\x1b[38;2;92;156;255;1m┌─ %s \x1b[0m\x1b[90m(%s)\x1b[0m", p.Title, p.Hint)
 	out = append(out, TruncateVisual(header, w))
+	if p.Filter != "" {
+		out = append(out, TruncateVisual(i18n.T("\x1b[90m│ 筛选: \x1b[0m")+p.Filter, w))
+	}
 	maxItems := min(len(p.Items), 10)
 	start := 0
 	if p.Idx >= maxItems {
@@ -364,15 +368,15 @@ func renderPickerModal(p *PickerState, w int) []string {
 		out = append(out, TruncateVisual(line, w))
 	}
 	if len(p.Items) == 0 {
-		out = append(out, "\x1b[90m│  (空列表)\x1b[0m")
+		out = append(out, i18n.T("\x1b[90m│  (空列表)\x1b[0m"))
 	}
-	out = append(out, "\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m")
+	out = append(out, i18n.T("\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m"))
 	return out
 }
 
 func renderCompletionPopup(m *Model, w int) []string {
 	var out []string
-	header := "\x1b[90m┌─ 自动补全（↑/↓ 选择 · Tab 切换 · Enter/Space 确认 · Esc 关闭）\x1b[0m"
+	header := i18n.T("\x1b[90m┌─ 自动补全（↑/↓ 选择 · Tab 切换 · Enter/Space 确认 · Esc 关闭）\x1b[0m")
 	out = append(out, TruncateVisual(header, w))
 	maxItems := min(len(m.CompItems), 8)
 	for i := 0; i < maxItems; i++ {
@@ -397,14 +401,14 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 	dim := "\x1b[90m"
 	reset := "\x1b[0m"
 
-	kindLabel := "子代理团队"
+	kindLabel := i18n.T("子代理团队")
 	switch snap.Kind {
 	case "subagents":
-		kindLabel = "并行子代理"
+		kindLabel = i18n.T("并行子代理")
 	case "debate":
-		kindLabel = "多代理辩论"
+		kindLabel = i18n.T("多代理辩论")
 	}
-	headerText := fmt.Sprintf(" %s · %d/%d 完成 · %s ", kindLabel, snap.DoneCount(), len(snap.Workers), snap.Goal)
+	headerText := fmt.Sprintf(i18n.T(" %s · %d/%d 完成 · %s "), kindLabel, snap.DoneCount(), len(snap.Workers), snap.Goal)
 	headerVis := TruncateVisual(headerText, max(16, cardW-6))
 	topFill := max(1, cardW-3-DisplayWidth(headerVis))
 
@@ -449,9 +453,9 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 		out = append(out, " "+border+"│ "+reset+vis+strings.Repeat(" ", pad)+border+" │"+reset)
 	}
 
-	hint := " /team board 查看完整消息板 · Esc 隐藏面板 "
+	hint := i18n.T(" /team board 查看完整消息板 · Esc 隐藏面板 ")
 	if snap.Status == team.StatusRunning {
-		hint = " 并行调度中 · Esc 中止 · /team board 查看消息板 "
+		hint = i18n.T(" 并行调度中 · Esc 中止 · /team board 查看消息板 ")
 	}
 	botFill := max(1, cardW-3-DisplayWidth(hint))
 	if botFill <= 1 {
@@ -466,7 +470,7 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 	req := m.Modal.Prompt
 	innerW := max(20, w-4)
 	var out []string
-	out = append(out, TruncateVisual(fmt.Sprintf("\x1b[33;1m┌─ ⚠ 需要授权：%s %s \x1b[0m", req.ToolName, req.Detail), w))
+	out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[33;1m┌─ ⚠ 需要授权：%s %s \x1b[0m"), req.ToolName, req.Detail), w))
 
 	if req.Preview != "" {
 		previewLines := strings.Split(strings.ReplaceAll(req.Preview, "\r\n", "\n"), "\n")
@@ -481,17 +485,17 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 			out = append(out, TruncateVisual("\x1b[33m│ \x1b[0m"+TruncateVisual(pl, innerW), w))
 		}
 		if len(previewLines) > avail {
-			out = append(out, TruncateVisual(fmt.Sprintf("\x1b[33m│ \x1b[90m(显示 %d-%d / 共 %d 行，↑/↓ 滚动预览)\x1b[0m", start+1, end, len(previewLines)), w))
+			out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[33m│ \x1b[90m(显示 %d-%d / 共 %d 行，↑/↓ 滚动预览)\x1b[0m"), start+1, end, len(previewLines)), w))
 		}
 	}
 
-	ruleHint := "a 本次不记忆"
+	ruleHint := i18n.T("a 本次不记忆")
 	saveHint := ""
 	if req.Rule != nil {
-		ruleHint = fmt.Sprintf("a 本会话允许 %s", req.Rule.Label)
-		saveHint = "  [s] 持久化"
+		ruleHint = fmt.Sprintf(i18n.T("a 本会话允许 %s"), req.Rule.Label)
+		saveHint = i18n.T("  [s] 持久化")
 	}
-	actions := fmt.Sprintf("\x1b[33m└─ [y] 允许  [n] 拒绝  [%s]%s  [Esc] 取消\x1b[0m", ruleHint, saveHint)
+	actions := fmt.Sprintf(i18n.T("\x1b[33m└─ [y] 允许  [n] 拒绝  [%s]%s  [Esc] 取消\x1b[0m"), ruleHint, saveHint)
 	out = append(out, TruncateVisual(actions, w))
 	return out
 }

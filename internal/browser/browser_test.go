@@ -1,0 +1,118 @@
+package browser
+
+import (
+	"context"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIsPublicIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"8.8.8.8", true},
+		{"1.1.1.1", true},
+		{"127.0.0.1", false},
+		{"10.0.0.1", false},
+		{"172.16.0.1", false},
+		{"192.168.1.1", false},
+		{"169.254.169.254", false},
+		{"100.64.0.1", false},
+		{"0.0.0.0", false},
+		{"224.0.0.1", false},
+		{"::1", false},
+		{"fc00::1", false},
+		{"fe80::1", false},
+		{"2001:4860:4860::8888", true},
+	}
+	for _, tc := range cases {
+		ip := net.ParseIP(tc.ip)
+		if ip == nil {
+			t.Fatalf("bad test IP %s", tc.ip)
+		}
+		if got := isPublicIP(ip); got != tc.want {
+			t.Errorf("isPublicIP(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+}
+
+func TestURLAllowedPolicy(t *testing.T) {
+	s := &Session{hostCache: map[string]bool{}}
+	cases := []struct {
+		raw  string
+		nav  bool
+		want bool
+	}{
+		{"https://8.8.8.8/", true, true},
+		{"http://1.1.1.1/", true, true},
+		{"http://127.0.0.1:8080/", true, false},
+		{"http://localhost/", true, false},
+		{"http://[::1]/", true, false},
+		{"http://169.254.169.254/latest/meta-data", true, false},
+		{"file:///etc/passwd", true, false},
+		{"javascript:alert(1)", true, false},
+		{"data:text/html,<h1>x</h1>", true, false},
+		{"data:image/png;base64,AAAA", false, true},
+		{"about:blank", true, false},
+		{"about:blank", false, true},
+		{"blob:https://example.com/x", false, true},
+		{"ftp://example.com/file", true, false},
+	}
+	for _, tc := range cases {
+		if got := s.urlAllowed(tc.raw, tc.nav); got != tc.want {
+			t.Errorf("urlAllowed(%q, nav=%v) = %v, want %v", tc.raw, tc.nav, got, tc.want)
+		}
+	}
+}
+
+func TestNavigateRejectsPrivateHosts(t *testing.T) {
+	s := &Session{hostCache: map[string]bool{}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, u := range []string{"http://127.0.0.1/", "http://localhost:3000/", "http://[::1]/", "file:///C:/Windows/win.ini"} {
+		if err := s.Navigate(ctx, u); err == nil || !strings.Contains(err.Error(), "拒绝访问") {
+			t.Errorf("Navigate(%q) error = %v, want rejection", u, err)
+		}
+	}
+}
+
+func TestHeadlessChromeCDP(t *testing.T) {
+	if !Available() {
+		t.Skip("Chrome/Edge not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	s, err := New(ctx)
+	if err != nil {
+		t.Skipf("headless browser unavailable in this environment: %v", err)
+	}
+	defer s.Close()
+
+	got, err := s.Evaluate(ctx, "1 + 2")
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if got != "3" {
+		t.Fatalf("Evaluate 1+2 = %q, want 3", got)
+	}
+	title, err := s.Evaluate(ctx, "document.title")
+	if err != nil {
+		t.Fatalf("title: %v", err)
+	}
+	if title != "" {
+		t.Fatalf("about:blank title = %q", title)
+	}
+	png, err := s.Screenshot(ctx)
+	if err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	if len(png) < 8 || string(png[:8]) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("screenshot is not a PNG (%d bytes)", len(png))
+	}
+	if err := s.Navigate(ctx, "http://127.0.0.1/"); err == nil {
+		t.Fatal("Navigate to loopback should be rejected")
+	}
+}

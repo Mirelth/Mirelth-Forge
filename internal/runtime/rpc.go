@@ -348,22 +348,30 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			reqID := frame.ID
 			go func() {
 				defer activeTurnWG.Done()
-				defer func() {
-					turnCancel()
-					stateMu.Lock()
-					activeTurnCancel = nil
-					if activeTurnAbort == abortCh {
-						close(abortCh)
-						activeTurnAbort = nil
-					}
-					stateMu.Unlock()
-				}()
+				var finishOnce sync.Once
+				finish := func() {
+					finishOnce.Do(func() {
+						turnCancel()
+						stateMu.Lock()
+						activeTurnCancel = nil
+						if activeTurnAbort == abortCh {
+							close(abortCh)
+							activeTurnAbort = nil
+						}
+						stateMu.Unlock()
+					})
+				}
+				defer finish()
 
 				out, err := eng.RunTurn(turnCtx, p.Text, p.Images,
 					func(tok string) { notify("token", map[string]any{"text": tok}) },
 					func(th string) { notify("thought", map[string]any{"text": th}) },
 					func(kind, detail string) { notify("tool_"+kind, map[string]any{"detail": detail}) },
 				)
+				// Release the busy flag before replying so a client that sends
+				// the next prompt immediately after reading the response does
+				// not race with this goroutine's cleanup.
+				finish()
 				if err != nil {
 					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error()}})
 					return

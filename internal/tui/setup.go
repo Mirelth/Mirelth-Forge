@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -253,14 +254,14 @@ func (s *SetupState) Validate() string {
 	prov := s.ProviderName()
 	if prov != "demo" && prov != "mock" {
 		if strings.TrimSpace(s.BaseURL) == "" {
-			return "接口地址（Base URL）不能为空"
+			return i18n.T("接口地址（Base URL）不能为空")
 		}
 		if strings.TrimSpace(s.Model) == "" {
-			return "模型名称不能为空"
+			return i18n.T("模型名称不能为空")
 		}
 	}
 	if _, ok := config.ParseContextLength(s.ContextInput); !ok {
-		return "上下文长度格式无效（示例：32k / 64k / 128k / 200k / 1M）"
+		return i18n.T("上下文长度格式无效（示例：32k / 64k / 128k / 200k / 1M）")
 	}
 	return ""
 }
@@ -308,13 +309,13 @@ func maskSecret(k string) string {
 func thinkingDesc(level config.ThinkingEffort) string {
 	switch level {
 	case config.ThinkingOff:
-		return "关闭（最快直接输出）"
+		return i18n.T("关闭（最快直接输出）")
 	case config.ThinkingLow:
-		return "轻度（快速精炼推理）"
+		return i18n.T("轻度（快速精炼推理）")
 	case config.ThinkingHigh:
-		return "深度（复杂架构与边界严谨推演）"
+		return i18n.T("深度（复杂架构与边界严谨推演）")
 	default:
-		return "均衡（推荐日常编程）"
+		return i18n.T("均衡（推荐日常编程）")
 	}
 }
 
@@ -325,9 +326,9 @@ func renderSetupModal(s *SetupState, w int) []string {
 	dim := "\x1b[90m"
 	reset := "\x1b[0m"
 
-	title := " Forge 环境配置向导 "
+	title := i18n.T(" Forge 环境配置向导 ")
 	if s.IsOnboarding {
-		title = " 欢迎使用 Forge · 首次环境配置引导 "
+		title = i18n.T(" 欢迎使用 Forge · 首次环境配置引导 ")
 	}
 	topFill := max(2, cardW-2-DisplayWidth(title))
 	var out []string
@@ -353,28 +354,28 @@ func renderSetupModal(s *SetupState, w int) []string {
 
 	// Provider selector
 	provVal := fmt.Sprintf("◀ %s ▶", s.ProviderName())
-	provHint := "←/→ 切换服务商"
+	provHint := i18n.T("←/→ 切换服务商")
 	if s.ProviderName() == "demo" {
-		provHint = "离线演示模式，无需 API Key"
+		provHint = i18n.T("离线演示模式，无需 API Key")
 	}
-	out = append(out, row(setupFieldProvider, "服务商", provVal, provHint))
+	out = append(out, row(setupFieldProvider, i18n.T("服务商"), provVal, provHint))
 
 	// Base URL
 	urlDisp := s.BaseURL
 	if urlDisp == "" {
-		urlDisp = dim + "(留空使用默认地址)" + reset
+		urlDisp = dim + i18n.T("(留空使用默认地址)") + reset
 	} else if s.Focus == setupFieldBaseURL {
 		urlDisp += "\x1b[36m▏\x1b[0m"
 	}
-	out = append(out, row(setupFieldBaseURL, "接口地址", urlDisp, "支持中转/本地兼容接口"))
+	out = append(out, row(setupFieldBaseURL, i18n.T("接口地址"), urlDisp, i18n.T("支持中转/本地兼容接口")))
 
 	// API Key
 	keyDisp := maskSecret(s.APIKey)
 	if keyDisp == "" {
 		if s.ProviderName() == "demo" || s.ProviderName() == "ollama" {
-			keyDisp = dim + "(当前服务商无需密钥)" + reset
+			keyDisp = dim + i18n.T("(当前服务商无需密钥)") + reset
 		} else {
-			keyDisp = dim + "(直接输入或 Ctrl+V 粘贴 API Key)" + reset
+			keyDisp = dim + i18n.T("(直接输入或 Ctrl+V 粘贴 API Key)") + reset
 		}
 	} else if s.Focus == setupFieldAPIKey {
 		keyDisp += "\x1b[36m▏\x1b[0m"
@@ -388,38 +389,38 @@ func renderSetupModal(s *SetupState, w int) []string {
 	// Model
 	modelDisp := s.Model
 	if modelDisp == "" {
-		modelDisp = dim + "(输入模型名)" + reset
+		modelDisp = dim + i18n.T("(输入模型名)") + reset
 	} else if s.Focus == setupFieldModel {
 		modelDisp += "\x1b[36m▏\x1b[0m"
 	}
-	out = append(out, row(setupFieldModel, "模型名称", modelDisp, "可自定义任意模型 ID"))
+	out = append(out, row(setupFieldModel, i18n.T("模型名称"), modelDisp, i18n.T("可自定义任意模型 ID")))
 
 	// Context Length
 	ctxVal := fmt.Sprintf("◀ %s ▶", s.ContextInput)
 	if s.Focus == setupFieldContext {
 		ctxVal = fmt.Sprintf("◀ %s\x1b[36m▏\x1b[0m ▶", s.ContextInput)
 	}
-	out = append(out, row(setupFieldContext, "上下文长度", ctxVal, "←/→ 32k..1M 或直接输入"))
+	out = append(out, row(setupFieldContext, i18n.T("上下文长度"), ctxVal, i18n.T("←/→ 32k..1M 或直接输入")))
 
 	// Thinking Effort
 	thinkVal := fmt.Sprintf("◀ %s ▶", s.ThinkingEffort())
-	out = append(out, row(setupFieldThinking, "思考强度", thinkVal, thinkingDesc(s.ThinkingEffort())))
+	out = append(out, row(setupFieldThinking, i18n.T("思考强度"), thinkVal, thinkingDesc(s.ThinkingEffort())))
 
 	// Save credential toggle
 	check := "[ ]"
-	saveText := "仅本次会话使用 API Key（不落盘）"
+	saveText := i18n.T("仅本次会话使用 API Key（不落盘）")
 	if s.SaveCredential {
 		check = "\x1b[32m[✓]\x1b[0m"
-		saveText = "安全保存到 ~/.forge/credentials.json (0600)"
+		saveText = i18n.T("安全保存到 ~/.forge/credentials.json (0600)")
 	}
-	out = append(out, row(setupFieldSaveKey, "凭据存储", check+" "+saveText, "Space 切换"))
+	out = append(out, row(setupFieldSaveKey, i18n.T("凭据存储"), check+" "+saveText, i18n.T("Space 切换")))
 
 	// Action button
-	btn := "[ 保存并立即生效 ]"
+	btn := i18n.T("[ 保存并立即生效 ]")
 	if s.Focus == setupFieldConfirm {
-		btn = "\x1b[48;2;79;146;255;30;1m  ✓ 保存并立即生效 (Enter)  \x1b[0m"
+		btn = i18n.T("\x1b[48;2;79;146;255;30;1m  ✓ 保存并立即生效 (Enter)  \x1b[0m")
 	}
-	out = append(out, row(setupFieldConfirm, "完成配置", btn, "Esc 跳过/取消"))
+	out = append(out, row(setupFieldConfirm, i18n.T("完成配置"), btn, i18n.T("Esc 跳过/取消")))
 
 	if s.ErrMsg != "" {
 		errLine := "\x1b[31m✗ " + s.ErrMsg + reset
@@ -428,7 +429,7 @@ func renderSetupModal(s *SetupState, w int) []string {
 		out = append(out, border+"│ "+reset+vis+strings.Repeat(" ", pad)+border+" │"+reset)
 	}
 
-	footerHint := " ↑/↓ 移动 · ←/→ 切换选项 · Ctrl+U 清空当前项 · Enter 下一项/保存 · Esc 取消 "
+	footerHint := i18n.T(" ↑/↓ 移动 · ←/→ 切换选项 · Ctrl+U 清空当前项 · Enter 下一项/保存 · Esc 取消 ")
 	botFill := max(2, cardW-2-DisplayWidth(footerHint))
 	if botFill <= 2 {
 		out = append(out, border+"╰"+strings.Repeat("─", cardW-2)+"╯"+reset)

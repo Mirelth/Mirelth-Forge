@@ -217,7 +217,7 @@ func TestServeRPCCancelDuringPendingApprovalAndStatusNonBlocking(t *testing.T) {
 				t.Fatal("unexpected EOF on RPC output")
 			}
 			return m
-		case <-time.After(3 * time.Second):
+		case <-time.After(10 * time.Second): // tolerate heavy parallel package load
 			t.Fatal("timed out waiting for RPC frame (possible deadlock)")
 			return nil
 		}

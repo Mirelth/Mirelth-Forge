@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
 
 // TraceSpan is an OpenTelemetry-inspired lightweight span record written as JSONL
@@ -53,6 +55,9 @@ func (tr *TraceRecorder) Path() string {
 func (tr *TraceRecorder) Record(sp TraceSpan) error {
 	if tr == nil || tr.path == "" {
 		return nil
+	}
+	if sp.Error != "" {
+		sp.Error = textutil.SanitizeFmtArtifacts(sp.Error)
 	}
 	tr.mu.Lock()
 	tr.seq++

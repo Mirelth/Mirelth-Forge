@@ -4,6 +4,8 @@
 
 Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
 
+📚 使用文档与 cookbook：[`docs/`](docs/README.md) · 安全披露：[`SECURITY.md`](SECURITY.md)
+
 ---
 
 ## 核心架构
@@ -25,11 +27,11 @@ flowchart TB
 | 维度 | Forge (Synth v8.0 底座) | Claude Code | OpenCode | Codex CLI | Pi |
 | --- | --- | --- | --- | --- | --- |
 | **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
-| **模型底座与容灾** | **12+ Synth Provider + 内置定价/缓存优化 + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **模型底座与容灾** | **12 个内置 Synth Provider + models.dev 离线目录（203 provider / 7,352 模型）+ 内置定价/缓存优化 + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
 | **扩展与权限** | **OS 沙箱(敏感凭证读隔离) + 三态规则(Allow/Ask/Deny) + Ed25519 WASM + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
-| **会话与记忆** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照同步回退 + 跨会话 `MEMORY.md`** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
+| **会话与记忆** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照同步回退 + FTS5 记忆去重/衰减/过期 + `/export` 脱敏导出 + 跨工作区 `/resume`** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
 | **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
-| **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
+| **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权) + `forge mcp serve` (MCP stdio server)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
 
 ---
 
@@ -77,23 +79,144 @@ forge --base-url http://localhost:8000/v1 --model my-model
 forge --image screenshot.png run "结合截图和 @internal/runtime/engine.go 定位布局问题"
 echo "扫描仓库中的潜在竞态" | forge -p
 
-# 6. 启动标准 AG-UI SSE HTTP 服务（无 --agui-token 时默认仅绑定 127.0.0.1，外网监听需设置令牌）
+# 6. 搜索 models.dev 离线模型目录（内置 203 个 provider / 7,352 个模型，无需联网）
+forge models                     # 列出内置 provider 与目录规模
+forge models claude --limit 10   # 按关键词搜索模型及上下文窗口/定价
+forge models openrouter          # 过滤指定 provider
+
+# 7. 启动标准 AG-UI SSE HTTP 服务（无 --agui-token 时默认仅绑定 127.0.0.1，外网监听需设置令牌）
 forge --serve-agui 127.0.0.1:8090
 forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 
-# 7. 启动标准 ACP (Agent Client Protocol) 或双向 JSON-RPC 2.0 Stdio 服务
+# 8. 启动标准 ACP (Agent Client Protocol) 或双向 JSON-RPC 2.0 Stdio 服务
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 8. 运行内置 Coding Eval 基准评测（25 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
+# 9. 运行内置 Coding Eval 基准评测（25 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
 forge --provider demo --eval --eval-suite security
 forge --eval --eval-suite all --eval-workers 4 --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
+
+# 10. 启用桌面控制（截屏 / 鼠标 / 键盘；首次使用时需在本会话中一次性授权）
+forge --computer-use
+
+# 允许截屏/窗口枚举与鼠标，禁用键盘；每个动作都单独确认
+forge --computer-use --computer-use-scope control
+forge --computer-use --computer-use-confirm always
+
+# 11. 安装 18 个内置 Agent Skills（全局或当前项目）
+forge skills init
+forge skills init --project
+forge skills list
+
+# 12. 把 Forge 作为 MCP stdio server 暴露给编辑器（默认只读，--yes 放开写操作）
+forge mcp serve
+forge mcp serve --yes
+
+# 13. 自更新与媒体适配（需 GitHub / OpenAI 兼容端点）
+forge upgrade --check
+forge upgrade --yes
+FORGE_MEDIA_API_KEY=sk-... forge media image "深色终端 UI 概念图" --out ui.png
+FORGE_MEDIA_API_KEY=sk-... forge media transcribe meeting.mp3 --language zh
+
+# 14. 签名 WASM 插件（索引与产物双重 Ed25519 校验）
+forge plugin install audit --index https://plugins.example.com/index.json --key <公钥base64> --trust
+forge plugin list
+
+# 15. 对 HTTP MCP 服务器执行 OAuth 2.1 + PKCE
+forge mcp auth remote
+
+# 16. 无头浏览器（显式 opt-in；内网/回环请求自动拦截）
+forge --browser
+
+# 17. 本地匿名遥测（默认关闭，绝不上传）
+forge telemetry status
+
+# 18. 中英界面切换（立即生效；auto 跟随系统 locale）
+forge language en
 ```
 
 > **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
+
+---
+
+## Computer Use 桌面控制（可选）
+
+`--computer-use` 会注册一组零 CGO 的桌面自动化工具，让 Agent 在「截屏 → 视觉分析 → 点击/输入 → 再截屏确认」的闭环中操作桌面应用：
+
+| 工具 | 作用 |
+| --- | --- |
+| `computer_screenshot` | 截取主显示器、指定 `display`、指定 `window` 或 `region` 为 PNG；视觉模型可用时默认自动分析画面（`analyze=false` 可关闭） |
+| `computer_displays` | 枚举显示器（索引、名称、主屏标记、虚拟桌面坐标与尺寸） |
+| `computer_windows` | 枚举可见窗口（ID、PID、标题、边界），可用 `filter` 按标题过滤 |
+| `computer_focus` | 激活窗口（按窗口 ID 或唯一标题子串） |
+| `computer_move` | 移动鼠标到坐标 |
+| `computer_click` | 左/右/中键单击、双击（`count` 1~3） |
+| `computer_drag` | 按住鼠标从起点拖拽到终点 |
+| `computer_type` | 向焦点窗口输入 Unicode 文本（中文安全，临时借用剪贴板） |
+| `computer_key` | 发送快捷键（`ctrl+c`、`alt+tab`、`enter`、`f5`…） |
+| `computer_scroll` | 在指定坐标（可省略坐标、沿用当前指针）滚轮滚动（上/下/左/右，1~20 步） |
+
+**授权范围与确认粒度**
+
+- `--computer-use-scope capture`：只注册 `computer_screenshot` / `computer_displays` / `computer_windows`，适合只看不动。
+- `--computer-use-scope control`：在 capture 基础上开放鼠标类工具（move / click / drag / scroll / focus），禁用键盘。
+- `--computer-use-scope full`（默认）：全部工具，包括 `computer_type` / `computer_key`。
+- `--computer-use-confirm session`（默认）：首次调用时一次性授权，之后本会话不再询问。
+- `--computer-use-confirm always`：每次截屏或鼠标/键盘动作都单独确认；只有不暴露像素的 `computer_displays` / `computer_windows` 枚举免于重复确认。
+
+**平台依赖**
+
+- **Windows**：内置 PowerShell 5.1 + GDI 截屏 + `SendKeys`/剪贴板输入，无需额外安装（本机已验证 2560×1440 截屏）。后端维持一个常驻 PowerShell helper，首次调用支付 `Add-Type` 编译成本，之后单次动作实测平均约 **5ms**（30 次 `Move`），不会每次重新拉起进程。
+- **macOS**：使用 `screencapture` 与 `osascript`；需在「系统设置 → 隐私与安全性 → 辅助功能」中授权终端；移动/拖拽/右键点击需 `brew install cliclick`。
+- **Linux**：截屏自动选择 `grim`（Wayland）/`gnome-screenshot`/ImageMagick `import`/`scrot`；鼠标键盘输入需要 `xdotool`。Wayland 下建议使用 `grim` + 具备 XWayland 的 `xdotool`，或改用发行版对应的输入工具。
+
+**安全边界**
+
+- 默认**关闭**；只有显式传入 `--computer-use` 或在 `config.json` 设置 `"computerUse": true` 才会注册这些工具，避免无谓的提示词与工具面开销。
+- 首次调用任一 `computer_*` 工具时，会在 TUI 中弹出**一次性会话授权**；拒绝后本会话不再执行桌面操作（粘性拒绝，不会反复弹窗）。`--approval never` / `--yes` 视为已授权；`--computer-use-confirm always` 则把确认细化到每次截屏/输入动作。
+- `computer_screenshot` 会把屏幕视为**不可信数据源**并标记会话污点；`analyze` 返回的视觉描述包裹在 `<untrusted-data>` 中，防止屏幕文字里的间接 Prompt 注入。
+- Plan（只读规划）模式会拦截所有输入型工具；`computer_type` 的审计日志只记录字符数，**不落盘输入内容**。
+- 截图保存在 `<dataDir>/computer/screenshots/`（默认 `~/.forge/`），自动保留最近 50 张；子代理不会获得任何桌面控制工具。
+- 坐标统一使用**截图像素空间**，HiDPI 平台由后端自动换算系统输入坐标。多显示器使用虚拟桌面绝对坐标（副屏位于主屏左侧/上方时坐标为负，工具接受负数）；区域/窗口截图会在结果中返回 `origin`，点击时需自行加上偏移。
+- 窗口枚举在 Windows 上基于 `EnumWindows`，macOS 需要「辅助功能」权限，Linux 依赖 `xdotool`；Wayland 下窗口与输入能力受合成器限制。
+- 视觉模型可用时截屏默认自动分析（每次产生一次多模态调用，计入 Token/费用）；传 `analyze=false` 可只落盘不分析。
+- macOS 的滚轮以 `PageUp`/`PageDown` 翻页模拟（`cliclick` 不提供滚轮事件），且移动/拖拽/右键点击依赖 `cliclick`；Windows/Linux 为原生滚轮事件。
+
+**真机 / CI 验证**
+
+```bash
+# 截屏冒烟（三平台）
+go test -tags manual -run TestManualRealCapture -v ./internal/computeruse
+
+# Windows 真机输入回环：临时 WinForms 窗口，move → click → Unicode type → key → click
+go test -tags manual -run TestManualWindowsInputRoundTrip -v ./internal/computeruse
+# 常驻 helper 延迟基准（应稳定在 100ms 以内）
+go test -tags manual -run TestManualWindowsActionLatency -v ./internal/computeruse
+
+# Linux / Xvfb 全链路：指针移动、窗口枚举、focus、type、Enter、截图
+xvfb-run -a -s "-screen 0 1280x800x24" \
+  go test -tags manual -run TestManualLinuxInputRoundTrip -v ./internal/computeruse
+
+# macOS 冒烟：无 GUI/TCC 权限时给出 skip 原因
+go test -tags manual -run TestManualDarwinEnvironment -v ./internal/computeruse
+```
+
+GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + xdotool + xterm + ImageMagick 跑 Linux 全链路，在 macOS 上跑环境冒烟（托管 runner 通常没有屏幕录制/辅助功能授权，因此会明确 skip），Windows 仅跑单元测试——真正的 Windows 输入回环需在真机执行上面的 manual test。
+
+> 建议在虚拟机、沙箱或专用桌面环境中使用，并避免在截屏中包含密码管理器、聊天工具等敏感窗口。
+
+---
+
+## 插件、浏览器与遥测
+
+- **签名插件索引**：`forge plugin search|install|update <名称>[@版本] --index <https|文件> --key <公钥>`。索引 `schema+plugins` 与 WASM 产物均需 Ed25519 验签，产物还要匹配索引 SHA-256；未钉扎公钥的全局插件不会加载。`--project` 安装到 `.forge/wasm` 后执行 `/wasm-trust`，`--trust` 则把索引公钥钉扎到全局。详见 [docs/plugins.md](docs/plugins.md)。
+- **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|extract|click|type|screenshot`。基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截。详见 [docs/browser.md](docs/browser.md)。
+- **MCP OAuth 2.1**：HTTP MCP 服务器配置 `oauth` 后执行 `forge mcp auth <名称>`，使用 S256 PKCE + state + 回环回调，token 以 `0600` 保存并自动 refresh。详见 [docs/mcp.md](docs/mcp.md#http-服务器的-oauth-21pkce)。
+- **本地匿名遥测**：默认关闭，只写本机 `~/.forge/telemetry/events.jsonl`，不含提示词/路径/密钥，且没有任何上传逻辑。详见 [docs/telemetry.md](docs/telemetry.md)。
+- **中英双语界面**：431 条 locale 覆盖 TUI 与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖。详见 [docs/i18n.md](docs/i18n.md)。
 
 ---
 
@@ -129,7 +252,7 @@ forge --eval-compare baseline.json report.json
 | `/context <长度>` | 查看或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`） |
 | `/compact [重点]` | 语义压缩早期对话，释放上下文窗口（原历史保留在 `pre-compact-*` 分支） |
 | `/cost` | 查看本会话 Token 用量、上下文占用比例与估算费用 |
-| `/resume [id\|latest]` | 列出或恢复历史会话（亦支持 CLI 参数 `-c` / `--resume`） |
+| `/resume [id\|latest\|all\|search <词>]` | 列出/恢复历史会话；`all` 跨工作区，`search` 全文检索标题与对话片段 |
 | `/tasks [output\|kill]` | 查看、读取输出或终止 `bash(background=true)` 后台任务 |
 | `/todo` | 查看当前会话的任务步骤清单 |
 | `/commands` | 查看 `~/.forge/commands/*.md` 与 `.forge/commands/*.md` 自定义斜杠模板命令 |
@@ -145,7 +268,7 @@ forge --eval-compare baseline.json report.json
 | `/diff` | 显示当前工作区未提交的彩色 Unified Diff |
 | `/allow [规则] [--save]` | 查看或新增三态权限规则（支持 `allow:`/`ask:`/`deny:` 前缀与 `web_fetch:<域名>`） |
 | `/deny <规则> [--block] [--save]` | 撤销授权规则或新增拒绝黑名单规则（Deny > Ask > Allow） |
-| `/memory [add\|global\|clear]` | 查看或管理跨会话持久记忆（`<dataDir>/memory/*.md`，`memory_read`/`memory_save` 工具可用） |
+| `/memory [add\|global\|clear\|auto]` | 查看或管理跨会话持久记忆；`auto on\|off` 切换轮次后的异步提取（自动合并近重复、区分项目/全局） |
 | `/models [服务商]` | 查看内置模型目录、上下文窗口与 Token/Cache 定价 |
 | `/at <关键词>` | 模糊检索工作区路径（遵循 `.gitignore`，对话中 `@片段` 自动注入；`read_file` 支持 `.ipynb`） |
 | `/image <路径>` / `/paste` | 挂载图片文件或直接粘贴剪贴板截图到下一条多模态消息 |
@@ -155,7 +278,9 @@ forge --eval-compare baseline.json report.json
 | `/audit [条数]` / `/feedback <good\|bad>` | 查看安全审计日志（`audit.jsonl`），或脱敏导出人工评估反馈（`feedback.jsonl`） |
 | `/skills` | 查看 `~/.forge/skills` 与 `.forge/skills` 下已发现的 Agent Skills（按需 `use_skill` 加载） |
 | `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断） |
-| `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |
+| `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 与 `~/.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |
+| `/telemetry [on\|off]` | 本地匿名计数遥测开关（默认关闭，绝不上传） |
+| `/language [zh\|en\|auto]` | 切换界面语言（立即生效并记住；模型面向的提示词不翻译） |
 | `/model [名称]` / `/provider <名称>` | 运行时热切换模型与 Synth 服务商 |
 | `/clear` / `/help` / `/quit` | 清屏、查看帮助或保存退出 |
 
@@ -167,6 +292,7 @@ forge --eval-compare baseline.json report.json
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
 - **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json` 与 `.forge/wasm/*.wasm` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust` 或显式授权校验后才允许生效。
 - **OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：在支持平台上启用 `sandbox-exec`（macOS）与 `bubblewrap`（Linux）并屏蔽 `~/.ssh`、`~/.aws`、`credentials.json` 等敏感路径读取；`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。
+- **Computer Use 显式 opt-in 与污点追踪**：桌面工具默认不注册，需 `--computer-use` 启用；首次使用触发一次性会话授权，截屏内容按不可信数据源处理并标记会话污点，输入型工具在 Plan 模式下一律拦截。
 
 ---
 

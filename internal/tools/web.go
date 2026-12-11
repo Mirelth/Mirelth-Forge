@@ -16,6 +16,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -269,7 +270,7 @@ func newWebFetchTool() *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			req.Header.Set("User-Agent", "forge-go/0.3.0 (+https://github.com/Mirelth)")
+			req.Header.Set("User-Agent", "forge-go/"+forgeversion.Get()+" (+https://github.com/Mirelth)")
 			resp, err := client.Do(req)
 			if err != nil {
 				return synth.NewToolErrorResult("抓取失败：" + err.Error()), nil

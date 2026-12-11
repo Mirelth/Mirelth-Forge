@@ -164,22 +164,22 @@ func ResolveOnPath(command, cwd string) string {
 }
 
 type Client struct {
-	mu      sync.Mutex
-	poolKey string
-	binary  string
-	cwd     string
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	nextID  int
-	pending map[int]chan json.RawMessage
-	diags   map[string][]Diagnostic
-	diagSeq map[string]int
-	waiters map[string][]chan struct{}
-	openDoc map[string]int
+	mu       sync.Mutex
+	poolKey  string
+	binary   string
+	cwd      string
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	nextID   int
+	pending  map[int]chan json.RawMessage
+	diags    map[string][]Diagnostic
+	diagSeq  map[string]int
+	waiters  map[string][]chan struct{}
+	openDoc  map[string]int
 	initOnce sync.Once
-	initErr error
-	closed  bool
-	lastUse time.Time
+	initErr  error
+	closed   bool
+	lastUse  time.Time
 }
 
 var (

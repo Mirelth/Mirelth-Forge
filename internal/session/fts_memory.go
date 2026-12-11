@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,12 +14,17 @@ import (
 
 // MemoryRecord represents a searchable long-term memory entry stored in SQLite FTS5.
 type MemoryRecord struct {
-	ID         int64  `json:"id"`
-	Scope      string `json:"scope"` // "project" | "global"
-	ProjectKey string `json:"projectKey,omitempty"`
-	Content    string `json:"content"`
-	Tags       string `json:"tags,omitempty"`
-	CreatedAt  int64  `json:"createdAt"`
+	ID         int64   `json:"id"`
+	Scope      string  `json:"scope"` // "project" | "global"
+	ProjectKey string  `json:"projectKey,omitempty"`
+	Content    string  `json:"content"`
+	Tags       string  `json:"tags,omitempty"`
+	CreatedAt  int64   `json:"createdAt"`
+	Importance float64 `json:"importance,omitempty"`
+	LastUsedAt int64   `json:"lastUsedAt,omitempty"`
+	UseCount   int     `json:"useCount,omitempty"`
+	ExpiresAt  int64   `json:"expiresAt,omitempty"`
+	rank       float64
 }
 
 // MemoryIndex provides zero-CGO SQLite FTS5 full-text search over long-term
@@ -85,7 +91,48 @@ func initMemorySchema(db *sql.DB) error {
 			return err
 		}
 	}
+	// v2 lifecycle columns. ALTER TABLE is not idempotent, so check first.
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"importance", `ALTER TABLE memories ADD COLUMN importance REAL NOT NULL DEFAULT 1.0`},
+		{"last_used_at", `ALTER TABLE memories ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0`},
+		{"use_count", `ALTER TABLE memories ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0`},
+		{"expires_at", `ALTER TABLE memories ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
+	} {
+		ok, err := memoryColumnExists(db, col.name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func memoryColumnExists(db *sql.DB, name string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(memories)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var colName, colType string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(colName, name) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // Close closes the underlying SQLite connection.
@@ -102,31 +149,147 @@ func normalizeMemoryContent(s string) string {
 
 // Add inserts or updates a deduplicated memory entry.
 func (m *MemoryIndex) Add(scope, cwd, content, tags string) error {
-	if m == nil || m.db == nil {
-		return nil
-	}
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return fmt.Errorf("记忆内容不能为空")
-	}
-	norm := normalizeMemoryContent(content)
+	_, _, err := m.AddWithOptions(cwd, MemoryCandidate{Scope: scope, Content: content, Tags: tags})
+	return err
+}
+
+func normalizeMemoryScope(scope, cwd string) (string, string) {
 	sc := strings.ToLower(strings.TrimSpace(scope))
 	pKey := ""
 	if sc != "global" && strings.TrimSpace(cwd) != "" {
-		sc = "project"
-		pKey = projectMemoryKey(cwd)
-	} else {
-		sc = "global"
+		return "project", projectMemoryKey(cwd)
+	}
+	return "global", pKey
+}
+
+func mergeMemoryTags(a, b string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, part := range strings.Split(a+","+b, ",") {
+		t := strings.TrimSpace(part)
+		if t == "" || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		out = append(out, t)
+	}
+	return strings.Join(out, ",")
+}
+
+// AddWithOptions merges a candidate into the index. Near-duplicate statements in
+// the same scope are consolidated (longer content wins, tags union, importance
+// raised) instead of creating parallel rows; a brand-new statement is inserted
+// with its lifecycle metadata.
+func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecord, bool, error) {
+	var rec MemoryRecord
+	if m == nil || m.db == nil {
+		return rec, false, nil
+	}
+	content := strings.TrimSpace(c.Content)
+	if content == "" {
+		return rec, false, fmt.Errorf("记忆内容不能为空")
+	}
+	sc, pKey := normalizeMemoryScope(c.Scope, cwd)
+	importance := c.Importance
+	if importance <= 0 {
+		importance = 1
+	}
+	if importance > 2.5 {
+		importance = 2.5
 	}
 	now := time.Now().UnixMilli()
-	_, err := m.db.Exec(
-		`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(scope, project_key, norm_content)
-		 DO UPDATE SET content=excluded.content, tags=excluded.tags, created_at=excluded.created_at`,
-		sc, pKey, content, norm, strings.TrimSpace(tags), now,
+
+	rows, err := m.db.Query(
+		`SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at
+		 FROM memories WHERE scope=? AND project_key=? ORDER BY created_at DESC LIMIT 300`,
+		sc, pKey,
 	)
-	return err
+	if err != nil {
+		return rec, false, err
+	}
+	var existing []MemoryRecord
+	for rows.Next() {
+		var r MemoryRecord
+		if err := rows.Scan(&r.ID, &r.Scope, &r.ProjectKey, &r.Content, &r.Tags, &r.CreatedAt,
+			&r.Importance, &r.LastUsedAt, &r.UseCount, &r.ExpiresAt); err != nil {
+			_ = rows.Close()
+			return rec, false, err
+		}
+		existing = append(existing, r)
+	}
+	if err := rows.Close(); err != nil {
+		return rec, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return rec, false, err
+	}
+
+	bestIdx, bestSim := -1, 0.0
+	for i := range existing {
+		if shouldMergeMemory(existing[i].Content, content) {
+			// Prefer the most recently created overlapping row.
+			if bestIdx < 0 {
+				bestIdx = i
+				bestSim = 1
+			}
+			continue
+		}
+		if sim := MemorySimilarity(existing[i].Content, content); sim > bestSim {
+			bestSim, bestIdx = sim, i
+		}
+	}
+	if bestIdx >= 0 && bestSim >= 0.65 {
+		old := existing[bestIdx]
+		merged := old.Content
+		if len(content) > len(strings.TrimSpace(old.Content)) {
+			merged = content
+		}
+		imp := old.Importance
+		if importance > imp {
+			imp = importance
+		}
+		expires := old.ExpiresAt
+		if c.ExpiresAt > expires {
+			expires = c.ExpiresAt
+		}
+		tags := mergeMemoryTags(old.Tags, c.Tags)
+		if _, err := m.db.Exec(
+			`UPDATE memories SET content=?, norm_content=?, tags=?, importance=?, expires_at=? WHERE id=?`,
+			merged, normalizeMemoryContent(merged), tags, imp, expires, old.ID,
+		); err != nil {
+			return rec, false, err
+		}
+		old.Content = merged
+		old.Tags = tags
+		old.Importance = imp
+		old.ExpiresAt = expires
+		return old, true, nil
+	}
+
+	norm := normalizeMemoryContent(content)
+	res, err := m.db.Exec(
+		`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at, importance, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(scope, project_key, norm_content)
+		 DO UPDATE SET content=excluded.content, tags=excluded.tags,
+		               importance=MAX(memories.importance, excluded.importance),
+		               expires_at=MAX(memories.expires_at, excluded.expires_at)`,
+		sc, pKey, content, norm, strings.TrimSpace(c.Tags), now, importance, c.ExpiresAt,
+	)
+	if err != nil {
+		return rec, false, err
+	}
+	id, _ := res.LastInsertId()
+	return MemoryRecord{
+		ID:         id,
+		Scope:      sc,
+		ProjectKey: pKey,
+		Content:    content,
+		Tags:       strings.TrimSpace(c.Tags),
+		CreatedAt:  now,
+		Importance: importance,
+		ExpiresAt:  c.ExpiresAt,
+	}, false, nil
 }
 
 func buildFTSQuery(raw string) string {
@@ -170,35 +333,41 @@ func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, erro
 	q := strings.TrimSpace(query)
 	if q == "" {
 		rows, err := m.db.Query(
-			`SELECT id, scope, project_key, content, tags, created_at
+			`SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
 			 FROM memories
 			 WHERE scope='global' OR (scope='project' AND project_key=?)
 			 ORDER BY created_at DESC LIMIT ?`,
-			pKey, limit,
+			pKey, limit*4,
 		)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		return scanMemoryRows(rows)
+		recs, err := scanMemoryRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		return m.finishMemoryRecords(recs, limit), nil
 	}
 
 	if ftsQ := buildFTSQuery(q); ftsQ != "" {
 		rows, err := m.db.Query(
-			`SELECT m.id, m.scope, m.project_key, m.content, m.tags, m.created_at
+			`SELECT m.id, m.scope, m.project_key, m.content, m.tags, m.created_at,
+			        m.importance, m.last_used_at, m.use_count, m.expires_at,
+			        bm25(memories_fts) AS rank
 			 FROM memories_fts f
 			 JOIN memories m ON m.id = f.rowid
 			 WHERE memories_fts MATCH ?
 			   AND (m.scope='global' OR (m.scope='project' AND m.project_key=?))
 			 ORDER BY bm25(memories_fts), m.created_at DESC
 			 LIMIT ?`,
-			ftsQ, pKey, limit,
+			ftsQ, pKey, limit*4,
 		)
 		if err == nil {
 			recs, serr := scanMemoryRows(rows)
 			_ = rows.Close()
 			if serr == nil && len(recs) > 0 {
-				return recs, nil
+				return m.finishMemoryRecords(recs, limit), nil
 			}
 		}
 	}
@@ -206,18 +375,85 @@ func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, erro
 	// Fallback: case-insensitive substring match (handles CJK bigrams and symbols).
 	like := "%" + q + "%"
 	rows, err := m.db.Query(
-		`SELECT id, scope, project_key, content, tags, created_at
+		`SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
 		 FROM memories
 		 WHERE (scope='global' OR (scope='project' AND project_key=?))
 		   AND (content LIKE ? OR tags LIKE ?)
 		 ORDER BY created_at DESC LIMIT ?`,
-		pKey, like, like, limit,
+		pKey, like, like, limit*4,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMemoryRows(rows)
+	recs, err := scanMemoryRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	return m.finishMemoryRecords(recs, limit), nil
+}
+
+// MemoryDecayFactor returns a bounded recency weight in [0.25, 1.0].
+// Freshly created or recently recalled memories score near 1; untouched old
+// entries decay toward 0.25 instead of disappearing.
+func MemoryDecayFactor(createdAt, lastUsedAt, now int64) float64 {
+	ref := createdAt
+	if lastUsedAt > ref {
+		ref = lastUsedAt
+	}
+	if ref <= 0 {
+		// Unknown timestamp: treat as old rather than fresh.
+		return 0.25
+	}
+	if now <= ref {
+		return 1
+	}
+	days := float64(now-ref) / float64(24*time.Hour/time.Millisecond)
+	factor := 1 / (1 + days/30)
+	if factor < 0.25 {
+		factor = 0.25
+	}
+	return factor
+}
+
+func (m *MemoryIndex) finishMemoryRecords(recs []MemoryRecord, limit int) []MemoryRecord {
+	now := time.Now().UnixMilli()
+	out := recs[:0]
+	for _, r := range recs {
+		if r.ExpiresAt > 0 && r.ExpiresAt < now {
+			continue
+		}
+		if r.Importance <= 0 {
+			r.Importance = 1
+		}
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		si := -out[i].rank * out[i].Importance * MemoryDecayFactor(out[i].CreatedAt, out[i].LastUsedAt, now)
+		sj := -out[j].rank * out[j].Importance * MemoryDecayFactor(out[j].CreatedAt, out[j].LastUsedAt, now)
+		if si != sj {
+			return si > sj
+		}
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	m.touch(out)
+	return out
+}
+
+func (m *MemoryIndex) touch(recs []MemoryRecord) {
+	if m == nil || m.db == nil || len(recs) == 0 {
+		return
+	}
+	now := time.Now().UnixMilli()
+	for i := range recs {
+		if _, err := m.db.Exec(`UPDATE memories SET last_used_at=?, use_count=use_count+1 WHERE id=?`, now, recs[i].ID); err == nil {
+			recs[i].LastUsedAt = now
+			recs[i].UseCount++
+		}
+	}
 }
 
 // Clear removes indexed memories for "project", "global", or "all".
@@ -249,7 +485,8 @@ func scanMemoryRows(rows *sql.Rows) ([]MemoryRecord, error) {
 	var out []MemoryRecord
 	for rows.Next() {
 		var r MemoryRecord
-		if err := rows.Scan(&r.ID, &r.Scope, &r.ProjectKey, &r.Content, &r.Tags, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Scope, &r.ProjectKey, &r.Content, &r.Tags, &r.CreatedAt,
+			&r.Importance, &r.LastUsedAt, &r.UseCount, &r.ExpiresAt, &r.rank); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

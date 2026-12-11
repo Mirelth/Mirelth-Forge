@@ -6,8 +6,10 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 )
 
 const (
@@ -81,10 +83,10 @@ func lerpRGB(a, b rgb, t float64) rgb {
 // across the emblem, with an optional diagonal shimmer pulse during startup.
 func logoColor(row, col, frame int, active bool) rgb {
 	stops := []rgb{
-		{255, 162, 54},  // amber gold
-		{255, 96, 118},  // coral rose
-		{64, 214, 178},  // forge teal
-		{79, 146, 255},  // electric blue
+		{255, 162, 54}, // amber gold
+		{255, 96, 118}, // coral rose
+		{64, 214, 178}, // forge teal
+		{79, 146, 255}, // electric blue
 	}
 	t := (float64(row)*0.75 + float64(col)*0.28) / 6.2
 	if t < 0 {
@@ -172,7 +174,7 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 	lvl := detectColorLevel()
 	ver := meta.Version
 	if ver == "" {
-		ver = "0.4.0"
+		ver = forgeversion.Get()
 	}
 	thinking := meta.ThinkingEffort
 	if thinking == "" {
@@ -182,11 +184,11 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 
 	endpointLine := meta.BaseURL
 	if meta.Provider == "demo" || meta.Provider == "mock" {
-		endpointLine = "Demo 离线演示模式 · 输入 /setup 配置真实模型"
+		endpointLine = i18n.T("Demo 离线演示模式 · 输入 /setup 配置真实模型")
 	} else if endpointLine == "" {
-		endpointLine = "默认接口地址"
+		endpointLine = i18n.T("默认接口地址")
 	} else if !meta.HasAPIKey && meta.Provider != "ollama" {
-		endpointLine = endpointLine + " (未配置 API Key)"
+		endpointLine = endpointLine + i18n.T(" (未配置 API Key)")
 	}
 
 	cwdDisp := strings.ReplaceAll(meta.Cwd, `\`, `/`)
@@ -259,8 +261,8 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 		} else if r == 4 {
 			if animating {
 				sp := spinnerFrames[frame%len(spinnerFrames)]
-				initPlain := fmt.Sprintf("%s 正在初始化 Mirelth-Synth v8.0 运行时...", sp)
-				metaText = styleBannerText(lvl, fmt.Sprintf("\x1b[38;2;79;146;255m%s\x1b[0m \x1b[90m正在初始化 Mirelth-Synth v8.0 运行时...\x1b[0m", sp), initPlain)
+				initPlain := fmt.Sprintf(i18n.T("%s 正在初始化 Mirelth-Synth v8.0 运行时..."), sp)
+				metaText = styleBannerText(lvl, fmt.Sprintf(i18n.T("\x1b[38;2;79;146;255m%s\x1b[0m \x1b[90m正在初始化 Mirelth-Synth v8.0 运行时...\x1b[0m"), sp), initPlain)
 			} else {
 				metaText = statusStyled
 			}
