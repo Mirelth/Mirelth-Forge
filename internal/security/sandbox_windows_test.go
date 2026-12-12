@@ -375,16 +375,16 @@ func TestWindowsMSYSExecutableDetection(t *testing.T) {
 	if windowsIsMSYSExecutable(native) {
 		t.Fatalf("cmd.exe misclassified as MSYS: %s", native)
 	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
 
 	// A native binary that merely lives under a directory named git/bin must not
 	// lose write isolation.
-	root := t.TempDir()
 	gitBin := filepath.Join(root, "work", "git", "bin")
 	if err := os.MkdirAll(gitBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	self, err := os.Executable()
-	if err != nil {
 		t.Fatal(err)
 	}
 	nativeCopy := filepath.Join(gitBin, "python.exe")
@@ -393,8 +393,8 @@ func TestWindowsMSYSExecutableDetection(t *testing.T) {
 		t.Fatalf("native PE under git/bin misclassified as MSYS: %s", nativeCopy)
 	}
 
-	// MSYS2 install whose interpreter does not parse as PE: the anchored
-	// install-root marker (usr/bin/msys-2.0.dll) must still catch it.
+	// A real PE is decided by its imports even inside a real MSYS2 install root:
+	// mingw64 Python is native and must keep its write isolation.
 	msysRoot := filepath.Join(root, "msys64")
 	msysRuntime := filepath.Join(msysRoot, "usr", "bin")
 	if err := os.MkdirAll(msysRuntime, 0o755); err != nil {
@@ -403,18 +403,43 @@ func TestWindowsMSYSExecutableDetection(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(msysRuntime, "msys-2.0.dll"), []byte("MZ"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	msysPython := filepath.Join(msysRoot, "mingw64", "bin", "python.exe")
-	if err := os.MkdirAll(filepath.Dir(msysPython), 0o755); err != nil {
+	nativeUnderMSYS := filepath.Join(msysRoot, "mingw64", "bin", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(nativeUnderMSYS), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	copyFileForTest(t, self, nativeUnderMSYS)
+	if windowsIsMSYSExecutable(nativeUnderMSYS) {
+		t.Fatalf("native PE under msys64/mingw64 misclassified as MSYS: %s", nativeUnderMSYS)
+	}
+
+	// Same for a real Git install root (runtime marker present).
+	gitRoot := filepath.Join(root, "realgit")
+	if err := os.MkdirAll(filepath.Join(gitRoot, "usr", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitRoot, "usr", "bin", "msys-2.0.dll"), []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nativeUnderGit := filepath.Join(gitRoot, "bin", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(nativeUnderGit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copyFileForTest(t, self, nativeUnderGit)
+	if windowsIsMSYSExecutable(nativeUnderGit) {
+		t.Fatalf("native PE under a real Git root misclassified as MSYS: %s", nativeUnderGit)
+	}
+
+	// Non-PE files fall back to anchored install-root markers: an msys64
+	// interpreter whose image cannot be parsed is still MSYS.
+	msysPython := filepath.Join(msysRoot, "usr", "bin", "python.exe")
 	if err := os.WriteFile(msysPython, []byte("not-a-pe"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !windowsIsMSYSExecutable(msysPython) {
-		t.Fatalf("msys64 interpreter not detected: %s", msysPython)
+		t.Fatalf("non-PE msys64 interpreter not detected: %s", msysPython)
 	}
 
-	// Cygwin install marker (bin/cygwin1.dll).
+	// Cygwin install marker (bin/cygwin1.dll), non-PE file.
 	cygRoot := filepath.Join(root, "cygwin64", "bin")
 	if err := os.MkdirAll(cygRoot, 0o755); err != nil {
 		t.Fatal(err)
@@ -428,6 +453,26 @@ func TestWindowsMSYSExecutableDetection(t *testing.T) {
 	}
 	if !windowsIsMSYSExecutable(cygPython) {
 		t.Fatalf("cygwin64 interpreter not detected: %s", cygPython)
+	}
+}
+
+func TestWindowsPEImportsDetectsMSYSRuntime(t *testing.T) {
+	bash := filepath.Join(os.Getenv("ProgramFiles"), "Git", "usr", "bin", "bash.exe")
+	if _, err := os.Stat(bash); err != nil {
+		t.Skip("no Git usr/bin/bash.exe")
+	}
+	libs, err := windowsPEImports(bash)
+	if err != nil {
+		t.Fatalf("windowsPEImports: %v", err)
+	}
+	found := false
+	for _, lib := range libs {
+		if strings.EqualFold(lib, "msys-2.0.dll") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected msys-2.0.dll import for %s, got %v", bash, libs)
 	}
 }
 
@@ -460,27 +505,36 @@ func TestWindowsBashPlanDegradesToJobObject(t *testing.T) {
 }
 
 func TestWindowsMSYSLauncherDetection(t *testing.T) {
-	// Git's bin\bash.exe is a native launcher that execs usr\bin\bash.exe; the PE
-	// import table alone cannot see the MSYS runtime, so the install-root marker
-	// must catch it.
-	launcher := filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
-	if _, err := os.Stat(launcher); err == nil {
-		if !windowsIsMSYSExecutable(launcher) {
-			t.Fatalf("Git launcher not detected as MSYS: %s", launcher)
-		}
-	}
-}
-
-func TestWindowsNodePlanDegradesToJobObject(t *testing.T) {
-	node, err := exec.LookPath("node")
+	self, err := os.Executable()
 	if err != nil {
-		t.Skip("no node interpreter")
+		t.Fatal(err)
 	}
-	plan := PlanSandbox(quotedArgv(node, "-e", "console.log(1)"), SandboxOptions{Cwd: t.TempDir()})
-	if plan.Kind != SandboxJobObject || plan.File != "" || plan.WriteIsolated() || plan.HasRealIsolation() {
-		t.Fatalf("node cannot initialize under the restricted token and must degrade: %+v", plan)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "usr", "bin"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(plan.Note, "Node.js") || !strings.Contains(plan.Note, "0xC0000142") {
-		t.Fatalf("node degradation note must be explicit: %q", plan.Note)
+	if err := os.WriteFile(filepath.Join(root, "usr", "bin", "msys-2.0.dll"), []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A native PE named like an MSYS launcher under an install root is MSYS: it
+	// execs the runtime from that root even though its own imports are native.
+	launcher := filepath.Join(root, "bin", "bash.exe")
+	if err := os.MkdirAll(filepath.Dir(launcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copyFileForTest(t, self, launcher)
+	if !windowsIsMSYSExecutable(launcher) {
+		t.Fatalf("launcher basename under an MSYS root not detected: %s", launcher)
+	}
+	// The same native PE under a non-launcher name stays native.
+	native := filepath.Join(root, "bin", "python.exe")
+	copyFileForTest(t, self, native)
+	if windowsIsMSYSExecutable(native) {
+		t.Fatalf("native PE under an MSYS root misclassified: %s", native)
+	}
+	// The real Git launcher if installed.
+	realLauncher := filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
+	if _, err := os.Stat(realLauncher); err == nil && !windowsIsMSYSExecutable(realLauncher) {
+		t.Fatalf("real Git launcher not detected as MSYS: %s", realLauncher)
 	}
 }

@@ -857,3 +857,31 @@ func TestRunCodeRealPlanNodeWindows(t *testing.T) {
 		t.Fatalf("node cannot initialize under the token and must degrade to jobobject-only: %+v", plan)
 	}
 }
+
+func TestRunCodeRealPlanNoHumanChannelDeniesBashAndNode(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows runtime degradation denial")
+	}
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("approval=never must not prompt")
+		return ChoiceNo
+	})
+	tool := newRunCodeTool(&cfg, guard)
+	languages := []string{}
+	if currentShell().Kind == "bash" {
+		languages = append(languages, "bash")
+	}
+	if _, err := exec.LookPath("node"); err == nil {
+		languages = append(languages, "node")
+	}
+	if len(languages) == 0 {
+		t.Skip("no unsandboxed interpreter available")
+	}
+	for _, lang := range languages {
+		res := executeRunCodeLang(t, tool, lang, "echo must-not-run", 0)
+		if !res.IsError || !strings.Contains(res.Content, "已拒绝执行 run_code") {
+			t.Fatalf("%s without a human channel must be refused: %+v", lang, res)
+		}
+	}
+}

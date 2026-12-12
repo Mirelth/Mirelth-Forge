@@ -223,11 +223,13 @@ func windowsSandboxEnv(tmpDir string) []string {
 
 // windowsIsMSYSExecutable reports whether path is an MSYS2 / Cygwin binary (or
 // a native launcher that spawns one) and therefore fails under the restricted
-// token (0xC0000142). Two anchored signals are used: the PE import table
-// (msys-2.0.dll / cygwin1.dll) catches real MSYS binaries, and install-root
-// markers catch native launchers such as Git's binash.exe, which execs
-// usrinash.exe. Arbitrary "...\gitin" path components are not matched,
-// so a native binary under a directory merely named "git" keeps its isolation.
+// token (0xC0000142).
+//
+// A real PE is decided by its import table: msys-2.0.dll / cygwin1.dll means
+// MSYS, anything else is native (a native mingw64 Python inside msys64 must keep
+// its write isolation). The install-root fallback is only used for known
+// launcher names (Git's binash.exe imports native DLLs but execs
+// usrinash.exe) and for files that cannot be parsed as PE.
 func windowsIsMSYSExecutable(path string) bool {
 	if libs, err := windowsPEImports(path); err == nil {
 		for _, lib := range libs {
@@ -235,8 +237,21 @@ func windowsIsMSYSExecutable(path string) bool {
 				return true
 			}
 		}
+		if !windowsIsMSYSLauncher(path) {
+			return false
+		}
 	}
 	return windowsHasMSYSRuntimeRoot(path)
+}
+
+// windowsIsMSYSLauncher reports whether the file name is one of the MSYS/Git
+// launcher binaries that exec the real MSYS runtime from the install root.
+func windowsIsMSYSLauncher(path string) bool {
+	switch strings.ToLower(filepath.Base(path)) {
+	case "bash.exe", "sh.exe", "dash.exe", "git.exe", "git-bash.exe", "mintty.exe":
+		return true
+	}
+	return false
 }
 
 // windowsPEImports parses the PE import directory directly. debug/pe's
@@ -370,7 +385,7 @@ func windowsNativeArgv(command string) ([]string, bool) {
 	if !ok || len(argv) == 0 || !filepath.IsAbs(argv[0]) {
 		return nil, false
 	}
-	if windowsIsMSYSExecutable(argv[0]) {
+	if windowsRestrictedTokenUnsupported(argv[0]) {
 		return nil, false
 	}
 	info, err := os.Stat(argv[0])
@@ -385,10 +400,12 @@ func windowsNativeArgv(command string) ([]string, bool) {
 // their runtime DLL cannot initialize, and Node.js fails the same way
 // (STATUS_DLL_INIT_FAILED, 0xC0000142) on this Windows build.
 func windowsRestrictedTokenUnsupported(path string) bool {
-	if windowsIsMSYSExecutable(path) {
+	// Check node first: node.exe is large and would otherwise be read in full by
+	// the PE import parser only to be rejected by name anyway.
+	if strings.EqualFold(filepath.Base(path), "node.exe") {
 		return true
 	}
-	return strings.EqualFold(filepath.Base(path), "node.exe")
+	return windowsIsMSYSExecutable(path)
 }
 
 func windowsUnsupportedReason(path string) string {
