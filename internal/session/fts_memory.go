@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -347,23 +348,37 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 	}, false, nil
 }
 
-// ApplySupersedes retires rows that a new candidate replaces. Matching is
-// restricted to the candidate's own scope, so a project decision can never
-// delete a global preference. Returns the number of rows removed.
+// memoryMaxSupersedesPerCandidate caps how many rows one extracted item may
+// retire, so a broad model-supplied target cannot sweep a whole scope.
+const memoryMaxSupersedesPerCandidate = 3
+
+// ApplySupersedes retires rows that a new candidate replaces. Only an exact
+// normalized match (or a long verbatim quotation contained in a longer row)
+// qualifies, matching stays inside the candidate's own scope, and a preference
+// row is only retired by a preference with strictly higher importance.
 func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []string) (int, error) {
 	if m == nil || m.db == nil || len(targets) == 0 {
 		return 0, nil
 	}
 	sc, pKey := normalizeMemoryScope(c.Scope, cwd)
 	own := normalizeMemoryContent(c.Content)
+	candidatePref := memoryIsPreference(c.Domain, c.Tags)
+	weight := c.Importance
+	if weight <= 0 {
+		weight = 1
+	}
 	deleted := 0
 	for _, target := range targets {
+		if deleted >= memoryMaxSupersedesPerCandidate {
+			break
+		}
 		norm := normalizeMemoryContent(target)
 		if norm == "" || norm == own {
 			continue
 		}
+		longEnough := utf8.RuneCountInString(norm) >= 10
 		rows, err := m.db.Query(
-			`SELECT id, content FROM memories WHERE scope=? AND project_key=?`,
+			`SELECT id, content, tags, importance FROM memories WHERE scope=? AND project_key=?`,
 			sc, pKey,
 		)
 		if err != nil {
@@ -372,19 +387,31 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 		var ids []int64
 		for rows.Next() {
 			var id int64
-			var content string
-			if err := rows.Scan(&id, &content); err != nil {
+			var content, tags string
+			var importance float64
+			if err := rows.Scan(&id, &content, &tags, &importance); err != nil {
 				_ = rows.Close()
 				return deleted, err
 			}
-			if normalizeMemoryContent(content) == norm || shouldMergeMemory(content, target) {
-				ids = append(ids, id)
+			existing := normalizeMemoryContent(content)
+			match := existing == norm || (longEnough && strings.Contains(existing, norm))
+			if !match {
+				continue
 			}
+			if memoryIsPreference("", tags) {
+				if !candidatePref || weight <= importance {
+					continue
+				}
+			}
+			ids = append(ids, id)
 		}
 		if err := rows.Close(); err != nil {
 			return deleted, err
 		}
 		for _, id := range ids {
+			if deleted >= memoryMaxSupersedesPerCandidate {
+				break
+			}
 			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
 				return deleted, err
 			}
@@ -392,6 +419,14 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 		}
 	}
 	return deleted, nil
+}
+
+// memoryIsPreference reports whether a domain or tag list marks a preference.
+func memoryIsPreference(domain, tags string) bool {
+	if domain == "preference" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(tags), "preference")
 }
 
 // ConsolidateReport summarizes one index tidy pass.
@@ -430,20 +465,21 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 		return rep, err
 	}
 
-	globalNorm := map[string]int64{}
+	globalRows := map[string]MemoryRecord{}
 	for _, r := range recs {
 		if r.Scope == "global" {
-			globalNorm[normalizeMemoryContent(r.Content)] = r.ID
+			globalRows[normalizeMemoryContent(r.Content)] = r
 		}
 	}
 	staleCutoff := now - int64((180*24*time.Hour)/time.Millisecond)
 	for _, r := range recs {
 		norm := normalizeMemoryContent(r.Content)
+		global, hasGlobal := globalRows[norm]
 		del := func() {
 			if _, derr := m.db.Exec(`DELETE FROM memories WHERE id=?`, r.ID); derr == nil {
 				if r.ExpiresAt > 0 && r.ExpiresAt < now {
 					rep.Expired++
-				} else if r.Scope == "project" && globalNorm[norm] != 0 {
+				} else if r.Scope == "project" && hasGlobal {
 					rep.Duplicates++
 				} else {
 					rep.Decayed++
@@ -453,9 +489,12 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 		switch {
 		case r.ExpiresAt > 0 && r.ExpiresAt < now:
 			del()
-		case r.Scope == "project" && globalNorm[norm] != 0:
+		case r.Scope == "project" && hasGlobal && global.Importance >= r.Importance &&
+			(!memoryIsPreference("", r.Tags) || memoryIsPreference("", global.Tags)):
+			// Exact duplicate covered by a global row; keep richer project data.
 			del()
-		case r.CreatedAt > 0 && r.CreatedAt < staleCutoff && r.UseCount == 0 && r.Importance < 1.05:
+		case r.CreatedAt > 0 && r.CreatedAt < staleCutoff && r.UseCount == 0 &&
+			r.Importance <= 1.0 && !memoryIsPreference("", r.Tags):
 			del()
 		}
 	}

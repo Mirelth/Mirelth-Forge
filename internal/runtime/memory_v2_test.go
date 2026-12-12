@@ -3,6 +3,11 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,14 +22,19 @@ type memoryCaptureProvider struct {
 	mu       sync.Mutex
 	requests []*synth.CompletionRequest
 	reply    string
+	usage    synth.Usage
+	delay    time.Duration
 }
 
 func (p *memoryCaptureProvider) Complete(_ context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
 	p.mu.Lock()
 	p.requests = append(p.requests, req)
-	reply := p.reply
+	reply, usage, delay := p.reply, p.usage, p.delay
 	p.mu.Unlock()
-	return &synth.CompletionResponse{Content: reply}, nil
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return &synth.CompletionResponse{Content: reply, Usage: usage}, nil
 }
 
 func (p *memoryCaptureProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
@@ -194,5 +204,185 @@ func waitForMemory(t *testing.T, dataDir, cwd, query string) []session.MemoryRec
 			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRememberTurnRecordsExtractionUsage(t *testing.T) {
+	dataDir, cwd := t.TempDir(), t.TempDir()
+	tree := session.NewTree(cwd)
+	provider := &memoryCaptureProvider{
+		reply: `{"memories":[{"category":"fact_decision","content":"本项目使用 pnpm 作为包管理器","scope":"project"}]}`,
+		usage: synth.Usage{PromptTokens: 120, CompletionTokens: 30, TotalTokens: 150},
+	}
+	eng := &Engine{
+		Cfg: config.Config{
+			Provider: "openai", Model: "gpt-4o-mini", DataDir: dataDir, Cwd: cwd,
+			AutoMemory: true, MemoryExtraction: config.MemoryExtractionLLM,
+		},
+		Provider: provider,
+		Tree:     tree,
+		Cost:     synth.NewCostTracker(config.SynthPricingMap(), nil),
+	}
+	eng.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+	if recs := waitForMemory(t, dataDir, cwd, "pnpm"); len(recs) == 0 {
+		t.Fatal("memory not persisted")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		in, out, _ := tree.UsageTotals()
+		if in >= 120 && out >= 30 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("usage not recorded: in=%d out=%d", in, out)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	found := false
+	for _, rec := range eng.Cost.Records() {
+		if rec.AgentName == memoryExtractionAgent {
+			found = true
+			if rec.PromptTokens != 120 || rec.CompletionTokens != 30 {
+				t.Fatalf("cost record tokens = %d/%d, want 120/30", rec.PromptTokens, rec.CompletionTokens)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("cost ledger has no memory-extraction record")
+	}
+	if snap := eng.UsageSnapshot(); snap.InputTokens < 120 || snap.OutputTokens < 30 {
+		t.Fatalf("usage snapshot = %d/%d, want the extraction tokens", snap.InputTokens, snap.OutputTokens)
+	}
+}
+
+func TestMemoryExtractionSkipsLLMWhenContextExhausted(t *testing.T) {
+	dataDir, cwd := t.TempDir(), t.TempDir()
+	tree := session.NewTree(cwd)
+	tree.Append("user", strings.Repeat("x", 8000), "", 0)
+	provider := &memoryCaptureProvider{reply: `{"memories":[]}`}
+	eng := &Engine{
+		Cfg: config.Config{
+			Provider: "openai", Model: "gpt-4o-mini", DataDir: dataDir, Cwd: cwd,
+			ContextLength: 1000, AutoMemory: true, MemoryExtraction: config.MemoryExtractionLLM,
+		},
+		Provider: provider,
+		Tree:     tree,
+	}
+	eng.rememberTurnAsync("记住：本项目使用 pnpm 作为包管理器", "")
+	if recs := waitForMemory(t, dataDir, cwd, "pnpm"); len(recs) == 0 {
+		t.Fatal("heuristic fallback did not persist the memory")
+	}
+	if calls := provider.snapshot(); len(calls) != 0 {
+		t.Fatalf("provider was called %d times with an exhausted context", len(calls))
+	}
+}
+
+func TestCloseDrainsExtraction(t *testing.T) {
+	dataDir, cwd := t.TempDir(), t.TempDir()
+	provider := &memoryCaptureProvider{
+		reply: `{"memories":[{"category":"fact_decision","content":"本项目使用 pnpm 作为包管理器","scope":"project"}]}`,
+		delay: 120 * time.Millisecond,
+	}
+	eng := &Engine{
+		Cfg: config.Config{
+			Provider: "openai", Model: "gpt-4o-mini", DataDir: dataDir, Cwd: cwd,
+			AutoMemory: true, MemoryExtraction: config.MemoryExtractionLLM,
+		},
+		Provider: provider,
+	}
+	eng.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+	eng.Close()
+	if calls := provider.snapshot(); len(calls) != 1 {
+		t.Fatalf("provider calls = %d, want the pass to run before Close returns", len(calls))
+	}
+	recs, err := session.SearchPersistentMemory(dataDir, cwd, "pnpm", 5)
+	if err != nil {
+		t.Fatalf("SearchPersistentMemory: %v", err)
+	}
+	if len(recs) == 0 {
+		t.Fatal("Close returned before the extraction write landed")
+	}
+}
+
+func TestTwoEnginesRunExtractionIndependently(t *testing.T) {
+	newEngine := func(t *testing.T) (*Engine, string, string) {
+		t.Helper()
+		dataDir, cwd := t.TempDir(), t.TempDir()
+		eng := &Engine{
+			Cfg: config.Config{
+				Provider: "openai", Model: "gpt-4o-mini", DataDir: dataDir, Cwd: cwd,
+				AutoMemory: true, MemoryExtraction: config.MemoryExtractionLLM,
+			},
+			Provider: &memoryCaptureProvider{
+				reply: `{"memories":[{"category":"fact_decision","content":"本项目使用 pnpm 作为包管理器","scope":"project"}]}`,
+				delay: 40 * time.Millisecond,
+			},
+		}
+		return eng, dataDir, cwd
+	}
+
+	a, aDir, aCwd := newEngine(t)
+	b, bDir, bCwd := newEngine(t)
+	a.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+	b.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+	a.Close()
+	b.Close()
+
+	for _, tc := range []struct{ dir, cwd string }{{aDir, aCwd}, {bDir, bCwd}} {
+		recs, err := session.SearchPersistentMemory(tc.dir, tc.cwd, "pnpm", 5)
+		if err != nil {
+			t.Fatalf("SearchPersistentMemory: %v", err)
+		}
+		if len(recs) == 0 {
+			t.Fatalf("engine at %s lost its extraction pass", tc.dir)
+		}
+	}
+}
+
+func TestMultimodalTurnTriggersExtraction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"看到了图片\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c2","choices":[{"message":{"role":"assistant","content":"非记忆响应"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	cwd := filepath.Join(root, "work")
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "shot.png"), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Load(config.Overrides{
+		Provider: "openai", BaseURL: srv.URL, APIKey: "sk-mm-test",
+		Model: "gpt-4o", Cwd: cwd, DataDir: home, Yes: true,
+	})
+	eng, err := NewEngine(context.Background(), cfg, EngineOptions{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	out, err := eng.RunTurn(context.Background(), "记住：本项目使用 pnpm 作为包管理器 @shot.png", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RunTurn multimodal: %v", err)
+	}
+	if out.Answer == "" {
+		t.Fatal("multimodal turn produced no answer")
+	}
+	if recs := waitForMemory(t, home, cwd, "pnpm"); len(recs) == 0 {
+		t.Fatal("multimodal-only turn did not trigger memory extraction")
 	}
 }

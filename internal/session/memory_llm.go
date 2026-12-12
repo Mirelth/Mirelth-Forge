@@ -55,6 +55,9 @@ type MemoryExtractionOptions struct {
 	UseLLM   bool
 	Complete MemoryCompleter
 	Timeout  time.Duration
+	// Runner tracks and limits background passes for one engine. Nil runs the
+	// pass untracked (tests and one-off calls).
+	Runner *MemoryExtractionRunner
 }
 
 // MemoryExtractionResult reports what one pass did. Errors are also surfaced
@@ -71,15 +74,15 @@ type MemoryExtractionResult struct {
 
 const (
 	memoryExtractionDefaultTimeout = 20 * time.Second
-	memoryExtractionMaxConcurrent  = 2
-	memoryExtractionMaxItems       = 8
-	memoryExtractionMaxContentRune = 300
-	memoryExtractionEvidenceBytes  = 400
+	// DefaultMemoryExtractionConcurrency caps parallel passes per engine.
+	DefaultMemoryExtractionConcurrency = 2
+	memoryExtractionMaxItems           = 8
+	memoryExtractionMaxContentRune     = 300
+	memoryExtractionEvidenceBytes      = 400
+	memoryExtractionMinEvidenceRunes   = 6
+	memoryExtractionMaxInputRunes      = 2000
+	memoryConsolidateInterval          = 30 * time.Minute
 )
-
-// memoryExtractionSlots caps concurrent background extraction passes so a busy
-// session cannot spawn unbounded provider calls.
-var memoryExtractionSlots = make(chan struct{}, memoryExtractionMaxConcurrent)
 
 type llmMemoryItem struct {
 	Category   string   `json:"category"`
@@ -109,8 +112,13 @@ var (
 		regexp.MustCompile(`(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`),
 		regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}`),
 		regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}`),
-		regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?key|token|secret|password|passwd|pwd)(\s*[:=]\s*)["']?[^\s"',;]{6,}["']?`),
-		regexp.MustCompile(`(密码|密钥|口令|令牌)(\s*(?:是|为|[:=：])\s*)[A-Za-z0-9!@#$%^&*_\-.]{6,}`),
+		// ENV-style assignments: uppercase names are not reachable through a \b
+		// anchored alternation because "_" is a word character.
+		regexp.MustCompile(`\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?))(\s*=\s*)["']?[^\s"',;]{3,}["']?`),
+		// Natural-language and mixed-case assignments ("api key: ...",
+		// "my_api_key=...", "password is ...").
+		regexp.MustCompile(`(?i)\b((?:[a-z][a-z0-9_]*[_\-])?(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth[_-]?token|token|secret|password|passwd|pwd))(\s*(?:[:=]|\bis\b|\bare\b|\bwas\b|为|是)\s*)["']?[^\s"',;]{4,}["']?`),
+		regexp.MustCompile(`(密码|密钥|口令|令牌)(\s*(?:是|为|[:=：])\s*)[A-Za-z0-9!@#$%^&*_\-.]{4,}`),
 	}
 	memorySecretPlaceholder = "[REDACTED]"
 )
@@ -178,13 +186,33 @@ func collapseMemorySpaces(s string) string {
 }
 
 // evidenceSupported reports whether evidence is a verbatim (whitespace- and
-// case-insensitive) fragment of the user's own message.
+// case-insensitive) fragment of the user's own message with enough substance to
+// prove provenance.
 func evidenceSupported(userInput, evidence string) bool {
 	ev := collapseMemorySpaces(evidence)
-	if ev == "" {
+	if utf8.RuneCountInString(ev) < memoryExtractionMinEvidenceRunes {
 		return false
 	}
 	return strings.Contains(collapseMemorySpaces(userInput), ev)
+}
+
+// evidenceBacksContent requires at least one substantial token shared between
+// the quoted evidence and the extracted statement, so a generic fragment cannot
+// justify an unrelated preference.
+func evidenceBacksContent(content, evidence string) bool {
+	contentTokens := memoryTokens(content)
+	if len(contentTokens) == 0 {
+		return false
+	}
+	for t := range memoryTokens(evidence) {
+		if utf8.RuneCountInString(t) < 2 {
+			continue
+		}
+		if _, ok := contentTokens[t]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeMemoryCategory(v string) string {
@@ -240,7 +268,7 @@ func finalizeLLMItem(item llmMemoryItem, userInput string) (MemoryCandidate, boo
 		evidence = ""
 	}
 	if category == MemoryCategoryPreference {
-		if !evidenceSupported(userInput, evidence) {
+		if !evidenceSupported(userInput, evidence) || !evidenceBacksContent(content, evidence) {
 			return MemoryCandidate{}, false
 		}
 	} else if evidence != "" && !evidenceSupported(userInput, evidence) {
@@ -304,6 +332,9 @@ func finalizeLLMItem(item llmMemoryItem, userInput string) (MemoryCandidate, boo
 		if t == "" || len(t) > 24 {
 			continue
 		}
+		if containsMemorySecret(t) || looksLikePrivateKey(t) {
+			continue
+		}
 		tags = append(tags, t)
 		if len(tags) >= 6 {
 			break
@@ -344,7 +375,7 @@ func buildMemoryExtractionPrompt(req MemoryExtractionRequest) (system, user stri
 	}, "\n")
 	var sb strings.Builder
 	sb.WriteString("USER MESSAGE:\n")
-	sb.WriteString(strings.TrimSpace(req.UserInput))
+	sb.WriteString(truncateMemoryRunes(strings.TrimSpace(req.UserInput), memoryExtractionMaxInputRunes))
 	if out := strings.TrimSpace(req.AssistantOutput); out != "" {
 		sb.WriteString("\n\nASSISTANT REPLY:\n")
 		sb.WriteString(truncateMemoryRunes(out, 4000))
@@ -480,7 +511,10 @@ func ExtractAndStoreMemories(ctx context.Context, opts MemoryExtractionOptions, 
 		cands = consolidateCandidates(ExtractMemoryCandidates(userInput, assistantOutput))
 	}
 	res.Candidates = len(cands)
+	key := memoryConsolidateKey(opts)
 	if len(cands) == 0 {
+		// Quiet turns still tidy the index, but at most once per interval.
+		_, _, _ = idx.consolidateDue(opts.Cwd, key, time.Now())
 		return res
 	}
 	for _, c := range cands {
@@ -499,8 +533,45 @@ func ExtractAndStoreMemories(ctx context.Context, opts MemoryExtractionOptions, 
 	}
 	if _, cerr := idx.Consolidate(opts.Cwd); cerr != nil && res.Err == "" {
 		res.Err = cerr.Error()
+	} else {
+		markMemoryConsolidated(key, time.Now())
 	}
 	return res
+}
+
+var (
+	memoryConsolidateMu  sync.Mutex
+	memoryConsolidatedAt = map[string]int64{}
+)
+
+// memoryConsolidateKey scopes the consolidation clock to one index + project.
+func memoryConsolidateKey(opts MemoryExtractionOptions) string {
+	pKey := ""
+	if strings.TrimSpace(opts.Cwd) != "" {
+		pKey = projectMemoryKey(opts.Cwd)
+	}
+	return opts.DataDir + "|" + pKey
+}
+
+// consolidateDue runs index maintenance at most once per interval so quiet
+// turns do not churn the database, while a busy session still converges.
+func (m *MemoryIndex) consolidateDue(cwd, key string, now time.Time) (ConsolidateReport, bool, error) {
+	memoryConsolidateMu.Lock()
+	last := memoryConsolidatedAt[key]
+	if last != 0 && now.Sub(time.UnixMilli(last)) < memoryConsolidateInterval {
+		memoryConsolidateMu.Unlock()
+		return ConsolidateReport{}, false, nil
+	}
+	memoryConsolidatedAt[key] = now.UnixMilli()
+	memoryConsolidateMu.Unlock()
+	rep, err := m.Consolidate(cwd)
+	return rep, true, err
+}
+
+func markMemoryConsolidated(key string, now time.Time) {
+	memoryConsolidateMu.Lock()
+	memoryConsolidatedAt[key] = now.UnixMilli()
+	memoryConsolidateMu.Unlock()
 }
 
 // memoryIndexSnapshot lists recent memories for prompt context, regardless of
@@ -531,16 +602,86 @@ func memoryIndexSnapshot(idx *MemoryIndex, cwd string, limit int) []MemoryRecord
 	return recs
 }
 
-// memoryExtractionWG tracks in-flight background passes so shutdown can drain
-// the SQLite handle before the process (or a test temp dir) goes away.
-var memoryExtractionWG sync.WaitGroup
+// MemoryExtractionRunner tracks and limits background extraction passes for a
+// single engine, so Wait never races an Add from another engine in the process.
+type MemoryExtractionRunner struct {
+	slots  chan struct{}
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+	closed bool
+}
 
-// WaitForMemoryExtraction blocks until queued extraction passes finish or ctx
-// expires. Callers use it during shutdown, not on the hot path.
-func WaitForMemoryExtraction(ctx context.Context) error {
+// NewMemoryExtractionRunner creates a runner allowing maxConcurrent passes.
+func NewMemoryExtractionRunner(maxConcurrent int) *MemoryExtractionRunner {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 1
+	}
+	return &MemoryExtractionRunner{slots: make(chan struct{}, maxConcurrent)}
+}
+
+// Register reserves in-flight tracking before the goroutine starts. It returns
+// false once the runner is shut down, so Add can never follow a started Wait.
+func (r *MemoryExtractionRunner) Register() bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.wg.Add(1)
+	return true
+}
+
+// Done releases one Register.
+func (r *MemoryExtractionRunner) Done() {
+	if r == nil {
+		return
+	}
+	r.wg.Done()
+}
+
+// acquire waits for a free slot, the caller's context, or the queue timeout.
+func (r *MemoryExtractionRunner) acquire(ctx context.Context, wait time.Duration) bool {
+	if r == nil {
+		return true
+	}
+	select {
+	case r.slots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-time.After(wait):
+		return false
+	}
+}
+
+func (r *MemoryExtractionRunner) release() {
+	if r == nil {
+		return
+	}
+	<-r.slots
+}
+
+// Shutdown refuses new passes; passes already registered still complete.
+func (r *MemoryExtractionRunner) Shutdown() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+}
+
+// Wait blocks until in-flight passes finish or ctx expires.
+func (r *MemoryExtractionRunner) Wait(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
 	done := make(chan struct{})
 	go func() {
-		memoryExtractionWG.Wait()
+		r.wg.Wait()
 		close(done)
 	}()
 	select {
@@ -577,21 +718,21 @@ func RememberTurnAsyncResult(ctx context.Context, opts MemoryExtractionOptions, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	memoryExtractionWG.Add(1)
+	runner := opts.Runner
+	if !runner.Register() {
+		out <- MemoryExtractionResult{Err: "记忆抽取已关闭"}
+		close(out)
+		return out
+	}
 	go func() {
-		defer memoryExtractionWG.Done()
+		defer runner.Done()
 		defer close(out)
 		defer func() { _ = recover() }()
-		select {
-		case memoryExtractionSlots <- struct{}{}:
-		case <-ctx.Done():
-			out <- MemoryExtractionResult{Err: ctx.Err().Error()}
-			return
-		case <-time.After(2 * time.Second):
+		if !runner.acquire(ctx, 2*time.Second) {
 			out <- MemoryExtractionResult{Err: "记忆抽取并发已满"}
 			return
 		}
-		defer func() { <-memoryExtractionSlots }()
+		defer runner.release()
 		timeout := opts.Timeout
 		if timeout <= 0 {
 			timeout = memoryExtractionDefaultTimeout

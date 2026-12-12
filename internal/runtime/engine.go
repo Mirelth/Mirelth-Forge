@@ -38,39 +38,41 @@ const PromptVersion = "v2.1"
 // basePrompt is defined in prompts.go, which embeds prompts/base.md.
 
 type Engine struct {
-	Cfg             config.Config
-	Provider        synth.Provider
-	Multimodal      synth.MultimodalProvider
-	Policy          *security.Policy
-	Snapshots       *snapshot.Store
-	Tree            *session.Tree
-	MCP             *mcpext.Manager
-	WASM            *security.WASMHost
-	Guard           *tools.Guard
-	Registry        *synth.ToolRegistry
-	Memory          synth.Memory
-	Cost            *synth.CostTracker
-	Agent           *synth.CapabilityAgent
-	Locks           *synth.FileLockManager
-	TeamBoard       *team.Board
-	Tasks           *tools.TaskManager
-	Todos           *tools.TodoStore
-	Outputs         *tools.OutputStore
-	Files           *tools.FileReadTracker
-	Computer        *computeruse.Session
-	Browser         *browser.Session
-	Audit           *security.AuditLogger
-	Trace           *TraceRecorder
-	metaMu          sync.RWMutex
-	sysPromptTokens int
-	agentBranch     string
-	syncedHeadID    string
-	costRecSeen     int
-	goalDepth       int
-	advertisedMu    sync.Mutex
-	advertised      *synth.ToolRegistry
-	bgCtx           context.Context
-	bgCancel        context.CancelFunc
+	Cfg              config.Config
+	Provider         synth.Provider
+	Multimodal       synth.MultimodalProvider
+	Policy           *security.Policy
+	Snapshots        *snapshot.Store
+	Tree             *session.Tree
+	MCP              *mcpext.Manager
+	WASM             *security.WASMHost
+	Guard            *tools.Guard
+	Registry         *synth.ToolRegistry
+	Memory           synth.Memory
+	Cost             *synth.CostTracker
+	Agent            *synth.CapabilityAgent
+	Locks            *synth.FileLockManager
+	TeamBoard        *team.Board
+	Tasks            *tools.TaskManager
+	Todos            *tools.TodoStore
+	Outputs          *tools.OutputStore
+	Files            *tools.FileReadTracker
+	Computer         *computeruse.Session
+	Browser          *browser.Session
+	Audit            *security.AuditLogger
+	Trace            *TraceRecorder
+	metaMu           sync.RWMutex
+	sysPromptTokens  int
+	agentBranch      string
+	syncedHeadID     string
+	costRecSeen      int
+	goalDepth        int
+	advertisedMu     sync.Mutex
+	advertised       *synth.ToolRegistry
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	memoryRunnerOnce sync.Once
+	memoryRunner     *session.MemoryExtractionRunner
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -1001,8 +1003,66 @@ func (e *Engine) memoryCompleter() (session.MemoryCompleter, bool) {
 		if resp == nil {
 			return "", errors.New("记忆抽取返回为空")
 		}
+		e.recordMemoryExtractionUsage(resp, system+"\n"+user)
 		return resp.Content, nil
 	}, true
+}
+
+// recordMemoryExtractionUsage books the extra provider call so /cost and usage
+// snapshots reflect reality. The extraction record is tagged and skipped by the
+// turn-level diff in recordTurnUsage to avoid double counting.
+func (e *Engine) recordMemoryExtractionUsage(resp *synth.CompletionResponse, promptText string) {
+	if resp == nil {
+		return
+	}
+	in, out := resp.Usage.PromptTokens, resp.Usage.CompletionTokens
+	if in == 0 && out == 0 {
+		in = session.EstimateTokens(promptText)
+		out = session.EstimateTokens(resp.Content)
+	}
+	if in == 0 && out == 0 {
+		return
+	}
+	cost := config.EstimateCostUSD(e.Cfg.Model, in, out, 0)
+	if e.Tree != nil {
+		e.Tree.RecordUsage(in, out, cost)
+	}
+	if e.Cost != nil {
+		_ = e.Cost.Record(e.Cfg.Model, e.MemorySessionID(), memoryExtractionAgent, synth.Usage{
+			PromptTokens:     in,
+			CompletionTokens: out,
+			TotalTokens:      in + out,
+		})
+	}
+}
+
+// memoryExtractionBudgetExhausted reports whether the remaining context or the
+// configured cost budget should keep the extra extraction call from running.
+func (e *Engine) memoryExtractionBudgetExhausted() bool {
+	if e.Cost != nil && e.Cost.CheckBudget() {
+		return true
+	}
+	if e.Cfg.ContextLength <= 0 || e.Tree == nil {
+		return false
+	}
+	e.metaMu.RLock()
+	used := e.sysPromptTokens
+	e.metaMu.RUnlock()
+	used += e.Tree.EstimatedContextTokens()
+	return used*100/e.Cfg.ContextLength >= 95
+}
+
+// memoryExtractionAgent labels extraction provider calls in the cost ledger.
+const memoryExtractionAgent = "memory-extraction"
+
+// extractionRunner lazily creates the per-engine extraction tracker. Lazy
+// creation keeps Engine literals in tests working while NewEngine engines get
+// the concurrency cap and shutdown drain.
+func (e *Engine) extractionRunner() *session.MemoryExtractionRunner {
+	e.memoryRunnerOnce.Do(func() {
+		e.memoryRunner = session.NewMemoryExtractionRunner(session.DefaultMemoryExtractionConcurrency)
+	})
+	return e.memoryRunner
 }
 
 // backgroundContext parents post-turn work so Close can cancel it. Engines built
@@ -1020,9 +1080,11 @@ func (e *Engine) stopBackgroundMemory() {
 	if e.bgCancel != nil {
 		e.bgCancel()
 	}
+	runner := e.extractionRunner()
+	runner.Shutdown()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = session.WaitForMemoryExtraction(ctx)
+	_ = runner.Wait(ctx)
 }
 
 // rememberTurnAsync queues the post-turn extraction pass. It falls back to the
@@ -1036,8 +1098,9 @@ func (e *Engine) rememberTurnAsync(userInput, answer string) {
 	opts := session.MemoryExtractionOptions{
 		DataDir: e.Cfg.DataDir,
 		Cwd:     e.Cfg.Cwd,
+		Runner:  e.extractionRunner(),
 	}
-	if mode == config.MemoryExtractionLLM {
+	if mode == config.MemoryExtractionLLM && !e.memoryExtractionBudgetExhausted() {
 		if complete, ok := e.memoryCompleter(); ok {
 			opts.UseLLM = true
 			opts.Complete = complete
@@ -1445,6 +1508,10 @@ func (e *Engine) recordTurnUsage(promptText, answerText string) {
 		recs := e.Cost.Records()
 		if len(recs) > e.costRecSeen {
 			for _, r := range recs[e.costRecSeen:] {
+				if r.AgentName == memoryExtractionAgent {
+					// Already booked directly by recordMemoryExtractionUsage.
+					continue
+				}
 				inTok += r.PromptTokens
 				outTok += r.CompletionTokens
 				costUSD += r.CostUSD
@@ -1558,6 +1625,9 @@ func (e *Engine) runMultimodalTurn(
 	e.syncedHeadID = e.Tree.HeadID
 	e.recordTurnUsage(msg.Content, ans)
 	_ = e.Tree.Save(e.Cfg.DataDir)
+	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
+		e.rememberTurnAsync(userInput, ans)
+	}
 	_ = tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookStop, map[string]any{
 		"sessionId":  e.Tree.ID,
 		"branch":     e.Tree.CurrentBranch,
