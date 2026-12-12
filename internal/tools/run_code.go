@@ -113,8 +113,8 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 				ExtraWritable: []string{dir},
 			})
 			if !plan.HasRealIsolation() {
-				if !runCodeApproveUnisolated(guard, lang, code, plan) {
-					return synth.NewToolErrorResult(runCodeDeniedMessage(plan)), nil
+				if !runCodeApproveUnisolated(cfg, guard, lang, code, plan) {
+					return synth.NewToolErrorResult(runCodeDeniedMessage(cfg, plan)), nil
 				}
 			}
 			if err := os.WriteFile(script, []byte(code), 0o600); err != nil {
@@ -184,7 +184,7 @@ func runCodeDescription(plan security.SandboxPlan) string {
 	} else {
 		sb.WriteString("当前平台没有真实的文件系统/网络 OS 隔离（")
 		sb.WriteString(runCodeIsolationNote(plan))
-		sb.WriteString("）：脚本以当前用户权限直接在宿主机运行，可读写工作目录外的文件并访问网络。每次调用都会强制要求人工审批，即使 approval 为自动模式也不会静默放行；该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
+		sb.WriteString("）：脚本以当前用户权限直接在宿主机运行，可读写工作目录外的文件并访问网络。交互式会话中每次调用都会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
 	}
 	sb.WriteString("返回 stdout+stderr 与退出码。")
 	return sb.String()
@@ -205,9 +205,14 @@ func runCodeApprovalPreview(code string, plan security.SandboxPlan) string {
 	return "实际隔离级别：" + runCodeIsolationNote(plan) + "\n\n" + trimmed
 }
 
-// runCodeApproveUnisolated always asks a human, even when the approval policy
-// would auto-allow; a nil guard or missing Confirm fails closed.
-func runCodeApproveUnisolated(guard *Guard, lang, code string, plan security.SandboxPlan) bool {
+// runCodeApproveUnisolated always asks a human in interactive approval modes.
+// approval=never (--yes, and the MCP allowAll mapping) has no human channel, so
+// it is refused outright instead of trusting a Confirmer that returns Yes; a
+// nil guard or missing Confirm fails closed.
+func runCodeApproveUnisolated(cfg *config.Config, guard *Guard, lang, code string, plan security.SandboxPlan) bool {
+	if cfg.Approval == config.ApprovalNever {
+		return false
+	}
 	choice := guard.confirm(ApprovalPrompt{
 		ToolName: "run_code",
 		Detail:   fmt.Sprintf("当前平台无真实沙箱隔离，执行 %s 脚本（高风险：可读写工作目录外的文件并联网）", lang),
@@ -221,7 +226,10 @@ func runCodeApproveUnisolated(guard *Guard, lang, code string, plan security.San
 	}
 }
 
-func runCodeDeniedMessage(plan security.SandboxPlan) string {
+func runCodeDeniedMessage(cfg *config.Config, plan security.SandboxPlan) string {
+	if cfg.Approval == config.ApprovalNever {
+		return "已拒绝执行 run_code：当前审批模式没有人工确认通道（approval=never / --yes），而当前平台没有真实的文件系统/网络 OS 隔离（" + runCodeIsolationNote(plan) + "）。请勿假定脚本已执行；请在交互式会话中（approval=all 或 writes）针对本次调用明确批准。"
+	}
 	return "已拒绝执行 run_code：当前平台没有真实的文件系统/网络 OS 隔离（" + runCodeIsolationNote(plan) + "），且未获得人工批准。请勿假定脚本已执行；如确需运行，请在交互式会话中针对本次调用明确批准。"
 }
 

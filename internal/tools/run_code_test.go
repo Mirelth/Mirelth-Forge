@@ -26,10 +26,10 @@ func requirePython(t *testing.T) string {
 	return py
 }
 
-func runCodeTestConfig(t *testing.T) config.Config {
+func runCodeTestConfig(t *testing.T, approval config.ApprovalMode) config.Config {
 	t.Helper()
 	dir := t.TempDir()
-	return config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Mode: config.ModeBuild, Yes: true, RunCode: true})
+	return config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Mode: config.ModeBuild, Approval: approval, RunCode: true})
 }
 
 func runCodeTestGuard(cfg *config.Config, confirm ConfirmFunc) *Guard {
@@ -48,7 +48,7 @@ func executeRunCode(t *testing.T, tool *simpleTool, code string) *synth.ToolResu
 
 func TestRunCodePython(t *testing.T) {
 	requirePython(t)
-	cfg := runCodeTestConfig(t)
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
 	var prompts int
 	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
 		prompts++
@@ -79,7 +79,7 @@ func TestRunCodePython(t *testing.T) {
 
 func TestRunCodeWrapsRealSandboxPlan(t *testing.T) {
 	py := requirePython(t)
-	cfg := runCodeTestConfig(t)
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
 	cfg.SandboxNetwork = true // run_code never grants network access
 	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
 		t.Error("sandboxed execution must not require manual approval")
@@ -129,7 +129,7 @@ func TestRunCodeWrapsRealSandboxPlan(t *testing.T) {
 
 func TestRunCodeUnisolatedDeniedByApproval(t *testing.T) {
 	requirePython(t)
-	cfg := runCodeTestConfig(t)
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
 	var prompts []ApprovalPrompt
 	guard := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
 		prompts = append(prompts, req)
@@ -160,6 +160,58 @@ func TestRunCodeUnisolatedDeniedByApproval(t *testing.T) {
 	}
 }
 
+func TestRunCodeApprovalNeverRejectedWithoutPrompt(t *testing.T) {
+	requirePython(t)
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: no FS/network isolation"}
+	})
+
+	res := executeRunCode(t, tool, "print(6*7)")
+	if !res.IsError {
+		t.Fatalf("approval=never must refuse unsandboxed run_code: %+v", res)
+	}
+	if !strings.Contains(res.Content, "没有人工确认通道") {
+		t.Fatalf("missing no-human-channel refusal: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "42") {
+		t.Fatalf("script executed without a human channel: %s", res.Content)
+	}
+	if prompts != 0 {
+		t.Fatalf("approval=never must not rely on a Confirmer, got %d prompt(s)", prompts)
+	}
+}
+
+func TestRunCodeInteractiveModesStillRequireConfirmation(t *testing.T) {
+	requirePython(t)
+	for _, mode := range []config.ApprovalMode{config.ApprovalWrites, config.ApprovalAll} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := runCodeTestConfig(t, mode)
+			var prompts int
+			guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+				prompts++
+				return ChoiceYes
+			})
+			tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+				return security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: no FS/network isolation"}
+			})
+
+			res := executeRunCode(t, tool, "print(6*7)")
+			if res.IsError || !strings.Contains(res.Content, "42") {
+				t.Fatalf("%s: approved interactive run failed: %+v", mode, res)
+			}
+			if prompts != 1 {
+				t.Fatalf("%s: expected one mandatory prompt, got %d", mode, prompts)
+			}
+		})
+	}
+}
+
 func TestRunCodeUnisolatedFailsClosedWithoutConfirmer(t *testing.T) {
 	requirePython(t)
 	for _, tc := range []struct {
@@ -170,7 +222,7 @@ func TestRunCodeUnisolatedFailsClosedWithoutConfirmer(t *testing.T) {
 		{"nil confirm", func(cfg *config.Config) *Guard { return runCodeTestGuard(cfg, nil) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := runCodeTestConfig(t)
+			cfg := runCodeTestConfig(t, config.ApprovalWrites)
 			tool := newRunCodeToolWithPlanner(&cfg, tc.guard(&cfg), func(string, security.SandboxOptions) security.SandboxPlan {
 				return security.SandboxPlan{Kind: security.SandboxUnsupported, Note: "test: unsupported"}
 			})
@@ -187,7 +239,7 @@ func TestRunCodeUnisolatedFailsClosedWithoutConfirmer(t *testing.T) {
 
 func TestRunCodeTimeoutStillTerminates(t *testing.T) {
 	requirePython(t)
-	cfg := runCodeTestConfig(t)
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
 	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
 	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
 		return security.SandboxPlan{Kind: security.SandboxUnsupported, Note: "test: unsupported"}
@@ -233,8 +285,14 @@ func TestRunCodeDescriptionStatesActualIsolation(t *testing.T) {
 		if !strings.Contains(desc, "没有真实的文件系统/网络 OS 隔离") {
 			t.Fatalf("%s: actual isolation missing from description: %s", plan.Kind, desc)
 		}
-		if !strings.Contains(desc, "强制要求人工审批") {
-			t.Fatalf("%s: forced approval missing from description: %s", plan.Kind, desc)
+		if !strings.Contains(desc, "交互式会话中每次调用都会强制人工审批") {
+			t.Fatalf("%s: interactive mandatory approval missing from description: %s", plan.Kind, desc)
+		}
+		if !strings.Contains(desc, "无人工确认通道的运行模式") || !strings.Contains(desc, "approval=never / --yes") {
+			t.Fatalf("%s: no-human-channel refusal missing from description: %s", plan.Kind, desc)
+		}
+		if strings.Contains(desc, "即使 approval 为自动模式也不会静默放行") {
+			t.Fatalf("%s: description overclaims automatic-mode guarantees: %s", plan.Kind, desc)
 		}
 		if strings.Contains(desc, "只能访问工作目录") || strings.Contains(desc, "禁止联网") {
 			t.Fatalf("%s: retained false isolation promise: %s", plan.Kind, desc)
