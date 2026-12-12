@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,13 +20,36 @@ type shellSpec struct {
 }
 
 var (
-	shellOnce sync.Once
-	shellCur  shellSpec
+	shellMu  sync.Mutex
+	shellKey string
+	shellCur shellSpec
 )
 
+// currentShell caches detection per shell override environment. Keying the
+// cache on FORGE_SHELL/FORGE_GIT_BASH means a changed override is picked up
+// without a restart, and background tasks always agree with the foreground
+// bash tool.
 func currentShell() shellSpec {
-	shellOnce.Do(func() { shellCur = detectShell() })
+	key := shellEnvKey()
+	shellMu.Lock()
+	defer shellMu.Unlock()
+	if shellCur.Kind == "" || key != shellKey {
+		shellCur = detectShell()
+		shellKey = key
+	}
 	return shellCur
+}
+
+func shellEnvKey() string {
+	return strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_SHELL"))) + "|" +
+		strings.TrimSpace(os.Getenv("FORGE_GIT_BASH"))
+}
+
+// shellCommand builds the interpreter invocation shared by the foreground bash
+// tool and background tasks, so both honour the same shell selection.
+func shellCommand(ctx context.Context, spec shellSpec, command string) *exec.Cmd {
+	argv := append(append([]string{}, spec.Args...), command)
+	return exec.CommandContext(ctx, spec.Path, argv...)
 }
 
 func detectShell() shellSpec {
