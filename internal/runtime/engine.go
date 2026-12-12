@@ -67,6 +67,8 @@ type Engine struct {
 	syncedHeadID    string
 	costRecSeen     int
 	goalDepth       int
+	advertisedMu    sync.Mutex
+	advertised      *synth.ToolRegistry
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -197,7 +199,7 @@ func BuildSystemPrompt(cfg config.Config) string {
 		parts = append(parts, "<persistent-memory>\n"+mem+"\n</persistent-memory>")
 	}
 	if cfg.DeferTools {
-		envBlock += "\nDeferred tools: only core tools are advertised. Call tool_search with a capability keyword (lsp, browser, computer, media, memory, web) to enable optional tools for the next turn."
+		envBlock += "\nDeferred tools: only core tools are advertised. Call tool_search with a capability keyword (lsp, browser, computer, media, memory, web) to enable optional tools immediately for the rest of the turn."
 	}
 	parts = append(parts, "<environment>\n"+envBlock+"\n</environment>")
 	if cfg.SystemPromptExtra != "" {
@@ -401,13 +403,100 @@ func (e *Engine) advertisedRegistry(reg *synth.ToolRegistry) *synth.ToolRegistry
 	return adv
 }
 
+// currentToolDefinitions returns the tool schemas for the next model request.
+// In deferred mode it re-derives the advertised registry from the guard's
+// revealed set. Revealed tools are registered into the existing registry
+// (instead of replacing it) so the running agent's toolkit and executor see
+// them as well.
+func (e *Engine) currentToolDefinitions() []synth.ToolDefinition {
+	if e == nil || e.Registry == nil || !config.ModelSupports(e.Cfg.Model, "tools") {
+		return nil
+	}
+	e.advertisedMu.Lock()
+	defer e.advertisedMu.Unlock()
+	if !e.Cfg.DeferTools {
+		return config.ToolDefinitionsFromRegistry(e.Registry.Definitions())
+	}
+	adv := e.advertised
+	if adv == nil {
+		adv = e.advertisedRegistry(e.Registry)
+		e.advertised = adv
+	}
+	if e.Guard != nil {
+		for _, name := range e.Guard.RevealedTools() {
+			if _, ok := adv.Get(name); ok {
+				continue
+			}
+			if t, ok := e.Registry.Get(name); ok {
+				_ = adv.Register(t)
+			}
+		}
+	}
+	return config.ToolDefinitionsFromRegistry(adv.Definitions())
+}
+
+// publishToolDefinitions hands the current schemas to providers that can
+// attach tools to a streaming request.
+func (e *Engine) publishToolDefinitions() {
+	sp, ok := e.Provider.(interface {
+		SetToolDefinitions([]synth.ToolDefinition)
+	})
+	if !ok {
+		return
+	}
+	sp.SetToolDefinitions(e.currentToolDefinitions())
+}
+
+// dynamicToolProvider republishes the advertised tool schemas before every
+// model request. Synth snapshots the run's toolkit definitions up front, so
+// without this a tool revealed by tool_search mid-turn would only appear on
+// the next RunTurn.
+type dynamicToolProvider struct {
+	synth.Provider
+	refresh func() []synth.ToolDefinition
+}
+
+func (p *dynamicToolProvider) publish() []synth.ToolDefinition {
+	if p.refresh == nil {
+		return nil
+	}
+	defs := p.refresh()
+	if sp, ok := p.Provider.(interface {
+		SetToolDefinitions([]synth.ToolDefinition)
+	}); ok {
+		sp.SetToolDefinitions(defs)
+	}
+	return defs
+}
+
+func (p *dynamicToolProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	p.publish()
+	return p.Provider.Stream(ctx, req)
+}
+
+func (p *dynamicToolProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	defs := p.publish()
+	if req != nil && defs != nil {
+		// Synth snapshots tool definitions at Run start; send the refreshed set so
+		// this call and the preceding stream share the same tools fingerprint
+		// (and providers that answer CallTools directly see mid-turn reveals).
+		cp := *req
+		cp.Tools = defs
+		req = &cp
+	}
+	return p.Provider.CallTools(ctx, req)
+}
+
 func (e *Engine) RebuildAgent() error {
 	reg, err := tools.RegisterAll(&e.Cfg, e.Guard, e.MCP, e.WASM.Tools)
 	if err != nil {
 		return err
 	}
-	e.Registry = reg
 	advertised := e.advertisedRegistry(reg)
+	e.advertisedMu.Lock()
+	e.Registry = reg
+	e.advertised = advertised
+	e.advertisedMu.Unlock()
 
 	hooks := synth.NewHookManager()
 	sysPrompt := BuildSystemPrompt(e.Cfg)
@@ -427,16 +516,14 @@ func (e *Engine) RebuildAgent() error {
 	}
 	// Publish the tool schemas to the provider so one streaming request can
 	// carry tools; the following CallTools is then answered from that stream.
-	if sp, ok := e.Provider.(interface {
-		SetToolDefinitions([]synth.ToolDefinition)
-	}); ok {
-		defs := []synth.ToolDefinition(nil)
-		if config.ModelSupports(e.Cfg.Model, "tools") {
-			defs = config.ToolDefinitionsFromRegistry(reg.Definitions())
-		}
-		sp.SetToolDefinitions(defs)
+	e.publishToolDefinitions()
+	agentProvider := e.Provider
+	if e.Cfg.DeferTools {
+		// Refresh before every request so tools discovered by tool_search during
+		// this turn are advertised on the very next model request.
+		agentProvider = &dynamicToolProvider{Provider: e.Provider, refresh: e.currentToolDefinitions}
 	}
-	agent, err := synth.NewAgent("forge", sysPrompt, e.Provider, opts...)
+	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
 	if err != nil {
 		return err
 	}
