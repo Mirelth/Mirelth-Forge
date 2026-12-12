@@ -1,0 +1,468 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+)
+
+const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制终端 AI 编程助手）
+
+用法：
+  forge                          启动全屏终端 TUI（支持 @文件 补全、/ 命令、Plan/Build 切换、Diff 弹窗）
+  forge "问题"                   带初始问题启动全屏 TUI
+  forge --no-tui                 使用轻量行式 REPL 交互模式
+  forge run "问题"               单次非交互执行（适合脚本/管道）
+  forge -p "问题"                同 run（-p 无文本时从 stdin 读取）
+  forge --serve-agui :8090       启动标准 AG-UI SSE HTTP 服务
+  forge models [关键词]          查询 models.dev 模型目录（--provider 过滤，--limit 控制条数）
+  forge skills [list|init|show]  查看或安装内置技能库（init 支持 --project / --force）
+  forge mcp serve                以 MCP stdio server 暴露 Forge 工具（配合 --yes 允许写操作）
+  forge mcp auth <服务器>        对 HTTP MCP 服务器执行 OAuth 2.1 + PKCE 授权并保存 token
+  forge media image <提示词>     调用 OpenAI 兼容图片接口生成图片（--size / --out）
+  forge media transcribe <音频>  调用 Whisper 兼容接口转写音频（--language / --out）
+  forge upgrade [--check]        检查并安装最新版本（--check 仅检查；安装需 --yes）
+  forge plugin list|search|install|update|remove  签名 WASM 插件（search/update 需 --index）
+  forge telemetry [status|on|off|export]  本地匿名遥测（默认关闭，绝不上传）
+  forge language [zh|en|auto]     切换界面语言（立即生效并记住选择）
+
+全屏 TUI 快捷键：
+  Ctrl+G / /setup  打开环境配置向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度）
+  Tab / ↑ / ↓      自动补全 @文件、@目录、@图片 与 /斜杠命令
+  Ctrl+P           快速切换 Plan（只读规划） / Build（可读写）模式（无弹窗时 Shift+Tab 同效）
+  Ctrl+T           展开 / 收起模型思考过程
+  PgUp / PgDn      滚动历史对话（支持鼠标滚轮，End 回到最新）
+  Ctrl+C / Esc     中止当前推理或关闭引导卡片；空闲时双击 Ctrl+C 或 Ctrl+D 退出
+
+参数：
+  --provider <名称>        openai / anthropic / gemini / deepseek / qwen / glm / ollama / mistral / cohere / demo
+  --model <名称>           模型名
+  --limit <数量>           forge models 显示的条数（默认 50；0 表示全部）
+  --base-url <URL>         接口地址
+  --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
+  --max-turns <数量>        单回合最大 LLM 轮数（默认 32，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
+  --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
+  --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
+  --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
+  --thinking <强度>        思考强度：off / low / medium（默认）/ high
+  --setup                  启动全屏 TUI 并立即打开环境配置向导
+  --cwd <目录>             工作目录（文件沙箱根目录）
+  --mode <模式>        build（默认）| plan（只读规划）
+  --agent <预设>       default（默认）| explore（只读）| worker | verifier
+  --approval <模式>    all | writes（默认）| never
+  --computer-use       启用桌面控制工具（截屏 / 鼠标 / 键盘；首次使用需本会话授权）
+  --browser            启用无头浏览器工具（公网 http/https，内网地址自动拦截）
+  --computer-use-scope <范围>      capture（仅截屏/枚举）| control（+鼠标）| full（默认，+键盘）
+  --computer-use-confirm <模式>    session（默认，一次授权）| always（每次动作都确认）
+  --image <路径>       附加图片（可多次传入，支持 png/jpg/webp/gif）
+  -c, --continue       恢复当前目录最近一次历史会话
+  --resume [会话ID]    恢复指定历史会话（不传 ID 则恢复最近会话）
+  --no-tui             禁用全屏 TUI，使用传统行式 REPL
+  -y, --yes            自动批准所有工具调用
+  -p, --print          强制非交互输出
+  --serve-agui <地址>  启动 AG-UI SSE 服务（例如 127.0.0.1:8090）
+  --agui-token <令牌>  为 AG-UI 服务设置 Bearer 鉴权令牌（亦可读 FORGE_AGUI_TOKEN）
+  --rpc                    启动无头 JSON-RPC 2.0 Stdio 服务（供编辑器/脚本嵌入）
+  --acp                    启动标准 ACP（Agent Client Protocol）Stdio 服务（适配 Zed/JetBrains）
+  --eval                   运行内置 Coding Eval 基准评测并输出报告（含 Pass@1/token/费用/轨迹指标）
+  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | realworld | all
+  --eval-case <用例ID>     只运行指定评测用例（可多次使用最后一个生效）
+  --eval-workers <数量>    Eval 并发工作数（默认 4）
+  --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
+  --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
+  --eval-compare <A> <B>   对比两份 Eval JSON 报告并输出回归 Diff（有回归时退出码非 0）
+  --debug-log <路径>       将内部调试日志写入指定文件（默认静默，不输出到 stderr）
+  --selftest           运行离线自检（零网络、零密钥）
+  --check              配合 forge upgrade：仅检查是否有新版本
+  --project            配合 forge skills init：安装到当前项目 .forge/skills
+  --force              配合 forge skills init：覆盖已存在的同名技能
+  --out <路径>         配合 forge media / telemetry export：输出文件路径
+  --size <尺寸>        配合 forge media image：例如 1024x1024
+  --language <语言>    配合 forge media transcribe：例如 zh / en
+  --index <地址|文件>  配合 forge plugin：签名插件索引
+  --key <base64>       配合 forge plugin：索引 Ed25519 公钥（32 字节 base64）
+  --trust              配合 forge plugin install：钉扎索引公钥并允许加载
+  -h, --help           显示帮助
+  -v, --version        显示版本`
+
+// cliOptions carries the parsed command line so dispatch stays separate from
+// flag plumbing.
+type cliOptions struct {
+	ov            config.Overrides
+	printMode     bool
+	noTUI         bool
+	openSetup     bool
+	selftest      bool
+	rpcMode       bool
+	acpMode       bool
+	evalMode      bool
+	evalSuite     string
+	evalWorkers   int
+	evalJudge     bool
+	evalJSON      string
+	evalCase      string
+	evalCompare   [2]string
+	serveAGUI     string
+	aguiToken     string
+	debugLogPath  string
+	images        []string
+	modelsLimit   int
+	upgradeCheck  bool
+	skillsProject bool
+	skillsForce   bool
+	mediaOut      string
+	mediaSize     string
+	mediaLanguage string
+	pluginIndex   string
+	pluginKey     string
+	pluginTrust   bool
+	positional    []string
+}
+
+// parseFlags parses args into opts. done reports that run should return code
+// immediately (help, version, or a usage error).
+func parseFlags(args []string) (opts cliOptions, code int, done bool) {
+	opts.evalWorkers = 4
+	opts.modelsLimit = 50
+
+	take := func(i int, flag string) (string, int, error) {
+		if idx := strings.IndexByte(flag, '='); idx >= 0 {
+			return flag[idx+1:], i, nil
+		}
+		if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+			return "", i, fmt.Errorf("参数 %s 缺少值", flag)
+		}
+		return args[i+1], i + 1, nil
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		flag := strings.SplitN(arg, "=", 2)[0]
+		switch flag {
+		case "-h", "--help":
+			fmt.Println(helpText)
+			return opts, 0, true
+		case "-v", "--version":
+			fmt.Printf("forge %s (Powered by %s)\n", version, synthVersionLabel)
+			return opts, 0, true
+		case "--selftest":
+			opts.selftest = true
+		case "--check":
+			opts.upgradeCheck = true
+		case "--project":
+			opts.skillsProject = true
+		case "--force":
+			opts.skillsForce = true
+		case "--index":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.pluginIndex, i = v, ni
+		case "--key":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.pluginKey, i = v, ni
+		case "--trust":
+			opts.pluginTrust = true
+		case "--out":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.mediaOut, i = v, ni
+		case "--size":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.mediaSize, i = v, ni
+		case "--language":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.mediaLanguage, i = v, ni
+		case "--rpc":
+			opts.rpcMode = true
+		case "--acp":
+			opts.acpMode = true
+		case "--eval":
+			opts.evalMode = true
+		case "--eval-judge":
+			opts.evalJudge = true
+		case "--eval-workers":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			var n int
+			if _, serr := fmt.Sscanf(v, "%d", &n); serr != nil || n < 1 || n > 16 {
+				fmt.Fprintf(os.Stderr, "无效的 --eval-workers: %s（支持 1..16）\n", v)
+				return opts, 1, true
+			}
+			opts.evalWorkers, i = n, ni
+		case "--eval-suite":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.evalSuite, i = v, ni
+		case "--eval-case":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.evalCase, i = v, ni
+		case "--eval-json":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.evalJSON, i = v, ni
+		case "--eval-compare":
+			if i+2 >= len(args) {
+				fmt.Fprintln(os.Stderr, "参数 --eval-compare 需要两个 JSON 文件路径：<baseline.json> <current.json>")
+				return opts, 1, true
+			}
+			opts.evalCompare[0] = args[i+1]
+			opts.evalCompare[1] = args[i+2]
+			i += 2
+		case "--no-tui":
+			opts.noTUI = true
+		case "-c", "--continue":
+			opts.ov.ResumeSession = "latest"
+		case "--resume":
+			if idx := strings.IndexByte(arg, '='); idx >= 0 {
+				opts.ov.ResumeSession = strings.TrimSpace(arg[idx+1:])
+				if opts.ov.ResumeSession == "" {
+					opts.ov.ResumeSession = "latest"
+				}
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				opts.ov.ResumeSession = strings.TrimSpace(args[i+1])
+				i++
+			} else {
+				opts.ov.ResumeSession = "latest"
+			}
+		case "--setup":
+			opts.openSetup = true
+		case "-y", "--yes":
+			opts.ov.Yes = true
+		case "--print":
+			opts.printMode = true
+		case "-p", "--prompt":
+			opts.printMode = true
+			if idx := strings.IndexByte(arg, '='); idx >= 0 {
+				opts.positional = append(opts.positional, arg[idx+1:])
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				opts.positional = append(opts.positional, args[i+1])
+				i++
+			}
+		case "--provider":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.ov.Provider, i = v, ni
+		case "--model":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.ov.Model, i = v, ni
+		case "--base-url":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.ov.BaseURL, i = v, ni
+		case "--context-length":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, ok := config.ParseContextLength(v)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "无效的 --context-length: %s（示例：32k / 128k / 200k / 1M）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ContextLength, i = n, ni
+		case "--defer-tools":
+			opts.ov.DeferTools = true
+		case "--run-code":
+			opts.ov.RunCode = true
+		case "--goal-continue":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n > 5 {
+				fmt.Fprintf(os.Stderr, "无效的 --goal-continue: %s（支持 0..5）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.GoalContinuations, i = n, ni
+		case "--max-turns":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 500 {
+				fmt.Fprintf(os.Stderr, "无效的 --max-turns: %s（支持 1..500）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.MaxTurns, i = n, ni
+		case "--thinking":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			lvl, ok := config.ParseThinkingEffort(v)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "无效的 --thinking: %s（支持 off / low / medium / high）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ThinkingEffort, i = lvl, ni
+		case "--cwd":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.ov.Cwd, i = v, ni
+		case "--mode":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			if v != string(config.ModePlan) && v != string(config.ModeBuild) {
+				fmt.Fprintf(os.Stderr, "无效的 --mode: %s（支持 plan / build）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.Mode, i = config.Mode(v), ni
+		case "--agent":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			preset := config.NormalizeAgentPreset(v)
+			if preset == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --agent: %s（支持 default / explore / worker / verifier）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.PromptAgent, i = preset, ni
+		case "--approval":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			if v != "all" && v != "writes" && v != "never" {
+				fmt.Fprintf(os.Stderr, "无效的 --approval: %s\n", v)
+				return opts, 1, true
+			}
+			opts.ov.Approval, i = config.ApprovalMode(v), ni
+		case "--computer-use":
+			opts.ov.ComputerUse = true
+		case "--browser":
+			opts.ov.BrowserUse = true
+		case "--computer-use-scope":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			scope := config.NormalizeComputerScope(v)
+			if scope == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --computer-use-scope: %s（支持 capture / control / full）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ComputerUseScope, i = scope, ni
+		case "--computer-use-confirm":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			mode := config.NormalizeComputerConfirm(v)
+			if mode == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --computer-use-confirm: %s（支持 session / always）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ComputerUseConfirm, i = mode, ni
+		case "--image":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.images = append(opts.images, v)
+			i = ni
+		case "--serve-agui":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.serveAGUI, i = v, ni
+		case "--agui-token":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.aguiToken, i = v, ni
+		case "--limit":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			var n int
+			if _, serr := fmt.Sscanf(v, "%d", &n); serr != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --limit: %s（需要 >= 0 的整数）\n", v)
+				return opts, 1, true
+			}
+			opts.modelsLimit, i = n, ni
+		case "--debug-log":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.debugLogPath, i = v, ni
+		default:
+			if strings.HasPrefix(arg, "-") {
+				fmt.Fprintf(os.Stderr, "未知参数: %s（输入 forge --help 查看用法）\n", arg)
+				return opts, 1, true
+			}
+			opts.positional = append(opts.positional, arg)
+		}
+	}
+
+	return opts, 0, false
+}
