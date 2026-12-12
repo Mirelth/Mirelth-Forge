@@ -193,9 +193,31 @@ type WebSearchOptions struct {
 	Backend       string
 	SearXNGURL    string
 	SearXNGAPIKey string
-	TavilyAPIKey  string
-	BraveAPIKey   string
-	BingAPIKey    string
+	// SearXNGAllowPrivate permits the exact scheme+host+port of SearXNGURL to
+	// resolve to a private or loopback address. Other backends, redirects and
+	// result URLs are still fully checked.
+	SearXNGAllowPrivate bool
+	TavilyAPIKey        string
+	BraveAPIKey         string
+	BingAPIKey          string
+}
+
+// WebSearchOptionsFromConfig extracts the already-resolved web_search settings
+// from a loaded Config, so tools do not re-read config.json at call time.
+func WebSearchOptionsFromConfig(cfg Config) WebSearchOptions {
+	backend := NormalizeWebSearchBackend(cfg.WebSearchBackend)
+	if backend == "" {
+		backend = WebSearchAuto
+	}
+	return WebSearchOptions{
+		Backend:             backend,
+		SearXNGURL:          strings.TrimSpace(cfg.SearXNGURL),
+		SearXNGAPIKey:       cfg.SearXNGAPIKey,
+		SearXNGAllowPrivate: cfg.SearXNGAllowPrivate,
+		TavilyAPIKey:        cfg.TavilyAPIKey,
+		BraveAPIKey:         cfg.BraveAPIKey,
+		BingAPIKey:          cfg.BingAPIKey,
+	}
 }
 
 type Preset struct {
@@ -259,6 +281,10 @@ type Config struct {
 	// SearXNGURL is the base URL of a SearXNG instance, e.g.
 	// https://searxng.example.com.
 	SearXNGURL string `json:"searxngURL,omitempty"`
+	// SearXNGAllowPrivate permits SearXNGURL to resolve to a private or
+	// loopback address (self-hosted instances). It does not relax checks for
+	// any other request or redirect.
+	SearXNGAllowPrivate bool `json:"searxngAllowPrivate,omitempty"`
 	// Search API credentials are resolved from the environment or config.json
 	// but never written back by Forge.
 	SearXNGAPIKey string `json:"-"`
@@ -310,35 +336,36 @@ type Overrides struct {
 }
 
 type fileConfig struct {
-	Provider           string         `json:"provider"`
-	BaseURL            string         `json:"baseURL"`
-	Model              string         `json:"model"`
-	ContextLength      int            `json:"contextLength,omitempty"`
-	ThinkingEffort     ThinkingEffort `json:"thinkingEffort,omitempty"`
-	MaxTurns           int            `json:"maxTurns"`
-	MaxTokens          int            `json:"maxTokens"`
-	Temperature        *float64       `json:"temperature"`
-	Mode               Mode           `json:"mode"`
-	Approval           ApprovalMode   `json:"approval"`
-	Sandbox            *bool          `json:"sandbox"`
-	SandboxNetwork     *bool          `json:"sandboxNetwork"`
-	ComputerUse        *bool          `json:"computerUse,omitempty"`
-	BrowserUse         *bool          `json:"browserUse,omitempty"`
-	ComputerUseScope   string         `json:"computerUseScope,omitempty"`
-	ComputerUseConfirm string         `json:"computerUseConfirm,omitempty"`
-	MemoryPath         string         `json:"memoryPath"`
-	AutoMemory         *bool          `json:"autoMemory,omitempty"`
-	DeferTools         bool           `json:"deferTools,omitempty"`
-	RunCode            bool           `json:"runCode,omitempty"`
-	WebSearchBackend   string         `json:"webSearchBackend,omitempty"`
-	SearXNGURL         string         `json:"searxngURL,omitempty"`
-	SearXNGAPIKey      string         `json:"searxngAPIKey,omitempty"`
-	TavilyAPIKey       string         `json:"tavilyAPIKey,omitempty"`
-	GoalContinuations  int            `json:"goalContinuations,omitempty"`
-	Theme              string         `json:"theme,omitempty"`
-	StatuslineCompact  bool           `json:"statuslineCompact,omitempty"`
-	Agent              string         `json:"agent,omitempty"`
-	SystemPrompt       string         `json:"systemPrompt"`
+	Provider            string         `json:"provider"`
+	BaseURL             string         `json:"baseURL"`
+	Model               string         `json:"model"`
+	ContextLength       int            `json:"contextLength,omitempty"`
+	ThinkingEffort      ThinkingEffort `json:"thinkingEffort,omitempty"`
+	MaxTurns            int            `json:"maxTurns"`
+	MaxTokens           int            `json:"maxTokens"`
+	Temperature         *float64       `json:"temperature"`
+	Mode                Mode           `json:"mode"`
+	Approval            ApprovalMode   `json:"approval"`
+	Sandbox             *bool          `json:"sandbox"`
+	SandboxNetwork      *bool          `json:"sandboxNetwork"`
+	ComputerUse         *bool          `json:"computerUse,omitempty"`
+	BrowserUse          *bool          `json:"browserUse,omitempty"`
+	ComputerUseScope    string         `json:"computerUseScope,omitempty"`
+	ComputerUseConfirm  string         `json:"computerUseConfirm,omitempty"`
+	MemoryPath          string         `json:"memoryPath"`
+	AutoMemory          *bool          `json:"autoMemory,omitempty"`
+	DeferTools          bool           `json:"deferTools,omitempty"`
+	RunCode             bool           `json:"runCode,omitempty"`
+	WebSearchBackend    string         `json:"webSearchBackend,omitempty"`
+	SearXNGURL          string         `json:"searxngURL,omitempty"`
+	SearXNGAllowPrivate bool           `json:"searxngAllowPrivate,omitempty"`
+	SearXNGAPIKey       string         `json:"searxngAPIKey,omitempty"`
+	TavilyAPIKey        string         `json:"tavilyAPIKey,omitempty"`
+	GoalContinuations   int            `json:"goalContinuations,omitempty"`
+	Theme               string         `json:"theme,omitempty"`
+	StatuslineCompact   bool           `json:"statuslineCompact,omitempty"`
+	Agent               string         `json:"agent,omitempty"`
+	SystemPrompt        string         `json:"systemPrompt"`
 }
 
 type credentialsFile struct {
@@ -462,13 +489,21 @@ func webSearchOptionsFrom(fc fileConfig) WebSearchOptions {
 	if backend == "" {
 		backend = WebSearchAuto
 	}
+	allowPrivate := fc.SearXNGAllowPrivate
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_SEARXNG_ALLOW_PRIVATE"))) {
+	case "1", "on", "true", "yes":
+		allowPrivate = true
+	case "0", "off", "false", "no":
+		allowPrivate = false
+	}
 	return WebSearchOptions{
-		Backend:       backend,
-		SearXNGURL:    firstNonEmpty(os.Getenv("SEARXNG_URL"), fc.SearXNGURL),
-		SearXNGAPIKey: firstNonEmpty(os.Getenv("SEARXNG_API_KEY"), fc.SearXNGAPIKey),
-		TavilyAPIKey:  firstNonEmpty(os.Getenv("TAVILY_API_KEY"), fc.TavilyAPIKey),
-		BraveAPIKey:   strings.TrimSpace(os.Getenv("BRAVE_API_KEY")),
-		BingAPIKey:    strings.TrimSpace(os.Getenv("BING_API_KEY")),
+		Backend:             backend,
+		SearXNGURL:          firstNonEmpty(os.Getenv("SEARXNG_URL"), fc.SearXNGURL),
+		SearXNGAPIKey:       firstNonEmpty(os.Getenv("SEARXNG_API_KEY"), fc.SearXNGAPIKey),
+		SearXNGAllowPrivate: allowPrivate,
+		TavilyAPIKey:        firstNonEmpty(os.Getenv("TAVILY_API_KEY"), fc.TavilyAPIKey),
+		BraveAPIKey:         strings.TrimSpace(os.Getenv("BRAVE_API_KEY")),
+		BingAPIKey:          strings.TrimSpace(os.Getenv("BING_API_KEY")),
 	}
 }
 
@@ -756,41 +791,42 @@ func Load(ov Overrides) Config {
 	}
 
 	return Config{
-		Provider:           provider,
-		BaseURL:            baseURL,
-		APIKey:             apiKey,
-		Model:              model,
-		ContextLength:      contextLength,
-		ThinkingEffort:     thinking,
-		MaxTurns:           maxTurns,
-		MaxTokens:          maxTokens,
-		Temperature:        temp,
-		Mode:               mode,
-		Approval:           approval,
-		Cwd:                cwd,
-		DataDir:            dataDir,
-		Sandbox:            sandbox,
-		SandboxNetwork:     sandboxNet,
-		ComputerUse:        computerUse,
-		BrowserUse:         browserUse,
-		ComputerUseScope:   computerScope,
-		ComputerUseConfirm: computerConfirm,
-		MemoryPath:         memPath,
-		AutoMemory:         autoMemory,
-		DeferTools:         deferTools,
-		RunCode:            runCode,
-		WebSearchBackend:   webSearch.Backend,
-		SearXNGURL:         webSearch.SearXNGURL,
-		SearXNGAPIKey:      webSearch.SearXNGAPIKey,
-		TavilyAPIKey:       webSearch.TavilyAPIKey,
-		BraveAPIKey:        webSearch.BraveAPIKey,
-		BingAPIKey:         webSearch.BingAPIKey,
-		GoalContinuations:  goalContinuations,
-		Theme:              fc.Theme,
-		StatuslineCompact:  fc.StatuslineCompact,
-		SystemPromptExtra:  fc.SystemPrompt,
-		PromptAgent:        agent,
-		ResumeSession:      ov.ResumeSession,
+		Provider:            provider,
+		BaseURL:             baseURL,
+		APIKey:              apiKey,
+		Model:               model,
+		ContextLength:       contextLength,
+		ThinkingEffort:      thinking,
+		MaxTurns:            maxTurns,
+		MaxTokens:           maxTokens,
+		Temperature:         temp,
+		Mode:                mode,
+		Approval:            approval,
+		Cwd:                 cwd,
+		DataDir:             dataDir,
+		Sandbox:             sandbox,
+		SandboxNetwork:      sandboxNet,
+		ComputerUse:         computerUse,
+		BrowserUse:          browserUse,
+		ComputerUseScope:    computerScope,
+		ComputerUseConfirm:  computerConfirm,
+		MemoryPath:          memPath,
+		AutoMemory:          autoMemory,
+		DeferTools:          deferTools,
+		RunCode:             runCode,
+		WebSearchBackend:    webSearch.Backend,
+		SearXNGURL:          webSearch.SearXNGURL,
+		SearXNGAllowPrivate: webSearch.SearXNGAllowPrivate,
+		SearXNGAPIKey:       webSearch.SearXNGAPIKey,
+		TavilyAPIKey:        webSearch.TavilyAPIKey,
+		BraveAPIKey:         webSearch.BraveAPIKey,
+		BingAPIKey:          webSearch.BingAPIKey,
+		GoalContinuations:   goalContinuations,
+		Theme:               fc.Theme,
+		StatuslineCompact:   fc.StatuslineCompact,
+		SystemPromptExtra:   fc.SystemPrompt,
+		PromptAgent:         agent,
+		ResumeSession:       ov.ResumeSession,
 	}
 }
 
@@ -799,42 +835,42 @@ func SaveNonSensitive(cfg Config) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
 	}
-	// Search keys may live in config.json but are never written by Forge:
-	// carry over whatever the user already put there instead of an
-	// environment-derived value.
+	// Search keys may live in config.json. Values already in the file are
+	// carried over verbatim; environment-derived keys are never written.
 	existing := readFileConfig(cfg.DataDir)
 	searchBackend := NormalizeWebSearchBackend(cfg.WebSearchBackend)
 	if searchBackend == WebSearchAuto {
 		searchBackend = ""
 	}
 	fc := fileConfig{
-		Provider:           cfg.Provider,
-		BaseURL:            cfg.BaseURL,
-		Model:              cfg.Model,
-		ContextLength:      cfg.ContextLength,
-		ThinkingEffort:     cfg.ThinkingEffort,
-		MaxTurns:           cfg.MaxTurns,
-		MaxTokens:          cfg.MaxTokens,
-		Temperature:        &cfg.Temperature,
-		Mode:               cfg.Mode,
-		Approval:           cfg.Approval,
-		Sandbox:            &cfg.Sandbox,
-		SandboxNetwork:     &cfg.SandboxNetwork,
-		ComputerUse:        &cfg.ComputerUse,
-		BrowserUse:         &cfg.BrowserUse,
-		ComputerUseScope:   cfg.ComputerUseScope,
-		ComputerUseConfirm: cfg.ComputerUseConfirm,
-		MemoryPath:         cfg.MemoryPath,
-		AutoMemory:         &cfg.AutoMemory,
-		DeferTools:         cfg.DeferTools,
-		RunCode:            cfg.RunCode,
-		WebSearchBackend:   searchBackend,
-		SearXNGURL:         cfg.SearXNGURL,
-		SearXNGAPIKey:      existing.SearXNGAPIKey,
-		TavilyAPIKey:       existing.TavilyAPIKey,
-		GoalContinuations:  cfg.GoalContinuations,
-		Agent:              cfg.PromptAgent,
-		SystemPrompt:       cfg.SystemPromptExtra,
+		Provider:            cfg.Provider,
+		BaseURL:             cfg.BaseURL,
+		Model:               cfg.Model,
+		ContextLength:       cfg.ContextLength,
+		ThinkingEffort:      cfg.ThinkingEffort,
+		MaxTurns:            cfg.MaxTurns,
+		MaxTokens:           cfg.MaxTokens,
+		Temperature:         &cfg.Temperature,
+		Mode:                cfg.Mode,
+		Approval:            cfg.Approval,
+		Sandbox:             &cfg.Sandbox,
+		SandboxNetwork:      &cfg.SandboxNetwork,
+		ComputerUse:         &cfg.ComputerUse,
+		BrowserUse:          &cfg.BrowserUse,
+		ComputerUseScope:    cfg.ComputerUseScope,
+		ComputerUseConfirm:  cfg.ComputerUseConfirm,
+		MemoryPath:          cfg.MemoryPath,
+		AutoMemory:          &cfg.AutoMemory,
+		DeferTools:          cfg.DeferTools,
+		RunCode:             cfg.RunCode,
+		WebSearchBackend:    searchBackend,
+		SearXNGURL:          cfg.SearXNGURL,
+		SearXNGAllowPrivate: cfg.SearXNGAllowPrivate,
+		SearXNGAPIKey:       existing.SearXNGAPIKey,
+		TavilyAPIKey:        existing.TavilyAPIKey,
+		GoalContinuations:   cfg.GoalContinuations,
+		Agent:               cfg.PromptAgent,
+		SystemPrompt:        cfg.SystemPromptExtra,
 	}
 	raw, err := json.MarshalIndent(fc, "", "  ")
 	if err != nil {

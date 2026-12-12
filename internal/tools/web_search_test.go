@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 )
 
 // isolateSearchConfig points FORGE_HOME at a temp dir and clears every search
@@ -23,6 +26,7 @@ func isolateSearchConfig(t *testing.T) string {
 		"FORGE_WEB_SEARCH_BACKEND",
 		"SEARXNG_URL",
 		"SEARXNG_API_KEY",
+		"FORGE_SEARXNG_ALLOW_PRIVATE",
 		"TAVILY_API_KEY",
 		"BRAVE_API_KEY",
 		"BING_API_KEY",
@@ -30,6 +34,18 @@ func isolateSearchConfig(t *testing.T) string {
 		t.Setenv(key, "")
 	}
 	return dir
+}
+
+// searchConfig loads the same Config the registry would pass to the tool,
+// including the isolated FORGE_HOME and any test environment variables.
+func searchConfig(t *testing.T) *config.Config {
+	t.Helper()
+	dir := os.Getenv("FORGE_HOME")
+	if dir == "" {
+		t.Fatal("isolateSearchConfig must set FORGE_HOME before searchConfig")
+	}
+	cfg := config.Load(config.Overrides{DataDir: dir, Cwd: dir})
+	return &cfg
 }
 
 // stubSearchBackendHTTP replaces the guarded fetch with one that forwards to a
@@ -72,7 +88,7 @@ func stubSearchBackendHTTP(t *testing.T, handler http.HandlerFunc) {
 
 func runWebSearch(t *testing.T, args map[string]any) string {
 	t.Helper()
-	res, err := newWebSearchTool().fn(context.Background(), args)
+	res, err := newWebSearchTool(searchConfig(t)).fn(context.Background(), args)
 	if err != nil {
 		t.Fatalf("web_search returned error: %v", err)
 	}
@@ -248,7 +264,7 @@ func TestSearchChainAllFailReportsEveryBackend(t *testing.T) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	})
 
-	res, err := newWebSearchTool().fn(context.Background(), map[string]any{"query": "everything down"})
+	res, err := newWebSearchTool(searchConfig(t)).fn(context.Background(), map[string]any{"query": "everything down"})
 	if err != nil {
 		t.Fatalf("web_search returned Go error: %v", err)
 	}
@@ -270,7 +286,7 @@ func TestSearchChainExplicitBackendWithoutCredentials(t *testing.T) {
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	})
 
-	res, err := newWebSearchTool().fn(context.Background(), map[string]any{"query": "no key"})
+	res, err := newWebSearchTool(searchConfig(t)).fn(context.Background(), map[string]any{"query": "no key"})
 	if err != nil {
 		t.Fatalf("web_search returned Go error: %v", err)
 	}
@@ -326,8 +342,65 @@ func TestGuardedSearchRequestRejectsSSRF(t *testing.T) {
 		}
 	}
 
-	// The guarded path stays the production default; the test seam is opt-in.
-	if searchHTTP == nil {
-		t.Fatal("searchHTTP must be wired to the guarded implementation")
+}
+
+func TestSearXNGPrivateOriginOptIn(t *testing.T) {
+	isolateSearchConfig(t)
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"title":"local","url":"https://example.com/local","content":"self-hosted"}]}`)
+	}))
+	defer srv.Close()
+
+	// Without the opt-in the guarded fetch rejects the loopback origin before
+	// any connection is made.
+	if _, err := runSearXNGSearch(context.Background(), "q", srv.URL, "", false, 3); err == nil || !strings.Contains(err.Error(), "拒绝访问内网地址") {
+		t.Fatalf("expected SSRF rejection without opt-in, got %v", err)
+	}
+	if requests != 0 {
+		t.Fatalf("private SearXNG must not be contacted without opt-in, got %d requests", requests)
+	}
+
+	// With the opt-in the explicitly configured origin is reachable.
+	cfg := &config.Config{
+		WebSearchBackend:    config.WebSearchSearXNG,
+		SearXNGURL:          srv.URL,
+		SearXNGAllowPrivate: true,
+	}
+	res, err := newWebSearchTool(cfg).fn(context.Background(), map[string]any{"query": "self hosted"})
+	if err != nil {
+		t.Fatalf("web_search returned Go error: %v", err)
+	}
+	if res.IsError || !strings.Contains(res.Content, "# Web Search (searxng)") || !strings.Contains(res.Content, "self-hosted") {
+		t.Fatalf("opt-in SearXNG should succeed: %+v", res)
+	}
+	if requests != 1 {
+		t.Fatalf("expected exactly one request to the opted-in server, got %d", requests)
+	}
+
+	// The opt-in is origin-scoped: another private origin stays blocked.
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer other.Close()
+	_, err = guardedSearchRequest(context.Background(), searchRequest{
+		URL:                other.URL,
+		AllowPrivateOrigin: srv.URL,
+	})
+	if err == nil || !strings.Contains(err.Error(), "拒绝访问内网地址") {
+		t.Fatalf("opt-in must not cover a different origin, got %v", err)
+	}
+}
+
+func TestSearXNGPrivateOptInStillRejectsRedirects(t *testing.T) {
+	isolateSearchConfig(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/moved", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	_, err := runSearXNGSearch(context.Background(), "q", srv.URL, "", true, 3)
+	if err == nil || !strings.Contains(err.Error(), "拒绝重定向到内网地址") {
+		t.Fatalf("private SearXNG redirects must stay blocked, got %v", err)
 	}
 }

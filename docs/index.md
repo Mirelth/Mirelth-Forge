@@ -34,11 +34,12 @@ title: Forge 文档
 | --- | --- | --- |
 | `webSearchBackend` | `FORGE_WEB_SEARCH_BACKEND` | `auto`（默认）/ `searxng` / `tavily` / `brave` / `bing` / `duckduckgo` |
 | `searxngURL` | `SEARXNG_URL` | SearXNG 基址，请求 `<base>/search?q=…&format=json` |
+| `searxngAllowPrivate` | `FORGE_SEARXNG_ALLOW_PRIVATE` | 自建实例位于内网/本机时开启；仅放行 `searxngURL` 的精确 origin |
 | `searxngAPIKey` | `SEARXNG_API_KEY` | 可选，`X-API-Key` 头 |
 | `tavilyAPIKey` | `TAVILY_API_KEY` | Tavily API Key |
 | — | `BRAVE_API_KEY` / `BING_API_KEY` | 沿用既有结构化后端 |
 
-零配置时只用 DuckDuckGo；环境变量优先于 `config.json`，保存配置不会写入搜索密钥。所有请求继续经过 SSRF / 内网 / DNS / 重定向校验。
+零配置时只用 DuckDuckGo；环境变量优先于 `config.json`，保存配置不会把环境变量中的搜索密钥写盘。SearXNG 需让 `search.formats` 包含 `json`。默认拒绝内网/回环地址；自建实例仅在显式 opt-in 后放行 `searxngURL` 的精确 origin，其它后端与重定向仍走完整 SSRF 校验。单次调用总超时 45s，每个后端 15s。
 
 ## 模块状态
 

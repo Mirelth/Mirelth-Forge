@@ -311,6 +311,7 @@ func TestWebSearchOptionsFromConfigAndEnv(t *testing.T) {
 		"FORGE_WEB_SEARCH_BACKEND",
 		"SEARXNG_URL",
 		"SEARXNG_API_KEY",
+		"FORGE_SEARXNG_ALLOW_PRIVATE",
 		"TAVILY_API_KEY",
 		"BRAVE_API_KEY",
 		"BING_API_KEY",
@@ -320,6 +321,7 @@ func TestWebSearchOptionsFromConfigAndEnv(t *testing.T) {
 	fileCfg := `{
 		"webSearchBackend": "tavily",
 		"searxngURL": "https://searxng.example",
+		"searxngAllowPrivate": true,
 		"searxngAPIKey": "file-sx-key",
 		"tavilyAPIKey": "file-tv-key"
 	}`
@@ -329,12 +331,12 @@ func TestWebSearchOptionsFromConfigAndEnv(t *testing.T) {
 
 	opts := ResolveWebSearchOptions("")
 	if opts.Backend != WebSearchTavily || opts.SearXNGURL != "https://searxng.example" ||
-		opts.SearXNGAPIKey != "file-sx-key" || opts.TavilyAPIKey != "file-tv-key" {
+		!opts.SearXNGAllowPrivate || opts.SearXNGAPIKey != "file-sx-key" || opts.TavilyAPIKey != "file-tv-key" {
 		t.Fatalf("unexpected file-based options: %+v", opts)
 	}
 	cfg := Load(Overrides{DataDir: tmp, Cwd: tmp})
 	if cfg.WebSearchBackend != WebSearchTavily || cfg.SearXNGURL != "https://searxng.example" ||
-		cfg.SearXNGAPIKey != "file-sx-key" || cfg.TavilyAPIKey != "file-tv-key" {
+		!cfg.SearXNGAllowPrivate || cfg.SearXNGAPIKey != "file-sx-key" || cfg.TavilyAPIKey != "file-tv-key" {
 		t.Fatalf("Config not populated from web search file settings: %+v", cfg)
 	}
 
@@ -347,6 +349,14 @@ func TestWebSearchOptionsFromConfigAndEnv(t *testing.T) {
 	}
 	if opts.SearXNGAPIKey != "file-sx-key" {
 		t.Fatalf("file key should remain when the env var is unset: %+v", opts)
+	}
+	t.Setenv("FORGE_SEARXNG_ALLOW_PRIVATE", "0")
+	if ResolveWebSearchOptions(tmp).SearXNGAllowPrivate {
+		t.Fatal("FORGE_SEARXNG_ALLOW_PRIVATE=0 must override the file opt-in")
+	}
+	t.Setenv("FORGE_SEARXNG_ALLOW_PRIVATE", "1")
+	if !ResolveWebSearchOptions(tmp).SearXNGAllowPrivate {
+		t.Fatal("FORGE_SEARXNG_ALLOW_PRIVATE=1 must enable the opt-in")
 	}
 
 	t.Setenv("FORGE_WEB_SEARCH_BACKEND", "not-a-backend")
@@ -373,6 +383,7 @@ func TestSaveNonSensitiveKeepsSearchSecretsOutOfConfig(t *testing.T) {
 	cfg := Load(Overrides{DataDir: tmp, Cwd: tmp})
 	cfg.WebSearchBackend = WebSearchSearXNG
 	cfg.SearXNGURL = "https://saved.example"
+	cfg.SearXNGAllowPrivate = true
 	if err := SaveNonSensitive(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +397,7 @@ func TestSaveNonSensitiveKeepsSearchSecretsOutOfConfig(t *testing.T) {
 			t.Fatalf("SaveNonSensitive leaked environment secret %q: %s", secret, text)
 		}
 	}
-	for _, want := range []string{`"webSearchBackend": "searxng"`, `"searxngURL": "https://saved.example"`, `"searxngAPIKey": "file-sx-key"`, `"tavilyAPIKey": "file-tv-key"`} {
+	for _, want := range []string{`"webSearchBackend": "searxng"`, `"searxngURL": "https://saved.example"`, `"searxngAllowPrivate": true`, `"searxngAPIKey": "file-sx-key"`, `"tavilyAPIKey": "file-tv-key"`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("config.json missing %s: %s", want, text)
 		}

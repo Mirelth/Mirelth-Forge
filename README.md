@@ -164,6 +164,7 @@ forge language en
 | --- | --- | --- |
 | `webSearchBackend` | `FORGE_WEB_SEARCH_BACKEND` | `auto`（默认）/ `searxng` / `tavily` / `brave` / `bing` / `duckduckgo` |
 | `searxngURL` | `SEARXNG_URL` | SearXNG 实例基址；请求 `<base>/search?q=…&format=json` |
+| `searxngAllowPrivate` | `FORGE_SEARXNG_ALLOW_PRIVATE` | 仅当自建实例位于内网/本机时开启；只放行 `searxngURL` 的精确 origin |
 | `searxngAPIKey` | `SEARXNG_API_KEY` | 可选，随请求以 `X-API-Key` 头发送 |
 | `tavilyAPIKey` | `TAVILY_API_KEY` | Tavily API Key（`POST https://api.tavily.com/search`） |
 | — | `BRAVE_API_KEY` | 沿用既有 Brave 后端 |
@@ -177,8 +178,10 @@ forge language en
 ```
 
 - 零配置时只使用 DuckDuckGo，行为与旧版一致；环境变量优先于 `config.json`。
-- `config.json` 中的 `searxngAPIKey` / `tavilyAPIKey` 会被读取，但 Forge 保存配置时不会写入任何搜索密钥（推荐用环境变量）。
-- 所有后端请求仍经过 SSRF / 内网 / DNS / 重定向校验（`guardedSearchRequest`）：回环、私有网段、链路本地与云元数据地址一律拒绝，SearXNG 基址也不例外。自建实例请使用可公网解析的域名或经反向代理暴露；搜索结果 URL 不会被自动抓取，抓取仍由 `web_fetch` 按其独立防护执行。
+- `config.json` 中的 `searxngAPIKey` / `tavilyAPIKey` 会被读取，保存配置时原样保留；环境变量中的搜索密钥绝不会写盘（推荐用环境变量）。
+- SearXNG 实例必须让 `search.formats` 包含 `json`（例如 `[html, json]`），否则 `format=json` 返回 403 并触发降级。
+- 默认拒绝回环、私有网段、链路本地与云元数据地址。自建 SearXNG 位于内网/本机时，需显式设置 `"searxngAllowPrivate": true` 或 `FORGE_SEARXNG_ALLOW_PRIVATE=1`：仅放行 `searxngURL` 精确的 scheme+host+port，其它后端、所有重定向以及搜索结果 URL 仍走完整 SSRF 校验。不开启时请使用可公网解析的域名或反向代理。
+- 单次 `web_search` 总超时为 45s，每个后端请求超时 15s；超时按失败降级。搜索结果 URL 不会被自动抓取，抓取仍由 `web_fetch` 按其独立防护执行。
 
 ### 媒体模块（冻结）
 
