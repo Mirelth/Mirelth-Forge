@@ -345,13 +345,18 @@ func renderToolEntry(e Entry, contentW int, expanded bool) []string {
 	if summary := ToolOutputSummary(e.Body); summary != "" {
 		header += " \x1b[90m· " + summary + "\x1b[0m"
 	}
-	switch {
-	case e.Live:
+	if e.Live {
 		header += fmt.Sprintf(i18n.T(" \x1b[38;2;255;162;54m⟳ 实时输出 %d 行\x1b[0m"), lineCount)
-	case foldable && !expanded:
-		header += i18n.T(" \x1b[90m· 已折叠\x1b[0m \x1b[38;2;255;180;70mCtrl+O 展开\x1b[0m")
-	case foldable && expanded:
-		header += i18n.T(" \x1b[90m· 已展开 Ctrl+O 收起\x1b[0m")
+	} else {
+		if e.Incomplete {
+			header += i18n.T(" \x1b[90m· 无结果（已中止）\x1b[0m")
+		}
+		switch {
+		case foldable && !expanded:
+			header += i18n.T(" \x1b[90m· 已折叠\x1b[0m \x1b[38;2;255;180;70mCtrl+O 展开\x1b[0m")
+		case foldable && expanded:
+			header += i18n.T(" \x1b[90m· 已展开 Ctrl+O 收起\x1b[0m")
+		}
 	}
 	out := []string{TruncateVisual(header, contentW)}
 	if lineCount == 0 {

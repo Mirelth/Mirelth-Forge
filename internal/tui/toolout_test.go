@@ -92,6 +92,70 @@ func TestClampToolBodyPreservesHeadTailAndUTF8(t *testing.T) {
 	}
 }
 
+func TestFinalizeLiveToolsMarksIncomplete(t *testing.T) {
+	m := NewModel(100, 30)
+	m.AppendToolCall("bash")
+	m.AppendToolLine("partial output")
+
+	m.FinalizeLiveTools()
+	e := m.Entries[0]
+	if e.Live {
+		t.Fatal("finalize must clear the live flag")
+	}
+	if !e.Incomplete {
+		t.Fatal("a turn that ends without a result must mark the entry incomplete")
+	}
+	if e.Body != "partial output" {
+		t.Fatalf("finalize must keep the streamed preview, got %q", e.Body)
+	}
+
+	m.FinalizeLiveTools()
+	if !m.Entries[0].Incomplete {
+		t.Fatal("finalizing twice must be idempotent")
+	}
+}
+
+func TestAppendToolCallFinalizesPreviousLiveEntry(t *testing.T) {
+	m := NewModel(100, 30)
+	m.AppendToolCall("bash")
+	m.AppendToolLine("first tool preview")
+	m.AppendToolCall("grep")
+
+	if len(m.Entries) != 2 {
+		t.Fatalf("expected two tool entries, got %d", len(m.Entries))
+	}
+	if m.Entries[0].Live || !m.Entries[0].Incomplete {
+		t.Fatalf("previous live entry must be closed as incomplete: %+v", m.Entries[0])
+	}
+	if !m.Entries[1].Live {
+		t.Fatal("the new tool entry must be live")
+	}
+}
+
+func TestAppendToolResultEmptyKeepsPreview(t *testing.T) {
+	m := NewModel(100, 30)
+	m.AppendToolCall("bash")
+	m.AppendToolLine("streamed preview")
+	m.AppendToolResult("")
+
+	e := m.Entries[0]
+	if e.Body != "streamed preview" {
+		t.Fatalf("empty result must not erase the live preview, got %q", e.Body)
+	}
+	if e.Live || e.Incomplete {
+		t.Fatalf("empty result still completes the entry: %+v", e)
+	}
+}
+
+func TestAppendToolResultEmptyWithoutEntryIsNoop(t *testing.T) {
+	m := NewModel(100, 30)
+	m.AppendToolResult("")
+	m.AppendToolResult("\n\n")
+	if len(m.Entries) != 0 {
+		t.Fatalf("empty result without a tool entry must not add an entry, got %+v", m.Entries)
+	}
+}
+
 func TestModelToolEntryLifecycle(t *testing.T) {
 	m := NewModel(100, 30)
 	m.AppendToolCall("bash")

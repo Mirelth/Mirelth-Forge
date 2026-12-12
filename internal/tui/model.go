@@ -31,6 +31,9 @@ type Entry struct {
 	// Live marks a tool entry that is still receiving streamed output; the
 	// streaming preview is replaced by the final tool result.
 	Live bool
+	// Incomplete marks a tool entry whose turn ended without a result, e.g. a
+	// tool error or a user abort. The streamed preview is kept for review.
+	Incomplete bool
 }
 
 type HeaderMeta struct {
@@ -174,7 +177,10 @@ func (m *Model) ToggleToolOutput() {
 }
 
 // AppendToolCall opens a live tool entry that streamed output can attach to.
+// Any still-live entry from an earlier call never produced a result, so it is
+// closed as incomplete first.
 func (m *Model) AppendToolCall(name string) {
+	m.FinalizeLiveTools()
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = i18n.T("工具")
@@ -202,15 +208,36 @@ func (m *Model) AppendToolLine(line string) {
 }
 
 // AppendToolResult finalizes the latest tool entry with its result body,
-// replacing any live streaming preview of the same output.
+// replacing any live streaming preview of the same output. An empty result
+// keeps the streamed preview instead of erasing already-visible output.
 func (m *Model) AppendToolResult(result string) {
 	body := ClampToolBody(strings.TrimRight(result, "\r\n"))
 	if n := len(m.Entries); n > 0 && m.Entries[n-1].Role == RoleTool {
-		m.Entries[n-1].Body = body
-		m.Entries[n-1].Live = false
+		e := &m.Entries[n-1]
+		if body != "" {
+			e.Body = body
+		}
+		e.Live = false
+		e.Incomplete = false
+		return
+	}
+	if body == "" {
 		return
 	}
 	m.AppendEntry(RoleTool, i18n.T("工具输出"), body)
+}
+
+// FinalizeLiveTools closes every tool entry that is still marked as streaming.
+// A turn can end without a result event (tool error, user abort), and leaving
+// Live set would keep advertising "live output" after the turn is over.
+func (m *Model) FinalizeLiveTools() {
+	for i := range m.Entries {
+		e := &m.Entries[i]
+		if e.Role == RoleTool && e.Live {
+			e.Live = false
+			e.Incomplete = true
+		}
+	}
 }
 
 // FoldableToolOutputs counts tool entries long enough to fold.

@@ -138,6 +138,29 @@ func TestRenderApprovalPreviewColorizesDiff(t *testing.T) {
 	}
 }
 
+func TestRenderIncompleteToolEntryStopsAdvertisingLiveOutput(t *testing.T) {
+	m := NewModel(90, 40)
+	m.AppendToolCall("bash")
+	m.AppendToolLine("partial output")
+
+	live := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(live, "实时输出") {
+		t.Fatalf("live tool entry must advertise streaming:\n%s", live)
+	}
+
+	m.FinalizeLiveTools()
+	done := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if strings.Contains(done, "实时输出") {
+		t.Fatalf("aborted tool entry must stop advertising live output:\n%s", done)
+	}
+	if !strings.Contains(done, "无结果（已中止）") {
+		t.Fatalf("aborted tool entry must explain the missing result:\n%s", done)
+	}
+	if !strings.Contains(done, "partial output") {
+		t.Fatalf("aborted tool entry must keep its streamed preview:\n%s", done)
+	}
+}
+
 func TestRenderNarrowTerminalStaysWithinWidth(t *testing.T) {
 	m := NewModel(30, 24)
 	m.AppendEntry(RoleUser, "", "请把很长的工具输出折叠起来")

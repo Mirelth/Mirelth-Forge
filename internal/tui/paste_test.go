@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
@@ -18,6 +20,7 @@ func TestNormalizePasteTextCrossPlatform(t *testing.T) {
 		{"trailing newlines", "line\n\n", "line"},
 		{"cjk crlf", "中文\r\n第二行", "中文\n第二行"},
 		{"tabs kept", "a\tb", "a\tb"},
+		{"invalid utf8", "a\xffb\xe4\xb8", "ab"},
 		{"empty", "", ""},
 	}
 	for _, tc := range cases {
@@ -53,6 +56,117 @@ func TestLooksLikePasteBurst(t *testing.T) {
 		if got := LooksLikePasteBurst([]byte(tc.in)); got != tc.want {
 			t.Errorf("%s: LooksLikePasteBurst(%q) = %v, want %v", tc.name, tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestUTF8PartialPrefix(t *testing.T) {
+	zh := []byte("你")
+	if len(zh) != 3 {
+		t.Fatalf("unexpected UTF-8 length for 你: %d", len(zh))
+	}
+	if !utf8PartialPrefix(zh[:1]) || !utf8PartialPrefix(zh[:2]) {
+		t.Fatal("incomplete multi-byte prefixes must be recognized")
+	}
+	if utf8PartialPrefix(zh) {
+		t.Fatal("a complete rune is not a partial prefix")
+	}
+	for _, bad := range [][]byte{nil, {0x1b}, {0xff}, {0xe4, 0x41}} {
+		if utf8PartialPrefix(bad) {
+			t.Fatalf("invalid prefix %q must be rejected", bad)
+		}
+	}
+}
+
+func TestSplitTrailingPartial(t *testing.T) {
+	paste := []byte("line\n你")
+	cut := len(paste) - 1
+	complete, partial := splitTrailingPartial(paste[:cut])
+	if string(complete) != "line\n" {
+		t.Fatalf("complete prefix = %q, want %q", complete, "line\n")
+	}
+	if !bytes.Equal(partial, []byte{0xe4, 0xbd}) {
+		t.Fatalf("partial tail = % x, want e4 bd", partial)
+	}
+
+	if c, p := splitTrailingPartial([]byte("完全有效")); string(c) != "完全有效" || p != nil {
+		t.Fatalf("valid text must not be split: %q / %q", c, p)
+	}
+	if c, p := splitTrailingPartial([]byte{0xff, 'A'}); c == nil || p != nil {
+		t.Fatal("invalid bytes outside the tail must leave the chunk unsplit")
+	}
+}
+
+func TestDetectPasteBurstAcrossUTF8Boundary(t *testing.T) {
+	paste := []byte("第一行\n第二行内容你接着粘贴\nthird line")
+	idx := bytes.Index(paste, []byte("你"))
+	if idx < 0 {
+		t.Fatal("test fixture lost its CJK character")
+	}
+	cut := idx + 2 // split inside 你
+	text1, partial, ok := detectPasteBurst(paste[:cut], nil)
+	if !ok {
+		t.Fatal("multi-line chunk must be detected as a paste")
+	}
+	if !bytes.Equal(partial, paste[idx:idx+2]) {
+		t.Fatalf("partial tail = % x, want the first two bytes of 你", partial)
+	}
+	if strings.ContainsRune(text1, utf8.RuneError) {
+		t.Fatalf("split rune must not become U+FFFD: %q", text1)
+	}
+	if !strings.HasSuffix(text1, "第二行内容") {
+		t.Fatalf("first paste chunk = %q", text1)
+	}
+
+	combined := append(append([]byte{}, partial...), paste[cut:]...)
+	text2, rest, ok := detectPasteBurst(combined, partial)
+	if !ok {
+		t.Fatal("the continuation chunk must stay in paste mode")
+	}
+	if len(rest) != 0 {
+		t.Fatalf("continuation left unexpected partial bytes: % x", rest)
+	}
+	if got, want := text1+text2, NormalizePasteText(string(paste)); got != want {
+		t.Fatalf("reassembled paste = %q, want %q", got, want)
+	}
+}
+
+func TestDetectPasteBurstKeepsNewlineAtChunkBoundary(t *testing.T) {
+	paste := []byte("第一行内容\n你继续粘贴abc\n")
+	idx := bytes.Index(paste, []byte("你"))
+	if idx < 0 {
+		t.Fatal("test fixture lost its CJK character")
+	}
+	text1, partial, ok := detectPasteBurst(paste[:idx+1], nil)
+	if !ok {
+		t.Fatal("chunk before the split rune must be detected as a paste")
+	}
+	if text1 != "第一行内容\n" {
+		t.Fatalf("chunk newline must survive the read boundary, got %q", text1)
+	}
+
+	combined := append(append([]byte{}, partial...), paste[idx+1:]...)
+	text2, rest, ok := detectPasteBurst(combined, partial)
+	if !ok || len(rest) != 0 {
+		t.Fatalf("continuation chunk not handled as paste: ok=%v rest=% x", ok, rest)
+	}
+	if got := text1 + text2; got != string(paste) {
+		t.Fatalf("reassembled paste = %q, want %q", got, paste)
+	}
+}
+
+func TestDetectPasteBurstRejectsEscapeLeftover(t *testing.T) {
+	chunk := []byte("hello world\nsecond line")
+	if _, _, ok := detectPasteBurst(chunk, []byte{0x1b, '['}); ok {
+		t.Fatal("an escape sequence leftover must disable burst detection")
+	}
+}
+
+func TestShortPasteStaysOnKeyPath(t *testing.T) {
+	// Documented limitation: unbracketed short pastes (and pastes containing
+	// ESC) cannot be told apart from typing, so terminals should support
+	// bracketed paste for full shortcut immunity.
+	if _, _, ok := detectPasteBurst([]byte("hi\n"), nil); ok {
+		t.Fatal("short paste must not be treated as a burst")
 	}
 }
 

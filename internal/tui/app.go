@@ -387,18 +387,17 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
 				combined := append(leftover, buf[:n]...)
-				if len(leftover) == 0 && LooksLikePasteBurst(combined) {
+				if text, partial, isPaste := detectPasteBurst(combined, leftover); isPaste {
 					// Terminals without bracketed-paste support deliver a paste as
 					// one raw burst. Insert it verbatim so pasted newlines cannot
-					// submit the prompt or fire shortcuts.
-					if text := NormalizePasteText(string(combined)); text != "" {
-						select {
-						case msgCh <- keyBatchMsg{events: []KeyEvent{{Kind: KeyPaste, Text: text}}}:
-						case <-loopCtx.Done():
-							return
-						}
+					// submit the prompt or fire shortcuts; an incomplete trailing
+					// UTF-8 rune is carried into the next read.
+					select {
+					case msgCh <- keyBatchMsg{events: []KeyEvent{{Kind: KeyPaste, Text: text}}}:
+					case <-loopCtx.Done():
+						return
 					}
-					leftover = nil
+					leftover = partial
 				} else {
 					evs, rem := ParseKeys(combined)
 					leftover = rem
@@ -658,6 +657,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				turnCancel = nil
 			}
 			m.Streaming = false
+			m.FinalizeLiveTools()
 			if ev.err != nil {
 				m.AppendEntry(RoleError, "", ev.err.Error())
 			} else if strings.TrimSpace(ev.report) != "" {
@@ -693,6 +693,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				m.StreamThought += extraT
 			}
 			m.Streaming = false
+			// A tool that errored or was aborted may never emit a result event;
+			// close its live entry so the transcript stops showing "live output".
+			m.FinalizeLiveTools()
 			if m.Modal != nil {
 				m.Modal.Reply <- tools.ChoiceNo
 				m.Modal = nil

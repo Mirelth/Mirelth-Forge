@@ -48,6 +48,7 @@
   " \u001b[38;2;92;156;255m%s\u001b[0m \u001b[38;2;190;198;212mSynth 推理/工具执行中...\u001b[0m \u001b[90m(直接输入回车可实时纠偏 · Esc 中止)\u001b[0m": " \u001b[38;2;92;156;255m%s\u001b[0m \u001b[38;2;190;198;212mSynth reasoning/tool running...\u001b[0m \u001b[90m(type Enter to steer · Esc to abort)\u001b[0m",
   " \u001b[90m· 已展开 Ctrl+O 收起\u001b[0m": " \u001b[90m· expanded · Ctrl+O to fold\u001b[0m",
   " \u001b[90m· 已折叠\u001b[0m \u001b[38;2;255;180;70mCtrl+O 展开\u001b[0m": " \u001b[90m· folded\u001b[0m \u001b[38;2;255;180;70mCtrl+O to expand\u001b[0m",
+  " \u001b[90m· 无结果（已中止）\u001b[0m": " \u001b[90m· no result (aborted)\u001b[0m",
   "  /agent <预设>               切换顶层 Agent 预设（default / explore / worker / verifier）": "  /agent <preset>             switch top-level agent preset (default / explore / worker / verifier)",
   "  /agents                     列出内置与自定义子代理角色（.forge/agents/*.md）": "  /agents                     list built-in and custom subagent roles (.forge/agents/*.md)",
   "  /allow [规则] [--save]       查看/新增授权规则（支持 allow:/ask:/deny: 与 web_fetch:<域名>）": "  /allow [rule] [--save]      show or add approval rules (allow:/ask:/deny: and web_fetch:<host>)",
