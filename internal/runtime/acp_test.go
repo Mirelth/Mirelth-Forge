@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,8 +45,23 @@ func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
 		_, _ = inW.Write(append(b, '\n'))
 	}
 
-	frames := make(chan map[string]any, 32)
-	updates := make(chan map[string]any, 32)
+	// The reader must never block on unread notifications: outR is an unbuffered
+	// pipe, so a stalled reader stalls ServeACPStream's stdout writes and delays
+	// response frames. Frames are queued under a mutex and the test is woken up.
+	var (
+		frameMu    sync.Mutex
+		frameWake  = make(chan struct{}, 1)
+		pending    []map[string]any
+		updates    []map[string]any
+		readerDone bool
+		readerErr  error
+	)
+	wake := func() {
+		select {
+		case frameWake <- struct{}{}:
+		default:
+		}
+	}
 	go func() {
 		sc := bufio.NewScanner(outR)
 		for sc.Scan() {
@@ -53,26 +69,53 @@ func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
 			if json.Unmarshal(sc.Bytes(), &m) != nil {
 				continue
 			}
+			frameMu.Lock()
 			if m["method"] == "session/update" {
-				updates <- m
-				continue
+				updates = append(updates, m)
+			} else {
+				pending = append(pending, m)
 			}
-			frames <- m
+			frameMu.Unlock()
+			wake()
 		}
-		close(frames)
+		frameMu.Lock()
+		readerDone = true
+		readerErr = sc.Err()
+		frameMu.Unlock()
+		wake()
 	}()
 
 	nextFrame := func() map[string]any {
-		select {
-		case m, ok := <-frames:
-			if !ok {
+		timeout := time.NewTimer(10 * time.Second) // tolerate heavy parallel package load
+		defer timeout.Stop()
+		for {
+			frameMu.Lock()
+			if len(pending) > 0 {
+				m := pending[0]
+				pending = pending[1:]
+				frameMu.Unlock()
+				return m
+			}
+			done, rerr := readerDone, readerErr
+			frameMu.Unlock()
+			if done {
+				if rerr != nil {
+					t.Fatalf("unexpected EOF reading ACP frames: %v", rerr)
+				}
 				t.Fatal("unexpected EOF reading ACP frames")
 			}
-			return m
-		case <-time.After(10 * time.Second): // tolerate heavy parallel package load
-			t.Fatal("timeout waiting for ACP frame")
-			return nil
+			select {
+			case <-frameWake:
+			case <-timeout.C:
+				t.Fatal("timeout waiting for ACP frame")
+			}
 		}
+	}
+
+	updateCount := func() int {
+		frameMu.Lock()
+		defer frameMu.Unlock()
+		return len(updates)
 	}
 
 	// 1. initialize
@@ -119,7 +162,7 @@ func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
 	if raw, rerr := os.ReadFile(filepath.Join(tmp, "rpc_out.txt")); rerr != nil || string(raw) != "rpc-ok" {
 		t.Fatalf("expected rpc_out.txt created via ACP permission, got raw=%q err=%v", string(raw), rerr)
 	}
-	if len(updates) == 0 {
+	if updateCount() == 0 {
 		t.Fatal("expected streaming session/update notifications")
 	}
 
@@ -132,7 +175,10 @@ func TestServeACPLifecyclePermissionAndCancel(t *testing.T) {
 			"prompt":    []map[string]any{{"type": "text", "text": "write again"}},
 		},
 	})
-	_ = nextFrame() // permission request
+	permReq2 := nextFrame() // permission request for the second prompt
+	if permReq2["method"] != "session/request_permission" {
+		t.Fatalf("expected session/request_permission for second prompt, got %+v", permReq2)
+	}
 	writeMsg(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": sid}})
 	cResp := nextFrame()
 	if res, _ := cResp["result"].(map[string]any); res == nil || res["stopReason"] != "cancelled" {
