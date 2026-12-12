@@ -415,3 +415,17 @@ func TestHandleKeyEventInteractiveFlows(t *testing.T) {
 		t.Fatal("second Ctrl+C within 1.5s should quit")
 	}
 }
+
+func TestStripSGRKeepsCursorCodes(t *testing.T) {
+	in := "\x1b[38;2;255;0;0mred\x1b[0m \x1b[?25l\x1b[2;3H"
+	got := StripSGR(in)
+	if strings.Contains(got, "255;0;0") || strings.Contains(got, "[0m") {
+		t.Fatalf("SGR not stripped: %q", got)
+	}
+	if !strings.Contains(got, "\x1b[?25l") || !strings.Contains(got, "\x1b[2;3H") {
+		t.Fatalf("cursor/erase codes must survive: %q", got)
+	}
+	if !strings.Contains(got, "red") {
+		t.Fatalf("text lost: %q", got)
+	}
+}

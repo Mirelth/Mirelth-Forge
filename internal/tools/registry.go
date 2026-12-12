@@ -1267,6 +1267,9 @@ func RegisterAll(
 		newLSPSymbolsTool(cfg.Cwd),
 		newBashTool(cfg, guard),
 	}
+	if cfg != nil && guard != nil && runCodeEnabled(cfg) {
+		builtins = append(builtins, newRunCodeTool(cfg, guard))
+	}
 	if guard != nil && guard.Outputs != nil {
 		builtins = append(builtins, newReadToolOutputTool(guard.Outputs))
 	}

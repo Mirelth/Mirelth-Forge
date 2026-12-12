@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 func TestRunCodePython(t *testing.T) {
@@ -35,5 +37,28 @@ func TestRunCodePython(t *testing.T) {
 	res, _ = tool.Execute(context.Background(), raw)
 	if !res.IsError || !strings.Contains(res.Content, "[exit 3]") {
 		t.Fatalf("non-zero exit not surfaced: %+v", res)
+	}
+}
+
+func TestRunCodeRegistrationIsOptIn(t *testing.T) {
+	dir := t.TempDir()
+	base := config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Mode: config.ModeBuild, Yes: true})
+	guard := &Guard{Cfg: &base, Policy: security.NewPolicy(base.Approval), Locks: synth.NewFileLockManager()}
+	reg, err := RegisterAll(&base, guard, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.Get("run_code"); ok {
+		t.Fatal("run_code must be opt-in")
+	}
+	on := base
+	on.RunCode = true
+	guard2 := &Guard{Cfg: &on, Policy: security.NewPolicy(on.Approval), Locks: synth.NewFileLockManager()}
+	reg2, err := RegisterAll(&on, guard2, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg2.Get("run_code"); !ok {
+		t.Fatal("run_code should be registered when enabled")
 	}
 }
