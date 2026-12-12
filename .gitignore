@@ -1,6 +1,12 @@
 bin/
 /forge
-/forge.exe
+# Root-level binaries and build artifacts (release output, test executables,
+# coverage and archives placed at the repository root).
+/*.exe
+/forge-*
+/*.test
+/coverage.out
+/dist/
 dist-release/
 go.work
 go.work.sum

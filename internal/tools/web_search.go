@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,19 +10,24 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 const (
-	searchTimeout    = 15 * time.Second
-	searchMaxResults = 8
-	searchMaxBytes   = 300_000
+	searchTimeout      = 15 * time.Second
+	searchChainTimeout = 45 * time.Second
+	searchMaxResults   = 8
+	searchMaxBytes     = 300_000
+	tavilySearchURL    = "https://api.tavily.com/search"
+	braveSearchURL     = "https://api.search.brave.com/res/v1/web/search"
+	bingSearchURL      = "https://api.bing.microsoft.com/v7.0/search"
+	duckDuckGoHTMLURL  = "https://html.duckduckgo.com/html/"
 )
 
 type SearchHit struct {
@@ -77,24 +83,79 @@ func ParseDuckDuckGo(rawHTML string) []SearchHit {
 	return hits
 }
 
-func guardedSearchHTTP(ctx context.Context, targetURL string, headers map[string]string) ([]byte, error) {
-	u, err := url.Parse(strings.TrimSpace(targetURL))
+// searchRequest describes one guarded search backend request. Tavily needs a
+// POST body; the other backends are GETs.
+type searchRequest struct {
+	Method  string
+	URL     string
+	Headers map[string]string
+	Body    []byte
+	// AllowPrivateOrigin is an operator-configured origin (scheme://host:port)
+	// whose private or loopback addresses are permitted for this request. It is
+	// only set for an explicitly configured SearXNG base URL with opt-in; it
+	// never applies to redirects or other backends.
+	AllowPrivateOrigin string
+}
+
+// searchHTTP is the guard-protected fetch used by every search backend. It is
+// a variable so tests can route requests to httptest servers; production code
+// always keeps the guarded implementation.
+var searchHTTP = guardedSearchRequest
+
+// normalizedOrigin returns scheme://host:port with the default port filled in,
+// so "https://host" and "https://host:443" compare equal. It returns "" for
+// URLs without an http(s) scheme and host.
+func normalizedOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func guardedSearchRequest(ctx context.Context, sr searchRequest) ([]byte, error) {
+	targetURL := strings.TrimSpace(sr.URL)
+	u, err := url.Parse(targetURL)
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("无效的搜索 URL：%s", targetURL)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("只支持 http/https")
 	}
-	if IsBlockedHost(u.Hostname()) {
+	privateOriginAllowed := false
+	if allowed := strings.TrimSpace(sr.AllowPrivateOrigin); allowed != "" {
+		if allowedURL, parseErr := url.Parse(allowed); parseErr == nil {
+			privateOriginAllowed = normalizedOrigin(allowedURL) != "" && normalizedOrigin(allowedURL) == normalizedOrigin(u)
+		}
+	}
+	if !privateOriginAllowed && IsBlockedHost(u.Hostname()) {
 		return nil, fmt.Errorf("拒绝访问内网地址：%s", u.Hostname())
 	}
-	checkDNS := func(host string) error {
+	checkDNS := func(host string, allowPrivate bool) error {
 		if net.ParseIP(strings.Trim(host, "[]")) != nil {
 			return nil
 		}
 		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil {
 			return fmt.Errorf("域名解析失败：%w", err)
+		}
+		if allowPrivate {
+			return nil
 		}
 		for _, ip := range ips {
 			if IsBlockedIP(ip) {
@@ -103,7 +164,7 @@ func guardedSearchHTTP(ctx context.Context, targetURL string, headers map[string
 		}
 		return nil
 	}
-	if err := checkDNS(u.Hostname()); err != nil {
+	if err := checkDNS(u.Hostname(), privateOriginAllowed); err != nil {
 		return nil, err
 	}
 	client := &http.Client{
@@ -118,15 +179,23 @@ func guardedSearchHTTP(ctx context.Context, targetURL string, headers map[string
 			if IsBlockedHost(req.URL.Hostname()) {
 				return fmt.Errorf("拒绝重定向到内网地址：%s", req.URL.Hostname())
 			}
-			return checkDNS(req.URL.Hostname())
+			return checkDNS(req.URL.Hostname(), false)
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	method := sr.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	var body io.Reader
+	if len(sr.Body) > 0 {
+		body = bytes.NewReader(sr.Body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; forge-go/"+forgeversion.Get()+")")
-	for k, v := range headers {
+	for k, v := range sr.Headers {
 		req.Header.Set(k, v)
 	}
 	resp, err := client.Do(req)
@@ -140,11 +209,123 @@ func guardedSearchHTTP(ctx context.Context, targetURL string, headers map[string
 	return io.ReadAll(io.LimitReader(resp.Body, searchMaxBytes))
 }
 
+// appendStructuredHit normalizes a structured backend result and drops entries
+// without an http(s) URL.
+func appendStructuredHit(hits []SearchHit, maxN int, title, rawURL, snippet string) []SearchHit {
+	if len(hits) >= maxN {
+		return hits
+	}
+	target := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		return hits
+	}
+	return append(hits, SearchHit{
+		Title:   stripHTMLInline(title),
+		URL:     target,
+		Snippet: stripHTMLInline(snippet),
+	})
+}
+
+func runSearXNGSearch(ctx context.Context, query, baseURL, apiKey string, allowPrivate bool, maxN int) ([]SearchHit, error) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil, fmt.Errorf("缺少 SEARXNG_URL")
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("无效的 SEARXNG_URL：%s", baseURL)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/search"
+	params := u.Query()
+	params.Set("q", query)
+	params.Set("format", "json")
+	u.RawQuery = params.Encode()
+
+	headers := map[string]string{"Accept": "application/json"}
+	if key := strings.TrimSpace(apiKey); key != "" {
+		headers["X-API-Key"] = key
+	}
+	request := searchRequest{Method: http.MethodGet, URL: u.String(), Headers: headers}
+	if allowPrivate {
+		request.AllowPrivateOrigin = baseURL
+	}
+	raw, err := searchHTTP(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("解析 SearXNG 响应失败：%w", err)
+	}
+	var hits []SearchHit
+	for _, r := range payload.Results {
+		hits = appendStructuredHit(hits, maxN, r.Title, r.URL, r.Content)
+	}
+	return hits, nil
+}
+
+func runTavilySearch(ctx context.Context, query, apiKey string, maxN int) ([]SearchHit, error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return nil, fmt.Errorf("缺少 TAVILY_API_KEY")
+	}
+	body, err := json.Marshal(map[string]any{
+		"query":        query,
+		"max_results":  maxN,
+		"search_depth": "basic",
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := searchHTTP(ctx, searchRequest{
+		Method: http.MethodPost,
+		URL:    tavilySearchURL,
+		Headers: map[string]string{
+			"Authorization": "Bearer " + apiKey,
+			"Content-Type":  "application/json",
+			"Accept":        "application/json",
+		},
+		Body: body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("解析 Tavily 响应失败：%w", err)
+	}
+	var hits []SearchHit
+	for _, r := range payload.Results {
+		hits = appendStructuredHit(hits, maxN, r.Title, r.URL, r.Content)
+	}
+	return hits, nil
+}
+
 func runBraveSearch(ctx context.Context, query, apiKey string, maxN int) ([]SearchHit, error) {
-	u := fmt.Sprintf("https://api.search.brave.com/res/v1/web/search?q=%s&count=%d", url.QueryEscape(query), maxN)
-	raw, err := guardedSearchHTTP(ctx, u, map[string]string{
-		"X-Subscription-Token": apiKey,
-		"Accept":               "application/json",
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return nil, fmt.Errorf("缺少 BRAVE_API_KEY")
+	}
+	u := fmt.Sprintf("%s?q=%s&count=%d", braveSearchURL, url.QueryEscape(query), maxN)
+	raw, err := searchHTTP(ctx, searchRequest{
+		Method: http.MethodGet,
+		URL:    u,
+		Headers: map[string]string{
+			"X-Subscription-Token": apiKey,
+			"Accept":               "application/json",
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -159,27 +340,28 @@ func runBraveSearch(ctx context.Context, query, apiKey string, maxN int) ([]Sear
 		} `json:"web"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("解析 Brave 响应失败：%w", err)
 	}
 	var hits []SearchHit
 	for _, r := range payload.Web.Results {
-		if len(hits) >= maxN {
-			break
-		}
-		hits = append(hits, SearchHit{
-			Title:   stripHTMLInline(r.Title),
-			URL:     r.URL,
-			Snippet: stripHTMLInline(r.Description),
-		})
+		hits = appendStructuredHit(hits, maxN, r.Title, r.URL, r.Description)
 	}
 	return hits, nil
 }
 
 func runBingSearch(ctx context.Context, query, apiKey string, maxN int) ([]SearchHit, error) {
-	u := fmt.Sprintf("https://api.bing.microsoft.com/v7.0/search?q=%s&count=%d", url.QueryEscape(query), maxN)
-	raw, err := guardedSearchHTTP(ctx, u, map[string]string{
-		"Ocp-Apim-Subscription-Key": apiKey,
-		"Accept":                    "application/json",
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return nil, fmt.Errorf("缺少 BING_API_KEY")
+	}
+	u := fmt.Sprintf("%s?q=%s&count=%d", bingSearchURL, url.QueryEscape(query), maxN)
+	raw, err := searchHTTP(ctx, searchRequest{
+		Method: http.MethodGet,
+		URL:    u,
+		Headers: map[string]string{
+			"Ocp-Apim-Subscription-Key": apiKey,
+			"Accept":                    "application/json",
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -194,25 +376,22 @@ func runBingSearch(ctx context.Context, query, apiKey string, maxN int) ([]Searc
 		} `json:"webPages"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("解析 Bing 响应失败：%w", err)
 	}
 	var hits []SearchHit
 	for _, r := range payload.WebPages.Value {
-		if len(hits) >= maxN {
-			break
-		}
-		hits = append(hits, SearchHit{
-			Title:   stripHTMLInline(r.Name),
-			URL:     r.URL,
-			Snippet: stripHTMLInline(r.Snippet),
-		})
+		hits = appendStructuredHit(hits, maxN, r.Name, r.URL, r.Snippet)
 	}
 	return hits, nil
 }
 
 func runDuckSearch(ctx context.Context, query string, maxN int) ([]SearchHit, error) {
-	u := fmt.Sprintf("https://html.duckduckgo.com/html/?q=%s", url.QueryEscape(query))
-	raw, err := guardedSearchHTTP(ctx, u, map[string]string{"Accept": "text/html"})
+	u := fmt.Sprintf("%s?q=%s", duckDuckGoHTMLURL, url.QueryEscape(query))
+	raw, err := searchHTTP(ctx, searchRequest{
+		Method:  http.MethodGet,
+		URL:     u,
+		Headers: map[string]string{"Accept": "text/html"},
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -223,11 +402,129 @@ func runDuckSearch(ctx context.Context, query string, maxN int) ([]SearchHit, er
 	return hits, nil
 }
 
-func formatSearchHits(backend, query string, hits []SearchHit) string {
-	if len(hits) == 0 {
-		return fmt.Sprintf("未找到与 %q 相关的网页结果（backend=%s）", query, backend)
+// searchBackend is one step of the fallback chain.
+type searchBackend struct {
+	name string
+	run  func(context.Context) ([]SearchHit, error)
+}
+
+func removeBackend(order []string, name string) []string {
+	out := make([]string, 0, len(order))
+	for _, candidate := range order {
+		if candidate != name {
+			out = append(out, candidate)
+		}
 	}
+	return out
+}
+
+// buildSearchChain orders the backends: the explicitly configured backend is
+// tried first, then any other configured backend, and DuckDuckGo last as the
+// zero-config fallback. An explicitly requested backend stays in the chain
+// even when its credentials are missing so the error explains why.
+func buildSearchChain(query string, maxN int, opts config.WebSearchOptions) []searchBackend {
+	preferred := config.NormalizeWebSearchBackend(opts.Backend)
+	if preferred == "" {
+		preferred = config.WebSearchAuto
+	}
+
+	runners := map[string]func(context.Context) ([]SearchHit, error){
+		config.WebSearchSearXNG: func(ctx context.Context) ([]SearchHit, error) {
+			return runSearXNGSearch(ctx, query, opts.SearXNGURL, opts.SearXNGAPIKey, opts.SearXNGAllowPrivate, maxN)
+		},
+		config.WebSearchTavily: func(ctx context.Context) ([]SearchHit, error) {
+			return runTavilySearch(ctx, query, opts.TavilyAPIKey, maxN)
+		},
+		config.WebSearchBrave: func(ctx context.Context) ([]SearchHit, error) {
+			return runBraveSearch(ctx, query, opts.BraveAPIKey, maxN)
+		},
+		config.WebSearchBing: func(ctx context.Context) ([]SearchHit, error) {
+			return runBingSearch(ctx, query, opts.BingAPIKey, maxN)
+		},
+	}
+	configured := map[string]bool{
+		config.WebSearchSearXNG: strings.TrimSpace(opts.SearXNGURL) != "",
+		config.WebSearchTavily:  strings.TrimSpace(opts.TavilyAPIKey) != "",
+		config.WebSearchBrave:   strings.TrimSpace(opts.BraveAPIKey) != "",
+		config.WebSearchBing:    strings.TrimSpace(opts.BingAPIKey) != "",
+	}
+
+	order := []string{
+		config.WebSearchSearXNG,
+		config.WebSearchTavily,
+		config.WebSearchBrave,
+		config.WebSearchBing,
+	}
+	switch preferred {
+	case config.WebSearchDuckDuckGo:
+		order = nil
+	case config.WebSearchAuto:
+	default:
+		order = append([]string{preferred}, removeBackend(order, preferred)...)
+		configured[preferred] = true
+	}
+
+	chain := make([]searchBackend, 0, len(order)+1)
+	for _, name := range order {
+		if !configured[name] {
+			continue
+		}
+		chain = append(chain, searchBackend{name: name, run: runners[name]})
+	}
+	chain = append(chain, searchBackend{
+		name: config.WebSearchDuckDuckGo,
+		run: func(ctx context.Context) ([]SearchHit, error) {
+			return runDuckSearch(ctx, query, maxN)
+		},
+	})
+	return chain
+}
+
+type searchOutcome struct {
+	Backend  string
+	Hits     []SearchHit
+	Degraded []string
+}
+
+// runSearchChain tries every backend in order. A backend that errors or
+// returns no hits is skipped and recorded in Degraded. A successful empty
+// response still yields a successful outcome, attributed to that backend; only
+// when every backend errors does it return an error listing every failure.
+func runSearchChain(ctx context.Context, chain []searchBackend) (searchOutcome, error) {
+	var degraded []string
+	emptyBackend := ""
+	for _, backend := range chain {
+		hits, err := backend.run(ctx)
+		if err != nil {
+			degraded = append(degraded, fmt.Sprintf("%s（%v）", backend.name, err))
+			continue
+		}
+		if len(hits) == 0 {
+			degraded = append(degraded, fmt.Sprintf("%s（未返回结果）", backend.name))
+			emptyBackend = backend.name
+			continue
+		}
+		return searchOutcome{Backend: backend.name, Hits: hits, Degraded: degraded}, nil
+	}
+	if emptyBackend != "" {
+		return searchOutcome{Backend: emptyBackend, Degraded: degraded}, nil
+	}
+	names := make([]string, 0, len(chain))
+	for _, backend := range chain {
+		names = append(names, backend.name)
+	}
+	return searchOutcome{}, fmt.Errorf("全部搜索后端失败，后端链 %s：%s", strings.Join(names, " → "), strings.Join(degraded, "；"))
+}
+
+func formatSearchHits(backend, query string, hits []SearchHit, degraded []string) string {
 	var sb strings.Builder
+	if len(hits) == 0 {
+		fmt.Fprintf(&sb, "未找到与 %q 相关的网页结果（backend=%s）", query, backend)
+		if len(degraded) > 0 {
+			fmt.Fprintf(&sb, "\n\n> 已跳过：%s", strings.Join(degraded, "；"))
+		}
+		return sb.String()
+	}
 	fmt.Fprintf(&sb, "# Web Search (%s): %s\n", backend, query)
 	for i, h := range hits {
 		fmt.Fprintf(&sb, "\n%d. %s\n   %s", i+1, h.Title, h.URL)
@@ -235,13 +532,20 @@ func formatSearchHits(backend, query string, hits []SearchHit) string {
 			fmt.Fprintf(&sb, "\n   %s", h.Snippet)
 		}
 	}
+	if len(degraded) > 0 {
+		fmt.Fprintf(&sb, "\n\n> 已跳过：%s", strings.Join(degraded, "；"))
+	}
 	return sb.String()
 }
 
-func newWebSearchTool() *simpleTool {
+func newWebSearchTool(cfg *config.Config) *simpleTool {
+	opts := config.WebSearchOptions{}
+	if cfg != nil {
+		opts = config.WebSearchOptionsFromConfig(*cfg)
+	}
 	return &simpleTool{
 		name:     "web_search",
-		desc:     "搜索最新网页文档与技术资料（优先 BRAVE_API_KEY / BING_API_KEY，否则自动使用免密钥 DuckDuckGo）。",
+		desc:     "搜索最新网页文档与技术资料（后端链：webSearchBackend 指定优先，其次 SearXNG / Tavily / Brave / Bing，最终 DuckDuckGo 免密钥兜底；单个后端失败自动降级）。",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -256,25 +560,13 @@ func newWebSearchTool() *simpleTool {
 			} else if limit > 12 {
 				limit = 12
 			}
-			if key := strings.TrimSpace(os.Getenv("BRAVE_API_KEY")); key != "" {
-				hits, err := runBraveSearch(ctx, query, key, limit)
-				if err != nil {
-					return synth.NewToolErrorResult("Brave 搜索失败：" + err.Error()), nil
-				}
-				return synth.NewToolResult(formatSearchHits("brave", query, hits)), nil
-			}
-			if key := strings.TrimSpace(os.Getenv("BING_API_KEY")); key != "" {
-				hits, err := runBingSearch(ctx, query, key, limit)
-				if err != nil {
-					return synth.NewToolErrorResult("Bing 搜索失败：" + err.Error()), nil
-				}
-				return synth.NewToolResult(formatSearchHits("bing", query, hits)), nil
-			}
-			hits, err := runDuckSearch(ctx, query, limit)
+			ctx, cancel := context.WithTimeout(ctx, searchChainTimeout)
+			defer cancel()
+			outcome, err := runSearchChain(ctx, buildSearchChain(query, limit, opts))
 			if err != nil {
 				return synth.NewToolErrorResult("网页搜索失败：" + err.Error()), nil
 			}
-			return synth.NewToolResult(formatSearchHits("duckduckgo", query, hits)), nil
+			return synth.NewToolResult(formatSearchHits(outcome.Backend, query, outcome.Hits, outcome.Degraded)), nil
 		},
 	}
 }
