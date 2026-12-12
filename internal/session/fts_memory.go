@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -34,6 +36,9 @@ type MemoryIndex struct {
 	db *sql.DB
 }
 
+// memorySchemaMu serializes in-process schema creation; see OpenMemoryIndex.
+var memorySchemaMu sync.Mutex
+
 // OpenMemoryIndex opens or initializes the SQLite FTS5 memory index under dataDir.
 func OpenMemoryIndex(dataDir string) (*MemoryIndex, error) {
 	if strings.TrimSpace(dataDir) == "" {
@@ -49,14 +54,31 @@ func OpenMemoryIndex(dataDir string) (*MemoryIndex, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := initMemorySchema(db); err != nil {
+	// Serialize in-process schema initialization: a background extraction writer
+	// and a recall reader can open the same new index concurrently.
+	memorySchemaMu.Lock()
+	err = initMemorySchema(db)
+	memorySchemaMu.Unlock()
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return &MemoryIndex{db: db}, nil
 }
 
+// memorySchemaVersion is stamped into PRAGMA user_version once the v2 schema is
+// in place. Openers that see the current version skip DDL entirely, so a
+// background writer and a recall reader can open the index concurrently.
+const memorySchemaVersion = 2
+
 func initMemorySchema(db *sql.DB) error {
+	// busy_timeout is connection-scoped, not schema state, so it must apply on
+	// every open even when the schema shortcut below skips the DDL.
+	_, _ = db.Exec(`PRAGMA busy_timeout=5000`)
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err == nil && version >= memorySchemaVersion {
+		return nil
+	}
 	stmts := []string{
 		`PRAGMA journal_mode=WAL;`,
 		`CREATE TABLE IF NOT EXISTS memories (
@@ -88,7 +110,12 @@ func initMemorySchema(db *sql.DB) error {
 		END;`,
 	}
 	for _, s := range stmts {
-		if _, err := db.Exec(s); err != nil {
+		if err := execMemoryDDL(db, s); err != nil {
+			if strings.Contains(s, "journal_mode") {
+				// A concurrent opener already holds the database; WAL is a
+				// persistent file property, so keep the existing mode.
+				continue
+			}
 			return err
 		}
 	}
@@ -107,12 +134,32 @@ func initMemorySchema(db *sql.DB) error {
 			return err
 		}
 		if !ok {
-			if _, err := db.Exec(col.ddl); err != nil {
+			if err := execMemoryDDL(db, col.ddl); err != nil {
 				return err
 			}
 		}
 	}
+	if err := execMemoryDDL(db, fmt.Sprintf(`PRAGMA user_version = %d`, memorySchemaVersion)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// execMemoryDDL retries schema statements that lose a lock race with another
+// opener. WAL readers never block writers, but DDL still takes a write lock.
+func execMemoryDDL(db *sql.DB, stmt string) error {
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		if _, err = db.Exec(stmt); err == nil {
+			return nil
+		}
+		low := strings.ToLower(err.Error())
+		if !strings.Contains(low, "locked") && !strings.Contains(low, "busy") {
+			return err
+		}
+		time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
+	}
+	return err
 }
 
 func memoryColumnExists(db *sql.DB, name string) (bool, error) {
@@ -242,8 +289,15 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 	if bestIdx >= 0 && bestSim >= 0.65 {
 		old := existing[bestIdx]
 		merged := old.Content
-		if len(content) > len(strings.TrimSpace(old.Content)) {
+		replaced := c.Domain == "decision" && normalizeMemoryContent(content) != normalizeMemoryContent(old.Content)
+		if replaced || len(content) > len(strings.TrimSpace(old.Content)) {
 			merged = content
+		}
+		createdAt := old.CreatedAt
+		if replaced {
+			// A newer decision replaces the old one and refreshes its recency so
+			// decay does not rank the retired wording above the current decision.
+			createdAt = now
 		}
 		imp := old.Importance
 		if importance > imp {
@@ -255,8 +309,8 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 		}
 		tags := mergeMemoryTags(old.Tags, c.Tags)
 		if _, err := m.db.Exec(
-			`UPDATE memories SET content=?, norm_content=?, tags=?, importance=?, expires_at=? WHERE id=?`,
-			merged, normalizeMemoryContent(merged), tags, imp, expires, old.ID,
+			`UPDATE memories SET content=?, norm_content=?, tags=?, importance=?, expires_at=?, created_at=? WHERE id=?`,
+			merged, normalizeMemoryContent(merged), tags, imp, expires, createdAt, old.ID,
 		); err != nil {
 			return rec, false, err
 		}
@@ -264,6 +318,7 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 		old.Tags = tags
 		old.Importance = imp
 		old.ExpiresAt = expires
+		old.CreatedAt = createdAt
 		return old, true, nil
 	}
 
@@ -291,6 +346,159 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 		Importance: importance,
 		ExpiresAt:  c.ExpiresAt,
 	}, false, nil
+}
+
+// memoryMaxSupersedesPerCandidate caps how many rows one extracted item may
+// retire, so a broad model-supplied target cannot sweep a whole scope.
+const memoryMaxSupersedesPerCandidate = 3
+
+// ApplySupersedes retires rows that a new candidate replaces. Only an exact
+// normalized match (or a long verbatim quotation contained in a longer row)
+// qualifies, matching stays inside the candidate's own scope, and a preference
+// row is only retired by a preference with strictly higher importance.
+func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []string) (int, error) {
+	if m == nil || m.db == nil || len(targets) == 0 {
+		return 0, nil
+	}
+	sc, pKey := normalizeMemoryScope(c.Scope, cwd)
+	own := normalizeMemoryContent(c.Content)
+	candidatePref := memoryIsPreference(c.Domain, c.Tags)
+	weight := c.Importance
+	if weight <= 0 {
+		weight = 1
+	}
+	deleted := 0
+	for _, target := range targets {
+		if deleted >= memoryMaxSupersedesPerCandidate {
+			break
+		}
+		norm := normalizeMemoryContent(target)
+		if norm == "" || norm == own {
+			continue
+		}
+		longEnough := utf8.RuneCountInString(norm) >= 10
+		rows, err := m.db.Query(
+			`SELECT id, content, tags, importance FROM memories WHERE scope=? AND project_key=?`,
+			sc, pKey,
+		)
+		if err != nil {
+			return deleted, err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			var content, tags string
+			var importance float64
+			if err := rows.Scan(&id, &content, &tags, &importance); err != nil {
+				_ = rows.Close()
+				return deleted, err
+			}
+			existing := normalizeMemoryContent(content)
+			match := existing == norm || (longEnough && strings.Contains(existing, norm))
+			if !match {
+				continue
+			}
+			if memoryIsPreference("", tags) {
+				if !candidatePref || weight <= importance {
+					continue
+				}
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Close(); err != nil {
+			return deleted, err
+		}
+		for _, id := range ids {
+			if deleted >= memoryMaxSupersedesPerCandidate {
+				break
+			}
+			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
+				return deleted, err
+			}
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+// memoryIsPreference reports whether a domain or tag list marks a preference.
+func memoryIsPreference(domain, tags string) bool {
+	if domain == "preference" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(tags), "preference")
+}
+
+// ConsolidateReport summarizes one index tidy pass.
+type ConsolidateReport struct {
+	Duplicates int
+	Expired    int
+	Decayed    int
+}
+
+// Consolidate performs the incremental maintenance step: expired rows are
+// removed, a project row that merely duplicates a global row is dropped, and
+// very old unused low-importance rows decay away. Bounded to the rows visible
+// to this project plus global memory.
+func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
+	var rep ConsolidateReport
+	if m == nil || m.db == nil {
+		return rep, nil
+	}
+	pKey := ""
+	if strings.TrimSpace(cwd) != "" {
+		pKey = projectMemoryKey(cwd)
+	}
+	now := time.Now().UnixMilli()
+
+	rows, err := m.db.Query(
+		`SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
+		 FROM memories WHERE scope='global' OR (scope='project' AND project_key=?)`,
+		pKey,
+	)
+	if err != nil {
+		return rep, err
+	}
+	recs, err := scanMemoryRows(rows)
+	_ = rows.Close()
+	if err != nil {
+		return rep, err
+	}
+
+	globalRows := map[string]MemoryRecord{}
+	for _, r := range recs {
+		if r.Scope == "global" {
+			globalRows[normalizeMemoryContent(r.Content)] = r
+		}
+	}
+	staleCutoff := now - int64((180*24*time.Hour)/time.Millisecond)
+	for _, r := range recs {
+		norm := normalizeMemoryContent(r.Content)
+		global, hasGlobal := globalRows[norm]
+		del := func() {
+			if _, derr := m.db.Exec(`DELETE FROM memories WHERE id=?`, r.ID); derr == nil {
+				if r.ExpiresAt > 0 && r.ExpiresAt < now {
+					rep.Expired++
+				} else if r.Scope == "project" && hasGlobal {
+					rep.Duplicates++
+				} else {
+					rep.Decayed++
+				}
+			}
+		}
+		switch {
+		case r.ExpiresAt > 0 && r.ExpiresAt < now:
+			del()
+		case r.Scope == "project" && hasGlobal && global.Importance >= r.Importance &&
+			(!memoryIsPreference("", r.Tags) || memoryIsPreference("", global.Tags)):
+			// Exact duplicate covered by a global row; keep richer project data.
+			del()
+		case r.CreatedAt > 0 && r.CreatedAt < staleCutoff && r.UseCount == 0 &&
+			r.Importance <= 1.0 && !memoryIsPreference("", r.Tags):
+			del()
+		}
+	}
+	return rep, nil
 }
 
 func buildFTSQuery(raw string) string {

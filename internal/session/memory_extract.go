@@ -15,6 +15,11 @@ type MemoryCandidate struct {
 	Tags       string
 	Importance float64
 	ExpiresAt  int64
+	// Evidence is the verbatim user fragment that justifies the candidate. The
+	// LLM extractor requires it for preferences; it is not persisted.
+	Evidence string
+	// Supersedes lists existing memory texts this candidate makes obsolete.
+	Supersedes []string
 }
 
 // autoMemoryMaxCandidates bounds how many memories a single turn may add.

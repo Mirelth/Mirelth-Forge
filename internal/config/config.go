@@ -165,6 +165,29 @@ var WebSearchBackends = []string{
 	WebSearchDuckDuckGo,
 }
 
+// Memory extraction modes. autoMemory remains the master on/off switch;
+// memoryExtraction chooses how memories are extracted when it is on.
+const (
+	MemoryExtractionLLM       = "llm"
+	MemoryExtractionHeuristic = "heuristic"
+	MemoryExtractionOff       = "off"
+)
+
+// NormalizeMemoryExtraction returns a canonical extraction mode, or "" when the
+// value is not recognized.
+func NormalizeMemoryExtraction(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case MemoryExtractionLLM, "structured", "json":
+		return MemoryExtractionLLM
+	case MemoryExtractionHeuristic, "keywords", "rules":
+		return MemoryExtractionHeuristic
+	case MemoryExtractionOff, "none", "disabled", "false":
+		return MemoryExtractionOff
+	default:
+		return ""
+	}
+}
+
 // NormalizeWebSearchBackend returns a canonical backend name, or "" when the
 // value is not recognized. Empty input means auto.
 func NormalizeWebSearchBackend(v string) string {
@@ -268,8 +291,13 @@ type Config struct {
 	ComputerUseScope   string `json:"computerUseScope"`
 	ComputerUseConfirm string `json:"computerUseConfirm"`
 	MemoryPath         string `json:"memoryPath,omitempty"`
-	// AutoMemory enables asynchronous heuristic memory extraction after turns.
+	// AutoMemory is the master switch for automatic memory extraction and
+	// recall. When true, MemoryExtraction selects the extraction mechanism.
 	AutoMemory bool `json:"autoMemory"`
+	// MemoryExtraction selects how memories are extracted after a turn:
+	// "llm" (default, structured JSON), "heuristic" (keyword fallback), or
+	// "off". Empty behaves as "llm"; AutoMemory=false always disables it.
+	MemoryExtraction string `json:"memoryExtraction,omitempty"`
 	// DeferTools advertises only core tools plus discovered optional tools,
 	// keeping large tool families out of every request's schema.
 	DeferTools bool `json:"deferTools"`
@@ -354,6 +382,7 @@ type fileConfig struct {
 	ComputerUseConfirm  string         `json:"computerUseConfirm,omitempty"`
 	MemoryPath          string         `json:"memoryPath"`
 	AutoMemory          *bool          `json:"autoMemory,omitempty"`
+	MemoryExtraction    string         `json:"memoryExtraction,omitempty"`
 	DeferTools          bool           `json:"deferTools,omitempty"`
 	RunCode             bool           `json:"runCode,omitempty"`
 	WebSearchBackend    string         `json:"webSearchBackend,omitempty"`
@@ -759,6 +788,20 @@ func Load(ov Overrides) Config {
 		autoMemory = true
 	}
 
+	memoryExtraction := NormalizeMemoryExtraction(fc.MemoryExtraction)
+	if v := os.Getenv("FORGE_MEMORY_EXTRACTION"); v != "" {
+		if n := NormalizeMemoryExtraction(v); n != "" {
+			memoryExtraction = n
+		}
+	}
+	if memoryExtraction == "" {
+		memoryExtraction = MemoryExtractionLLM
+	}
+	// autoMemory stays the master switch so /memory auto off keeps working.
+	if !autoMemory {
+		memoryExtraction = MemoryExtractionOff
+	}
+
 	deferTools := fc.DeferTools
 	if ov.DeferTools {
 		deferTools = true
@@ -812,6 +855,7 @@ func Load(ov Overrides) Config {
 		ComputerUseConfirm:  computerConfirm,
 		MemoryPath:          memPath,
 		AutoMemory:          autoMemory,
+		MemoryExtraction:    memoryExtraction,
 		DeferTools:          deferTools,
 		RunCode:             runCode,
 		WebSearchBackend:    webSearch.Backend,
@@ -828,6 +872,19 @@ func Load(ov Overrides) Config {
 		PromptAgent:         agent,
 		ResumeSession:       ov.ResumeSession,
 	}
+}
+
+// MemoryExtractionMode is the effective extraction mechanism for this config.
+// It returns "off" whenever AutoMemory is disabled, so the legacy switch keeps
+// overriding the newer mode field.
+func (c Config) MemoryExtractionMode() string {
+	if !c.AutoMemory {
+		return MemoryExtractionOff
+	}
+	if m := NormalizeMemoryExtraction(c.MemoryExtraction); m != "" {
+		return m
+	}
+	return MemoryExtractionLLM
 }
 
 // SaveNonSensitive persists non-secret configuration fields to <dataDir>/config.json.
@@ -861,6 +918,7 @@ func SaveNonSensitive(cfg Config) error {
 		ComputerUseConfirm:  cfg.ComputerUseConfirm,
 		MemoryPath:          cfg.MemoryPath,
 		AutoMemory:          &cfg.AutoMemory,
+		MemoryExtraction:    cfg.MemoryExtraction,
 		DeferTools:          cfg.DeferTools,
 		RunCode:             cfg.RunCode,
 		WebSearchBackend:    searchBackend,
