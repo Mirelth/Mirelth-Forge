@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -81,11 +80,7 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 		}
 	}
 	if cmd == nil {
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", command)
-		} else {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", command)
-		}
+		cmd = shellCommand(runCtx, currentShell(), command)
 	}
 	cmd.Dir = cfg.Cwd
 	cmd.Env = security.SanitizeChildEnv(os.Environ())
@@ -135,10 +130,8 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 	var readWG sync.WaitGroup
 	pipeReader := func(r io.Reader, prefix string) {
 		defer readWG.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 4096), 256*1024)
-		for sc.Scan() {
-			line := sc.Text()
+		emit := func(line string) {
+			line = strings.TrimSuffix(line, "\r")
 			if prefix != "" {
 				line = prefix + line
 			}
@@ -146,6 +139,25 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 			if onLine != nil {
 				onLine(fmt.Sprintf("[%s] %s", id, line))
 			}
+		}
+		br := bufio.NewReaderSize(r, 256*1024)
+		if head, err := br.Peek(2); err == nil && textutil.HasUTF16BOM(head) {
+			// UTF-16 console output (Windows PowerShell redirection) cannot be
+			// split on 0x0A safely; collect it whole and decode later.
+			raw, _ := io.ReadAll(br)
+			text := strings.TrimRight(textutil.DecodeConsoleOutput(raw), "\r\n")
+			if text == "" {
+				return
+			}
+			for _, line := range strings.Split(text, "\n") {
+				emit(line)
+			}
+			return
+		}
+		sc := bufio.NewScanner(br)
+		sc.Buffer(make([]byte, 4096), 256*1024)
+		for sc.Scan() {
+			emit(textutil.DecodeConsoleOutput(sc.Bytes()))
 		}
 	}
 	readWG.Add(2)
