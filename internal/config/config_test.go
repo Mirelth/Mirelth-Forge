@@ -304,6 +304,95 @@ func indexOf(s, sub string) int {
 	return -1
 }
 
+func TestWebSearchOptionsFromConfigAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FORGE_HOME", tmp)
+	for _, key := range []string{
+		"FORGE_WEB_SEARCH_BACKEND",
+		"SEARXNG_URL",
+		"SEARXNG_API_KEY",
+		"TAVILY_API_KEY",
+		"BRAVE_API_KEY",
+		"BING_API_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+	fileCfg := `{
+		"webSearchBackend": "tavily",
+		"searxngURL": "https://searxng.example",
+		"searxngAPIKey": "file-sx-key",
+		"tavilyAPIKey": "file-tv-key"
+	}`
+	if err := os.WriteFile(filepath.Join(tmp, "config.json"), []byte(fileCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := ResolveWebSearchOptions("")
+	if opts.Backend != WebSearchTavily || opts.SearXNGURL != "https://searxng.example" ||
+		opts.SearXNGAPIKey != "file-sx-key" || opts.TavilyAPIKey != "file-tv-key" {
+		t.Fatalf("unexpected file-based options: %+v", opts)
+	}
+	cfg := Load(Overrides{DataDir: tmp, Cwd: tmp})
+	if cfg.WebSearchBackend != WebSearchTavily || cfg.SearXNGURL != "https://searxng.example" ||
+		cfg.SearXNGAPIKey != "file-sx-key" || cfg.TavilyAPIKey != "file-tv-key" {
+		t.Fatalf("Config not populated from web search file settings: %+v", cfg)
+	}
+
+	t.Setenv("FORGE_WEB_SEARCH_BACKEND", "searxng")
+	t.Setenv("SEARXNG_URL", "https://env.example")
+	t.Setenv("TAVILY_API_KEY", "env-tv-key")
+	opts = ResolveWebSearchOptions(tmp)
+	if opts.Backend != WebSearchSearXNG || opts.SearXNGURL != "https://env.example" || opts.TavilyAPIKey != "env-tv-key" {
+		t.Fatalf("environment must override config: %+v", opts)
+	}
+	if opts.SearXNGAPIKey != "file-sx-key" {
+		t.Fatalf("file key should remain when the env var is unset: %+v", opts)
+	}
+
+	t.Setenv("FORGE_WEB_SEARCH_BACKEND", "not-a-backend")
+	if got := ResolveWebSearchOptions(tmp).Backend; got != WebSearchAuto {
+		t.Fatalf("unknown backend should normalize to auto, got %q", got)
+	}
+	if NormalizeWebSearchBackend("DDG") != WebSearchDuckDuckGo || NormalizeWebSearchBackend("searx") != WebSearchSearXNG {
+		t.Fatal("backend aliases must normalize")
+	}
+}
+
+func TestSaveNonSensitiveKeepsSearchSecretsOutOfConfig(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FORGE_HOME", tmp)
+	for _, key := range []string{"FORGE_WEB_SEARCH_BACKEND", "SEARXNG_URL", "SEARXNG_API_KEY", "TAVILY_API_KEY"} {
+		t.Setenv(key, "")
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "config.json"), []byte(`{"searxngAPIKey":"file-sx-key","tavilyAPIKey":"file-tv-key"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SEARXNG_API_KEY", "env-sx-secret")
+	t.Setenv("TAVILY_API_KEY", "env-tv-secret")
+	cfg := Load(Overrides{DataDir: tmp, Cwd: tmp})
+	cfg.WebSearchBackend = WebSearchSearXNG
+	cfg.SearXNGURL = "https://saved.example"
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, secret := range []string{"env-sx-secret", "env-tv-secret"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("SaveNonSensitive leaked environment secret %q: %s", secret, text)
+		}
+	}
+	for _, want := range []string{`"webSearchBackend": "searxng"`, `"searxngURL": "https://saved.example"`, `"searxngAPIKey": "file-sx-key"`, `"tavilyAPIKey": "file-tv-key"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("config.json missing %s: %s", want, text)
+		}
+	}
+}
+
 func TestAgentPresetNormalizationAndMode(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Load(Overrides{DataDir: dir, Cwd: dir, PromptAgent: "explore", Mode: ModeBuild})

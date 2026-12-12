@@ -122,7 +122,7 @@ forge skills list
 forge mcp serve
 forge mcp serve --yes
 
-# 13. 媒体：图片/语音/视频/音乐生成与理解（需 FORGE_MEDIA_API_KEY；反搜需 BING_VISUAL_SEARCH_KEY）
+# 13. 媒体（可选模块，已冻结，不再新增功能）：图片/语音/视频/音乐生成与理解（需 FORGE_MEDIA_API_KEY；反搜需 BING_VISUAL_SEARCH_KEY）
 forge run "把 @ui.png 交给 images_understand 找问题，然后 generate_image 出一版深色稿"
 
 # 14. 自更新（需 GitHub）
@@ -153,6 +153,36 @@ forge language en
 > **v0.7.0 复测**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
+
+---
+
+## 联网搜索配置（web_search）
+
+`web_search` 使用统一后端链：显式配置的后端优先，其后是其它已配置后端，最终以免密钥 DuckDuckGo 兜底。任一后端报错或返回空结果会自动降级到下一个，全部失败时才返回错误并汇总每个后端的原因；输出首行标明实际使用的 `backend`。
+
+| config.json | 环境变量 | 说明 |
+| --- | --- | --- |
+| `webSearchBackend` | `FORGE_WEB_SEARCH_BACKEND` | `auto`（默认）/ `searxng` / `tavily` / `brave` / `bing` / `duckduckgo` |
+| `searxngURL` | `SEARXNG_URL` | SearXNG 实例基址；请求 `<base>/search?q=…&format=json` |
+| `searxngAPIKey` | `SEARXNG_API_KEY` | 可选，随请求以 `X-API-Key` 头发送 |
+| `tavilyAPIKey` | `TAVILY_API_KEY` | Tavily API Key（`POST https://api.tavily.com/search`） |
+| — | `BRAVE_API_KEY` | 沿用既有 Brave 后端 |
+| — | `BING_API_KEY` | 沿用既有 Bing 后端 |
+
+```json
+{
+  "webSearchBackend": "searxng",
+  "searxngURL": "https://searxng.example.com"
+}
+```
+
+- 零配置时只使用 DuckDuckGo，行为与旧版一致；环境变量优先于 `config.json`。
+- `config.json` 中的 `searxngAPIKey` / `tavilyAPIKey` 会被读取，但 Forge 保存配置时不会写入任何搜索密钥（推荐用环境变量）。
+- 所有后端请求仍经过 SSRF / 内网 / DNS / 重定向校验（`guardedSearchRequest`）：回环、私有网段、链路本地与云元数据地址一律拒绝，SearXNG 基址也不例外。自建实例请使用可公网解析的域名或经反向代理暴露；搜索结果 URL 不会被自动抓取，抓取仍由 `web_fetch` 按其独立防护执行。
+
+### 媒体模块（冻结）
+
+`media`（音乐生成/理解、以图反搜、视频生成/理解）及配套的图片/音频/视频工具属于非核心可选模块，现已冻结：保留既有实现与配置兼容，不再投入新功能。相关需求请优先通过 MCP 或外部工具接入。
 
 ---
 

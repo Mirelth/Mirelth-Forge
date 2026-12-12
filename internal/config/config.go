@@ -144,6 +144,60 @@ func FormatContextLength(n int) string {
 	return strconv.Itoa(n)
 }
 
+// Web search backends supported by the web_search tool. Auto keeps the
+// zero-config behavior: only DuckDuckGo, plus any backend credentials present.
+const (
+	WebSearchAuto       = "auto"
+	WebSearchSearXNG    = "searxng"
+	WebSearchTavily     = "tavily"
+	WebSearchBrave      = "brave"
+	WebSearchBing       = "bing"
+	WebSearchDuckDuckGo = "duckduckgo"
+)
+
+// WebSearchBackends lists the values accepted by webSearchBackend.
+var WebSearchBackends = []string{
+	WebSearchAuto,
+	WebSearchSearXNG,
+	WebSearchTavily,
+	WebSearchBrave,
+	WebSearchBing,
+	WebSearchDuckDuckGo,
+}
+
+// NormalizeWebSearchBackend returns a canonical backend name, or "" when the
+// value is not recognized. Empty input means auto.
+func NormalizeWebSearchBackend(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", WebSearchAuto:
+		return WebSearchAuto
+	case "searx", WebSearchSearXNG:
+		return WebSearchSearXNG
+	case WebSearchTavily:
+		return WebSearchTavily
+	case WebSearchBrave:
+		return WebSearchBrave
+	case WebSearchBing:
+		return WebSearchBing
+	case "ddg", WebSearchDuckDuckGo:
+		return WebSearchDuckDuckGo
+	default:
+		return ""
+	}
+}
+
+// WebSearchOptions is the resolved web_search configuration. Every field is
+// optional; an empty options value keeps the DuckDuckGo-only fallback.
+type WebSearchOptions struct {
+	// Backend is the preferred backend (auto when unset).
+	Backend       string
+	SearXNGURL    string
+	SearXNGAPIKey string
+	TavilyAPIKey  string
+	BraveAPIKey   string
+	BingAPIKey    string
+}
+
 type Preset struct {
 	BaseURL string
 	Model   string
@@ -199,6 +253,18 @@ type Config struct {
 	DeferTools bool `json:"deferTools"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
 	RunCode bool `json:"runCode"`
+	// WebSearchBackend pins the preferred web_search backend (auto/searxng/
+	// tavily/brave/bing/duckduckgo). Empty and "auto" behave the same.
+	WebSearchBackend string `json:"webSearchBackend,omitempty"`
+	// SearXNGURL is the base URL of a SearXNG instance, e.g.
+	// https://searxng.example.com.
+	SearXNGURL string `json:"searxngURL,omitempty"`
+	// Search API credentials are resolved from the environment or config.json
+	// but never written back by Forge.
+	SearXNGAPIKey string `json:"-"`
+	TavilyAPIKey  string `json:"-"`
+	BraveAPIKey   string `json:"-"`
+	BingAPIKey    string `json:"-"`
 	// GoalContinuations is how many times a goal-checked turn may auto-continue
 	// when the independent evaluator says the goal is not met (0 disables).
 	GoalContinuations int `json:"goalContinuations,omitempty"`
@@ -264,6 +330,10 @@ type fileConfig struct {
 	AutoMemory         *bool          `json:"autoMemory,omitempty"`
 	DeferTools         bool           `json:"deferTools,omitempty"`
 	RunCode            bool           `json:"runCode,omitempty"`
+	WebSearchBackend   string         `json:"webSearchBackend,omitempty"`
+	SearXNGURL         string         `json:"searxngURL,omitempty"`
+	SearXNGAPIKey      string         `json:"searxngAPIKey,omitempty"`
+	TavilyAPIKey       string         `json:"tavilyAPIKey,omitempty"`
 	GoalContinuations  int            `json:"goalContinuations,omitempty"`
 	Theme              string         `json:"theme,omitempty"`
 	StatuslineCompact  bool           `json:"statuslineCompact,omitempty"`
@@ -371,6 +441,37 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// DefaultDataDir returns FORGE_HOME, or ~/.forge when it is unset.
+func DefaultDataDir() string {
+	home, _ := os.UserHomeDir()
+	return firstNonEmpty(os.Getenv("FORGE_HOME"), filepath.Join(home, ".forge"))
+}
+
+// ResolveWebSearchOptions reads web_search settings from the config file in
+// dataDir (DefaultDataDir when empty) and the process environment. Environment
+// variables win over config.json.
+func ResolveWebSearchOptions(dataDir string) WebSearchOptions {
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = DefaultDataDir()
+	}
+	return webSearchOptionsFrom(readFileConfig(dataDir))
+}
+
+func webSearchOptionsFrom(fc fileConfig) WebSearchOptions {
+	backend := NormalizeWebSearchBackend(firstNonEmpty(os.Getenv("FORGE_WEB_SEARCH_BACKEND"), fc.WebSearchBackend))
+	if backend == "" {
+		backend = WebSearchAuto
+	}
+	return WebSearchOptions{
+		Backend:       backend,
+		SearXNGURL:    firstNonEmpty(os.Getenv("SEARXNG_URL"), fc.SearXNGURL),
+		SearXNGAPIKey: firstNonEmpty(os.Getenv("SEARXNG_API_KEY"), fc.SearXNGAPIKey),
+		TavilyAPIKey:  firstNonEmpty(os.Getenv("TAVILY_API_KEY"), fc.TavilyAPIKey),
+		BraveAPIKey:   strings.TrimSpace(os.Getenv("BRAVE_API_KEY")),
+		BingAPIKey:    strings.TrimSpace(os.Getenv("BING_API_KEY")),
+	}
+}
+
 // Computer-use scope controls which desktop tools are registered:
 // capture (screenshot/monitors/windows), control (+ mouse), or full (+ keyboard).
 const (
@@ -409,9 +510,7 @@ func NormalizeComputerConfirm(v string) string {
 }
 
 func Load(ov Overrides) Config {
-	home, _ := os.UserHomeDir()
-	defaultDataDir := filepath.Join(home, ".forge")
-	dataDir := firstNonEmpty(ov.DataDir, os.Getenv("FORGE_HOME"), defaultDataDir)
+	dataDir := firstNonEmpty(ov.DataDir, DefaultDataDir())
 
 	cwd := ov.Cwd
 	if cwd == "" {
@@ -422,6 +521,7 @@ func Load(ov Overrides) Config {
 	}
 
 	fc := readFileConfig(dataDir)
+	webSearch := webSearchOptionsFrom(fc)
 
 	provider := strings.ToLower(firstNonEmpty(ov.Provider, os.Getenv("FORGE_PROVIDER"), fc.Provider, "openai"))
 	preset, ok := Presets[provider]
@@ -679,6 +779,12 @@ func Load(ov Overrides) Config {
 		AutoMemory:         autoMemory,
 		DeferTools:         deferTools,
 		RunCode:            runCode,
+		WebSearchBackend:   webSearch.Backend,
+		SearXNGURL:         webSearch.SearXNGURL,
+		SearXNGAPIKey:      webSearch.SearXNGAPIKey,
+		TavilyAPIKey:       webSearch.TavilyAPIKey,
+		BraveAPIKey:        webSearch.BraveAPIKey,
+		BingAPIKey:         webSearch.BingAPIKey,
 		GoalContinuations:  goalContinuations,
 		Theme:              fc.Theme,
 		StatuslineCompact:  fc.StatuslineCompact,
@@ -692,6 +798,14 @@ func Load(ov Overrides) Config {
 func SaveNonSensitive(cfg Config) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
+	}
+	// Search keys may live in config.json but are never written by Forge:
+	// carry over whatever the user already put there instead of an
+	// environment-derived value.
+	existing := readFileConfig(cfg.DataDir)
+	searchBackend := NormalizeWebSearchBackend(cfg.WebSearchBackend)
+	if searchBackend == WebSearchAuto {
+		searchBackend = ""
 	}
 	fc := fileConfig{
 		Provider:           cfg.Provider,
@@ -714,6 +828,10 @@ func SaveNonSensitive(cfg Config) error {
 		AutoMemory:         &cfg.AutoMemory,
 		DeferTools:         cfg.DeferTools,
 		RunCode:            cfg.RunCode,
+		WebSearchBackend:   searchBackend,
+		SearXNGURL:         cfg.SearXNGURL,
+		SearXNGAPIKey:      existing.SearXNGAPIKey,
+		TavilyAPIKey:       existing.TavilyAPIKey,
 		GoalContinuations:  cfg.GoalContinuations,
 		Agent:              cfg.PromptAgent,
 		SystemPrompt:       cfg.SystemPromptExtra,
