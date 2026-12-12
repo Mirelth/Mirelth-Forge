@@ -2,9 +2,62 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [Unreleased] — v0.8 开发中
 
-暂无。
+### 新增：程序化工具调用（PTC）
+
+- **`run_code` 默认走 JavaScript PTC**：基于 `github.com/dop251/goja` 的进程内纯 Go VM（零 CGO），不启动宿主解释器；`tools.read_file/grep/glob/list_dir/edit_file/bash/web_search` 全部经原 `Guard` 路径，保留路径沙箱、审批、写前快照与审计。
+- **批量与缓存**：`tools.parallel([{tool,args},...])` 并发只读调用（写/执行仍串行，`approval=all` 下整体拒绝）；`store(key,value)/load(key)` 与 `{store:"key"}` 把大结果留在沙箱内，只把结论返回主上下文。
+- **硬性上限**：墙钟 60s（最大 300s）、CPU 时间片 60s、采样内存 128MiB、工具调用 200、并行 8、单结果 4MiB、输出 16KiB、源码 256KiB、缓存 64MiB；超限以不可捕获的 limit 终止 VM。
+- **修复 thenable 死循环**：最终值渲染（thenable/getter）在看门狗仍启用时执行，自定义 thenable 不再绕过超时无限挂起。
+- **宿主解释器如实描述隔离级别**：`python/node/bash` 按 Seatbelt/bwrap/Landlock/Windows 受限令牌/无隔离分支生成工具描述与审批预览；无隔离时强制人工确认，`approval=never` / `--yes` 直接拒绝。
+
+### 新增：Memory v2
+
+- **四类结构化记忆**：`user_preference`、`session_convention`、`fact_decision`、`practice_pitfall`；默认 `memoryExtraction=llm`，可选 `heuristic`/`off`，`autoMemory` 为总开关。
+- **准入与溯源**：偏好必须有用户原话证据且与内容实质重叠；作用域区分 `global`/`project`，约定强制 `project`；内容密钥替换为 `[REDACTED]`，密钥证据/私钥条目整条丢弃，一次性指令过滤。
+- **整合**：批次内按 Jaccard 0.65 合并；每批候选写入后做增量整合，无候选的安静回合最多每 30 分钟整理一次；支持 `supersedes` 淘汰旧记忆；后台每 engine 最多 2 并发、单次 20s，用量计入 `/cost`。
+- **召回**：按当前请求检索最多 6 条、注入最多 4 条，project 层优先，`<recalled-memory>` 标记为不可信参考。
+
+### 新增：Goal 证据审计与 ask_user
+
+- **独立评估器**：注入 `git status --porcelain`、`git diff --stat`、已跟踪变更文件与最近 4 条命令退出码/输出尾部（8KiB 上限），允许最多 4 步只读 `VERIFY`；写文件、执行命令或查证失败按 `NOT_DONE`。
+- **预算与保真**：从目标文本解析分钟/轮次/工具调用预算；续轮 prompt 固化 Fidelity；连续 3 轮无进展或同一 blocker 重复 3 轮标记 `blocked` 并停止。
+- **`ask_user`**：结构化问题 + 最多 8 个选项 + 自由文本；TUI 选择器、CLI 编号选择、RPC `ask_user/request`（需 `capabilities.askUser`）；非交互环境返回明确错误，超时/取消/断连解除挂起。
+
+### 新增：跨平台 OS 沙箱
+
+- **Linux Landlock**：无 bwrap 时通过包装层实际施加文件读写规则（ABI ≥ 4 限制 TCP）；UDP/raw socket 不受限，状态栏不标 `net-off`，断网请求保留人工审批。
+- **Windows 写入受限令牌**：能力 SID ACL 限定工作目录/临时目录写入；读取与网络不隔离，`Everyone` 可写目录仍可写；Node.js 与 MSYS/Git Bash 识别后降级为 `jobobject-only`，避免 `0xC0000142`。
+- **透明展示**：TUI 状态栏、工具描述与审批预览显示实际级别（`bwrap+net-off` / `seatbelt` / `landlock` / `restricted-token` / `jobobject-only`）。
+
+### 新增：浏览器 observe/ref 与多步程序
+
+- `browser_observe` 合并 DOM 与 Accessibility 树，生成文档生命周期内稳定的 `@e1…` ref；定位支持 ref → selector → role/name → text。
+- `browser_program` 复用 goja 执行 `page.goto/observe/click/fill/press/waitFor/extract/screenshot`，单次调用完成“导航→等待→操作→提取”；默认 200 次操作（最大 2000）、120s（最大 300s）。
+- 密码字段值始终 `[REDACTED]`，输入不回显，不提供 `evaluate`；CDP `Fetch.enable` 逐请求 SSRF 拦截保持不变。
+
+### 新增：web_search 多源与 SearXNG opt-in
+
+- 后端链：显式后端优先，其次 SearXNG / Tavily / Brave / Bing，最终 DuckDuckGo 兜底；失败或空结果自动降级，全部失败汇总原因，输出标明实际 `backend`。
+- SearXNG 支持 `format=json`、可选 `X-API-Key`、内网实例显式 opt-in（只放行精确 origin）；单次总超时 45s、每后端 15s。
+
+### 新增：评测与自举
+
+- **realworld 套件 10 题**：多文件仓库、CI/失败日志、长上下文、并发与事务等；输出 Pass@1、Token、费用、工具错误率、重复读率、截断率与分类通过率，支持 `--eval-compare`。
+- **3 个离线守卫回归**：`regression-ptc-thenable-timeout`、`regression-windows-msys-launcher`、`regression-memory-secret-redaction`，不调用模型、无需网络，`go test ./internal/eval` 直接运行。
+- **自举工作流**：新增 `docs/self-bootstrap.md`，记录用 Forge 开发 Forge 的闭环与“真实卡点 → 离线回归/realworld 用例”的沉淀规则。
+
+### 文档
+
+- 新增 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。
+- 同步 `docs/roadmap-v0.8-plan.md` 的勾选、实施记录与未闭环风险；更新 `docs/security.md`、`docs/eval.md`、`docs/browser.md`、`docs/README.md`、`docs/index.md` 与 README。
+
+### 测试
+
+- `go test ./internal/eval`、`go test ./internal/ptc`、`go test ./internal/session`、`go test ./internal/config -run TestIdleStreamTimesOut -count=3`、`go vet ./internal/eval`、`go build ./...` 通过。
+- 新增 PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏的离线回归。
+
 
 ## [0.7.0] - 2026-12-12
 

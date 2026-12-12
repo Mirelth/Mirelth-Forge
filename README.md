@@ -155,6 +155,8 @@ forge language en
 > **v0.7.0 复测（当时 `all`=27 个合成用例，现归入 `smoke`）**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
 >
 > 当前 `all` = `smoke` 27 + `realworld` 10 = 37 题；realworld 套件尚无公开模型基线。
+>
+> 另有 3 个不调用模型的离线守卫回归（PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏），由 `go test ./internal/eval` 执行；如何把真实卡点沉淀成回归见 [docs/self-bootstrap.md](docs/self-bootstrap.md)。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 
@@ -190,6 +192,35 @@ forge language en
 ### 媒体模块（冻结）
 
 `media`（音乐生成/理解、以图反搜、视频生成/理解）及配套的图片/音频/视频工具属于非核心可选模块，现已冻结：保留既有实现与配置兼容，不再投入新功能。相关需求请优先通过 MCP 或外部工具接入。
+
+---
+
+## 程序化工具调用、长期记忆与目标续轮
+
+### run_code / PTC
+
+`--run-code` / `FORGE_RUN_CODE=1` 启用 `run_code`。默认 `language=javascript` 在进程内 goja VM（零 CGO）执行，不启动宿主解释器；`tools.read_file/grep/glob/list_dir/edit_file/bash/web_search` 全部经 Guard，`tools.parallel` 并发只读调用，`store/load` 把大结果留在沙箱内。资源上限、thenable 收尾与宿主解释器隔离边界见 [docs/run-code.md](docs/run-code.md)。
+
+```js
+const files = tools.glob({pattern: "internal/**/*.go"});
+const hits = [];
+for (const path of files.split("\n")) {
+  if (path && tools.read_file({path}).includes("TODO")) hits.push(path);
+}
+hits;
+```
+
+### Memory v2
+
+自动记忆默认开启（`autoMemory`），抽取模式 `memoryExtraction=llm|heuristic|off`。四类记忆（用户偏好 / 本会话约定 / 事实与决策 / 做法与避坑）要求证据可溯源，区分 `global`/`project` 作用域；密钥内容替换为 `[REDACTED]`，以密钥为证据的条目整体丢弃。配置、整合与召回规则见 [docs/memory.md](docs/memory.md)。
+
+### Goal 与 ask_user
+
+`/goal <目标>` 设置会话目标，`--goal-continue N`（0..5）开启自动续轮。独立评估器读取 git 变更、命令退出码与测试输出，可按需做最多 4 步只读查证；目标文本可声明分钟/轮次/工具调用预算，连续 3 轮无进展会标记 `blocked`。`ask_user` 在 TUI/CLI/RPC 中挂起并等待结构化回答。详见 [docs/goal.md](docs/goal.md)。
+
+### OS 沙箱级别与降级
+
+状态栏与工具描述显示实际级别：`bwrap+net-off` / `seatbelt` / `landlock` / `restricted-token` / `jobobject-only`。Windows 受限令牌只隔离写入（读取与网络未隔离，`Everyone` 可写目录仍可写）；Landlock 不限制 UDP；MSYS/Git Bash 与 Node.js 会识别并降级。完整边界见 [docs/sandbox.md](docs/sandbox.md)。
 
 ---
 
@@ -264,7 +295,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 ## 插件、浏览器与遥测
 
 - **签名插件索引**：`forge plugin search|install|update <名称>[@版本] --index <https|文件> --key <公钥>`。索引 `schema+plugins` 与 WASM 产物均需 Ed25519 验签，产物还要匹配索引 SHA-256；未钉扎公钥的全局插件不会加载。`--project` 安装到 `.forge/wasm` 后执行 `/wasm-trust`，`--trust` 则把索引公钥钉扎到全局。详见 [docs/plugins.md](docs/plugins.md)。
-- **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|extract|click|type|screenshot`。基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截。详见 [docs/browser.md](docs/browser.md)。
+- **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|observe|extract|click|type|screenshot|program`。`observe` 生成稳定的 `@e1…` ref，`program` 在 goja 沙箱中一次完成多步 `page.*` 操作；基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截，密码字段始终脱敏。详见 [docs/browser.md](docs/browser.md)。
 - **MCP OAuth 2.1**：HTTP MCP 服务器配置 `oauth` 后执行 `forge mcp auth <名称>`，使用 S256 PKCE + state + 回环回调，token 以 `0600` 保存并自动 refresh。详见 [docs/mcp.md](docs/mcp.md#http-服务器的-oauth-21pkce)。
 - **本地匿名遥测**：默认关闭，只写本机 `~/.forge/telemetry/events.jsonl`，不含提示词/路径/密钥，且没有任何上传逻辑。详见 [docs/telemetry.md](docs/telemetry.md)。
 - **中英双语界面**：431 条 locale 覆盖 TUI 与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖。详见 [docs/i18n.md](docs/i18n.md)。
@@ -342,7 +373,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 - **工作区路径沙箱**：所有读写与符号链接解析（`EvalSymlinks`）均被严格限制在 `--cwd` 工作目录内，阻止目录穿越；只读 Shell 命令参数越界也会触发审批拦截。
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
 - **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json` 与 `.forge/wasm/*.wasm` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust` 或显式授权校验后才允许生效。
-- **OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：在支持平台上启用 `sandbox-exec`（macOS）与 `bubblewrap`（Linux）并屏蔽 `~/.ssh`、`~/.aws`、`credentials.json` 等敏感路径读取；`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。
+- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`，Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，Windows 对 native 直接执行使用写入受限令牌；敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
 - **Computer Use 显式 opt-in 与污点追踪**：桌面工具默认不注册，需 `--computer-use` 启用；首次使用触发一次性会话授权，截屏内容按不可信数据源处理并标记会话污点，输入型工具在 Plan 模式下一律拦截。
 
 ---
