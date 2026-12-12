@@ -611,3 +611,75 @@ func TestRunCodeJavaScriptCanceled(t *testing.T) {
 		t.Fatalf("canceled context must not report success: %+v", res)
 	}
 }
+
+func TestRunCodeWriteIsolatedPlanKeepsApproval(t *testing.T) {
+	py := requirePython(t)
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{
+			Kind:    security.SandboxRestrictedToken,
+			File:    py,
+			Args:    []string{"-c", "print('write-isolated-ok')"},
+			Network: true,
+			Note:    "test: write isolation only",
+		}
+	})
+	res := executeRunCode(t, tool, "print(6*7)")
+	if res.IsError || !strings.Contains(res.Content, "write-isolated-ok") {
+		t.Fatalf("write-isolated plan was not executed: %+v", res)
+	}
+	if strings.Contains(res.Content, "42") {
+		t.Fatalf("raw interpreter ran instead of the write-isolated plan: %s", res.Content)
+	}
+	if prompts != 1 {
+		t.Fatalf("write-only isolation must keep the approval gate, got %d prompt(s)", prompts)
+	}
+}
+
+func TestRunCodeWriteIsolatedPlanDeniedWithoutHuman(t *testing.T) {
+	requirePython(t)
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("approval=never must not prompt")
+		return ChoiceNo
+	})
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{
+			Kind:    security.SandboxRestrictedToken,
+			File:    "forge-sandbox-wrapper",
+			Args:    []string{"never-runs"},
+			Network: true,
+			Note:    "test: write isolation only",
+		}
+	})
+	res := executeRunCode(t, tool, "print('must-not-run')")
+	if !res.IsError || !strings.Contains(res.Content, "已拒绝执行 run_code") {
+		t.Fatalf("write-isolated plan without a human channel must be refused: %+v", res)
+	}
+}
+
+func TestRunCodeDescriptionDistinguishesWriteIsolation(t *testing.T) {
+	desc := runCodeDescription(security.SandboxPlan{
+		Kind:    security.SandboxRestrictedToken,
+		File:    "forge.exe",
+		Network: true,
+		Note:    "Windows 写入隔离：可写=工作目录+临时目录，网络未隔离",
+	})
+	if !strings.Contains(desc, "写入隔离的沙箱内执行") {
+		t.Fatalf("write isolation missing from description: %s", desc)
+	}
+	if strings.Contains(desc, "脚本在 OS 沙箱内执行") {
+		t.Fatalf("write-only level must not be described as full isolation: %s", desc)
+	}
+	if strings.Contains(desc, "可读写工作目录外的文件") {
+		t.Fatalf("write-only level must not claim writes outside the workdir: %s", desc)
+	}
+	if !strings.Contains(desc, "仍会强制人工审批") {
+		t.Fatalf("write-only level must keep mandatory approval: %s", desc)
+	}
+}

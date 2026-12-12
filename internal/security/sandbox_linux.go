@@ -117,6 +117,10 @@ func landlockRestrictSelf(rulesetFD int) error {
 	return nil
 }
 
+func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
+	return planSandboxForKind(detectSandboxKind(), command, opts)
+}
+
 func detectSandboxKind() SandboxKind {
 	if _, err := exec.LookPath("bwrap"); err == nil {
 		return SandboxBubblewrap
@@ -143,7 +147,7 @@ func planLandlockSandbox(command string, opts SandboxOptions) SandboxPlan {
 			Note: "Landlock 规则可用，但无法启用包装层（" + err.Error() + "）：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
 		}
 	}
-	plan.Network = opts.Network || landlockNetMask(abi) == 0
+	plan.Network = opts.Network
 	return plan
 }
 

@@ -13,6 +13,10 @@ func DetectLandlockABI() int { return 0 }
 
 func landlockABI() int { return 0 }
 
+func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
+	return planSandboxForKind(detectSandboxKind(), command, opts)
+}
+
 func detectSandboxKind() SandboxKind {
 	if runtime.GOOS == "darwin" {
 		if _, err := exec.LookPath("sandbox-exec"); err == nil {

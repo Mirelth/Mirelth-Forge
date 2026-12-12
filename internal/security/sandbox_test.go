@@ -14,7 +14,6 @@ func TestSandboxPlanHasRealIsolation(t *testing.T) {
 	}{
 		{"seatbelt", SandboxPlan{Kind: SandboxSeatbelt, File: "sandbox-exec"}, true},
 		{"bubblewrap", SandboxPlan{Kind: SandboxBubblewrap, File: "bwrap"}, true},
-		{"landlock with wrapper", SandboxPlan{Kind: SandboxLandlock, File: "forge", Network: true}, true},
 		{"restricted token is write-only", SandboxPlan{Kind: SandboxRestrictedToken, File: "forge.exe"}, false},
 		{"seatbelt without launcher", SandboxPlan{Kind: SandboxSeatbelt}, false},
 		{"landlock probe only", SandboxPlan{Kind: SandboxLandlock}, false},
@@ -149,8 +148,11 @@ func TestSandboxPlatformLevelsAreHonest(t *testing.T) {
 	if restricted.HasRealIsolation() {
 		t.Fatalf("write-only isolation must not skip run_code approval: %+v", restricted)
 	}
-	if restricted.WriteIsolated() && !strings.Contains(restricted.Note, "写入其他位置=拒绝") {
-		t.Fatalf("restricted-token note must state the write boundary: %q", restricted.Note)
+	if restricted.Kind != SandboxJobObject || restricted.File != "" {
+		t.Fatalf("shell commands must degrade to jobobject-only on Windows: %+v", restricted)
+	}
+	if !strings.Contains(restricted.Note, "无文件系统与网络隔离") {
+		t.Fatalf("degraded shell note must be honest: %q", restricted.Note)
 	}
 }
 
@@ -162,8 +164,9 @@ func TestSandboxStatusLabelMatchesDetection(t *testing.T) {
 			t.Fatalf("label=%q, want bwrap+net-off", label)
 		}
 	case SandboxLandlock:
-		if label != "landlock+net-off" && label != "landlock" {
-			t.Fatalf("label=%q, want a landlock level", label)
+		// TCP-only mediation must never render as a network-off level.
+		if label != "landlock" {
+			t.Fatalf("label=%q, want landlock", label)
 		}
 	default:
 		if label != string(DetectSandbox()) {

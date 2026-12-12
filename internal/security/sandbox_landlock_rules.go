@@ -190,7 +190,7 @@ func landlockSpec(command string, opts SandboxOptions, abi int) sandboxExecSpec 
 	return sandboxExecSpec{
 		Kind:      string(SandboxLandlock),
 		Argv:      []string{"/bin/sh", "-c", command},
-		Writable:  sandboxWritablePaths(opts, false),
+		Writable:  sandboxWritablePaths(opts, false, true),
 		DenyDirs:  denyDirs,
 		DenyFiles: denyFiles,
 		Network:   opts.Network,
@@ -198,13 +198,25 @@ func landlockSpec(command string, opts SandboxOptions, abi int) sandboxExecSpec 
 }
 
 // landlockPlanNote states what the Landlock plan enforces, including the
-// network caveat on kernels older than ABI 4.
+// network caveat: Landlock only mediates TCP bind/connect, so UDP (DNS, QUIC)
+// and other protocols stay open even on ABI 4+.
 func landlockPlanNote(opts SandboxOptions, abi int) string {
-	net := "禁止"
-	if opts.Network {
-		net = "允许"
-	} else if landlockNetMask(abi) == 0 {
-		net = fmt.Sprintf("无法隔离（需要 ABI v4，当前 v%d）", abi)
+	net := "允许"
+	if !opts.Network {
+		if landlockNetMask(abi) == 0 {
+			net = fmt.Sprintf("无法隔离（需要 ABI v4，当前 v%d）", abi)
+		} else {
+			net = "禁止 TCP（UDP 等协议未隔离）"
+		}
 	}
 	return fmt.Sprintf("OS 沙箱：Linux Landlock ABI v%d（整盘只读+可执行，可写=工作目录+临时目录+ExtraWritable，敏感目录读=禁止，网络=%s）", abi, net)
+}
+
+// landlockApprovalFree reports whether a Landlock plan can replace human
+// approval. Landlock network rules cover TCP bind/connect only, so UDP (DNS,
+// QUIC) and raw sockets stay open on every ABI: a network-denied Landlock plan
+// must keep the approval gate. When the caller explicitly allows network, the
+// filesystem confinement is the whole promise and the plan qualifies.
+func landlockApprovalFree(abi int, network bool) bool {
+	return network && abi >= 1
 }

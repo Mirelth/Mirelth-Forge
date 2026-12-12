@@ -122,16 +122,20 @@ func ParsePosixSingleQuotedArgv(command string) ([]string, bool) {
 	return argv, true
 }
 
-// windowsTargetArgv picks how the Windows sandbox launches a command: run_code
-// passes an already-quoted argv whose first element is an absolute executable,
-// everything else (bash / background tasks) is a shell command line.
-func windowsTargetArgv(command string) []string {
-	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && filepath.IsAbs(argv[0]) {
-		if info, err := os.Stat(argv[0]); err == nil && !info.IsDir() {
-			return argv
-		}
+// windowsNativeArgv decodes the POSIX-quoted command line run_code produces
+// into a direct argv, but only when the first element is an absolute existing
+// executable. Shell command lines are rejected: the Windows token sandbox is
+// only applied to native direct execution (Git Bash/MSYS break under it).
+func windowsNativeArgv(command string) ([]string, bool) {
+	argv, ok := ParsePosixSingleQuotedArgv(command)
+	if !ok || len(argv) == 0 || !filepath.IsAbs(argv[0]) {
+		return nil, false
 	}
-	return []string{"cmd.exe", "/d", "/v:off", "/c", command}
+	info, err := os.Stat(argv[0])
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	return argv, true
 }
 
 // init installs the wrapper entry point. It fires only when argv[1] is the
@@ -152,9 +156,12 @@ func init() {
 }
 
 // sandboxWritablePaths returns the absolute, de-duplicated writable roots:
-// working directory, system temp directory, then caller extras. The working
-// directory is first so platform code can treat index 0 as required.
-func sandboxWritablePaths(opts SandboxOptions, foldCase bool) []string {
+// working directory, then caller extras, then the system temp directory when
+// includeTemp is set. The working directory is first so platform code can treat
+// index 0 as required. Windows excludes the shared temp directory because
+// granting inheritable ACEs there is slow and too broad; each command gets its
+// own private temp directory instead.
+func sandboxWritablePaths(opts SandboxOptions, foldCase, includeTemp bool) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(p string) {
@@ -177,9 +184,11 @@ func sandboxWritablePaths(opts SandboxOptions, foldCase bool) []string {
 		out = append(out, abs)
 	}
 	add(opts.Cwd)
-	add(os.TempDir())
 	for _, p := range opts.ExtraWritable {
 		add(p)
+	}
+	if includeTemp {
+		add(os.TempDir())
 	}
 	return out
 }

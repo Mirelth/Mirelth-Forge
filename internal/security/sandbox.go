@@ -62,7 +62,7 @@ func (p SandboxPlan) HasRealIsolation() bool {
 	case SandboxSeatbelt, SandboxBubblewrap:
 		return p.File != ""
 	case SandboxLandlock:
-		return p.File != "" && (p.Network || landlockNetMask(landlockABI()) >= 1)
+		return p.File != "" && landlockApprovalFree(landlockABI(), p.Network)
 	}
 	return false
 }
@@ -174,16 +174,15 @@ var (
 
 // SandboxStatusLabel renders the level shown in the TUI: the mechanism plus the
 // default network policy (commands request network explicitly; the default is
-// denied). Levels that cannot mediate the network say so by omitting the
-// suffix.
+// denied). Levels that cannot mediate the whole network say so by omitting the
+// suffix: Landlock only restricts TCP, so it never renders as net-off.
 func SandboxStatusLabel() string {
 	switch kind := DetectSandbox(); kind {
 	case SandboxBubblewrap:
 		return "bwrap+net-off"
 	case SandboxLandlock:
-		if landlockNetMask(landlockABI()) >= 1 {
-			return "landlock+net-off"
-		}
+		// Landlock mediates TCP only; UDP stays open on every ABI, so the status
+		// must not claim a network-off level.
 		return "landlock"
 	default:
 		return string(kind)
@@ -232,7 +231,7 @@ func SeatbeltProfile(opts SandboxOptions) string {
 }
 
 func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
-	return planSandboxForKind(DetectSandbox(), command, opts)
+	return planDetectedSandbox(command, opts)
 }
 
 // planSandboxForKind builds the plan for an already-detected kind. It is split

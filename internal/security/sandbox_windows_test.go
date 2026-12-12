@@ -3,34 +3,45 @@
 package security
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-// daclACEs returns the DACL ACE list in SDDL form. SetNamedSecurityInfo marks
-// the DACL as auto-inherited (AI) when it re-applies an inherited ACL, so the
-// control flags are ignored and only the ACE list is compared.
-func daclACEs(t *testing.T, path string) string {
+func quotedArgv(parts ...string) string {
+	quoted := make([]string, len(parts))
+	for i, p := range parts {
+		quoted[i] = "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+	return strings.Join(quoted, " ")
+}
+
+func windowsCmdExe(t *testing.T) string {
 	t.Helper()
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil || sd == nil {
-		t.Fatalf("读取 DACL %s 失败：%v", path, err)
+	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	if _, err := os.Stat(exe); err != nil {
+		t.Skipf("cmd.exe unavailable: %v", err)
 	}
-	sddl := sd.String()
-	idx := strings.Index(sddl, "D:")
-	if idx < 0 {
-		return ""
+	return exe
+}
+
+// runSandboxPlan executes a plan exactly like the bash/run_code callers would.
+func runSandboxPlan(t *testing.T, plan SandboxPlan, dir string) (string, error) {
+	t.Helper()
+	if plan.File == "" {
+		t.Fatalf("plan has no launcher: %+v", plan)
 	}
-	rest := sddl[idx+2:]
-	if i := strings.Index(rest, "("); i >= 0 {
-		return rest[i:]
-	}
-	return rest
+	child := exec.Command(plan.File, plan.Args...)
+	child.Dir = dir
+	out, err := child.CombinedOutput()
+	return string(out), err
 }
 
 func TestWindowsSandboxSIDIsStableCapabilitySID(t *testing.T) {
@@ -61,54 +72,83 @@ func TestWindowsSandboxTokenBuilds(t *testing.T) {
 	}
 }
 
-func TestWindowsGrantWriteACLAndRestore(t *testing.T) {
+func TestWindowsNativeArgv(t *testing.T) {
+	exe := windowsCmdExe(t)
+	argv, ok := windowsNativeArgv(quotedArgv(exe, "/c", "echo hi"))
+	if !ok || len(argv) != 3 || argv[0] != exe {
+		t.Fatalf("native argv not decoded: %#v ok=%v", argv, ok)
+	}
+	for _, shell := range []string{"echo hi", "ls -la", "git status", ""} {
+		if _, ok := windowsNativeArgv(shell); ok {
+			t.Fatalf("shell command must not be treated as native argv: %q", shell)
+		}
+	}
+}
+
+func TestWindowsShellPlanDegradesToJobObject(t *testing.T) {
+	inside := t.TempDir()
+	plan := PlanSandbox("echo hi", SandboxOptions{Cwd: inside})
+	if plan.Kind != SandboxJobObject {
+		t.Fatalf("shell plan kind=%s, want jobobject-only", plan.Kind)
+	}
+	if plan.File != "" || plan.HasRealIsolation() || plan.WriteIsolated() {
+		t.Fatalf("degraded shell plan must not claim isolation: %+v", plan)
+	}
+	if !strings.Contains(plan.Note, "无文件系统与网络隔离") {
+		t.Fatalf("shell plan must state the missing isolation: %q", plan.Note)
+	}
+}
+
+func TestWindowsNativePlanIsWriteIsolated(t *testing.T) {
+	exe := windowsCmdExe(t)
+	inside := t.TempDir()
+	plan := PlanSandbox(quotedArgv(exe, "/c", "echo hi"), SandboxOptions{Cwd: inside})
+	if plan.Kind != SandboxRestrictedToken || plan.File == "" {
+		t.Fatalf("native plan must use the write-isolated wrapper: %+v", plan)
+	}
+	if !plan.WriteIsolated() {
+		t.Fatal("native plan must report write isolation")
+	}
+	if plan.HasRealIsolation() {
+		t.Fatal("write-only isolation must keep the approval gate")
+	}
+	if !strings.Contains(plan.Note, "Everyone 可写目录仍可写") {
+		t.Fatalf("note must document the Everyone-writable boundary: %q", plan.Note)
+	}
+}
+
+func TestWindowsEnsureWriteACLIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	sid, err := windowsSandboxSID()
 	if err != nil {
-		t.Fatalf("windowsSandboxSID: %v", err)
-	}
-	before := daclACEs(t, dir)
-	backup, err := windowsGrantWriteACL(dir, sid)
-	if err != nil {
-		t.Fatalf("windowsGrantWriteACL: %v", err)
-	}
-	if granted := daclACEs(t, dir); granted == before {
-		t.Fatal("grant must change the directory DACL")
-	}
-	backup.restore()
-	if restored := daclACEs(t, dir); restored != before {
-		t.Fatalf("restore must return the original DACL\n got %s\nwant %s", restored, before)
-	}
-}
-
-func TestWindowsSandboxPlanDegradesHonestly(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	plan := planRestrictedTokenSandbox("echo hi", SandboxOptions{Cwd: missing})
-	if plan.Kind != SandboxJobObject {
-		t.Fatalf("kind=%s, want jobobject-only degradation", plan.Kind)
-	}
-	if plan.HasRealIsolation() {
-		t.Fatalf("degraded plan must not claim isolation: %+v", plan)
-	}
-	if !strings.Contains(plan.Note, "无文件系统与网络隔离") {
-		t.Fatalf("degraded note must state the missing isolation: %q", plan.Note)
-	}
-}
-
-func TestWindowsTargetArgv(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
 		t.Fatal(err)
 	}
-	quoted := "'" + strings.ReplaceAll(exe, "'", `'\''`) + "' 'a b'"
-	argv := windowsTargetArgv(quoted)
-	if len(argv) != 2 || argv[0] != exe || argv[1] != "a b" {
-		t.Fatalf("quoted argv not decoded: %#v", argv)
+	if err := windowsEnsureWriteACL(dir, sid); err != nil {
+		t.Fatalf("first grant: %v", err)
 	}
-	shell := windowsTargetArgv("echo hi")
-	if len(shell) < 3 || shell[0] != "cmd.exe" || shell[len(shell)-1] != "echo hi" {
-		t.Fatalf("plain command must go through the shell: %#v", shell)
+	first := daclString(t, dir)
+	if !strings.Contains(first, sid.String()) {
+		t.Fatalf("capability SID missing from DACL: %s", first)
 	}
+	start := time.Now()
+	if err := windowsEnsureWriteACL(dir, sid); err != nil {
+		t.Fatalf("second grant: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("idempotent grant must be fast, took %v", elapsed)
+	}
+	if second := daclString(t, dir); second != first {
+		t.Fatalf("second grant changed the DACL:\n got %s\nwant %s", second, first)
+	}
+}
+
+func daclString(t *testing.T, path string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		t.Fatalf("读取 DACL %s 失败：%v", path, err)
+	}
+	return sd.String()
 }
 
 func TestWindowsSandboxRunsChildWithWriteIsolation(t *testing.T) {
@@ -129,23 +169,13 @@ func TestWindowsSandboxRunsChildWithWriteIsolation(t *testing.T) {
 	}
 	_ = os.Remove(probe)
 
-	if plan := PlanSandbox("echo hi", SandboxOptions{Cwd: inside}); plan.Kind != SandboxRestrictedToken {
+	exe := windowsCmdExe(t)
+	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>inside.txt && echo %TEMP%>temp.txt"), SandboxOptions{Cwd: inside})
+	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable on this host: %s (%s)", plan.Kind, plan.Note)
 	}
-	before := daclACEs(t, inside)
 
-	run := func(command string) (string, error) {
-		plan := PlanSandbox(command, SandboxOptions{Cwd: inside})
-		if plan.Kind != SandboxRestrictedToken {
-			t.Fatalf("sandbox degraded between runs: %s", plan.Kind)
-		}
-		child := exec.Command(plan.File, plan.Args...)
-		child.Dir = inside
-		out, err := child.CombinedOutput()
-		return string(out), err
-	}
-
-	out, err := run("echo ok>inside.txt")
+	out, err := runSandboxPlan(t, plan, inside)
 	if err != nil {
 		t.Fatalf("write inside cwd must succeed: %v (%s)", err, out)
 	}
@@ -153,41 +183,60 @@ func TestWindowsSandboxRunsChildWithWriteIsolation(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "ok") {
 		t.Fatalf("inside.txt missing or wrong: %q err=%v", data, err)
 	}
+	tmp, err := os.ReadFile(filepath.Join(inside, "temp.txt"))
+	if err != nil || !strings.Contains(string(tmp), "forge-sbx-") {
+		t.Fatalf("child TMP/TEMP must point at the private sandbox temp dir: %q err=%v", tmp, err)
+	}
 
-	out, err = run("echo nope>" + outsideFile)
+	outsidePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo nope>"+outsideFile), SandboxOptions{Cwd: inside})
+	out, err = runSandboxPlan(t, outsidePlan, inside)
 	if err == nil {
 		t.Fatalf("write outside writable roots must fail, got success: %s", out)
 	}
 	if _, statErr := os.Stat(outsideFile); statErr == nil {
 		t.Fatalf("sandboxed child escaped into %s", outsideFile)
 	}
-
-	if after := daclACEs(t, inside); after != before {
-		t.Fatal("wrapper must restore the cwd DACL after the child exits")
-	}
 }
 
-func TestDetectSandboxWindowsIsHonest(t *testing.T) {
-	kind := DetectSandbox()
-	switch kind {
-	case SandboxRestrictedToken:
-		plan := PlanSandbox("echo hi", SandboxOptions{Cwd: t.TempDir()})
-		if plan.File == "" || !plan.WriteIsolated() {
-			t.Fatalf("restricted-token detection must produce a wrapper plan: %+v", plan)
-		}
-		if plan.HasRealIsolation() {
-			t.Fatalf("write-only isolation must not skip run_code approval: %+v", plan)
-		}
-	case SandboxJobObject:
-		plan := PlanSandbox("echo hi", SandboxOptions{Cwd: t.TempDir()})
-		if plan.HasRealIsolation() {
-			t.Fatalf("jobobject-only must not claim isolation: %+v", plan)
-		}
-		if !strings.Contains(plan.Note, "无文件系统与网络隔离") {
-			t.Fatalf("jobobject-only note must be honest: %q", plan.Note)
-		}
-	default:
-		t.Fatalf("unexpected Windows sandbox kind: %s", kind)
+func TestWindowsEveryoneWritableEscapeIsDocumented(t *testing.T) {
+	inside := t.TempDir()
+	outside := t.TempDir()
+	everyone, err := windows.StringToSid(everyoneSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: windows.GENERIC_ALL,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+			TrusteeValue: windows.TrusteeValueFromSID(everyone),
+		},
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(outside, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
+		t.Fatalf("set Everyone DACL: %v", err)
+	}
+
+	exe := windowsCmdExe(t)
+	target := filepath.Join(outside, "everyone.txt")
+	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo x>"+target), SandboxOptions{Cwd: inside})
+	if plan.Kind != SandboxRestrictedToken {
+		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
+	}
+	out, err := runSandboxPlan(t, plan, inside)
+	if err != nil {
+		// Dropping Everyone from the restricting SIDs would make writes fail,
+		// but reads/traversal break too; see the note. If this ever succeeds in
+		// being blocked, the note must be updated before this test changes.
+		t.Fatalf("documented Everyone-writable boundary changed: %v (%s)", err, out)
+	}
+	if _, statErr := os.Stat(target); statErr != nil {
+		t.Fatalf("Everyone-writable dir should be writable inside the sandbox: %v", statErr)
 	}
 }
 
@@ -216,17 +265,93 @@ func TestWindowsSandboxHandlesOwnerOnlyDACL(t *testing.T) {
 		t.Fatalf("set owner-only DACL: %v", err)
 	}
 
-	plan := PlanSandbox("echo ok>inside.txt", SandboxOptions{Cwd: dir})
+	exe := windowsCmdExe(t)
+	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>inside.txt"), SandboxOptions{Cwd: dir})
 	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
 	}
-	child := exec.Command(plan.File, plan.Args...)
-	child.Dir = dir
-	out, err := child.CombinedOutput()
+	out, err := runSandboxPlan(t, plan, dir)
 	if err != nil {
 		t.Fatalf("sandboxed write into an OWNER RIGHTS directory must work: %v (%s)", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "inside.txt")); err != nil {
 		t.Fatalf("inside.txt missing: %v", err)
+	}
+}
+
+func TestWindowsSandboxConcurrentCommands(t *testing.T) {
+	inside := t.TempDir()
+	exe := windowsCmdExe(t)
+	if plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok"), SandboxOptions{Cwd: inside}); plan.Kind != SandboxRestrictedToken {
+		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c",
+				fmt.Sprintf("echo ok>marker-%d.txt", i)), SandboxOptions{Cwd: inside})
+			child := exec.Command(plan.File, plan.Args...)
+			child.Dir = inside
+			out, err := child.CombinedOutput()
+			if err != nil {
+				errs[i] = err
+				t.Logf("concurrent run %d failed: %v (%s)", i, err, out)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent sandboxed command %d failed: %v", i, err)
+		}
+	}
+	acl := daclString(t, inside)
+	sid, err := windowsSandboxSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(acl, sid.String()); count != 2 {
+		// One ACE from the capability SID plus one inherited/duplicate entry is
+		// expected; more would mean every concurrent run re-added an ACE.
+		t.Fatalf("capability SID appears %d times in the DACL: %s", count, acl)
+	}
+}
+
+func TestDetectSandboxWindowsIsHonest(t *testing.T) {
+	if kind := DetectSandbox(); kind != SandboxJobObject {
+		t.Fatalf("shell-level detection kind=%s, want jobobject-only", kind)
+	}
+	if label := SandboxStatusLabel(); label != "jobobject-only" {
+		t.Fatalf("status label=%q, want jobobject-only", label)
+	}
+	shellPlan := PlanSandbox("ls -la", SandboxOptions{Cwd: t.TempDir()})
+	if shellPlan.File != "" || shellPlan.HasRealIsolation() || shellPlan.WriteIsolated() {
+		t.Fatalf("shell plan must not claim isolation: %+v", shellPlan)
+	}
+}
+
+func TestWindowsSandboxCommandLatency(t *testing.T) {
+	inside := t.TempDir()
+	exe := windowsCmdExe(t)
+	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>latency.txt"), SandboxOptions{Cwd: inside})
+	if plan.Kind != SandboxRestrictedToken {
+		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
+	}
+	measure := func() time.Duration {
+		start := time.Now()
+		out, err := runSandboxPlan(t, plan, inside)
+		if err != nil {
+			t.Fatalf("sandboxed run failed: %v (%s)", err, out)
+		}
+		return time.Since(start)
+	}
+	first := measure()
+	second := measure()
+	t.Logf("sandboxed command latency: first=%v second=%v", first, second)
+	if second > 5*time.Second {
+		t.Fatalf("repeated sandboxed command must reuse the ACL grant, took %v", second)
 	}
 }

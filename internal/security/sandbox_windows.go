@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -22,9 +23,12 @@ const (
 	writeRestrictedTokenFlag = 0x8
 	disableMaxPrivilegeFlag  = 0x1
 
-	// everyoneSID grants read access to almost everything, which keeps system
-	// binaries and interpreters loadable; writes are only granted through the
-	// per-user sandbox SID.
+	// everyoneSID is required for the child to start at all: with
+	// WRITE_RESTRICTED the image/DLL access checks also run against the
+	// restricting SIDs, and dropping Everyone makes the child fail with
+	// 0xC0000142 (DLL initialization failed) before it can run. The consequence
+	// is documented in the plan note: an Everyone-writable directory is also
+	// writable inside the sandbox.
 	everyoneSID = "S-1-1-0"
 )
 
@@ -50,10 +54,8 @@ func windowsCurrentUserSID() (*windows.SID, error) {
 	return user.User.Sid.Copy()
 }
 
-// windowsSandboxSID derives a stable per-user capability SID. A
-// write-restricted token checks writes against this SID only, so granting it on
-// cwd/temp is what makes those directories writable. It is a plain S-1-5-21 SID:
-// CreateRestrictedToken rejects AppContainer (S-1-15-2) SIDs as restricting SIDs.
+// windowsSandboxSID derives a stable per-user capability SID. The writable
+// roots are granted to this SID; only the restricted token carries it.
 func windowsSandboxSID() (*windows.SID, error) {
 	userSID, err := windowsCurrentUserSID()
 	if err != nil {
@@ -67,9 +69,9 @@ func windowsSandboxSID() (*windows.SID, error) {
 	return windows.StringToSid(fmt.Sprintf("S-1-5-21-%d-%d-%d-%d", values[0], values[1], values[2], values[3]))
 }
 
-// windowsSandboxToken builds the write-restricted token used for every sandboxed
-// child: normal reads keep working through Everyone, while any write must be
-// allowed by the sandbox SID.
+// windowsSandboxToken builds the write-restricted token used for sandboxed
+// native commands: reads and traversal keep working through Everyone, while
+// writes must be allowed by the sandbox SID.
 func windowsSandboxToken() (windows.Token, error) {
 	sid, err := windowsSandboxSID()
 	if err != nil {
@@ -100,77 +102,85 @@ func windowsSandboxToken() (windows.Token, error) {
 	return windows.Token(out), nil
 }
 
-// windowsACLBackup keeps the original DACL so it can be restored once the child
-// exits. Grants are transient: the sandbox SID never stays on the user's paths.
-type windowsACLBackup struct {
-	path string
-	sd   *windows.SECURITY_DESCRIPTOR
+func windowsSandboxAvailable() bool {
+	if _, err := os.Executable(); err != nil {
+		return false
+	}
+	token, err := windowsSandboxToken()
+	if err != nil {
+		return false
+	}
+	token.Close()
+	return true
 }
 
-// windowsGrantWriteACL grants write access to the sandbox SID (needed for the
-// restricted-token write check) and to the current user (needed for the normal
-// access check on directories whose DACL only carries OWNER RIGHTS, as created
-// by Python's tempfile/mkdtemp). Both ACEs are removed again by restore.
-func windowsGrantWriteACL(path string, sid *windows.SID) (*windowsACLBackup, error) {
+func decodeDACL(sd *windows.SECURITY_DESCRIPTOR) string {
+	if sd == nil {
+		return ""
+	}
+	return sd.String()
+}
+
+// windowsEnsureWriteACL grants the sandbox SID (write check) and the current
+// user (normal check on OWNER RIGHTS-only directories such as Python's
+// tempfile output) on path. Grants are idempotent and never rolled back: a
+// restore would race with concurrently running sandboxed commands and revoke
+// their access. The ACE stays behind, but it only grants the private capability
+// SID (plus the user's own SID) on the sandboxed roots.
+func windowsEnsureWriteACL(path string, sid *windows.SID) error {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("%s 不是目录", path)
+		return fmt.Errorf("%s 不是目录", path)
 	}
 	userSID, err := windowsCurrentUserSID()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil || sd == nil {
-		return nil, fmt.Errorf("读取 DACL 失败：%w", err)
+		return fmt.Errorf("读取 DACL 失败：%w", err)
+	}
+	sddl := decodeDACL(sd)
+	if strings.Contains(sddl, sid.String()) && strings.Contains(sddl, userSID.String()) {
+		return nil
 	}
 	existing, _, err := sd.DACL()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rights := windows.ACCESS_MASK(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE | windows.DELETE)
+	trustee := func(s *windows.SID) windows.TRUSTEE {
+		return windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+			TrusteeValue: windows.TrusteeValueFromSID(s),
+		}
+	}
 	entries := []windows.EXPLICIT_ACCESS{
 		{
 			AccessPermissions: rights,
 			AccessMode:        windows.GRANT_ACCESS,
 			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-			Trustee: windows.TRUSTEE{
-				TrusteeForm:  windows.TRUSTEE_IS_SID,
-				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
-				TrusteeValue: windows.TrusteeValueFromSID(sid),
-			},
+			Trustee:           trustee(sid),
 		},
 		{
 			AccessPermissions: rights,
 			AccessMode:        windows.GRANT_ACCESS,
 			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-			Trustee: windows.TRUSTEE{
-				TrusteeForm:  windows.TRUSTEE_IS_SID,
-				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
-				TrusteeValue: windows.TrusteeValueFromSID(userSID),
-			},
+			Trustee:           trustee(userSID),
 		},
 	}
 	merged, err := windows.ACLFromEntries(entries, existing)
 	if err != nil {
-		return nil, fmt.Errorf("构造 ACL 失败：%w", err)
+		return fmt.Errorf("构造 ACL 失败：%w", err)
 	}
 	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, merged, nil); err != nil {
-		return nil, fmt.Errorf("写入 DACL 失败：%w", err)
+		return fmt.Errorf("写入 DACL 失败：%w", err)
 	}
-	return &windowsACLBackup{path: path, sd: sd}, nil
-}
-
-func (b *windowsACLBackup) restore() {
-	if b == nil || b.sd == nil {
-		return
-	}
-	if dacl, _, err := b.sd.DACL(); err == nil {
-		_ = windows.SetNamedSecurityInfo(b.path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
-	}
+	return nil
 }
 
 // windowsCanEditDACL reports whether the current user can grant the sandbox SID
@@ -190,16 +200,43 @@ func windowsCanEditDACL(path string) error {
 	return windows.CloseHandle(h)
 }
 
-func detectSandboxKind() SandboxKind {
-	if _, err := os.Executable(); err != nil {
-		return SandboxJobObject
+// windowsSandboxEnv builds the child environment: per-drive current-directory
+// variables inherited from the parent are dropped (they can point at
+// directories the sandbox cannot traverse and break relative path resolution),
+// and TMP/TEMP/TMPDIR are redirected to the per-command private temp dir.
+func windowsSandboxEnv(tmpDir string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if kv == "" || kv[0] == '=' {
+			continue
+		}
+		key, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(key) {
+		case "TMP", "TEMP", "TMPDIR":
+			continue
+		}
+		env = append(env, kv)
 	}
-	token, err := windowsSandboxToken()
-	if err != nil {
-		return SandboxJobObject
+	return append(env, "TMP="+tmpDir, "TEMP="+tmpDir, "TMPDIR="+tmpDir)
+}
+
+// detectSandboxKind reports the level used by shell commands. The Windows
+// write-restricted token breaks Git Bash/MSYS binaries (0xC0000142) and the
+// default shell is Git Bash, so shell commands honestly degrade to
+// jobobject-only; only native direct-argv execution (run_code) uses the token.
+func detectSandboxKind() SandboxKind { return SandboxJobObject }
+
+func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
+	if argv, ok := windowsNativeArgv(command); ok {
+		return planRestrictedTokenSandboxArgv(argv, opts)
 	}
-	token.Close()
-	return SandboxRestrictedToken
+	if windowsSandboxAvailable() {
+		return SandboxPlan{
+			Kind: SandboxJobObject,
+			Note: "Windows shell：无文件系统与网络隔离，仅进程树清理（受限令牌会打崩 Git Bash/MSYS，故不用于 shell）；native 直执行（run_code）仍有写入隔离",
+		}
+	}
+	return planSandboxForKind(SandboxJobObject, command, opts)
 }
 
 func planLandlockSandbox(string, SandboxOptions) SandboxPlan {
@@ -210,41 +247,48 @@ func planLandlockSandbox(string, SandboxOptions) SandboxPlan {
 }
 
 func windowsTokenPlanNote() string {
-	return "Windows 写入隔离：写入受限令牌 + 能力 SID ACL（可写=工作目录+临时目录+ExtraWritable，写入其他位置=拒绝）；网络与敏感目录读未隔离，依赖完整隔离的调用方（run_code）仍需人工批准"
+	return "Windows 写入隔离：写入受限令牌 + 能力 SID ACL（可写=工作目录+ExtraWritable+每次调用的私有临时目录；Everyone 可写目录仍可写，其余位置写入=拒绝）；网络与敏感目录读未隔离，依赖完整隔离的调用方（run_code）仍需人工批准"
+}
+
+func degradeWindowsPlan(reason string) SandboxPlan {
+	return SandboxPlan{
+		Kind: SandboxJobObject,
+		Note: "Windows 写入受限令牌不可用（" + reason + "）：降级为仅进程树清理，无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
+	}
 }
 
 func planRestrictedTokenSandbox(command string, opts SandboxOptions) SandboxPlan {
-	degrade := func(reason string) SandboxPlan {
+	argv, ok := windowsNativeArgv(command)
+	if !ok {
 		return SandboxPlan{
 			Kind: SandboxJobObject,
-			Note: "Windows 写入受限令牌不可用（" + reason + "）：降级为仅进程树清理，无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
+			Note: "Windows 写入隔离只适用于 native 直接执行的 argv；shell 命令已降级为仅进程树清理，无文件系统与网络隔离",
 		}
 	}
-	if _, err := os.Executable(); err != nil {
-		return degrade("无法定位 forge 可执行文件")
+	return planRestrictedTokenSandboxArgv(argv, opts)
+}
+
+func planRestrictedTokenSandboxArgv(argv []string, opts SandboxOptions) SandboxPlan {
+	if !windowsSandboxAvailable() {
+		return degradeWindowsPlan("CreateRestrictedToken 失败或无法定位 forge 可执行文件")
 	}
-	token, err := windowsSandboxToken()
-	if err != nil {
-		return degrade(err.Error())
-	}
-	token.Close()
-	writable := sandboxWritablePaths(opts, true)
+	writable := sandboxWritablePaths(opts, true, false)
 	if len(writable) == 0 {
-		return degrade("没有可写目录")
+		return degradeWindowsPlan("没有可写目录")
 	}
 	for _, path := range writable {
 		if err := windowsCanEditDACL(path); err != nil {
-			return degrade(fmt.Sprintf("无法授予 %s 写入 ACL：%v", path, err))
+			return degradeWindowsPlan(fmt.Sprintf("无法授予 %s 写入 ACL：%v", path, err))
 		}
 	}
 	spec := sandboxExecSpec{
 		Kind:     string(SandboxRestrictedToken),
-		Argv:     windowsTargetArgv(command),
+		Argv:     argv,
 		Writable: writable,
 	}
 	plan, err := sandboxWrapperPlan(SandboxRestrictedToken, spec, windowsTokenPlanNote())
 	if err != nil {
-		return degrade(err.Error())
+		return degradeWindowsPlan(err.Error())
 	}
 	// The restricted token leaves network access untouched.
 	plan.Network = true
@@ -252,9 +296,9 @@ func planRestrictedTokenSandbox(command string, opts SandboxOptions) SandboxPlan
 }
 
 // applySandboxAndExec runs inside the re-exec'd wrapper: it creates the
-// write-restricted token, grants the sandbox SID on the writable roots, runs the
-// target with that token and propagates its exit code. Any setup failure aborts
-// before the command starts.
+// write-restricted token, grants the sandbox SID on the writable roots plus a
+// private temp dir, runs the target with that token and propagates its exit
+// code. Any setup failure aborts before the command starts.
 func applySandboxAndExec(spec *sandboxExecSpec) error {
 	if spec.Kind != string(SandboxRestrictedToken) {
 		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
@@ -269,37 +313,44 @@ func applySandboxAndExec(spec *sandboxExecSpec) error {
 	}
 	defer token.Close()
 
-	var backups []*windowsACLBackup
-	restore := func() {
-		for _, b := range backups {
-			b.restore()
-		}
+	tmpDir, err := os.MkdirTemp("", "forge-sbx-*")
+	if err != nil {
+		return fmt.Errorf("创建沙箱临时目录失败：%w", err)
 	}
-	for _, path := range spec.Writable {
-		backup, err := windowsGrantWriteACL(path, sid)
-		if err != nil {
-			restore()
+	paths := append(append([]string{}, spec.Writable...), tmpDir)
+	for _, path := range paths {
+		if err := windowsEnsureWriteACL(path, sid); err != nil {
+			os.RemoveAll(tmpDir)
 			return fmt.Errorf("无法授予写入 ACL %s：%w", path, err)
 		}
-		backups = append(backups, backup)
 	}
 
-	argv := spec.Argv
+	code, runErr := runSandboxedChild(spec.Argv, tmpDir, token)
+	os.RemoveAll(tmpDir)
+	if runErr != nil {
+		return runErr
+	}
+	os.Exit(code)
+	return nil
+}
+
+func runSandboxedChild(argv []string, tmpDir string, token windows.Token) (int, error) {
+	if len(argv) == 0 || argv[0] == "" {
+		return 0, fmt.Errorf("缺少目标命令")
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = os.Environ()
+	cmd.Env = windowsSandboxEnv(tmpDir)
 	if wd, wdErr := os.Getwd(); wdErr == nil {
 		cmd.Dir = wd
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Token: syscall.Token(token)}
-	runErr := cmd.Run()
-	restore()
-	if ee, ok := runErr.(*exec.ExitError); ok {
-		os.Exit(ee.ExitCode())
+	err := cmd.Run()
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode(), nil
 	}
-	if runErr != nil {
-		return runErr
+	if err != nil {
+		return 0, err
 	}
-	os.Exit(0)
-	return nil
+	return 0, nil
 }

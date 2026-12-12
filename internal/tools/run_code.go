@@ -45,7 +45,7 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 	if planner == nil {
 		planner = security.PlanSandbox
 	}
-	initialPlan := planner("", security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: false})
+	initialPlan := planner(runCodeNativeProbe(), security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: false})
 	var ptcExec *ptcRegistryExecutor
 	if guard != nil {
 		ptcExec = newPTCExecutor(cfg, guard)
@@ -146,8 +146,11 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 			defer cancel()
 
+			// Any plan with a launcher is used, including write-only levels such
+			// as the Windows restricted token: the approval gate above decides
+			// whether the script may run, the plan decides how it runs.
 			var cmd *exec.Cmd
-			if plan.HasRealIsolation() {
+			if plan.File != "" {
 				cmd = exec.CommandContext(runCtx, plan.File, plan.Args...)
 			} else {
 				cmd = exec.CommandContext(runCtx, argv[0], argv[1:]...)
@@ -193,19 +196,35 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 	}
 }
 
+// runCodeNativeProbe builds a native-looking, POSIX-quoted command used only to
+// ask the planner which isolation applies to direct argv execution. The real
+// command is planned again once the interpreter and script are known.
+func runCodeNativeProbe() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	return runCodeShellCommand([]string{exe, "run_code_probe"})
+}
+
 // runCodeDescription states the isolation actually in effect. Platforms without
 // a real FS/network sandbox must not advertise the old "workdir-only, offline"
-// guarantee.
+// guarantee, and a write-only level must not be advertised as full isolation.
 func runCodeDescription(plan security.SandboxPlan) string {
 	var sb strings.Builder
 	sb.WriteString(runCodeBaseDescription)
 	sb.WriteString(runCodePTCDescription)
 	sb.WriteString("宿主解释器（python/node/bash）：")
-	if plan.HasRealIsolation() {
+	switch {
+	case plan.HasRealIsolation():
 		sb.WriteString("脚本在 OS 沙箱内执行（")
 		sb.WriteString(runCodeIsolationNote(plan))
 		sb.WriteString("）：文件写入受限，默认禁止联网。")
-	} else {
+	case plan.WriteIsolated():
+		sb.WriteString("脚本在写入隔离的沙箱内执行（")
+		sb.WriteString(runCodeIsolationNote(plan))
+		sb.WriteString("）：文件写入受限于工作目录/临时目录，但网络与文件读取未隔离。交互式会话中每次调用仍会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
+	default:
 		sb.WriteString("当前平台没有真实的文件系统/网络 OS 隔离（")
 		sb.WriteString(runCodeIsolationNote(plan))
 		sb.WriteString("）：脚本以当前用户权限直接在宿主机运行，可读写工作目录外的文件并访问网络。交互式会话中每次调用都会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
@@ -237,9 +256,13 @@ func runCodeApproveUnisolated(cfg *config.Config, guard *Guard, lang, code strin
 	if cfg.Approval == config.ApprovalNever {
 		return false
 	}
+	detail := fmt.Sprintf("当前平台无真实沙箱隔离，执行 %s 脚本（高风险：可读写工作目录外的文件并联网）", lang)
+	if plan.WriteIsolated() {
+		detail = fmt.Sprintf("脚本只做了写入隔离，网络与文件读取未隔离，执行 %s 脚本（高风险：可读取工作目录外的文件并联网）", lang)
+	}
 	choice := guard.confirm(ApprovalPrompt{
 		ToolName: "run_code",
-		Detail:   fmt.Sprintf("当前平台无真实沙箱隔离，执行 %s 脚本（高风险：可读写工作目录外的文件并联网）", lang),
+		Detail:   detail,
 		Preview:  runCodeApprovalPreview(code, plan),
 	})
 	switch choice {
@@ -252,9 +275,9 @@ func runCodeApproveUnisolated(cfg *config.Config, guard *Guard, lang, code strin
 
 func runCodeDeniedMessage(cfg *config.Config, plan security.SandboxPlan) string {
 	if cfg.Approval == config.ApprovalNever {
-		return "已拒绝执行 run_code：当前审批模式没有人工确认通道（approval=never / --yes），而当前平台没有真实的文件系统/网络 OS 隔离（" + runCodeIsolationNote(plan) + "）。请勿假定脚本已执行；请在交互式会话中（approval=all 或 writes）针对本次调用明确批准。"
+		return "已拒绝执行 run_code：当前审批模式没有人工确认通道（approval=never / --yes），而当前沙箱没有完整的文件系统/网络隔离（" + runCodeIsolationNote(plan) + "）。请勿假定脚本已执行；请在交互式会话中（approval=all 或 writes）针对本次调用明确批准。"
 	}
-	return "已拒绝执行 run_code：当前平台没有真实的文件系统/网络 OS 隔离（" + runCodeIsolationNote(plan) + "），且未获得人工批准。请勿假定脚本已执行；如确需运行，请在交互式会话中针对本次调用明确批准。"
+	return "已拒绝执行 run_code：当前沙箱没有完整的文件系统/网络隔离（" + runCodeIsolationNote(plan) + "），且未获得人工批准。请勿假定脚本已执行；如确需运行，请在交互式会话中针对本次调用明确批准。"
 }
 
 // runCodeShellCommand builds the /bin/sh -c payload consumed by the

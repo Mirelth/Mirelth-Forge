@@ -156,15 +156,15 @@ func TestSandboxWritablePathsDedup(t *testing.T) {
 	if err := os.MkdirAll(extra, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got := sandboxWritablePaths(SandboxOptions{Cwd: cwd, ExtraWritable: []string{cwd, extra, "  "}}, false)
+	got := sandboxWritablePaths(SandboxOptions{Cwd: cwd, ExtraWritable: []string{cwd, extra, "  "}}, false, true)
 	if len(got) != 3 {
 		t.Fatalf("paths=%v, want cwd + temp + extra", got)
 	}
 	if got[0] != cwd {
 		t.Fatalf("cwd must come first: %v", got)
 	}
-	if got[2] != extra {
-		t.Fatalf("extra writable dir must be kept: %v", got)
+	if got[1] != extra || got[2] != os.TempDir() {
+		t.Fatalf("extra writable dir and temp must follow cwd: %v", got)
 	}
 }
 
@@ -237,8 +237,11 @@ func TestLandlockSpecShape(t *testing.T) {
 		t.Fatalf("ABI 3 note must state the network caveat: %q", note)
 	}
 	note = landlockPlanNote(SandboxOptions{}, 4)
-	if !strings.Contains(note, "网络=禁止") {
-		t.Fatalf("ABI 4 note must state network isolation: %q", note)
+	if !strings.Contains(note, "禁止 TCP") || !strings.Contains(note, "UDP") {
+		t.Fatalf("ABI 4 note must state the TCP-only boundary: %q", note)
+	}
+	if strings.Contains(note, "网络=禁止）") {
+		t.Fatalf("ABI 4 note must not claim full network isolation: %q", note)
 	}
 }
 
@@ -274,5 +277,28 @@ func TestLandlockAllowlistResolvesSymlinks(t *testing.T) {
 	}
 	if !foundAllowed {
 		t.Fatalf("allowed directory missing from allowlist: %v", dirs)
+	}
+}
+
+func TestLandlockApprovalFree(t *testing.T) {
+	cases := []struct {
+		abi     int
+		network bool
+		want    bool
+	}{
+		{0, false, false},
+		{1, false, false},
+		{3, false, false},
+		{4, false, false},  // TCP only: UDP stays open
+		{10, false, false}, // no Landlock UDP right is implemented
+		{0, true, false},
+		{1, true, true},
+		{4, true, true},
+		{10, true, true},
+	}
+	for _, tc := range cases {
+		if got := landlockApprovalFree(tc.abi, tc.network); got != tc.want {
+			t.Errorf("abi=%d network=%v: %v, want %v", tc.abi, tc.network, got, tc.want)
+		}
 	}
 }
