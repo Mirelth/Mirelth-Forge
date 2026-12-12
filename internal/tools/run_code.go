@@ -17,7 +17,16 @@ import (
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
-const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处理、批量文件变换、计算），只产生一次工具往返。语言支持 python（默认）/ node / bash。"
+const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处理、批量文件变换、计算），只产生一次工具往返。" +
+	"默认 language=javascript（别名 js）走 PTC 主路径：脚本在 Forge 进程内的纯 Go JS VM（goja，零 CGO）中执行，不启动宿主 python/node 进程；" +
+	"可用 tools.<name>(args) 调用 Forge 工具、Promise.all 做同步批量编排（顺序执行，无实际重叠）、tools.parallel([{tool,args},...]) 做真正并发的只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
+	"language=python/node/bash 仍在宿主解释器中运行，受 OS 沙箱与审批策略约束。"
+
+// runCodePTCDescription states the JS sandbox boundary: the VM itself has no
+// host capabilities, and every tool call re-enters the normal Guard path.
+const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.edit_file / tools.bash / tools.web_search 发起。" +
+	"这些调用与直接调用工具走完全相同的 Guard 路径：路径沙箱、审批策略（写文件与执行命令照常按规则询问）、写前快照与审计。" +
+	"资源上限：墙钟超时（默认 60s，上限 300s）、CPU 时间片配额（默认 60s，只在执行 JS 时计时，比墙钟更紧时才会先触发）、工具调用配额、采样式内存上限（非硬上限，单次超大分配可能在采样前越过）、单次工具结果（4MB）与总输出（16KB 级）截断；超限会终止 VM 并返回明确错误。"
 
 // runCodePlanner resolves the OS sandbox plan for a run_code invocation.
 // It is injectable so tests can exercise both the real-sandbox wrapping path
@@ -37,6 +46,10 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 		planner = security.PlanSandbox
 	}
 	initialPlan := planner("", security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: false})
+	var ptcExec *ptcRegistryExecutor
+	if guard != nil {
+		ptcExec = newPTCExecutor(cfg, guard)
+	}
 	return &simpleTool{
 		name:     "run_code",
 		desc:     runCodeDescription(initialPlan),
@@ -44,7 +57,7 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 		params: json.RawMessage(`{
 			"type":"object",
 			"properties":{
-				"language":{"type":"string","enum":["python","node","bash"],"description":"脚本语言，默认 python"},
+				"language":{"type":"string","enum":["javascript","js","python","node","bash"],"description":"脚本语言，默认 javascript（PTC 进程内沙箱）"},
 				"code":{"type":"string","description":"要执行的脚本内容"},
 				"timeout":{"type":"integer","description":"超时秒数（默认 60，上限 300）"}
 			},
@@ -58,13 +71,22 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 			lang, _ := strArg(args, "language")
 			lang = strings.ToLower(strings.TrimSpace(lang))
 			if lang == "" {
-				lang = "python"
+				lang = "javascript"
 			}
 			timeout := intArg(args, "timeout", 60)
 			if timeout < 1 {
 				timeout = 1
 			} else if timeout > 300 {
 				timeout = 300
+			}
+
+			// PTC 主路径：进程内纯 Go JS VM，不启动宿主解释器；工具副作用仍
+			// 全部经 Guard（路径沙箱/审批/快照/审计）。
+			if lang == "javascript" || lang == "js" {
+				if ptcExec == nil {
+					return synth.NewToolErrorResult("PTC 沙箱不可用：缺少 Guard 上下文，已拒绝执行"), nil
+				}
+				return runJSPTC(ctx, code, timeout, ptcExec), nil
 			}
 
 			ext := ".py"
@@ -177,6 +199,8 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 func runCodeDescription(plan security.SandboxPlan) string {
 	var sb strings.Builder
 	sb.WriteString(runCodeBaseDescription)
+	sb.WriteString(runCodePTCDescription)
+	sb.WriteString("宿主解释器（python/node/bash）：")
 	if plan.HasRealIsolation() {
 		sb.WriteString("脚本在 OS 沙箱内执行（")
 		sb.WriteString(runCodeIsolationNote(plan))
@@ -186,7 +210,7 @@ func runCodeDescription(plan security.SandboxPlan) string {
 		sb.WriteString(runCodeIsolationNote(plan))
 		sb.WriteString("）：脚本以当前用户权限直接在宿主机运行，可读写工作目录外的文件并访问网络。交互式会话中每次调用都会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
 	}
-	sb.WriteString("返回 stdout+stderr 与退出码。")
+	sb.WriteString("返回脚本输出与最终表达式值；宿主模式另含退出码。")
 	return sb.String()
 }
 
