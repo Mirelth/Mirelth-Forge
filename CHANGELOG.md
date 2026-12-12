@@ -16,6 +16,7 @@
 - **用量请求**：OpenAI 兼容请求默认携带 `stream_options.include_usage`，网关拒绝该字段时自动去掉重试一次。
 - **回合上限可配**：新增 `--max-turns`（1..500）、`FORGE_MAX_TURNS`、RPC `initialize.params.maxTurns`；README/`--help` 补齐说明。
 - **中断回合保留成果**：`RunTurn` 失败（上限/网络/取消）时保存部分回答到会话树并记录 usage，RPC 错误带 `data.answer/toolCalls/truncated`，重启后 `/resume` 仍能看到已完成的工具成果与用量。
+- **上下文自动探测**：未显式配置 `contextLength` 时，启动会向 OpenAI 兼容端点 `/models` 查询模型真实窗口（`context_length`/`context_window`/`max_input_tokens`，1.5s 上限、失败静默回退），1M 上下文模型不再被按 128k 提前压缩。
 - **`%!w(<nil>)` 净化补全**：引擎主路径与 RPC 错误边界统一经 `textutil.SanitizeFmtArtifacts`，trace/TUI 之外不再泄漏。
 
 ### 修复：Windows 与工具效率

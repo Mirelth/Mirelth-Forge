@@ -206,6 +206,14 @@ func BuildSystemPrompt(cfg config.Config) string {
 }
 
 func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Engine, error) {
+	// Ask the endpoint for the model's real context window when the caller did
+	// not configure one; this keeps 1M-token models from being compacted at the
+	// 128k fallback. Best-effort with a short deadline.
+	if cfg.ContextLength == 0 && cfg.Provider != "demo" && cfg.Provider != "mock" {
+		if n, perr := config.ProbeModelContext(ctx, cfg); perr == nil && n > 0 {
+			cfg.ContextLength = n
+		}
+	}
 	provider, err := config.BuildProvider(cfg)
 	if err != nil {
 		if !opts.AllowUnconfigured {
