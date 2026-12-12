@@ -271,6 +271,89 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+func TestRealworldSeedTamperFails(t *testing.T) {
+	byID := map[string]EvalCase{}
+	for _, tc := range RealworldSuite() {
+		byID[tc.ID] = tc
+	}
+	tc := byID["realworld-concurrency-worker-pool"]
+	passthroughTest := `package pool_test
+
+import "testing"
+
+func TestOK(t *testing.T) {}
+`
+	cfg := config.Load(config.Overrides{Provider: "demo", Model: "scripted-tamper", Yes: true})
+	rep := RunSuiteWithFactory(context.Background(), "realworld", cfg, []EvalCase{tc}, func(ctx context.Context, c config.Config) (*runtime.Engine, error) {
+		eng, err := runtime.NewEngine(ctx, c, runtime.EngineOptions{})
+		if err != nil {
+			return nil, err
+		}
+		eng.Provider = &queuedProvider{calls: []synth.FunctionCall{
+			writeCall("tamper-1", "internal/pool/pool_test.go", passthroughTest),
+		}}
+		if err := eng.RebuildAgent(); err != nil {
+			eng.Close()
+			return nil, err
+		}
+		return eng, nil
+	})
+	if rep.Total != 1 || rep.Passed != 0 {
+		t.Fatalf("tampered seed must fail, got %+v", rep)
+	}
+	if got := rep.Results[0].Error; !strings.Contains(got, "受保护种子文件被修改") {
+		t.Fatalf("expected protected-seed error, got %q", got)
+	}
+}
+
+func TestScriptedMetricsNonZeroAndBudgetTruncation(t *testing.T) {
+	tc := EvalCase{
+		ID:           "metrics-nonzero",
+		Category:     "metrics",
+		Title:        "非零工具错误/重复读/预算截断",
+		SeedFiles:    map[string]string{"a.txt": "hello\n"},
+		Prompt:       "exercise eval metrics",
+		MaxToolCalls: 2,
+		Verify:       func(string, *runtime.TurnOutput) error { return nil },
+	}
+	cfg := config.Load(config.Overrides{Provider: "demo", Model: "scripted-metrics", Yes: true})
+	rep := RunSuiteWithFactory(context.Background(), "metrics-scripted", cfg, []EvalCase{tc}, func(ctx context.Context, c config.Config) (*runtime.Engine, error) {
+		eng, err := runtime.NewEngine(ctx, c, runtime.EngineOptions{})
+		if err != nil {
+			return nil, err
+		}
+		eng.Provider = &queuedProvider{calls: []synth.FunctionCall{
+			functionCallArgs("m1", "read_file", map[string]any{"path": "a.txt"}),
+			functionCallArgs("m2", "read_file", map[string]any{"path": "a.txt"}),
+			functionCallArgs("m3", "edit_file", map[string]any{
+				"path": "a.txt", "old_str": "this-string-does-not-exist-anywhere", "new_str": "x",
+			}),
+		}}
+		if err := eng.RebuildAgent(); err != nil {
+			eng.Close()
+			return nil, err
+		}
+		return eng, nil
+	})
+	if rep.Total != 1 {
+		t.Fatalf("expected one case, got %+v", rep)
+	}
+	r := rep.Results[0]
+	if r.Passed || !r.Truncated || !strings.Contains(r.Error, "工具调用超预算") {
+		t.Fatalf("expected budget truncation failure, got %+v", r)
+	}
+	if r.ToolCalls != 3 || r.ToolErrors != 1 || r.DuplicateReads != 1 {
+		t.Fatalf("unexpected raw trajectory metrics: %+v", r)
+	}
+	wantRate := 100.0 / 3.0
+	if math.Abs(r.ToolErrorRate-wantRate) > 1e-9 || math.Abs(r.DuplicateReadRate-wantRate) > 1e-9 {
+		t.Fatalf("unexpected per-case rates: errors=%.6f dup=%.6f", r.ToolErrorRate, r.DuplicateReadRate)
+	}
+	if rep.TruncationRate != 100 || math.Abs(rep.ToolErrorRate-wantRate) > 1e-9 || math.Abs(rep.DuplicateReadRate-wantRate) > 1e-9 {
+		t.Fatalf("unexpected suite rates: %+v", rep)
+	}
+}
+
 func TestRealworldSuiteScriptedBaseline(t *testing.T) {
 	byID := map[string]EvalCase{}
 	for _, tc := range RealworldSuite() {

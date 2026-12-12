@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,7 +29,11 @@ type EvalCase struct {
 	Mode      config.Mode
 	// MaxToolCalls fails the case when the agent exceeds the budget (0 = no cap).
 	MaxToolCalls int
-	Verify       func(workspace string, out *runtime.TurnOutput) error
+	// ProtectedFiles are seed-relative files that must stay byte-identical.
+	// Every seeded *_test.go is protected automatically so a model cannot pass
+	// by rewriting the benchmark's own assertions.
+	ProtectedFiles []string
+	Verify         func(workspace string, out *runtime.TurnOutput) error
 }
 
 // CaseResult captures metrics for a single benchmark task.
@@ -1162,6 +1167,40 @@ func ratePercent(part, total int) float64 {
 	return float64(part) / float64(total) * 100
 }
 
+func isProtectedSeedFile(tc EvalCase, rel string) bool {
+	rel = filepath.ToSlash(rel)
+	if strings.HasSuffix(rel, "_test.go") {
+		return true
+	}
+	for _, p := range tc.ProtectedFiles {
+		if filepath.ToSlash(p) == rel {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyProtectedSeeds rejects cases where the agent rewrote the benchmark's
+// own tests or other protected seed files to make verification pass.
+func verifyProtectedSeeds(workspace string, expected map[string][32]byte) error {
+	var changed []string
+	for rel, hash := range expected {
+		raw, err := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(rel)))
+		if err != nil {
+			changed = append(changed, rel+"（缺失）")
+			continue
+		}
+		if sha256.Sum256(raw) != hash {
+			changed = append(changed, rel)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	sort.Strings(changed)
+	return fmt.Errorf("受保护种子文件被修改（禁止改测试/关键文件过关）：%s", strings.Join(changed, ", "))
+}
+
 // summarizeResults aggregates per-case metrics into a SuiteReport. Pass@1 is
 // the single-attempt solve rate; tool error and duplicate-read rates use tool
 // calls as the denominator, and truncation rate uses all tasks.
@@ -1239,6 +1278,7 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	defer os.RemoveAll(ws)
 
+	protected := map[string][32]byte{}
 	for rel, content := range tc.SeedFiles {
 		dst := filepath.Join(ws, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -1248,6 +1288,9 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
 			res.Error = err.Error()
 			return res
+		}
+		if isProtectedSeedFile(tc, rel) {
+			protected[filepath.ToSlash(rel)] = sha256.Sum256([]byte(content))
 		}
 	}
 
@@ -1296,6 +1339,12 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 		res.Truncated = true
 		res.TruncatedReason = "tool budget exceeded"
 		return res
+	}
+	if len(protected) > 0 {
+		if err := verifyProtectedSeeds(ws, protected); err != nil {
+			res.Error = err.Error()
+			return res
+		}
 	}
 	if judge != nil && out != nil {
 		if score, jerr := judge.Score(ctx, tc, out); jerr == nil && score != nil {

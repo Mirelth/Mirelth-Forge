@@ -252,6 +252,10 @@ Error: Process completed with exit code 1.
 			Category:     "long-context",
 			Title:        "长上下文约束遵循：按 ADR 最终约束实现 SKU 归一化",
 			MaxToolCalls: 25,
+			ProtectedFiles: []string{
+				"docs/ADR-017.md",
+				"docs/legacy/sku-rules-v1.md",
+			},
 			SeedFiles: map[string]string{
 				"go.mod":                   realworldGoMod(),
 				".github/workflows/ci.yml": realworldCI,
@@ -593,6 +597,9 @@ FAIL	example.com/repo/internal/app
 			Category:     "ci",
 			Title:        "修复代码生成器并刷新过期的生成文件",
 			MaxToolCalls: 25,
+			ProtectedFiles: []string{
+				"VERSION",
+			},
 			SeedFiles: map[string]string{
 				"go.mod":                   realworldGoMod(),
 				".github/workflows/ci.yml": realworldCI,

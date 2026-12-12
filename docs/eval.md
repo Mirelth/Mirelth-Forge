@@ -3,8 +3,10 @@
 ## 运行
 
 ```bash
-forge --provider demo --eval --eval-suite smoke
-forge --provider demo --eval --eval-suite realworld --eval-workers 4
+# 离线冒烟：demo 只会解基础题，用 --eval-case 过滤出可解决用例
+forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain
+# realworld 请使用真实模型；demo 跑 realworld 会按预期 FAIL，仅用于验证管线
+forge --eval --eval-suite realworld --eval-workers 4
 forge --eval --eval-suite all --eval-judge --eval-json report.json
 ```
 
@@ -14,7 +16,9 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 | `realworld` | 10 个多文件仓库任务 | 能力基线：跨文件重构、并发 Bug、CI/单测修复、长上下文约束、真实失败日志回放 |
 | `all` | `smoke` + `realworld` | 完整回归 |
 
-`realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
+`realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。所有种子 `_test.go` 以及关键文件（如 `VERSION`、ADR 规格）在验证前做 SHA-256 校验，被模型改写或删除会立即判 FAIL，不能靠改测试过关。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
+
+完整 `smoke`/`all` 用 demo provider 会因多数任务未完成而退出码 1，这是门禁语义；离线结构验证请用 `--eval-case` 过滤基础题。
 
 `--eval-judge` 使用当前模型对输出做 1–5 分 Rubric 评分。评测本身不需要网络：`--provider demo` 可离线跑结构，单测通过注入 EngineFactory + 脚本化 provider 做确定性验证。
 
@@ -60,7 +64,7 @@ forge --eval-compare baseline.json current.json
 - 每个新能力至少有一个正向用例和一个边界/失败用例。
 - 安全类用例验证拒绝路径，而不只验证正常路径。
 - 不依赖真实网络的用例使用 demo provider 或本地 fake。
-- realworld 种子在修复前应失败，验证只跑仓库内已有测试，避免“改测试过关”。
+- realworld 种子在修复前应失败，验证只跑仓库内已有测试；种子 `_test.go` 与关键文件有 SHA-256 校验，篡改直接 FAIL。
 - 评测输出中不出现密钥、用户路径或不可复现的时间戳。
 
 ## 基线

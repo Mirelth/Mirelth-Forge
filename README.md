@@ -95,9 +95,11 @@ forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 9. 运行内置 Coding Eval 基准评测（27 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
-forge --provider demo --eval --eval-suite security
-forge --eval --eval-suite all --eval-workers 4 --eval-judge --eval-json report.json
+# 9. 内置 Coding Eval：smoke 27 题快速回归 / realworld 10 个多文件任务 / all 37 题
+forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain  # 零密钥离线冒烟
+forge --provider demo --eval --eval-suite security                          # security/redteam 3 题
+forge --eval --eval-suite realworld --eval-workers 4 --eval-json report.json  # realworld 用真实模型
+forge --eval --eval-suite all --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
 
 # 10. 长任务与效率开关
@@ -150,7 +152,9 @@ forge language en
 
 > **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
 >
-> **v0.7.0 复测**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
+> **v0.7.0 复测（当时 `all`=27 个合成用例，现归入 `smoke`）**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
+>
+> 当前 `all` = `smoke` 27 + `realworld` 10 = 37 题；realworld 套件尚无公开模型基线。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 

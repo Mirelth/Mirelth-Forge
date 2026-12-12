@@ -60,11 +60,12 @@ func TestRunDemoPrintAndSelftest(t *testing.T) {
 		t.Fatalf("--selftest exited with %d", code)
 	}
 
-	// --debug-log writes internal slog diagnostics to file and --eval smoke produces valid JSON
+	// --debug-log writes internal slog diagnostics to file and a demo-solvable
+	// --eval case produces valid JSON without requiring a real provider.
 	logPath := filepath.Join(root, "debug.log")
 	evalPath := filepath.Join(root, "eval.json")
-	if code := run([]string{"--cwd", work, "--provider", "demo", "--debug-log", logPath, "--eval", "--eval-suite", "smoke", "--eval-json", evalPath}); code != 0 {
-		t.Fatalf("--eval smoke exited with %d", code)
+	if code := run([]string{"--cwd", work, "--provider", "demo", "--debug-log", logPath, "--eval", "--eval-suite", "smoke", "--eval-case", "read-and-explain", "--eval-json", evalPath}); code != 0 {
+		t.Fatalf("--eval smoke --eval-case read-and-explain exited with %d", code)
 	}
 	if raw, err := os.ReadFile(evalPath); err != nil || len(raw) == 0 {
 		t.Fatalf("expected eval JSON output at %s, err=%v", evalPath, err)
