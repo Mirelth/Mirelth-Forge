@@ -1,0 +1,305 @@
+package ptc
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fakeExecutor is an in-memory stand-in for the Forge tool registry.
+type fakeExecutor struct {
+	mu    sync.Mutex
+	files map[string]string
+	delay time.Duration
+	calls int32
+}
+
+func newFakeExecutor(files map[string]string) *fakeExecutor {
+	return &fakeExecutor{files: files}
+}
+
+func (f *fakeExecutor) Names() []string {
+	return []string{"read_file", "grep", "glob", "list_dir", "edit_file", "bash", "web_search"}
+}
+
+func (f *fakeExecutor) ReadOnly(name string) bool {
+	switch name {
+	case "read_file", "grep", "glob", "list_dir":
+		return true
+	}
+	return false
+}
+
+func (f *fakeExecutor) Execute(ctx context.Context, name string, args map[string]any) ToolResult {
+	atomic.AddInt32(&f.calls, 1)
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return ToolResult{Content: "已取消", IsError: true}
+		}
+	}
+	switch name {
+	case "read_file":
+		path, _ := args["path"].(string)
+		content, ok := f.files[path]
+		if !ok {
+			return ToolResult{Content: "未找到文件：" + path, IsError: true}
+		}
+		return ToolResult{Content: content}
+	case "grep", "glob", "list_dir":
+		return ToolResult{Content: name + ":" + fmt.Sprint(args["pattern"])}
+	case "edit_file":
+		path, _ := args["path"].(string)
+		f.mu.Lock()
+		f.files[path] = fmt.Sprint(args["new_str"])
+		f.mu.Unlock()
+		return ToolResult{Content: "已修改 " + path}
+	case "bash":
+		return ToolResult{Content: "fake bash", IsError: true}
+	default:
+		return ToolResult{Content: "unknown tool", IsError: true}
+	}
+}
+
+func (f *fakeExecutor) file(path string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.files[path]
+}
+
+func runT(t *testing.T, exec Executor, src string, lim Limits) *Result {
+	t.Helper()
+	res, err := Run(context.Background(), src, exec, lim)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res == nil {
+		t.Fatal("nil result")
+	}
+	return res
+}
+
+func TestToolBridgeReadsAndStoreLoad(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{
+		"a.txt":   "alpha",
+		"big.txt": strings.Repeat("x", 100_000),
+	})
+	res := runT(t, exec, `
+const a = tools.read_file({path: "a.txt"});
+const n = store("big", tools.read_file({path: "big.txt"}));
+const again = load("big");
+a + "|" + again.length + "|" + (n > 100000)
+`, Limits{})
+	if res.Output != "alpha|100000|true" {
+		t.Fatalf("unexpected output: %q", res.Output)
+	}
+	if res.ToolCalls != 2 {
+		t.Fatalf("expected 2 tool calls, got %d", res.ToolCalls)
+	}
+}
+
+func TestToolsStoreOptionKeepsLargeResultsOut(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"big.txt": strings.Repeat("y", 50_000)})
+	res := runT(t, exec, `
+const summary = tools.read_file({path: "big.txt"}, {store: "big"});
+summary.length < 200 && load("big").length === 50000
+`, Limits{})
+	if res.Output != "true" {
+		t.Fatalf("store option did not keep the result out of the script: %q", res.Output)
+	}
+}
+
+func TestPromiseAllBatchesReadOnlyTools(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A", "b.txt": "B"})
+	res := runT(t, exec, `
+Promise.all([
+  tools.read_file({path: "a.txt"}),
+  tools.read_file({path: "b.txt"}),
+]).then(v => v.join("+"))
+`, Limits{})
+	if res.Output != "A+B" {
+		t.Fatalf("Promise.all result mismatch: %q", res.Output)
+	}
+}
+
+func TestAsyncAwaitInsideSandbox(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A", "b.txt": "B"})
+	res := runT(t, exec, `
+(async () => {
+  const v = await Promise.all([
+    tools.read_file({path: "a.txt"}),
+    tools.read_file({path: "b.txt"}),
+  ]);
+  return v.join("-");
+})()
+`, Limits{})
+	if res.Output != "A-B" {
+		t.Fatalf("async/await result mismatch: %q", res.Output)
+	}
+}
+
+func TestParallelRunsReadOnlyCallsConcurrently(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A", "b.txt": "B", "c.txt": "C", "d.txt": "D"})
+	exec.delay = 150 * time.Millisecond
+	start := time.Now()
+	res := runT(t, exec, `
+tools.parallel([
+  {tool: "read_file", args: {path: "a.txt"}},
+  {tool: "read_file", args: {path: "b.txt"}},
+  {tool: "read_file", args: {path: "c.txt"}},
+  {tool: "read_file", args: {path: "d.txt"}},
+]).join(",")
+`, Limits{MaxParallel: 4})
+	elapsed := time.Since(start)
+	if res.Output != "A,B,C,D" {
+		t.Fatalf("parallel result mismatch: %q", res.Output)
+	}
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("tools.parallel did not overlap calls: %s for 4x150ms", elapsed)
+	}
+	if res.ToolCalls != 4 {
+		t.Fatalf("expected 4 tool calls, got %d", res.ToolCalls)
+	}
+}
+
+func TestParallelRejectsMutatingTools(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	_, err := Run(context.Background(), `tools.parallel([{tool: "edit_file", args: {path: "x"}}])`, exec, Limits{})
+	if err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected read-only rejection, got %v", err)
+	}
+	if exec.file("x") != "" {
+		t.Fatal("edit_file must not run inside tools.parallel")
+	}
+}
+
+func TestToolErrorIsCatchable(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	res := runT(t, exec, `
+try {
+  tools.read_file({path: "missing.txt"});
+  "not thrown";
+} catch (e) {
+  "caught:" + e.isError + ":" + e.tool;
+}
+`, Limits{})
+	if res.Output != "caught:true:read_file" {
+		t.Fatalf("tool error not catchable: %q", res.Output)
+	}
+
+	if _, err := Run(context.Background(), `tools.read_file({path: "missing.txt"})`, exec, Limits{}); err == nil {
+		t.Fatal("uncaught tool error must fail the program")
+	}
+}
+
+func TestTimeoutInterruptsInfiniteLoop(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	start := time.Now()
+	_, err := Run(context.Background(), `while (true) {}`, exec, Limits{Timeout: 150 * time.Millisecond})
+	if err == nil {
+		t.Fatal("infinite loop must be interrupted")
+	}
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitTimeout {
+		t.Fatalf("expected timeout limit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took too long: %s", elapsed)
+	}
+}
+
+func TestToolQuotaTerminatesVM(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A"})
+	_, err := Run(context.Background(), `
+for (let i = 0; i < 50; i++) {
+  try { tools.read_file({path: "a.txt"}); } catch (e) {}
+}
+"done"
+`, exec, Limits{MaxToolCalls: 5})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitToolCalls {
+		t.Fatalf("expected tool-call quota, got %v", err)
+	}
+}
+
+func TestMemoryLimitTerminatesVM(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	_, err := Run(context.Background(), `
+const keep = [];
+while (true) {
+  keep.push("x".repeat(64 * 1024) + keep.length);
+}
+`, exec, Limits{MaxMemoryBytes: 16 << 20, Timeout: 20 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitMemory {
+		t.Fatalf("expected memory limit, got %v", err)
+	}
+}
+
+func TestOutputAndResultTruncation(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"big.txt": strings.Repeat("z", 200_000)})
+	res := runT(t, exec, `
+console.log("x".repeat(100000));
+tools.read_file({path: "big.txt"}).length
+`, Limits{})
+	if len(res.Output) > DefaultMaxOutputBytes+64 {
+		t.Fatalf("output not truncated: %d bytes", len(res.Output))
+	}
+	if !strings.Contains(res.Output, "输出已截断") {
+		t.Fatalf("missing truncation marker: %q", res.Output[:80])
+	}
+	if !res.Truncated {
+		t.Fatal("Truncated flag not set")
+	}
+}
+
+func TestResultTruncationMarksCall(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"huge.txt": strings.Repeat("z", 5<<20)})
+	res := runT(t, exec, `tools.read_file({path: "huge.txt"}).length`, Limits{})
+	length := 0
+	if _, err := fmt.Sscanf(res.Output, "%d", &length); err != nil {
+		t.Fatalf("unexpected output: %q", res.Output)
+	}
+	if length < DefaultMaxResultBytes || length > (5<<20) {
+		t.Fatalf("tool result cap not applied: %d", length)
+	}
+	if !res.Truncated {
+		t.Fatal("Truncated flag not set for oversized tool result")
+	}
+}
+
+func TestSandboxHasNoHostGlobals(t *testing.T) {
+	res := runT(t, EmptyExecutor{}, `
+[typeof require, typeof process, typeof Deno, typeof globalThis.imports].join(",")
+`, Limits{})
+	if res.Output != "undefined,undefined,undefined,undefined" {
+		t.Fatalf("host globals leaked into the sandbox: %q", res.Output)
+	}
+}
+
+func TestSourceSizeLimit(t *testing.T) {
+	_, err := Run(context.Background(), strings.Repeat("1", 2048), EmptyExecutor{}, Limits{MaxSourceBytes: 1024})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitSource {
+		t.Fatalf("expected source limit, got %v", err)
+	}
+}
+
+func TestUnhandledRejectionFails(t *testing.T) {
+	_, err := Run(context.Background(), `Promise.reject(new Error("boom")); 1`, EmptyExecutor{}, Limits{})
+	if err == nil || !strings.Contains(err.Error(), "未处理") {
+		t.Fatalf("expected unhandled rejection error, got %v", err)
+	}
+}
+
+func TestConsoleAndFinalValueOutput(t *testing.T) {
+	res := runT(t, EmptyExecutor{}, `console.log("hello", 42); ({ok: true})`, Limits{})
+	if !strings.Contains(res.Output, "hello 42") || !strings.Contains(res.Output, `{"ok":true}`) {
+		t.Fatalf("unexpected output: %q", res.Output)
+	}
+}

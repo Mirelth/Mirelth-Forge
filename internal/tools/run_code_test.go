@@ -3,7 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -320,5 +322,185 @@ func TestRunCodeRegistrationIsOptIn(t *testing.T) {
 	}
 	if _, ok := reg2.Get("run_code"); !ok {
 		t.Fatal("run_code should be registered when enabled")
+	}
+}
+
+// ---- JS PTC path ----
+
+func executeRunCodeLang(t *testing.T, tool *simpleTool, lang, code string, timeout int) *synth.ToolResult {
+	t.Helper()
+	payload := map[string]any{"code": code}
+	if lang != "" {
+		payload["language"] = lang
+	}
+	if timeout > 0 {
+		payload["timeout"] = timeout
+	}
+	raw, _ := json.Marshal(payload)
+	res, err := tool.Execute(context.Background(), raw)
+	if err != nil || res == nil {
+		t.Fatalf("err=%v res=%v", err, res)
+	}
+	return res
+}
+
+func jsPTCTestTool(cfg *config.Config, guard *Guard) *simpleTool {
+	return newRunCodeToolWithPlanner(cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxUnsupported, Note: "test: unsupported"}
+	})
+}
+
+func TestRunCodeJavaScriptBridgesToolsWithoutHostInterpreter(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	if err := os.WriteFile(filepath.Join(cfg.Cwd, "a.txt"), []byte("alpha"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := jsPTCTestTool(&cfg, guard)
+
+	res := executeRunCodeLang(t, tool, "javascript", `tools.read_file({path: "a.txt"})`, 0)
+	if res.IsError {
+		t.Fatalf("js read failed: %+v", res)
+	}
+	if !strings.Contains(res.Content, "alpha") {
+		t.Fatalf("tool result missing: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "[language=javascript ptc]") {
+		t.Fatalf("missing PTC marker: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "工具调用 1 次") {
+		t.Fatalf("tool call count missing: %s", res.Content)
+	}
+	if prompts != 0 {
+		t.Fatalf("read-only tools inside PTC must not require approval, got %d prompt(s)", prompts)
+	}
+
+	// language defaults to javascript (no python/node on the host needed).
+	res = executeRunCodeLang(t, tool, "", `1 + 1`, 0)
+	if res.IsError || !strings.Contains(res.Content, "[language=javascript ptc]") || !strings.Contains(res.Content, "2") {
+		t.Fatalf("default language must be javascript PTC: %+v", res)
+	}
+
+	// js is an alias.
+	res = executeRunCodeLang(t, tool, "js", `"alias-ok"`, 0)
+	if res.IsError || !strings.Contains(res.Content, "alias-ok") {
+		t.Fatalf("js alias failed: %+v", res)
+	}
+}
+
+func TestRunCodeJavaScriptWriteGoesThroughApproval(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	target := filepath.Join(cfg.Cwd, "a.txt")
+	if err := os.WriteFile(target, []byte("alpha"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code := `tools.edit_file({path: "a.txt", old_str: "alpha", new_str: "beta"})`
+
+	denied := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceNo })
+	res := executeRunCodeLang(t, jsPTCTestTool(&cfg, denied), "javascript", code, 0)
+	if !res.IsError || !strings.Contains(res.Content, "用户拒绝") {
+		t.Fatalf("denied edit must surface the refusal: %+v", res)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "alpha" {
+		t.Fatalf("denied edit changed the file: %q", got)
+	}
+
+	allowed := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	res = executeRunCodeLang(t, jsPTCTestTool(&cfg, allowed), "javascript", code, 0)
+	if res.IsError {
+		t.Fatalf("approved edit failed: %+v", res)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "beta" {
+		t.Fatalf("approved edit did not apply: %q", got)
+	}
+}
+
+func TestRunCodeJavaScriptPromiseAll(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	for name, content := range map[string]string{"a.txt": "AAA", "b.txt": "BBBB"} {
+		if err := os.WriteFile(filepath.Join(cfg.Cwd, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	tool := jsPTCTestTool(&cfg, guard)
+
+	res := executeRunCodeLang(t, tool, "javascript", `
+Promise.all([
+  tools.read_file({path: "a.txt"}),
+  tools.read_file({path: "b.txt"}),
+]).then(v => v.map(s => s.replace(/[^A-Z]/g, "")).join(","))
+`, 0)
+	if res.IsError || !strings.Contains(res.Content, "AAA,BBBB") {
+		t.Fatalf("Promise.all over read_file failed: %+v", res)
+	}
+}
+
+func TestRunCodeJavaScriptTimeout(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	tool := jsPTCTestTool(&cfg, guard)
+
+	start := time.Now()
+	res := executeRunCodeLang(t, tool, "javascript", `while (true) {}`, 1)
+	if !res.IsError || !strings.Contains(res.Content, "超时") {
+		t.Fatalf("infinite loop not interrupted: %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Fatalf("timeout took too long: %s", elapsed)
+	}
+}
+
+func TestRunCodeJavaScriptDescriptionStatesPTCBoundary(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	desc := jsPTCTestTool(&cfg, guard).desc
+	for _, want := range []string{
+		"默认 language=javascript",
+		"JS PTC 隔离边界",
+		"tools.read_file",
+		"tools.parallel",
+		"store(key,value)",
+		"审批策略",
+		"写前快照",
+		"16KB",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("description missing %q: %s", want, desc)
+		}
+	}
+	// The JS path must not inherit host-mode isolation claims.
+	for _, bad := range []string{"禁止联网", "只能访问工作目录"} {
+		if strings.Contains(desc, bad) {
+			t.Fatalf("description overclaims isolation with %q", bad)
+		}
+	}
+}
+
+func TestRunCodeJavaScriptParallelRequiresAutoAllowedReads(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalAll)
+	if err := os.WriteFile(filepath.Join(cfg.Cwd, "a.txt"), []byte("alpha"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := jsPTCTestTool(&cfg, guard)
+
+	// approval=all needs a prompt per call; concurrent prompts from worker
+	// goroutines would race the interactive UI, so the batch is refused.
+	res := executeRunCodeLang(t, tool, "javascript", `tools.parallel([{tool: "read_file", args: {path: "a.txt"}}])`, 0)
+	if !res.IsError || !strings.Contains(res.Content, "只读") {
+		t.Fatalf("approval=all must refuse parallel reads: %+v", res)
+	}
+	res = executeRunCodeLang(t, tool, "javascript", `tools.read_file({path: "a.txt"})`, 0)
+	if res.IsError || prompts != 1 {
+		t.Fatalf("sequential read must still work with one prompt: %+v prompts=%d", res, prompts)
 	}
 }
