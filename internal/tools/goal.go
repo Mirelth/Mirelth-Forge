@@ -43,23 +43,29 @@ func (b GoalBudget) String() string {
 }
 
 var (
-	goalMinutesRe     = regexp.MustCompile(`(?i)(\d+)\s*(?:分钟|minutes?|mins?)`)
-	goalRoundsRe      = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合|rounds?|turns?)`)
-	goalRoundsInnerRe = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合)(?:内|以内)`)
-	goalToolCallRe    = regexp.MustCompile(`(?i)(\d+)\s*(?:次\s*)?(?:工具调用|tool\s*calls?)`)
-	goalBudgetHint    = regexp.MustCompile(`(?i)(不要超过|不超过|最多|上限|预算|限制|budget|max(?:imum)?|up\s*to|at\s*most).{0,20}$`)
+	goalMinutesRe      = regexp.MustCompile(`(?i)(\d+)\s*(?:分钟|minutes?|mins?)`)
+	goalMinutesInnerRe = regexp.MustCompile(`(?i)(\d+)\s*(?:分钟|minutes?|mins?)(?:内|以内)`)
+	goalRoundsRe       = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合|rounds?|turns?)`)
+	goalRoundsInnerRe  = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合)(?:内|以内)`)
+	goalToolCallRe     = regexp.MustCompile(`(?i)(\d+)\s*(?:次\s*)?(?:工具调用|tool\s*calls?)`)
+	goalBudgetHint     = regexp.MustCompile(`(?i)(不要超过|不超过|最多|上限|预算|限制|限时|within|budget|max(?:imum)?|up\s*to|at\s*most).{0,20}$`)
 )
 
-// ParseGoalBudget extracts explicit limits from goal text. Numbers are only
-// treated as budgets when the unit is unambiguous and, for rounds/tool calls,
-// a budget marker ("最多", "预算", "max", ...) or the "N 轮内" form is present.
+// ParseGoalBudget extracts explicit limits from goal text. A number only counts
+// as a time/round/tool-call budget when the unit is unambiguous and a budget cue
+// ("最多", "预算", "within", ...) or the "N 分钟内 / N 轮内" form is present.
+// This keeps phrases such as "把超时从 30 分钟改成 5 分钟" from silently
+// imposing a 5-minute budget.
 func ParseGoalBudget(goal string) GoalBudget {
 	var b GoalBudget
 	text := strings.TrimSpace(goal)
 	if text == "" {
 		return b
 	}
-	b.MaxMinutes = firstBudgetNumber(goalMinutesRe, text, false)
+	b.MaxMinutes = firstBudgetNumber(goalMinutesRe, text, true)
+	if inner := firstBudgetNumber(goalMinutesInnerRe, text, false); inner > 0 && (b.MaxMinutes == 0 || inner < b.MaxMinutes) {
+		b.MaxMinutes = inner
+	}
 	b.MaxRounds = firstBudgetNumber(goalRoundsRe, text, true)
 	if inner := firstBudgetNumber(goalRoundsInnerRe, text, false); inner > 0 && (b.MaxRounds == 0 || inner < b.MaxRounds) {
 		b.MaxRounds = inner

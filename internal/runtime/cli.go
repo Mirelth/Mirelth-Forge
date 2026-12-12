@@ -1214,24 +1214,32 @@ func (w *rpcSyncWriter) Write(p []byte) (int, error) {
 
 // rpcAskIO multiplexes one JSON-RPC stream: responses addressed to ask-user-*
 // are routed to the suspended tool call, everything else is forwarded unchanged
-// to ServeRPCStream.
+// to ServeRPCStream. It also observes initialize/cancel/shutdown frames so an
+// ask can only suspend a client that advertised capability and can always be
+// released.
 type rpcAskIO struct {
-	reader   *io.PipeReader
-	writer   *rpcSyncWriter
-	mu       sync.Mutex
-	seq      int
-	waiters  map[string]chan rpcFrame
-	closed   bool
-	closedCh chan struct{}
+	reader      *io.PipeReader
+	writer      *rpcSyncWriter
+	mu          sync.Mutex
+	seq         int
+	waiters     map[string]chan rpcFrame
+	closed      bool
+	closedCh    chan struct{}
+	supportsAsk bool
+	askTimeout  time.Duration
+	releaseErr  error
 }
+
+const defaultRPCAskTimeout = 5 * time.Minute
 
 func newRPCAskIO(in io.Reader, out io.Writer) *rpcAskIO {
 	pr, pw := io.Pipe()
 	x := &rpcAskIO{
-		reader:   pr,
-		writer:   &rpcSyncWriter{mu: &sync.Mutex{}, w: out},
-		waiters:  map[string]chan rpcFrame{},
-		closedCh: make(chan struct{}),
+		reader:     pr,
+		writer:     &rpcSyncWriter{mu: &sync.Mutex{}, w: out},
+		waiters:    map[string]chan rpcFrame{},
+		closedCh:   make(chan struct{}),
+		askTimeout: defaultRPCAskTimeout,
 	}
 	go x.pump(in, pw)
 	return x
@@ -1258,6 +1266,27 @@ func (x *rpcAskIO) route(line []byte) bool {
 	if err := json.Unmarshal(line, &frame); err != nil {
 		return false
 	}
+	switch frame.Method {
+	case "initialize":
+		var p struct {
+			Capabilities struct {
+				AskUser  bool `json:"askUser"`
+				AskUser2 bool `json:"ask_user"`
+			} `json:"capabilities"`
+		}
+		if len(frame.Params) > 0 {
+			_ = json.Unmarshal(frame.Params, &p)
+		}
+		x.mu.Lock()
+		x.supportsAsk = p.Capabilities.AskUser || p.Capabilities.AskUser2
+		x.mu.Unlock()
+		return false
+	case "cancel", "shutdown":
+		// Release any suspended ask before the server loop handles the frame;
+		// the frame itself is still forwarded unchanged.
+		x.releasePending(fmt.Errorf("RPC %s released the pending ask_user request", frame.Method))
+		return false
+	}
 	if frame.Method != "" || frame.ID == nil {
 		return false
 	}
@@ -1276,6 +1305,18 @@ func (x *rpcAskIO) route(line []byte) bool {
 	return true
 }
 
+func (x *rpcAskIO) releasePending(err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.releaseErr == nil {
+		x.releaseErr = err
+	}
+	for id, ch := range x.waiters {
+		close(ch)
+		delete(x.waiters, id)
+	}
+}
+
 func (x *rpcAskIO) close() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1283,6 +1324,9 @@ func (x *rpcAskIO) close() {
 		return
 	}
 	x.closed = true
+	if x.releaseErr == nil {
+		x.releaseErr = errors.New("RPC 客户端已断开，无法回答 ask_user")
+	}
 	close(x.closedCh)
 	for id, ch := range x.waiters {
 		close(ch)
@@ -1293,12 +1337,21 @@ func (x *rpcAskIO) close() {
 func (x *rpcAskIO) ask(ctx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
 	x.mu.Lock()
 	if x.closed {
+		reason := x.releaseErr
 		x.mu.Unlock()
+		if reason != nil {
+			return tools.AskUserResponse{SelectedIndex: -1}, reason
+		}
 		return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
+	}
+	if !x.supportsAsk {
+		x.mu.Unlock()
+		return tools.AskUserResponse{SelectedIndex: -1}, tools.ErrAskUserUnavailable
 	}
 	x.seq++
 	id := fmt.Sprintf("ask-user-%d", x.seq)
 	ch := make(chan rpcFrame, 1)
+	x.releaseErr = nil
 	x.waiters[id] = ch
 	x.mu.Unlock()
 
@@ -1327,14 +1380,35 @@ func (x *rpcAskIO) ask(ctx context.Context, req tools.AskUserRequest) (tools.Ask
 		delete(x.waiters, id)
 		x.mu.Unlock()
 	}
+	timeout := x.askTimeout
+	if timeout <= 0 {
+		timeout = defaultRPCAskTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		remove()
 		return tools.AskUserResponse{SelectedIndex: -1}, ctx.Err()
+	case <-timer.C:
+		remove()
+		return tools.AskUserResponse{SelectedIndex: -1}, fmt.Errorf("timed out after %s waiting for the RPC ask_user response", timeout)
 	case <-x.closedCh:
+		x.mu.Lock()
+		reason := x.releaseErr
+		x.mu.Unlock()
+		if reason != nil {
+			return tools.AskUserResponse{SelectedIndex: -1}, reason
+		}
 		return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
 	case frame, ok := <-ch:
 		if !ok {
+			x.mu.Lock()
+			reason := x.releaseErr
+			x.mu.Unlock()
+			if reason != nil {
+				return tools.AskUserResponse{SelectedIndex: -1}, reason
+			}
 			return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
 		}
 		if frame.Error != nil {

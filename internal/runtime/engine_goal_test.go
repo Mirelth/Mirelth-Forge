@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -223,6 +224,48 @@ func TestJudgeGoalEvidenceShowsRealGitChange(t *testing.T) {
 	}
 }
 
+func TestGoalEvidenceTruncationKeepsCommandsAndClosingTag(t *testing.T) {
+	priority := goalEvidenceSectionText("recent commands (exit codes + output tail)",
+		"$ go test ./...  [exit 1]\n"+strings.Repeat("FAIL: TestSomething\n", 400))
+	var rest strings.Builder
+	for i := 0; i < 10; i++ {
+		rest.WriteString(goalEvidenceSectionText("git diff --stat", strings.Repeat("file.go | 10 +++++-----\n", 500)))
+	}
+	out := assembleGoalEvidence(priority, rest.String())
+	if len(out) > goalEvidenceMaxBytes {
+		t.Fatalf("evidence = %d bytes, want <= %d", len(out), goalEvidenceMaxBytes)
+	}
+	if !strings.HasSuffix(out, goalEvidenceFooter) {
+		t.Fatalf("evidence must end with %q: %q", goalEvidenceFooter, out[len(out)-80:])
+	}
+	if !strings.Contains(out, "$ go test ./...  [exit 1]") || !strings.Contains(out, "FAIL: TestSomething") {
+		t.Fatal("command exit code / test output was truncated away")
+	}
+	if !strings.Contains(out, goalEvidenceTruncated) {
+		t.Fatal("expected a truncation marker")
+	}
+}
+
+func TestGoalTurnSignatureSkippedWithoutContinuations(t *testing.T) {
+	eng, p := newGoalAuditEngine(t, 0, "ship it")
+	p.verdicts = []string{"DONE done"}
+	if _, err := eng.RunTurn(context.Background(), "start", nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if eng.goalTurnSig != "" {
+		t.Fatalf("goalTurnSig should stay empty when continuations are disabled, got %q", eng.goalTurnSig)
+	}
+
+	eng2, p2 := newGoalAuditEngine(t, 2, "ship it")
+	p2.verdicts = []string{"DONE done"}
+	if _, err := eng2.RunTurn(context.Background(), "start", nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if eng2.goalTurnSig == "" {
+		t.Fatal("goalTurnSig should be captured when continuations are enabled")
+	}
+}
+
 func TestJudgeGoalReadOnlyVerifyLoop(t *testing.T) {
 	eng, p := newGoalAuditEngine(t, 0, "")
 	if err := os.WriteFile(filepath.Join(eng.Cfg.Cwd, "report.md"), []byte("all green"), 0o644); err != nil {
@@ -427,43 +470,130 @@ func TestGoalBlockedStopsFutureContinuation(t *testing.T) {
 	}
 }
 
-func TestRPCAskUserBridgeRoutesStructuredResponse(t *testing.T) {
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	x := newRPCAskIO(inR, outW)
-	defer func() {
-		_ = inW.Close()
-		_ = outW.Close()
-	}()
+type rpcTestBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
 
+func (b *rpcTestBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *rpcTestBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func (b *rpcTestBuffer) waitFor(t *testing.T, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := b.String(); strings.Contains(s, want) {
+			return s
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in %q", want, b.String())
+	return ""
+}
+
+type rpcTestBridge struct {
+	x         *rpcAskIO
+	inW       *io.PipeWriter
+	out       *rpcTestBuffer
+	forwarded chan string
+}
+
+func newRPCTestBridge(t *testing.T) *rpcTestBridge {
+	t.Helper()
+	inR, inW := io.Pipe()
+	out := &rpcTestBuffer{}
+	x := newRPCAskIO(inR, out)
+	forwarded := make(chan string, 16)
+	go func() {
+		br := bufio.NewReader(x.reader)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			select {
+			case forwarded <- line:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		x.close()
+		_ = x.reader.Close()
+	})
+	return &rpcTestBridge{x: x, inW: inW, out: out, forwarded: forwarded}
+}
+
+func (b *rpcTestBridge) send(t *testing.T, line string) {
+	t.Helper()
+	if _, err := io.WriteString(b.inW, line+"\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (b *rpcTestBridge) initialize(t *testing.T, askUser bool) {
+	t.Helper()
+	capability := "false"
+	if askUser {
+		capability = "true"
+	}
+	b.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"askUser":`+capability+`}}}`)
+	select {
+	case <-b.forwarded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initialize frame was not forwarded")
+	}
+}
+
+func (b *rpcTestBridge) askFrame(t *testing.T) rpcFrame {
+	t.Helper()
+	raw := b.out.waitFor(t, "ask_user/request")
+	var frame rpcFrame
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.Contains(line, "ask_user/request") {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("decode ask request: %v", err)
+		}
+	}
+	if frame.Method != "ask_user/request" || frame.ID == nil {
+		t.Fatalf("ask frame = %+v (output %q)", frame, raw)
+	}
+	return frame
+}
+
+type rpcAskResult struct {
+	resp tools.AskUserResponse
+	err  error
+}
+
+func TestRPCAskUserBridgeRoutesStructuredResponse(t *testing.T) {
+	b := newRPCTestBridge(t)
+	b.initialize(t, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	type askResult struct {
-		resp tools.AskUserResponse
-		err  error
-	}
-	resCh := make(chan askResult, 1)
+	resCh := make(chan rpcAskResult, 1)
 	go func() {
-		resp, err := x.ask(ctx, tools.AskUserRequest{
+		resp, err := b.x.ask(ctx, tools.AskUserRequest{
 			Question:      "选择路线",
 			Options:       []tools.AskUserOption{{Label: "A"}, {Label: "B"}},
 			AllowFreeText: false,
 		})
-		resCh <- askResult{resp: resp, err: err}
+		resCh <- rpcAskResult{resp: resp, err: err}
 	}()
 
-	br := bufio.NewReader(outR)
-	line, err := br.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read ask request: %v", err)
-	}
-	var frame rpcFrame
-	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &frame); err != nil {
-		t.Fatalf("decode ask request: %v", err)
-	}
-	if frame.Method != "ask_user/request" || frame.ID == nil {
-		t.Fatalf("frame = %+v", frame)
-	}
+	frame := b.askFrame(t)
 	var params struct {
 		Question      string                `json:"question"`
 		Options       []tools.AskUserOption `json:"options"`
@@ -476,10 +606,7 @@ func TestRPCAskUserBridgeRoutesStructuredResponse(t *testing.T) {
 		t.Fatalf("params = %+v", params)
 	}
 
-	respLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":"%v","result":{"answer":"B","selectedIndex":1,"freeText":false}}`+"\n", frame.ID)
-	if _, err := io.WriteString(inW, respLine); err != nil {
-		t.Fatal(err)
-	}
+	b.send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"%v","result":{"answer":"B","selectedIndex":1,"freeText":false}}`, frame.ID))
 	select {
 	case got := <-resCh:
 		if got.err != nil {
@@ -493,37 +620,103 @@ func TestRPCAskUserBridgeRoutesStructuredResponse(t *testing.T) {
 	}
 
 	// Non-ask frames must be forwarded untouched to the RPC server loop.
-	plain := `{"jsonrpc":"2.0","id":7,"method":"status"}` + "\n"
-	if _, err := io.WriteString(inW, plain); err != nil {
-		t.Fatal(err)
+	b.send(t, `{"jsonrpc":"2.0","id":7,"method":"status"}`)
+	select {
+	case forwarded := <-b.forwarded:
+		if strings.TrimSpace(forwarded) != `{"jsonrpc":"2.0","id":7,"method":"status"}` {
+			t.Fatalf("forwarded = %q", forwarded)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("plain frame was not forwarded")
 	}
-	serverBR := bufio.NewReader(x.reader)
-	forwarded, err := serverBR.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read forwarded frame: %v", err)
+}
+
+func TestRPCAskUserRequiresCapability(t *testing.T) {
+	b := newRPCTestBridge(t)
+	b.initialize(t, false)
+	_, err := b.x.ask(context.Background(), tools.AskUserRequest{Question: "q", AllowFreeText: true})
+	if !errors.Is(err, tools.ErrAskUserUnavailable) {
+		t.Fatalf("err = %v, want ErrAskUserUnavailable", err)
 	}
-	if strings.TrimSpace(forwarded) != strings.TrimSpace(plain) {
-		t.Fatalf("forwarded = %q", forwarded)
+	if out := b.out.String(); out != "" {
+		t.Fatalf("capability refusal must not emit a request, got %q", out)
+	}
+}
+
+func TestRPCAskUserTimeoutReleasesTurn(t *testing.T) {
+	b := newRPCTestBridge(t)
+	b.initialize(t, true)
+	b.x.askTimeout = 40 * time.Millisecond
+	start := time.Now()
+	_, err := b.x.ask(context.Background(), tools.AskUserRequest{Question: "q", AllowFreeText: true})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took %s", elapsed)
+	}
+}
+
+func TestRPCAskUserCancelReleasesTurn(t *testing.T) {
+	testRPCAskUserRelease(t, "cancel")
+}
+
+func TestRPCAskUserShutdownReleasesTurn(t *testing.T) {
+	testRPCAskUserRelease(t, "shutdown")
+}
+
+func testRPCAskUserRelease(t *testing.T, method string) {
+	t.Helper()
+	b := newRPCTestBridge(t)
+	b.initialize(t, true)
+	type result struct {
+		resp tools.AskUserResponse
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := b.x.ask(context.Background(), tools.AskUserRequest{Question: "q", AllowFreeText: true})
+		resCh <- result{resp: resp, err: err}
+	}()
+	b.askFrame(t)
+	b.send(t, `{"jsonrpc":"2.0","method":"`+method+`"}`)
+	select {
+	case <-b.forwarded:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s frame was not forwarded", method)
+	}
+	select {
+	case got := <-resCh:
+		if got.err == nil || !strings.Contains(got.err.Error(), "released") {
+			t.Fatalf("err = %v", got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s did not release the suspended ask", method)
 	}
 }
 
 func TestRPCAskUserBridgeDisconnectFails(t *testing.T) {
-	inR, inW := io.Pipe()
-	x := newRPCAskIO(inR, io.Discard)
-	defer func() { _ = outClose(x) }()
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		_ = inW.Close()
-	}()
+	b := newRPCTestBridge(t)
+	b.initialize(t, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, err := x.ask(ctx, tools.AskUserRequest{Question: "q", AllowFreeText: true})
-	if err == nil || !strings.Contains(err.Error(), "断开") {
-		t.Fatalf("err = %v", err)
+	type result struct {
+		resp tools.AskUserResponse
+		err  error
 	}
-}
-
-func outClose(x *rpcAskIO) error {
-	x.close()
-	return x.reader.Close()
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := b.x.ask(ctx, tools.AskUserRequest{Question: "q", AllowFreeText: true})
+		resCh <- result{resp: resp, err: err}
+	}()
+	b.askFrame(t)
+	_ = b.inW.Close()
+	select {
+	case got := <-resCh:
+		if got.err == nil || !strings.Contains(got.err.Error(), "断开") {
+			t.Fatalf("err = %v", got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("disconnect did not release the suspended ask")
+	}
 }

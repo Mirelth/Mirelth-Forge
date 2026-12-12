@@ -30,6 +30,10 @@ func TestParseGoalBudget(t *testing.T) {
 		want GoalBudget
 	}{
 		{"30 分钟内完成迁移", GoalBudget{MaxMinutes: 30}},
+		{"最多 30 分钟完成迁移", GoalBudget{MaxMinutes: 30}},
+		{"预算 5 分钟", GoalBudget{MaxMinutes: 5}},
+		{"把超时从 30 分钟改成 5 分钟", GoalBudget{}},
+		{"总超时设为 30 分钟", GoalBudget{}},
 		{"最多 10 轮，最多 20 次工具调用", GoalBudget{MaxRounds: 10, MaxToolCalls: 20}},
 		{"最多 10 轮/20 次工具调用", GoalBudget{MaxRounds: 10, MaxToolCalls: 20}},
 		{"预算 8 次工具调用", GoalBudget{MaxToolCalls: 8}},

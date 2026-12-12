@@ -359,7 +359,11 @@ func renderPickerModal(p *PickerState, w int) []string {
 	header := fmt.Sprintf("\x1b[38;2;92;156;255;1m┌─ %s \x1b[0m\x1b[90m(%s)\x1b[0m", p.Title, p.Hint)
 	out = append(out, TruncateVisual(header, w))
 	if p.Filter != "" {
-		out = append(out, TruncateVisual(i18n.T("\x1b[90m│ 筛选: \x1b[0m")+p.Filter, w))
+		label := i18n.T("\x1b[90m│ 筛选: \x1b[0m")
+		if p.Kind == "ask_user" {
+			label = i18n.T("\x1b[90m│ 回答: \x1b[0m")
+		}
+		out = append(out, TruncateVisual(label+p.Filter, w))
 	}
 	maxItems := min(len(p.Items), 10)
 	start := 0
