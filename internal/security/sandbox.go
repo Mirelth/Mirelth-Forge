@@ -8,10 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -22,10 +21,17 @@ import (
 type SandboxKind string
 
 const (
-	SandboxSeatbelt    SandboxKind = "seatbelt"
-	SandboxBubblewrap  SandboxKind = "bubblewrap"
-	SandboxLandlock    SandboxKind = "landlock"
-	SandboxJobObject   SandboxKind = "jobobject"
+	SandboxSeatbelt   SandboxKind = "seatbelt"
+	SandboxBubblewrap SandboxKind = "bwrap"
+	// SandboxLandlock applies filesystem (and, from ABI 4, TCP) rules through
+	// the forge sandbox wrapper when bwrap is missing.
+	SandboxLandlock SandboxKind = "landlock"
+	// SandboxRestrictedToken is the Windows write isolation level: a
+	// write-restricted token plus a per-user capability SID granted on the
+	// writable roots. Writes outside cwd/temp are denied by the ACL check.
+	SandboxRestrictedToken SandboxKind = "restricted-token"
+	// SandboxJobObject only cleans up the process tree; it isolates nothing.
+	SandboxJobObject   SandboxKind = "jobobject-only"
 	SandboxUnsupported SandboxKind = "unsupported"
 )
 
@@ -33,7 +39,9 @@ type SandboxPlan struct {
 	Kind SandboxKind
 	File string
 	Args []string
-	Note string
+	// Network records whether the plan permits network access.
+	Network bool
+	Note    string
 }
 
 type SandboxOptions struct {
@@ -43,17 +51,38 @@ type SandboxOptions struct {
 	ExtraWritable []string
 }
 
-// HasRealIsolation reports whether the plan wraps the command in an OS sandbox
-// that enforces filesystem isolation and, when Network=false, network isolation.
-// Plans without a launcher (Landlock probe, Windows Job Object, unsupported)
-// only describe hints or process-tree cleanup and must not be presented as
-// real isolation.
+// HasRealIsolation reports whether the plan can stand in for "no approval
+// needed": the command runs wrapped, filesystem access is confined, and when
+// Network=false the network is confined too. The Windows write-restricted token
+// isolates writes only (reads and network stay open), so it is deliberately not
+// a real isolation for this gate; callers that want write confinement regardless
+// of approvals still run plan.File whenever it is set.
 func (p SandboxPlan) HasRealIsolation() bool {
 	switch p.Kind {
 	case SandboxSeatbelt, SandboxBubblewrap:
 		return p.File != ""
+	case SandboxLandlock:
+		return p.File != "" && (p.Network || landlockNetMask(landlockABI()) >= 1)
 	}
 	return false
+}
+
+// WriteIsolated reports whether writes outside the writable roots are denied by
+// a real OS mechanism (seatbelt/bwrap/landlock rules, or the Windows token ACL).
+func (p SandboxPlan) WriteIsolated() bool {
+	switch p.Kind {
+	case SandboxSeatbelt, SandboxBubblewrap, SandboxLandlock, SandboxRestrictedToken:
+		return p.File != ""
+	}
+	return false
+}
+
+// Label renders the effective isolation level for status displays.
+func (p SandboxPlan) Label() string {
+	if p.Kind == SandboxBubblewrap && !p.Network {
+		return "bwrap+net-off"
+	}
+	return string(p.Kind)
 }
 
 func isInsideDir(base, target string) bool {
@@ -128,23 +157,37 @@ func SensitiveReadDenyPaths(cwd, dataDir string) (dirs []string, files []string)
 	return dirs, files
 }
 
+// DetectSandbox reports the isolation level actually available on this host.
+// The result is cached: detection is stable for the lifetime of the process and
+// the TUI renders it on every frame.
 func DetectSandbox() SandboxKind {
-	switch runtime.GOOS {
-	case "darwin":
-		if _, err := exec.LookPath("sandbox-exec"); err == nil {
-			return SandboxSeatbelt
+	detectOnce.Do(func() {
+		detectedSandbox = detectSandboxKind()
+	})
+	return detectedSandbox
+}
+
+var (
+	detectOnce      sync.Once
+	detectedSandbox SandboxKind
+)
+
+// SandboxStatusLabel renders the level shown in the TUI: the mechanism plus the
+// default network policy (commands request network explicitly; the default is
+// denied). Levels that cannot mediate the network say so by omitting the
+// suffix.
+func SandboxStatusLabel() string {
+	switch kind := DetectSandbox(); kind {
+	case SandboxBubblewrap:
+		return "bwrap+net-off"
+	case SandboxLandlock:
+		if landlockNetMask(landlockABI()) >= 1 {
+			return "landlock+net-off"
 		}
-	case "linux":
-		if _, err := exec.LookPath("bwrap"); err == nil {
-			return SandboxBubblewrap
-		}
-		if DetectLandlockABI() >= 1 {
-			return SandboxLandlock
-		}
-	case "windows":
-		return SandboxJobObject
+		return "landlock"
+	default:
+		return string(kind)
 	}
-	return SandboxUnsupported
 }
 
 func SeatbeltQuote(s string) string {
@@ -202,10 +245,11 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 			netLabel = "允许"
 		}
 		return SandboxPlan{
-			Kind: kind,
-			File: "sandbox-exec",
-			Args: []string{"-p", SeatbeltProfile(opts), "/bin/sh", "-c", command},
-			Note: fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=%s）", netLabel),
+			Kind:    kind,
+			File:    "sandbox-exec",
+			Args:    []string{"-p", SeatbeltProfile(opts), "/bin/sh", "-c", command},
+			Network: opts.Network,
+			Note:    fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=%s）", netLabel),
 		}
 	case SandboxBubblewrap:
 		args := []string{
@@ -241,16 +285,16 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 			netLabel = "允许"
 		}
 		return SandboxPlan{
-			Kind: kind,
-			File: "bwrap",
-			Args: args,
-			Note: fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel),
+			Kind:    kind,
+			File:    "bwrap",
+			Args:    args,
+			Network: opts.Network,
+			Note:    fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel),
 		}
 	case SandboxLandlock:
-		return SandboxPlan{
-			Kind: kind,
-			Note: fmt.Sprintf("仅检测到 Linux Landlock LSM ABI v%d，未启用 Landlock 规则：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行", DetectLandlockABI()),
-		}
+		return planLandlockSandbox(command, opts)
+	case SandboxRestrictedToken:
+		return planRestrictedTokenSandbox(command, opts)
 	case SandboxJobObject:
 		return SandboxPlan{
 			Kind: kind,
@@ -259,7 +303,7 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 	default:
 		return SandboxPlan{
 			Kind: SandboxUnsupported,
-			Note: "未检测到 sandbox-exec / bwrap / Landlock：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
+			Note: "未检测到 sandbox-exec / bwrap / Landlock / Windows 受限令牌：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
 		}
 	}
 }
