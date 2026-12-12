@@ -6,6 +6,44 @@
 
 暂无。
 
+## [0.6.0] - 2026-12-12
+
+### 修复：默认链路健壮性（0.5.0 回归）
+
+- **流式请求重试与超时**：新增 `internal/config/stream_http.go`，默认流式路径（工具开启时）不再绕过容错层：429/408/5xx/网络错误按 `Retry-After` 与指数退避重试（`FORGE_STREAM_RETRIES`，默认 3）；连接/握手/响应头超时 + 空闲读看门狗（`FORGE_STREAM_IDLE_TIMEOUT`，默认 300s），半开连接不再无限挂起。
+- **空/截断流按错误处理**：SSE 无内容且无 `[DONE]` 时视为空流并重试一次，仍失败则返回明确错误；有内容但缺完成标记时返回 `provider stream truncated`。不再把空流当成功（此前会触发上游 `%!w(<nil>)`）。
+- **错误不再二次放大**：流式失败改为错误 chunk 返回，避免 Synth 回退到非流式 `CallTools` 再打一遍请求（实测空流场景 HTTP 请求从 14 次降到 2 次）。
+- **用量请求**：OpenAI 兼容请求默认携带 `stream_options.include_usage`，网关拒绝该字段时自动去掉重试一次。
+- **回合上限可配**：新增 `--max-turns`（1..500）、`FORGE_MAX_TURNS`、RPC `initialize.params.maxTurns`；README/`--help` 补齐说明。
+- **中断回合保留成果**：`RunTurn` 失败（上限/网络/取消）时保存部分回答到会话树并记录 usage，RPC 错误带 `data.answer/toolCalls/truncated`，重启后 `/resume` 仍能看到已完成的工具成果与用量。
+- **`%!w(<nil>)` 净化补全**：引擎主路径与 RPC 错误边界统一经 `textutil.SanitizeFmtArtifacts`，trace/TUI 之外不再泄漏。
+
+### 修复：Windows 与工具效率
+
+- **Shell 自动探测**：`bash` 工具在 Windows 上按 `Git Bash > pwsh > cmd.exe` 探测（`FORGE_SHELL`/`FORGE_GIT_BASH` 可覆盖），工具描述动态注明解释器与“cwd 不持久”；修复 POSIX 命令被 cmd.exe 拒绝（AgentBench 中 54 次 `is not recognized`、205 条 exit≠0 的主要来源）。
+- **编码兼容**：新增 `textutil.DecodeTextBytes/DecodeConsoleOutput`，控制台输出按 UTF-16 BOM / GBK / UTF-8 解码，JSON 边界始终是合法 UTF-8（AgentBench 日志中 168 处 U+FFFD 的来源）；`read_file` 支持 UTF-16 与 GBK 文件并标注 `[decoded from …]`，不再把 UTF-16 当二进制拒绝。
+- **重复调用闸门**：新增 `FORGE_DUP_GUARD=off|readonly|all`（默认 readonly）：同一回合相同 tool+参数第 2 次提示、第 3 次拒绝只读调用，减少 AgentBench 统计到的 33% 完全重复调用；写操作只提示，不阻断“改完再跑测试”。
+
+### 新增：记忆自动召回、延迟工具、程序化执行与目标评估
+
+- **记忆按需召回 + 分层**：新增 `session.SearchPersistentMemoryRelated`（拉丁词走 FTS5，中文按 bigram LIKE，合并后按命中数/重要度/时效排序），每回合自动注入 `<recalled-memory>`（project/user 分层、与已注入的 MEMORY.md 去重），`memory_search` 同步升级；中文自然语言查询现在能召回中文记忆。
+- **`tool_search` 与延迟工具**：`--defer-tools` / `FORGE_DEFER_TOOLS=1` 下只注入核心 16 个工具，其余（LSP/浏览器/桌面/媒体/记忆）通过 `tool_search` 发现后从下一回合启用（省约 3k schema tokens/轮）。
+- **`run_code`（PTC 等价）**：`--run-code` / `FORGE_RUN_CODE=1` 启用，一次调用执行 python/node/bash 脚本完成多步处理（沙箱工作目录、剥离敏感 env、超时上限 300s、输出解码与截断），对应 AgentBench 中 data-analysis/tool-efficiency 的过度往返。
+- **`goal` 目标评估器**：新增 `goal` 工具与 `/goal <目标>` 命令；`goal(action="check")` 由独立、无工具的评估器判定 `DONE/NOT_DONE` 并指出缺失项，目标会注入每回合上下文。
+- **媒体能力扩展**：新增 `text_to_speech`（OpenAI `/audio/speech`）与 `generate_video`（`/videos` 创建 + 轮询 + 下载，内容寻址保存），与既有 `generate_image`/`edit_image`/`transcribe_audio` 一致走 `FORGE_MEDIA_API_KEY`、HTTPS 与审批。
+
+### 新增：企业 wire 协议适配器
+
+- **Azure OpenAI**（`--provider azure`）：deployment 路径 + `api-version` + `api-key` 头（`FORGE_AZURE_API_VERSION`）。
+- **Vertex AI**（`--provider vertex`）：`generateContent` + API key（`GOOGLE_API_KEY` + `VERTEX_PROJECT`/`VERTEX_LOCATION`，或 `--base-url`），支持 functionCall/functionResponse。
+- **AWS Bedrock**（`--provider bedrock`）：Converse API + SigV4（`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/`AWS_REGION`），支持 `toolUse`/`toolResult`。
+- 三者均为单次非流式调用（`Stream` 由单次完成回放），工具回合仍可命中 Forge 的单请求缓存；补充请求形状、鉴权头、tool 解析与 usage 的 httptest 单测。
+
+### 测试
+
+- 新增 20+ 用例：429/5xx 重试、重试耗尽、空流/截断流、idle 超时、usage 字段与 400 回退、`maxTurns` 优先级、失败回合落盘与用量、目标评估、`run_code`、`tool_search`、重复调用闸门、GBK/UTF-16 编解码、Azure/Vertex/Bedrock 请求与解析、媒体 TTS/视频。
+- `go vet ./...` 通过；`go test ./... -count=1` 全绿；`--selftest` 10/10。
+
 ## [0.5.0] - 2026-12-12
 
 ### 新增：单请求工具调用、发布工程与文档站生成器（第六批）

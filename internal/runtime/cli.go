@@ -49,6 +49,7 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /diff                       显示工作区彩色 git diff
   /allow [规则] [--save]       查看/新增授权规则（支持 allow:/ask:/deny: 与 web_fetch:<域名>）
   /deny <规则> [--block] [--save] 撤销授权规则，或新增拒绝黑名单规则
+  /goal <目标> / /goal clear   设置会话目标；goal(check) 用独立评估器判定是否真正完成
   /memory [add|global|clear|auto] 查看或管理跨会话持久记忆；auto on|off 切换自动提取
   /at <关键词>                 模糊补全工作区文件（对话中可直接输入 @路径 自动展开）
   /image <图片路径>            挂载多模态图片到下一条消息（也支持 @shot.png）
@@ -448,6 +449,27 @@ func ExecuteSlash(ctx context.Context, eng *Engine, raw string, pendingImages *[
 		eng.Cfg.Mode = config.ModeBuild
 		_ = eng.RebuildAgent()
 		out.WriteString(i18n.T("已切换到 Build 模式（允许读写与命令执行）。"))
+	case "goal":
+		if len(args) == 0 {
+			if g := eng.Guard.Goal(); g != "" {
+				fmt.Fprintf(&out, i18n.T("当前目标：%s"), g)
+			} else {
+				out.WriteString(i18n.T("尚未设置目标（用法：/goal <目标描述>，/goal clear 清除）"))
+			}
+			return out.String(), false
+		}
+		if strings.EqualFold(args[0], "clear") || strings.EqualFold(args[0], "off") {
+			eng.Guard.SetGoal("")
+			out.WriteString(i18n.T("已清除目标"))
+			return out.String(), false
+		}
+		goals := strings.TrimSpace(strings.Join(args, " "))
+		if goals == "" {
+			out.WriteString(i18n.T("尚未设置目标（用法：/goal <目标描述>，/goal clear 清除）"))
+			return out.String(), false
+		}
+		eng.Guard.SetGoal(goals)
+		fmt.Fprintf(&out, i18n.T("✓ 已设置目标：%s"), goals)
 	case "tree":
 		out.WriteString(strings.TrimRight(eng.Tree.RenderTree(), "\n"))
 	case "fork":

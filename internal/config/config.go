@@ -151,19 +151,23 @@ type Preset struct {
 }
 
 var Presets = map[string]Preset{
-	"openai":      {BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", KeyEnv: "OPENAI_API_KEY"},
-	"anthropic":   {BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", KeyEnv: "ANTHROPIC_API_KEY"},
-	"gemini":      {BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", KeyEnv: "GEMINI_API_KEY"},
-	"deepseek":    {BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", KeyEnv: "DEEPSEEK_API_KEY"},
-	"qwen":        {BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus", KeyEnv: "DASHSCOPE_API_KEY"},
-	"glm":         {BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4", KeyEnv: "ZHIPU_API_KEY"},
-	"ollama":      {BaseURL: "http://localhost:11434", Model: "qwen2.5-coder:7b", KeyEnv: ""},
-	"mistral":     {BaseURL: "https://api.mistral.ai/v1", Model: "mistral-large-latest", KeyEnv: "MISTRAL_API_KEY"},
-	"cohere":      {BaseURL: "https://api.cohere.ai/v2", Model: "command-r-plus", KeyEnv: "COHERE_API_KEY"},
-	"openrouter":  {BaseURL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", KeyEnv: "OPENROUTER_API_KEY"},
-	"siliconflow": {BaseURL: "https://api.siliconflow.cn/v1", Model: "deepseek-ai/DeepSeek-V3", KeyEnv: "SILICONFLOW_API_KEY"},
-	"demo":        {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
-	"mock":        {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
+	"openai":       {BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", KeyEnv: "OPENAI_API_KEY"},
+	"anthropic":    {BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", KeyEnv: "ANTHROPIC_API_KEY"},
+	"gemini":       {BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", KeyEnv: "GEMINI_API_KEY"},
+	"deepseek":     {BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", KeyEnv: "DEEPSEEK_API_KEY"},
+	"qwen":         {BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus", KeyEnv: "DASHSCOPE_API_KEY"},
+	"glm":          {BaseURL: "https://open.bigmodel.cn/api/paas/v4", Model: "glm-4", KeyEnv: "ZHIPU_API_KEY"},
+	"ollama":       {BaseURL: "http://localhost:11434", Model: "qwen2.5-coder:7b", KeyEnv: ""},
+	"mistral":      {BaseURL: "https://api.mistral.ai/v1", Model: "mistral-large-latest", KeyEnv: "MISTRAL_API_KEY"},
+	"cohere":       {BaseURL: "https://api.cohere.ai/v2", Model: "command-r-plus", KeyEnv: "COHERE_API_KEY"},
+	"openrouter":   {BaseURL: "https://openrouter.ai/api/v1", Model: "anthropic/claude-sonnet-4", KeyEnv: "OPENROUTER_API_KEY"},
+	"siliconflow":  {BaseURL: "https://api.siliconflow.cn/v1", Model: "deepseek-ai/DeepSeek-V3", KeyEnv: "SILICONFLOW_API_KEY"},
+	"azure":        {BaseURL: "", Model: "", KeyEnv: "AZURE_OPENAI_API_KEY"},
+	"azure-openai": {BaseURL: "", Model: "", KeyEnv: "AZURE_OPENAI_API_KEY"},
+	"vertex":       {BaseURL: "", Model: "gemini-2.5-pro", KeyEnv: "GOOGLE_API_KEY"},
+	"bedrock":      {BaseURL: "", Model: "anthropic.claude-3-5-sonnet-20241022-v2:0", KeyEnv: ""},
+	"demo":         {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
+	"mock":         {BaseURL: "", Model: "synth-demo", KeyEnv: ""},
 }
 
 type Config struct {
@@ -189,7 +193,12 @@ type Config struct {
 	ComputerUseConfirm string `json:"computerUseConfirm"`
 	MemoryPath         string `json:"memoryPath,omitempty"`
 	// AutoMemory enables asynchronous heuristic memory extraction after turns.
-	AutoMemory        bool   `json:"autoMemory"`
+	AutoMemory bool `json:"autoMemory"`
+	// DeferTools advertises only core tools plus discovered optional tools,
+	// keeping large tool families out of every request's schema.
+	DeferTools bool `json:"deferTools"`
+	// RunCode enables the run_code tool (programmatic multi-step execution).
+	RunCode           bool   `json:"runCode"`
 	SystemPromptExtra string `json:"systemPrompt,omitempty"`
 	ResumeSession     string `json:"-"`
 	// PromptSurface selects the surface prompt pack: tui (default), acp, agui.
@@ -219,6 +228,8 @@ type Overrides struct {
 	ComputerUseConfirm string
 	ResumeSession      string
 	PromptAgent        string
+	DeferTools         bool
+	RunCode            bool
 }
 
 type fileConfig struct {
@@ -240,6 +251,8 @@ type fileConfig struct {
 	ComputerUseConfirm string         `json:"computerUseConfirm,omitempty"`
 	MemoryPath         string         `json:"memoryPath"`
 	AutoMemory         *bool          `json:"autoMemory,omitempty"`
+	DeferTools         bool           `json:"deferTools,omitempty"`
+	RunCode            bool           `json:"runCode,omitempty"`
 	Agent              string         `json:"agent,omitempty"`
 	SystemPrompt       string         `json:"systemPrompt"`
 }
@@ -478,8 +491,19 @@ func Load(ov Overrides) Config {
 	if fc.MaxTurns > 0 {
 		maxTurns = fc.MaxTurns
 	}
+	if v := os.Getenv("FORGE_MAX_TURNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			maxTurns = n
+		}
+	}
 	if ov.MaxTurns > 0 {
 		maxTurns = ov.MaxTurns
+	}
+	if maxTurns < 1 {
+		maxTurns = 1
+	}
+	if maxTurns > 500 {
+		maxTurns = 500
 	}
 
 	maxTokens := fc.MaxTokens
@@ -586,6 +610,23 @@ func Load(ov Overrides) Config {
 		autoMemory = true
 	}
 
+	deferTools := fc.DeferTools
+	if ov.DeferTools {
+		deferTools = true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_DEFER_TOOLS"))) {
+	case "1", "on", "true", "yes":
+		deferTools = true
+	}
+	runCode := fc.RunCode
+	if ov.RunCode {
+		runCode = true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_RUN_CODE"))) {
+	case "1", "on", "true", "yes":
+		runCode = true
+	}
+
 	return Config{
 		Provider:           provider,
 		BaseURL:            baseURL,
@@ -608,6 +649,8 @@ func Load(ov Overrides) Config {
 		ComputerUseConfirm: computerConfirm,
 		MemoryPath:         memPath,
 		AutoMemory:         autoMemory,
+		DeferTools:         deferTools,
+		RunCode:            runCode,
 		SystemPromptExtra:  fc.SystemPrompt,
 		PromptAgent:        agent,
 		ResumeSession:      ov.ResumeSession,
@@ -638,6 +681,8 @@ func SaveNonSensitive(cfg Config) error {
 		ComputerUseConfirm: cfg.ComputerUseConfirm,
 		MemoryPath:         cfg.MemoryPath,
 		AutoMemory:         &cfg.AutoMemory,
+		DeferTools:         cfg.DeferTools,
+		RunCode:            cfg.RunCode,
 		Agent:              cfg.PromptAgent,
 		SystemPrompt:       cfg.SystemPromptExtra,
 	}
@@ -659,7 +704,11 @@ var providerFactories = map[string]providerFactory{
 	"ollama": func(c synth.Config) (synth.Provider, error) {
 		return synth.NewOllamaProvider(c)
 	},
-	"anthropic": newAnthropicProvider,
+	"anthropic":    newAnthropicProvider,
+	"azure":        newAzureProvider,
+	"vertex":       newVertexProvider,
+	"bedrock":      newBedrockProvider,
+	"azure-openai": newAzureProvider,
 	"gemini": func(c synth.Config) (synth.Provider, error) {
 		return synth.NewGeminiProvider(c)
 	},

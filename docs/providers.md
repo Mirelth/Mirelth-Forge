@@ -2,9 +2,9 @@
 
 ## 内置预设
 
-`forge --provider <名称>` 支持 12 个内置 Synth Provider：
+`forge --provider <名称>` 支持 15 个内置适配器：
 
-`openai`、`anthropic`、`gemini`、`deepseek`、`qwen`、`glm`、`ollama`、`mistral`、`cohere`、`openrouter`、`siliconflow`，以及离线的 `demo`。
+`openai`、`anthropic`、`gemini`、`deepseek`、`qwen`、`glm`、`ollama`、`mistral`、`cohere`、`openrouter`、`siliconflow`，企业协议 `azure`（Azure OpenAI）、`vertex`（Vertex AI `generateContent`）、`bedrock`（Bedrock Converse + SigV4），以及离线的 `demo` / `mock`。
 
 每个预设的默认环境变量在 `internal/config/config.go` 的 `Presets` 中；进程环境变量优先级最高。
 
@@ -20,6 +20,24 @@ forge models list --limit 0        # 列出全部
 ```
 
 目录只用于查询模型元数据（上下文窗口、价格、能力）；实际请求仍由 Synth provider 发出。
+
+## 企业协议
+
+```bash
+# Azure OpenAI：deployment 在 URL 里，鉴权用 api-key 头
+forge --provider azure \
+  --base-url https://<resource>.openai.azure.com/openai/deployments/<deployment> \
+  --model <deployment>            # AZURE_OPENAI_API_KEY / FORGE_AZURE_API_VERSION
+
+# Vertex AI：API key（express）+ project/location
+forge --provider vertex --model gemini-2.5-pro   # GOOGLE_API_KEY, VERTEX_PROJECT, VERTEX_LOCATION
+
+# AWS Bedrock：Converse + SigV4
+forge --provider bedrock --model anthropic.claude-3-5-sonnet-20241022-v2:0   # AWS_* 环境变量
+```
+
+三者都是单次非流式请求，`Stream` 由一次完成回放；工具调用使用各自的
+`functionCall` / `toolUse` 形状，仍受审批、污点与审计保护。
 
 ## 自定义 OpenAI 兼容端点
 

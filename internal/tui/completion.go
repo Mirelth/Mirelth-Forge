@@ -37,6 +37,7 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/diff", Label: "/diff", Detail: "查看工作区未提交的彩色 Git Diff"},
 	{Insert: "/allow", Label: "/allow [规则] [--save]", Detail: "查看或新增工具授权规则（支持 allow:/ask:/deny:）"},
 	{Insert: "/deny", Label: "/deny <规则> [--block]", Detail: "撤销授权规则或加入拒绝黑名单"},
+	{Insert: "/goal", Label: "/goal [目标|clear]", Detail: "设置会话目标并用独立评估器判定完成"},
 	{Insert: "/memory", Label: "/memory [add|global|clear]", Detail: "查看或管理跨会话持久记忆 (MEMORY.md)"},
 	{Insert: "/at", Label: "/at <关键词>", Detail: "模糊检索工作区文件路径"},
 	{Insert: "/image", Label: "/image <图片路径>", Detail: "挂载 png/jpg/webp/gif 到下条消息"},

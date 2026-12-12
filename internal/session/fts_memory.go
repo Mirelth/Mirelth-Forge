@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -496,6 +497,150 @@ func scanMemoryRows(rows *sql.Rows) ([]MemoryRecord, error) {
 
 // SearchPersistentMemory is a convenience wrapper opening the FTS5 index for a
 // one-shot query and closing it cleanly.
+// memoryQueryTerms splits a natural-language request into searchable pieces:
+// latin words work with FTS5, while CJK runs are expanded to bigrams because
+// unicode61 treats a whole Han phrase as one token.
+func memoryQueryTerms(q string) (latin []string, cjk []string) {
+	var word []rune
+	flushWord := func() {
+		if len(word) >= 2 {
+			latin = append(latin, strings.ToLower(string(word)))
+		}
+		word = word[:0]
+	}
+	var han []rune
+	flushHan := func() {
+		if len(han) == 1 {
+			cjk = append(cjk, string(han))
+		} else {
+			for i := 0; i+1 < len(han); i++ {
+				cjk = append(cjk, string(han[i:i+2]))
+			}
+		}
+		han = han[:0]
+	}
+	for _, r := range q {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			flushWord()
+			han = append(han, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
+			flushHan()
+			word = append(word, r)
+		default:
+			flushWord()
+			flushHan()
+		}
+	}
+	flushWord()
+	flushHan()
+	seen := map[string]bool{}
+	dedup := func(in []string) []string {
+		out := in[:0]
+		for _, t := range in {
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
+		return out
+	}
+	latin = dedup(latin)
+	cjk = dedup(cjk)
+	if len(cjk) > 12 {
+		cjk = cjk[:12]
+	}
+	return latin, cjk
+}
+
+// SearchLike matches any of the given substrings (used for CJK bigrams).
+func (m *MemoryIndex) SearchLike(cwd string, needles []string, limit int) ([]MemoryRecord, error) {
+	if m == nil || m.db == nil || len(needles) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	pKey := ""
+	if strings.TrimSpace(cwd) != "" {
+		pKey = projectMemoryKey(cwd)
+	}
+	conds := make([]string, 0, len(needles))
+	args := []any{pKey}
+	for _, n := range needles {
+		conds = append(conds, "content LIKE ? ESCAPE '\\'")
+		esc := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(n)
+		args = append(args, "%"+esc+"%")
+	}
+	query := `SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
+		FROM memories
+		WHERE (scope='global' OR (scope='project' AND project_key=?))
+		  AND (` + strings.Join(conds, " OR ") + `)
+		ORDER BY created_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := m.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	recs, err := scanMemoryRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	return m.finishMemoryRecords(recs, limit), nil
+}
+
+// SearchPersistentMemoryRelated is the recall used by the engine and the
+// memory_search tool: latin terms go through FTS, CJK runs through bigram
+// substring matching, and results are merged by match count, importance and
+// recency so a Chinese request can find a Chinese memory.
+func SearchPersistentMemoryRelated(dataDir, cwd, query string, limit int) ([]MemoryRecord, error) {
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer idx.Close()
+	latin, cjk := memoryQueryTerms(query)
+	byID := map[int64]int{}
+	var recs []MemoryRecord
+	add := func(list []MemoryRecord) {
+		for _, r := range list {
+			if _, ok := byID[r.ID]; ok {
+				byID[r.ID]++
+				continue
+			}
+			byID[r.ID] = 1
+			recs = append(recs, r)
+		}
+	}
+	if len(latin) > 0 {
+		if got, err := idx.Search(cwd, strings.Join(latin, " "), limit*3); err == nil {
+			add(got)
+		}
+	}
+	if len(cjk) > 0 {
+		if got, err := idx.SearchLike(cwd, cjk, limit*3); err == nil {
+			add(got)
+		}
+	}
+	if len(recs) == 0 {
+		if got, err := idx.Search(cwd, query, limit); err == nil {
+			add(got)
+		}
+	}
+	now := time.Now().Unix()
+	sort.SliceStable(recs, func(i, j int) bool {
+		si := float64(byID[recs[i].ID])*2 + recs[i].Importance + MemoryDecayFactor(recs[i].CreatedAt, recs[i].LastUsedAt, now)
+		sj := float64(byID[recs[j].ID])*2 + recs[j].Importance + MemoryDecayFactor(recs[j].CreatedAt, recs[j].LastUsedAt, now)
+		return si > sj
+	})
+	if len(recs) > limit {
+		recs = recs[:limit]
+	}
+	return recs, nil
+}
+
 func SearchPersistentMemory(dataDir, cwd, query string, limit int) ([]MemoryRecord, error) {
 	idx, err := OpenMemoryIndex(dataDir)
 	if err != nil {

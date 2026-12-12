@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ import (
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=X.Y.Z".
-var version = "0.5.0"
+var version = "0.6.0"
 
 func init() {
 	// Propagate the link-time version into runtime packages (ACP, MCP, HTTP
@@ -74,6 +75,9 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --limit <数量>           forge models 显示的条数（默认 50；0 表示全部）
   --base-url <URL>         接口地址
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
+  --max-turns <数量>        单回合最大 LLM 轮数（默认 32，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
+  --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
+  --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
   --setup                  启动全屏 TUI 并立即打开环境配置向导
   --cwd <目录>             工作目录（文件沙箱根目录）
@@ -318,6 +322,22 @@ func run(args []string) int {
 				return 1
 			}
 			ov.ContextLength, i = n, ni
+		case "--defer-tools":
+			ov.DeferTools = true
+		case "--run-code":
+			ov.RunCode = true
+		case "--max-turns":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 500 {
+				fmt.Fprintf(os.Stderr, "无效的 --max-turns: %s（支持 1..500）\n", v)
+				return 1
+			}
+			ov.MaxTurns, i = n, ni
 		case "--thinking":
 			v, ni, err := take(i, arg)
 			if err != nil {

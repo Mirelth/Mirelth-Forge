@@ -168,12 +168,22 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 				guard.Files.Record(abs, data)
 			}
 			text := string(data)
+			encodingNote := ""
 			if strings.EqualFold(filepath.Ext(abs), ".ipynb") {
 				if nbText, ok := renderNotebookText(data); ok {
 					text = nbText
 				}
+			} else if textutil.HasUTF16BOM(data) {
+				// UTF-16 text is common on Windows (PowerShell redirection,
+				// registry exports); its NUL bytes look binary otherwise.
+				decoded := textutil.DecodeTextBytes(data)
+				text = decoded.Text
+				encodingNote = "[decoded from " + decoded.Encoding + "]\n"
 			} else if security.IsBinary(data) {
 				return synth.NewToolErrorResult("二进制文件，无法按文本读取：" + target), nil
+			} else if decoded := textutil.DecodeTextBytes(data); decoded.Encoding != "utf-8" {
+				text = decoded.Text
+				encodingNote = "[decoded from " + decoded.Encoding + "]\n"
 			}
 			lines := strings.Split(text, "\n")
 			offset := intArg(args, "offset", 1)
@@ -202,7 +212,7 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 			if end < len(lines) {
 				more = fmt.Sprintf("\n… 共 %d 行，可用 offset=%d 继续读取", len(lines), end+1)
 			}
-			return synth.NewToolResult(security.RelativeDisplay(cwd, abs) + "\n" + strings.Join(out, "\n") + more), nil
+			return synth.NewToolResult(encodingNote + security.RelativeDisplay(cwd, abs) + "\n" + strings.Join(out, "\n") + more), nil
 		},
 	}
 }

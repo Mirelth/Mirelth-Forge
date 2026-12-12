@@ -9,7 +9,7 @@ body:
     id: version
     attributes:
       label: Forge version
-      placeholder: "forge 0.5.0 (Powered by Mirelth-Synth v8.0)"
+      placeholder: "forge 0.6.0 (Powered by Mirelth-Synth v8.0)"
     validations:
       required: true
   - type: input

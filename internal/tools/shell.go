@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +22,7 @@ import (
 func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "bash",
-		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。",
+		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"network":{"type":"boolean"},"background":{"type":"boolean"}},"required":["command"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -64,11 +63,9 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				}
 			}
 			if cmd == nil {
-				if runtime.GOOS == "windows" {
-					cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", command)
-				} else {
-					cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", command)
-				}
+				spec := currentShell()
+				argv := append(append([]string{}, spec.Args...), command)
+				cmd = exec.CommandContext(runCtx, spec.Path, argv...)
 			}
 			cmd.Dir = cfg.Cwd
 			cmd.Env = security.SanitizeChildEnv(os.Environ())
@@ -94,10 +91,10 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			}
 			var parts []string
 			if stdoutBuf.Len() > 0 {
-				parts = append(parts, stdoutBuf.String())
+				parts = append(parts, textutil.DecodeConsoleOutput(stdoutBuf.Bytes()))
 			}
 			if stderrBuf.Len() > 0 {
-				parts = append(parts, "[stderr]\n"+stderrBuf.String())
+				parts = append(parts, "[stderr]\n"+textutil.DecodeConsoleOutput(stderrBuf.Bytes()))
 			}
 			if runCtx.Err() == context.DeadlineExceeded {
 				parts = append(parts, fmt.Sprintf("[超时 %ds，已终止]", timeoutSec))
@@ -150,10 +147,20 @@ func runStreamingCmd(cmd *exec.Cmd, stdoutBuf, stderrBuf *bytes.Buffer, onLine f
 	var wg sync.WaitGroup
 	readPipe := func(r io.Reader, dst *bytes.Buffer, prefix string) {
 		defer wg.Done()
-		sc := bufio.NewScanner(r)
+		br := bufio.NewReaderSize(r, 256*1024)
+		if head, err := br.Peek(2); err == nil && len(head) == 2 &&
+			((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) {
+			// UTF-16 console output (Windows PowerShell redirection) cannot be
+			// split on 0x0A safely; collect it whole and decode later.
+			mu.Lock()
+			_, _ = io.Copy(dst, br)
+			mu.Unlock()
+			return
+		}
+		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 4096), 256*1024)
 		for sc.Scan() {
-			line := sc.Text()
+			line := textutil.DecodeConsoleOutput(sc.Bytes())
 			mu.Lock()
 			dst.WriteString(line)
 			dst.WriteByte('\n')

@@ -27,7 +27,7 @@ flowchart TB
 | 维度 | Forge (Synth v8.0 底座) | Claude Code | OpenCode | Codex CLI | Pi |
 | --- | --- | --- | --- | --- | --- |
 | **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
-| **模型底座与容灾** | **12 个内置 Synth Provider + models.dev 离线目录（203 provider / 7,352 模型）+ 内置定价/缓存优化 + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **模型底座与容灾** | **15 个内置适配器（含 Azure OpenAI / Bedrock Converse / Vertex AI）+ models.dev 离线目录（203 provider / 7,352 模型）+ 定价/缓存优化 + 流式重试/超时/空流检测** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
 | **扩展与权限** | **OS 沙箱(敏感凭证读隔离) + 三态规则(Allow/Ask/Deny) + Ed25519 WASM + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
 | **会话与记忆** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照同步回退 + FTS5 记忆去重/衰减/过期 + `/export` 脱敏导出 + 跨工作区 `/resume`** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
 | **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
@@ -68,6 +68,9 @@ forge
 
 # 4. 切换 10+ Synth Provider（环境变量只从进程环境读取，不落盘 config.json）
 forge --provider anthropic                   # ANTHROPIC_API_KEY
+forge --provider azure --base-url https://<resource>.openai.azure.com/openai/deployments/<deployment> --model <deployment>  # AZURE_OPENAI_API_KEY
+forge --provider vertex --model gemini-2.5-pro    # GOOGLE_API_KEY + VERTEX_PROJECT / VERTEX_LOCATION
+forge --provider bedrock --model anthropic.claude-3-5-sonnet-20241022-v2:0  # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION
 forge --provider gemini                      # GEMINI_API_KEY
 forge --provider deepseek                    # DEEPSEEK_API_KEY
 forge --provider qwen                        # DASHSCOPE_API_KEY
@@ -97,7 +100,13 @@ forge --provider demo --eval --eval-suite security
 forge --eval --eval-suite all --eval-workers 4 --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
 
-# 10. 启用桌面控制（截屏 / 鼠标 / 键盘；首次使用时需在本会话中一次性授权）
+# 10. 长任务与效率开关
+forge --max-turns 80 --defer-tools --run-code run "迁移整个仓库的配置格式并跑通测试"
+
+# 11. 设置会话目标（独立评估器判定是否真正完成）
+forge run "/goal 输出报告并用测试证明所有用例通过"
+
+# 12. 启用桌面控制（截屏 / 鼠标 / 键盘；首次使用时需在本会话中一次性授权）
 forge --computer-use
 
 # 允许截屏/窗口枚举与鼠标，禁用键盘；每个动作都单独确认

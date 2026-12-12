@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/media"
@@ -189,6 +190,106 @@ func newTranscribeAudioTool(cfg *config.Config) *simpleTool {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			return synth.NewToolResult(text), nil
+		},
+	}
+}
+
+func newTextToSpeechTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "text_to_speech",
+		desc:     "调用 OpenAI 兼容 /audio/speech 接口把文本合成语音，并按 SHA-256 内容寻址保存到 Forge 数据目录。属于付费外部调用，需要用户批准。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"text":{"type":"string","description":"要朗读的文本（≤8000 字符）"},
+				"voice":{"type":"string","description":"音色，如 alloy / nova / shimmer（默认 alloy）"},
+				"format":{"type":"string","enum":["mp3","wav","opus","aac","flac","pcm"],"description":"输出格式，默认 mp3"}
+			},
+			"required":["text"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			text, _ := strArg(args, "text")
+			if strings.TrimSpace(text) == "" {
+				return synth.NewToolErrorResult("缺少 text 参数"), nil
+			}
+			voice, _ := strArg(args, "voice")
+			format, _ := strArg(args, "format")
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			res, err := client.Speech(ctx, text, voice, format)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			ext := strings.ToLower(strings.TrimSpace(format))
+			if ext == "" {
+				ext = "mp3"
+			}
+			path, sum, err := media.StoreGeneratedFile(cfg.DataDir, "audio", ext, res.Data)
+			if err != nil {
+				return synth.NewToolErrorResult("保存音频失败：" + err.Error()), nil
+			}
+			return synth.NewToolResult(fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(res.Data), sum)), nil
+		},
+	}
+}
+
+func newGenerateVideoTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "generate_video",
+		desc:     "调用 OpenAI 兼容 /videos 接口创建文生视频任务，轮询完成后下载并按 SHA-256 内容寻址保存。属于付费外部调用，需要用户批准。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"prompt":{"type":"string","description":"视频提示词"},
+				"size":{"type":"string","description":"分辨率，如 1280x720（默认）"},
+				"seconds":{"type":"string","description":"时长（秒），例如 4 / 8"},
+				"timeout":{"type":"integer","description":"最长等待秒数（默认 300，上限 600）"}
+			},
+			"required":["prompt"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			prompt, _ := strArg(args, "prompt")
+			if strings.TrimSpace(prompt) == "" {
+				return synth.NewToolErrorResult("缺少 prompt 参数"), nil
+			}
+			size, _ := strArg(args, "size")
+			seconds, _ := strArg(args, "seconds")
+			timeout := intArg(args, "timeout", 300)
+			if timeout < 30 {
+				timeout = 30
+			} else if timeout > 600 {
+				timeout = 600
+			}
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			job, err := client.CreateVideo(ctx, prompt, size, seconds)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			pollCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+			defer cancel()
+			job, err = client.WaitVideo(pollCtx, job.ID, 10*time.Second)
+			if err != nil {
+				return synth.NewToolErrorResult(fmt.Sprintf("视频任务 %s：%v", job.ID, err)), nil
+			}
+			if job.URL == "" {
+				return synth.NewToolErrorResult("视频任务完成但未返回下载地址"), nil
+			}
+			data, err := client.DownloadLimited(context.Background(), job.URL, 256<<20)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			path, sum, err := media.StoreGeneratedFile(cfg.DataDir, "video", "mp4", data)
+			if err != nil {
+				return synth.NewToolErrorResult("保存视频失败：" + err.Error()), nil
+			}
+			return synth.NewToolResult(fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(data), sum)), nil
 		},
 	}
 }

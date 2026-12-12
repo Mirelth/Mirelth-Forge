@@ -289,7 +289,7 @@ func TestBashExecutionTimeoutAndUTF8Truncation(t *testing.T) {
 
 	// Non-zero exit returns IsError
 	failCmd := "exit 7"
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && currentShell().Kind == "cmd" {
 		failCmd = "exit /b 7"
 	}
 	errRes := mustExec(t, exec, "bash", map[string]any{"command": failCmd})
@@ -299,7 +299,7 @@ func TestBashExecutionTimeoutAndUTF8Truncation(t *testing.T) {
 
 	// Timeout kills process tree promptly
 	sleepCmd := "sleep 10"
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && currentShell().Kind == "cmd" {
 		sleepCmd = "ping -n 10 127.0.0.1 >nul"
 	}
 	toRes := mustExec(t, exec, "bash", map[string]any{"command": sleepCmd, "timeout": 1})
@@ -809,4 +809,88 @@ func TestBGTasksTodoMemoryAndOutputStore(t *testing.T) {
 func mustJSON(s string) []byte {
 	b, _ := json.Marshal(s)
 	return b
+}
+
+func TestDuplicateToolCallGuard(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: cwd, Mode: config.ModeBuild, Yes: true})
+	guard := &Guard{Cfg: &cfg, Policy: security.NewPolicy(cfg.Approval), Locks: synth.NewFileLockManager()}
+	guard.ResetLastSnapshot()
+
+	var runs int32
+	readTool := &guardedTool{
+		readOnly: true,
+		guard:    guard,
+		inner: &simpleTool{
+			name:     "read_file",
+			readOnly: true,
+			fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {
+				atomic.AddInt32(&runs, 1)
+				return synth.NewToolResult("same content"), nil
+			},
+		},
+	}
+	args := map[string]any{"path": "a.txt"}
+	raw, _ := json.Marshal(args)
+	for i := 1; i <= 3; i++ {
+		res, err := readTool.Execute(context.Background(), raw)
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if i < 3 && res.IsError {
+			t.Fatalf("call %d unexpectedly blocked: %+v", i, res)
+		}
+		if i == 3 {
+			if !res.IsError || !strings.Contains(res.Content, "已阻止本次 read_file 调用") {
+				t.Fatalf("third identical read should be blocked, got %+v", res)
+			}
+		}
+		if i == 2 && !strings.Contains(res.Content, "重复调用提示") {
+			t.Fatalf("second identical call should carry a hint: %+v", res)
+		}
+	}
+	if got := atomic.LoadInt32(&runs); got != 2 {
+		t.Fatalf("inner executed %d times, want 2", got)
+	}
+
+	// A different argument is a different call and must run.
+	other, _ := json.Marshal(map[string]any{"path": "b.txt"})
+	if res, _ := readTool.Execute(context.Background(), other); res.IsError {
+		t.Fatalf("different args should not be blocked: %+v", res)
+	}
+}
+
+func TestToolSearchRevealsOptionalTools(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: cwd, Mode: config.ModeBuild, Yes: true})
+	guard := &Guard{Cfg: &cfg, Policy: security.NewPolicy(cfg.Approval), Locks: synth.NewFileLockManager()}
+	reg, err := RegisterAll(&cfg, guard, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	search, ok := reg.Get("tool_search")
+	if !ok {
+		t.Fatal("tool_search not registered")
+	}
+	raw, _ := json.Marshal(map[string]any{"query": "lsp"})
+	res, err := search.Execute(context.Background(), raw)
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("tool_search failed: %v %+v", err, res)
+	}
+	if !strings.Contains(res.Content, "lsp_symbols") {
+		t.Fatalf("unexpected search result: %s", res.Content)
+	}
+	revealed := guard.RevealedTools()
+	found := false
+	for _, name := range revealed {
+		if name == "lsp_symbols" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("lsp_symbols not revealed: %v", revealed)
+	}
+	if !guard.TakeRevealPending() {
+		t.Fatal("revealPending should be true after discovery")
+	}
 }

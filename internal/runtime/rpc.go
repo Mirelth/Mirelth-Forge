@@ -27,6 +27,7 @@ type rpcFrame struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type rpcResponse struct {
@@ -256,6 +257,7 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				Capabilities struct {
 					Approval bool `json:"approval"`
 				} `json:"capabilities"`
+				MaxTurns int `json:"maxTurns"`
 			}
 			if len(frame.Params) > 0 {
 				_ = json.Unmarshal(frame.Params, &p)
@@ -265,6 +267,14 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				clientSupportsApproval = true
 			}
 			stateMu.Unlock()
+			if p.MaxTurns > 0 {
+				n := p.MaxTurns
+				if n > 500 {
+					n = 500
+				}
+				eng.Cfg.MaxTurns = n
+				_ = eng.RebuildAgent()
+			}
 			sendJSON(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      frame.ID,
@@ -274,6 +284,7 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					"provider":     eng.Cfg.Provider,
 					"model":        eng.Cfg.Model,
 					"mode":         eng.Cfg.Mode,
+					"maxTurns":     eng.Cfg.MaxTurns,
 					"sessionId":    eng.Tree.ID,
 					"branch":       eng.Tree.CurrentBranch,
 					"cwd":          eng.Cfg.Cwd,
@@ -373,7 +384,14 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				// not race with this goroutine's cleanup.
 				finish()
 				if err != nil {
-					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error()}})
+					data := map[string]any{"truncated": true, "reason": err.Error()}
+					if out != nil {
+						data["answer"] = out.Answer
+						data["reasoning"] = out.Reasoning
+						data["toolCalls"] = out.ToolCalls
+						data["snapshotId"] = out.SnapshotID
+					}
+					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error(), Data: data}})
 					return
 				}
 				sendJSON(rpcResponse{

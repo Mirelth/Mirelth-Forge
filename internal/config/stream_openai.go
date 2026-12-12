@@ -60,6 +60,16 @@ type openAIStreamChunk struct {
 
 // streamOpenAITools performs one streaming chat-completions request with tools.
 func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
+	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
+		return p.openOpenAITools(ctx, req, tools)
+	})
+	if err != nil {
+		return errorChunkStream(err), nil
+	}
+	return p.forwardEvents(ctx, events, key), nil
+}
+
+func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools []synth.ToolDefinition) map[string]any {
 	payload := map[string]any{
 		"model":    p.cfg.Model,
 		"messages": openAIMessages(req.Messages),
@@ -76,44 +86,61 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 		// Mirror the reasoning_effort Synth passes through its Extra map.
 		payload["reasoning_effort"] = string(p.cfg.ThinkingEffort)
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
+	// Ask for a final usage frame so streaming turns can be costed. Providers
+	// that reject the field are retried without it below.
+	if !strings.EqualFold(os.Getenv("FORGE_STREAM_USAGE"), "0") {
+		payload["stream_options"] = map[string]any{"include_usage": true}
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, openAIStreamEndpoint(p.cfg), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-	if p.cfg.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
-	}
-	if p.cfg.Provider == "openrouter" {
-		httpReq.Header.Set("HTTP-Referer", "https://github.com/Mirelth/Mirelth-Forge")
-		httpReq.Header.Set("X-Title", "Forge")
+	return payload
+}
+
+func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+	payload := p.openAIPayload(req, tools)
+	build := func() (*http.Request, error) {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, openAIStreamEndpoint(p.cfg), bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		if p.cfg.APIKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+		}
+		if p.cfg.Provider == "openrouter" {
+			httpReq.Header.Set("HTTP-Referer", "https://github.com/Mirelth/Mirelth-Forge")
+			httpReq.Header.Set("X-Title", "Forge")
+		}
+		return httpReq, nil
 	}
 
-	resp, err := (&http.Client{}).Do(httpReq)
+	resp, err := doStreamRequest(ctx, build)
 	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("openai stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		// Some compatible gateways reject stream_options; retry once without it.
+		if herr, ok := err.(*streamHTTPError); ok && herr.Status == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(herr.Body), "stream_options") {
+			delete(payload, "stream_options")
+			resp, err = doStreamRequest(ctx, build)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Some gateways/proxies ignore "stream": true and reply with a normal JSON
 	// completion. Accept that shape instead of returning empty content.
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		return p.openAIJSONFallback(ctx, resp, key)
+		return p.openAIJSONEvents(resp)
 	}
 
 	events := make(chan toolStreamEvent, 64)
 	go func() {
 		defer close(events)
-		defer resp.Body.Close()
+		body := newIdleBody(resp.Body, streamIdleTimeout())
+		defer body.Close()
 		send := func(ev toolStreamEvent) bool {
 			select {
 			case events <- ev:
@@ -122,7 +149,9 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 				return false
 			}
 		}
-		sc := bufio.NewScanner(resp.Body)
+		sawData := false
+		sawDone := false
+		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
@@ -134,6 +163,7 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 				continue
 			}
 			if data == "[DONE]" {
+				sawDone = true
 				_ = send(toolStreamEvent{Done: true})
 				return
 			}
@@ -167,44 +197,35 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 				}
 			}
 			if ev.Content != "" || len(ev.Calls) > 0 || ev.Usage != nil {
+				if ev.Content != "" || len(ev.Calls) > 0 {
+					sawData = true
+				}
 				if !send(ev) {
 					return
 				}
 			}
 		}
 		if err := sc.Err(); err != nil {
-			_ = send(toolStreamEvent{Error: err.Error()})
+			_ = send(toolStreamEvent{Error: "provider stream read failed: " + err.Error()})
 			return
 		}
-		_ = send(toolStreamEvent{Done: true})
+		if sawDone {
+			return
+		}
+		if sawData {
+			// Content was produced but the provider never sent [DONE]: the
+			// answer may be cut mid-sentence, so make the failure explicit.
+			_ = send(streamAbortError("missing completion marker"))
+			return
+		}
+		// Nothing at all: close silently so streamWithEmptyRetry can retry.
 	}()
-	return p.forwardEvents(ctx, events, key), nil
+	return events, nil
 }
 
-type openAINonStreamResponse struct {
-	Choices []struct {
-		Message struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"message"`
-	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
-}
-
-// openAIJSONFallback turns a non-streaming completion into a single event so
-// providers that reject/ignore streaming still work with the single-request
-// path.
-func (p *toolStreamProvider) openAIJSONFallback(ctx context.Context, resp *http.Response, key string) (<-chan synth.Chunk, error) {
+// openAIJSONEvents converts a non-streaming completion into events so the
+// single-request path still works with providers that ignore "stream": true.
+func (p *toolStreamProvider) openAIJSONEvents(resp *http.Response) (<-chan toolStreamEvent, error) {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
@@ -236,5 +257,25 @@ func (p *toolStreamProvider) openAIJSONFallback(ctx context.Context, resp *http.
 	}
 	events <- ev
 	close(events)
-	return p.forwardEvents(ctx, events, key), nil
+	return events, nil
+}
+
+type openAINonStreamResponse struct {
+	Choices []struct {
+		Message struct {
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
 }

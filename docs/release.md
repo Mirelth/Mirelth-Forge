@@ -3,7 +3,7 @@
 ## 本地构建六个平台
 
 ```bash
-bash scripts/build_release.sh 0.5.0
+bash scripts/build_release.sh 0.6.0
 ```
 
 产物在 `dist-release/`：linux/darwin/windows × amd64/arm64，附 `SHA256SUMS.txt`。脚本与 `.github/workflows/release.yml`、`.goreleaser.yml` 使用相同的命名与 `-trimpath` 设置。
@@ -19,7 +19,7 @@ goreleaser release --clean
 ## 包管理器清单
 
 ```bash
-node scripts/gen_packaging.mjs 0.5.0
+node scripts/gen_packaging.mjs 0.6.0
 ```
 
 从 `dist-release/SHA256SUMS.txt` 生成 Scoop、Homebrew、winget 清单到 `dist-release/packaging/`。缺少任一归档哈希会直接失败，避免发布半成品。
@@ -53,7 +53,7 @@ bash scripts/sign_artifacts.sh           # 对已有 dist-release/ 归档签名
 WINGET_TOKEN=... \
 HOMEBREW_TAP_REPO=mirelth/homebrew-tap HOMEBREW_TAP_TOKEN=... \
 SCOOP_BUCKET_REPO=mirelth/scoop-bucket SCOOP_BUCKET_TOKEN=... \
-bash scripts/publish_packages.sh 0.5.0
+bash scripts/publish_packages.sh 0.6.0
 ```
 
 `.github/workflows/publish-packages.yml` 在 release 发布后按同样规则执行；未配置的 secret 对应目标自动跳过。
@@ -61,10 +61,10 @@ bash scripts/publish_packages.sh 0.5.0
 ## 发布说明
 
 ```bash
-bash scripts/release_notes.sh 0.5.0
+bash scripts/release_notes.sh 0.6.0
 ```
 
-优先取 `CHANGELOG.md` 中 `## [0.5.0]` 小节，没有则回退到上一个 tag 以来的提交，附上 `SHA256SUMS.txt`，写入 `dist-release/RELEASE_NOTES.md`。
+优先取 `CHANGELOG.md` 中 `## [0.6.0]` 小节，没有则回退到上一个 tag 以来的提交，附上 `SHA256SUMS.txt`，写入 `dist-release/RELEASE_NOTES.md`。
 
 ## 文档站
 

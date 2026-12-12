@@ -75,10 +75,15 @@ type Guard struct {
 	tainted             bool
 	taintSource         string
 	turnReadPaths       map[string]int
+	turnCallSigs        map[string]int
+	goal                string
+	revealed            map[string]bool
+	revealPending       bool
 	turnMetrics         TurnTrajectoryMetrics
 	consecutiveErrTool  string
 	consecutiveErrCount int
 	SubagentRunner      func(ctx context.Context, prompts []string) ([]string, error)
+	JudgeGoal           func(ctx context.Context, goal string) (bool, string, error)
 	SubagentDispatch    func(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error)
 	AnalyzeImage        func(ctx context.Context, path, question string) (string, error)
 	TeamBoard           *team.Board
@@ -93,6 +98,7 @@ func (g *Guard) ResetLastSnapshot() {
 	g.mu.Lock()
 	g.LastSnapshot = 0
 	g.turnReadPaths = map[string]int{}
+	g.turnCallSigs = map[string]int{}
 	g.turnMetrics = TurnTrajectoryMetrics{}
 	g.consecutiveErrTool = ""
 	g.consecutiveErrCount = 0
@@ -141,6 +147,102 @@ func (g *Guard) TrajectorySnapshot() TurnTrajectoryMetrics {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.turnMetrics
+}
+
+// duplicateGuardMode reads FORGE_DUP_GUARD: off | readonly (default) | all.
+func duplicateGuardMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_DUP_GUARD"))) {
+	case "off", "false", "0", "no":
+		return "off"
+	case "all", "block":
+		return "all"
+	default:
+		return "readonly"
+	}
+}
+
+// noteCallSignature counts identical (tool, arguments) calls inside the current
+// turn. Returns the new count so callers can warn or block.
+func (g *Guard) noteCallSignature(sig string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.turnCallSigs == nil {
+		g.turnCallSigs = map[string]int{}
+	}
+	g.turnCallSigs[sig]++
+	return g.turnCallSigs[sig]
+}
+
+func toolCallSignature(name string, args map[string]any) string {
+	b, err := json.Marshal(args)
+	if err != nil {
+		return name + "\x00" + fmt.Sprint(args)
+	}
+	return name + "\x00" + string(b)
+}
+
+// SetGoal stores the session goal used by the goal tool.
+func (g *Guard) SetGoal(goal string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.goal = strings.TrimSpace(goal)
+	g.mu.Unlock()
+}
+
+// Goal returns the current session goal (empty when unset).
+func (g *Guard) Goal() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.goal
+}
+
+// RevealTool marks an optional tool as discovered; the engine advertises it
+// from the next turn on.
+func (g *Guard) RevealTool(name string) {
+	if g == nil || name == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.revealed == nil {
+		g.revealed = map[string]bool{}
+	}
+	if !g.revealed[name] {
+		g.revealed[name] = true
+		g.revealPending = true
+	}
+	g.mu.Unlock()
+}
+
+// RevealedTools returns a snapshot of discovered optional tools.
+func (g *Guard) RevealedTools() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]string, 0, len(g.revealed))
+	for name := range g.revealed {
+		out = append(out, name)
+	}
+	return out
+}
+
+// TakeRevealPending reports whether new tools were discovered since the last
+// agent rebuild.
+func (g *Guard) TakeRevealPending() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	pending := g.revealPending
+	g.revealPending = false
+	return pending
 }
 
 func (g *Guard) recordAudit(entry security.AuditEntry) {
@@ -601,6 +703,21 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		g.guard.mu.Unlock()
 	}
 
+	// 0.5 Duplicate-call guard: identical tool+arguments repeated in one turn is
+	// almost always a loop. Read-only repeats are refused after two runs;
+	// mutating tools get a warning so "edit then re-run tests" still works.
+	dupCount := g.guard.noteCallSignature(toolCallSignature(name, args))
+	dupMode := duplicateGuardMode()
+	dupBlocked := dupMode != "off" && dupCount >= 3 && (effReadOnly || dupMode == "all")
+	if dupBlocked {
+		msg := fmt.Sprintf("已阻止本次 %s 调用：本回合已用相同参数执行过 %d 次。请复用上一次的结果，或改变参数/查询范围后再试。", name, dupCount-1)
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly,
+			Decision: "duplicate_blocked", IsError: true,
+		})
+		return synth.NewToolErrorResult(msg), nil
+	}
+
 	// 1. Plan/Build Mode Gate
 	if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
 		g.guard.recordAudit(security.AuditEntry{
@@ -772,6 +889,10 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
 			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
 		}
+	}
+	if dupMode != "off" && dupCount >= 2 && !dupBlocked && res != nil {
+		res.Content = strings.TrimRight(res.Content, "\n") + fmt.Sprintf(
+			"\n\n[重复调用提示] 本回合已第 %d 次用相同参数调用 %s；如无新信息请改用其他策略，避免浪费轮次。", dupCount, name)
 	}
 	if g.guard != nil && res != nil {
 		if steers := g.guard.DrainSteer(); len(steers) > 0 {
@@ -1159,7 +1280,8 @@ func RegisterAll(
 	// Media tools are opt-in: they call paid external endpoints and are only
 	// advertised when a dedicated media key is configured.
 	if cfg != nil && strings.TrimSpace(os.Getenv("FORGE_MEDIA_API_KEY")) != "" {
-		builtins = append(builtins, newGenerateImageTool(cfg), newEditImageTool(cfg), newTranscribeAudioTool(cfg))
+		builtins = append(builtins, newGenerateImageTool(cfg), newEditImageTool(cfg), newTranscribeAudioTool(cfg),
+			newTextToSpeechTool(cfg), newGenerateVideoTool(cfg))
 	}
 	if guard != nil && guard.Tasks != nil {
 		builtins = append(builtins, newTaskOutputTool(guard), newKillTaskTool(guard))
@@ -1189,6 +1311,9 @@ func RegisterAll(
 				builtins = append(builtins, bt)
 			}
 		}
+	}
+	if guard != nil {
+		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard))
 	}
 	for _, bt := range builtins {
 		wrapped := &guardedTool{inner: bt, readOnly: bt.readOnly, guard: guard}
