@@ -44,10 +44,11 @@ type ptcRegistryExecutor struct {
 }
 
 // newPTCExecutor builds the guarded tool registry for one run_code tool
-// instance: read_file, grep, glob, list_dir, edit_file, bash, web_search.
-// Every call is routed through the same guardedTool wrappers as a direct model
-// call, so path sandboxing, approval rules, snapshots, hooks and audit keep
-// applying. guard must be non-nil; the JS path fails closed otherwise.
+// instance: read_file, grep, glob, list_dir, write_file, edit_file, bash,
+// web_search. Every call is routed through the same guardedTool wrappers as a
+// direct model call, so path sandboxing, approval rules, snapshots, hooks and
+// audit keep applying. guard must be non-nil; the JS path fails closed
+// otherwise.
 func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 	reg := synth.NewToolRegistry()
 	builtins := []*simpleTool{
@@ -55,6 +56,7 @@ func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 		newGrepTool(cfg.Cwd, guard),
 		newGlobTool(cfg.Cwd),
 		newListDirTool(cfg.Cwd),
+		newWriteFileTool(cfg.Cwd, guard),
 		newEditFileTool(cfg.Cwd, guard),
 		newBashTool(cfg, guard),
 		newWebSearchTool(cfg),

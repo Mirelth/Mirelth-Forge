@@ -91,6 +91,32 @@ func (g *Guard) recordCommandObservation(name string, args map[string]any, res *
 	})
 }
 
+// nestedGuardLockKey marks a context whose execution chain already holds
+// Guard.rwBarrier. PTC runs nested guarded tools synchronously on the run_code
+// goroutine (and tools.parallel workers inherit the same context), so taking
+// the barrier again would self-deadlock on the non-reentrant sync.RWMutex.
+type nestedGuardLockKey struct{}
+
+// withNestedGuardLock records that the enclosing execution of guard already
+// holds guard.rwBarrier. Only nested tool calls on that context skip barrier
+// acquisition; approvals, hooks, snapshots, path locks and audit still run.
+func withNestedGuardLock(ctx context.Context, guard *Guard) context.Context {
+	if guard == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, nestedGuardLockKey{}, guard)
+}
+
+// nestedGuardLockHeld reports whether ctx was produced by an enclosing
+// execution of this exact guard while it held the barrier.
+func nestedGuardLockHeld(ctx context.Context, guard *Guard) bool {
+	if guard == nil || ctx == nil {
+		return false
+	}
+	held, _ := ctx.Value(nestedGuardLockKey{}).(*Guard)
+	return held == guard
+}
+
 type guardedTool struct {
 	inner    synth.Tool
 	readOnly bool
@@ -282,17 +308,23 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 
 	// 3. Acquire lock BEFORE creating snapshot so parallel workers never snapshot half-written state.
 	// Lock order invariant: always rwBarrier -> Locks (path writes take RLock + path lock; global ops take WLock).
+	// A nested PTC call already runs under the enclosing tool's write barrier;
+	// re-taking it on the same goroutine would deadlock, so only the path lock
+	// is added there. Host python/node/bash run_code never sets the marker.
+	nestedLock := nestedGuardLockHeld(ctx, g.guard)
 	if !effReadOnly && g.guard.Locks != nil {
 		if name == "write_file" || name == "edit_file" {
-			g.guard.rwBarrier.RLock()
-			defer g.guard.rwBarrier.RUnlock()
+			if !nestedLock {
+				g.guard.rwBarrier.RLock()
+				defer g.guard.rwBarrier.RUnlock()
+			}
 			if target, _ := strArg(args, "path"); target != "" {
 				if abs, err := security.ResolveWithin(g.guard.Cfg.Cwd, target); err == nil {
 					g.guard.Locks.Acquire(abs)
 					defer g.guard.Locks.Release(abs)
 				}
 			}
-		} else {
+		} else if !nestedLock {
 			g.guard.rwBarrier.Lock()
 			defer g.guard.rwBarrier.Unlock()
 		}

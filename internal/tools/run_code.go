@@ -24,7 +24,7 @@ const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处
 
 // runCodePTCDescription states the JS sandbox boundary: the VM itself has no
 // host capabilities, and every tool call re-enters the normal Guard path.
-const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.edit_file / tools.bash / tools.web_search 发起。" +
+const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.write_file / tools.edit_file / tools.bash / tools.web_search 发起。" +
 	"这些调用与直接调用工具走完全相同的 Guard 路径：路径沙箱、审批策略（写文件与执行命令照常按规则询问）、写前快照与审计。" +
 	"资源上限：墙钟超时（默认 60s，上限 300s）、CPU 时间片配额（默认 60s，只在执行 JS 时计时，比墙钟更紧时才会先触发）、工具调用配额、采样式内存上限（非硬上限，单次超大分配可能在采样前越过）、单次工具结果（4MB）与总输出（16KB 级）截断；超限会终止 VM 并返回明确错误。"
 
@@ -89,7 +89,10 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 				if ptcExec == nil {
 					return synth.NewToolErrorResult("PTC 沙箱不可用：缺少 Guard 上下文，已拒绝执行"), nil
 				}
-				return runJSPTC(ctx, code, timeout, ptcExec), nil
+				// This call already runs under the guardedTool write barrier;
+				// tell nested PTC tool calls not to re-acquire it. Host python/
+				// node/bash modes keep the original lock semantics.
+				return runJSPTC(withNestedGuardLock(ctx, guard), code, timeout, ptcExec), nil
 			}
 
 			ext := ".py"
