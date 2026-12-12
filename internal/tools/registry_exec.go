@@ -1,0 +1,448 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// RecordCommandObservation stores the exit code and output tail of a shell or
+// script tool call for the goal evaluator's evidence bundle.
+func (g *Guard) RecordCommandObservation(obs CommandObservation) {
+	if g == nil {
+		return
+	}
+	obs.Command = strings.TrimSpace(obs.Command)
+	if obs.Command == "" {
+		return
+	}
+	if trunc, ok := textutil.TruncateBytes(strings.TrimSpace(obs.OutputTail), 700); ok {
+		obs.OutputTail = trunc + "…"
+	}
+	if obs.At.IsZero() {
+		obs.At = time.Now()
+	}
+	g.mu.Lock()
+	g.cmdObs = append(g.cmdObs, obs)
+	if len(g.cmdObs) > 8 {
+		g.cmdObs = append([]CommandObservation(nil), g.cmdObs[len(g.cmdObs)-8:]...)
+	}
+	g.mu.Unlock()
+}
+
+// RecentCommandObservations returns up to n most recent observations, oldest
+// first.
+func (g *Guard) RecentCommandObservations(n int) []CommandObservation {
+	if g == nil || n <= 0 {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	start := len(g.cmdObs) - n
+	if start < 0 {
+		start = 0
+	}
+	return append([]CommandObservation(nil), g.cmdObs[start:]...)
+}
+
+// recordCommandObservation parses the tool result's [exit N] header and keeps a
+// bounded tail of the output.
+func (g *Guard) recordCommandObservation(name string, args map[string]any, res *synth.ToolResult) {
+	command, _ := strArg(args, "command")
+	if name == "run_code" {
+		lang, _ := strArg(args, "language")
+		command = fmt.Sprintf("run_code(%s)", strings.TrimSpace(lang))
+	}
+	if strings.TrimSpace(command) == "" {
+		return
+	}
+	content := res.Content
+	exit := -1
+	if strings.HasPrefix(content, "[exit ") {
+		if idx := strings.IndexByte(content, ']'); idx > len("[exit ") {
+			if n, err := strconv.Atoi(strings.TrimSpace(content[len("[exit "):idx])); err == nil {
+				exit = n
+			}
+			if nl := strings.IndexByte(content, '\n'); nl >= 0 {
+				content = content[nl+1:]
+			} else {
+				content = ""
+			}
+		}
+	} else if !res.IsError {
+		exit = 0
+	}
+	g.RecordCommandObservation(CommandObservation{
+		Tool:       name,
+		Command:    command,
+		ExitCode:   exit,
+		OutputTail: content,
+	})
+}
+
+type guardedTool struct {
+	inner    synth.Tool
+	readOnly bool
+	guard    *Guard
+}
+
+func (g *guardedTool) Name() string                { return g.inner.Name() }
+func (g *guardedTool) Description() string         { return g.inner.Description() }
+func (g *guardedTool) Parameters() json.RawMessage { return g.inner.Parameters() }
+
+func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
+	if g.inner.Name() == "spawn_agent" {
+		return spawnAgentIsReadOnly(g.guard, args)
+	}
+	if g.readOnly {
+		return true
+	}
+	if g.inner.Name() == "bash" {
+		cmd, _ := strArg(args, "command")
+		return security.BashReadOnlyInCwd(cmd, g.guard.Cfg.Cwd)
+	}
+	return false
+}
+
+func isUntrustedSourceTool(name string) bool {
+	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__")
+}
+
+func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
+	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "apply_patch" {
+		return true
+	}
+	if name == "bash" && !effReadOnly {
+		return true
+	}
+	if name == "bash" && boolArg(args, "network") {
+		return true
+	}
+	return false
+}
+
+func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.ToolResult, error) {
+	startTime := time.Now()
+	args := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &args)
+	}
+	name := g.inner.Name()
+	effReadOnly := g.isEffectiveReadOnly(args)
+	tainted, taintSrc := g.guard.IsTainted()
+
+	if g.guard != nil {
+		g.guard.mu.Lock()
+		g.guard.turnMetrics.ToolCalls++
+		if name == "read_file" {
+			if p, _ := strArg(args, "path"); p != "" {
+				if g.guard.turnReadPaths == nil {
+					g.guard.turnReadPaths = map[string]int{}
+				}
+				g.guard.turnReadPaths[p]++
+				if g.guard.turnReadPaths[p] > 1 {
+					g.guard.turnMetrics.DuplicateReads++
+				}
+			}
+		}
+		g.guard.mu.Unlock()
+	}
+
+	// 0.5 Duplicate-call guard: identical tool+arguments repeated in one turn is
+	// almost always a loop. Read-only repeats are refused after two runs;
+	// mutating tools get a warning so "edit then re-run tests" still works.
+	dupCount := g.guard.noteCallSignature(toolCallSignature(name, args))
+	dupMode := duplicateGuardMode()
+	dupBlocked := dupMode != "off" && dupCount >= 3 && (effReadOnly || dupMode == "all")
+	if dupBlocked {
+		msg := fmt.Sprintf("已阻止本次 %s 调用：本回合已用相同参数执行过 %d 次。请复用上一次的结果，或改变参数/查询范围后再试。", name, dupCount-1)
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly,
+			Decision: "duplicate_blocked", IsError: true,
+		})
+		return synth.NewToolErrorResult(msg), nil
+	}
+
+	// 1. Plan/Build Mode Gate
+	if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+			Decision: "plan_blocked", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+		})
+		return synth.NewToolErrorResult(fmt.Sprintf(
+			"当前处于 Plan（只读规划）模式，禁止执行写操作或有副作用命令 %s。请先向用户说明计划，并让用户执行 /build 切换到 Build 模式后再修改。",
+			name,
+		)), nil
+	}
+
+	// 1.5 One-time desktop-control consent for computer_* tools.
+	if isComputerTool(name) && g.guard.Computer != nil {
+		if !g.guard.authorizeComputerUse(name) {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "computer_denied", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult("用户未授权本会话的桌面控制（computer-use）。本会话已禁用该能力；请勿重试，改为说明需求并让用户重启后通过 /setup 或 --computer-use 授权。"), nil
+		}
+	}
+
+	// 2. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
+	approvalReadOnly := g.readOnly
+	if name == "spawn_agent" {
+		approvalReadOnly = effReadOnly
+	}
+	decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly)
+	taintEscalated := false
+	if decision == security.DecisionAllow && tainted &&
+		g.guard.Policy.Mode() != config.ApprovalNever &&
+		isExfilSensitiveTool(name, args, effReadOnly) {
+		decision = security.DecisionAsk
+		taintEscalated = true
+		g.guard.mu.Lock()
+		g.guard.turnMetrics.TaintedEscalations++
+		g.guard.mu.Unlock()
+	}
+
+	ruleLabel := ""
+	if matched != nil {
+		ruleLabel = matched.Label
+	}
+	decisionLabel := "allow"
+	userChoiceStr := ""
+	if decision == security.DecisionDeny {
+		decisionLabel = "deny"
+		label := name
+		if ruleLabel != "" {
+			label = ruleLabel
+		}
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+			Decision: decisionLabel, Rule: label, IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+		})
+		return synth.NewToolErrorResult("权限黑名单规则拒绝了工具调用：" + label), nil
+	} else if decision == security.DecisionAsk {
+		decisionLabel = "ask"
+		detail, preview := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
+		if taintEscalated {
+			preview = fmt.Sprintf("[污点安全升级] 本会话已读取外部不可信数据源（%s），为防间接 Prompt 注入外泄已强制要求人工确认。\n%s", taintSrc, preview)
+		}
+		rule := security.RuleFor(name, args)
+		choice := ChoiceNo
+		if g.guard.Confirm != nil {
+			choice = g.guard.confirm(ApprovalPrompt{
+				ToolName: name,
+				Detail:   detail,
+				Preview:  preview,
+				Rule:     rule,
+			})
+		}
+		userChoiceStr = string(choice)
+		switch choice {
+		case ChoiceNo:
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: decisionLabel, Rule: ruleLabel, UserChoice: userChoiceStr,
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult("用户拒绝了此工具调用。不要假定它已执行，请说明或换一种方式。"), nil
+		case ChoiceAlways:
+			if rule != nil && !taintEscalated {
+				g.guard.Policy.Remember(*rule)
+			}
+		case ChoicePersist:
+			if rule != nil && !taintEscalated {
+				g.guard.Policy.Remember(*rule)
+				_ = security.SavePersistentRule(*g.guard.Cfg, security.ScopeProject, *rule)
+			}
+		}
+	}
+
+	// 2.5 PreToolUse Hooks (global + SHA-256 trusted project hooks.json)
+	if g.guard != nil && g.guard.Cfg != nil {
+		if pre := RunToolHooks(ctx, *g.guard.Cfg, HookPreToolUse, name, args, ""); pre.Blocked {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "hook_blocked", Rule: ruleLabel, UserChoice: userChoiceStr,
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult("PreToolUse hook 拦截了工具 " + name + "：" + pre.Message), nil
+		}
+	}
+
+	// 3. Acquire lock BEFORE creating snapshot so parallel workers never snapshot half-written state.
+	// Lock order invariant: always rwBarrier -> Locks (path writes take RLock + path lock; global ops take WLock).
+	if !effReadOnly && g.guard.Locks != nil {
+		if name == "write_file" || name == "edit_file" {
+			g.guard.rwBarrier.RLock()
+			defer g.guard.rwBarrier.RUnlock()
+			if target, _ := strArg(args, "path"); target != "" {
+				if abs, err := security.ResolveWithin(g.guard.Cfg.Cwd, target); err == nil {
+					g.guard.Locks.Acquire(abs)
+					defer g.guard.Locks.Release(abs)
+				}
+			}
+		} else {
+			g.guard.rwBarrier.Lock()
+			defer g.guard.rwBarrier.Unlock()
+		}
+	}
+
+	if snapshot.ShouldSnapshot(name, args) && g.guard.Snapshots != nil {
+		detail, _ := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
+		label := strings.TrimSpace(name + " " + detail)
+		if trunc, ok := textutil.TruncateRunes(label, 60); ok {
+			label = trunc
+		}
+		if snap, err := g.guard.Snapshots.Create(label); err == nil && snap != nil {
+			g.guard.mu.Lock()
+			g.guard.LastSnapshot = snap.ID
+			g.guard.mu.Unlock()
+			if g.guard.OnSnapshot != nil {
+				g.guard.OnSnapshot(snap)
+			}
+		}
+	}
+
+	res, err := g.inner.Execute(ctx, raw)
+	if isUntrustedSourceTool(name) && err == nil && res != nil && !res.IsError {
+		g.guard.MarkTainted(name)
+		if strings.HasPrefix(name, "mcp__") && !strings.Contains(res.Content, "<untrusted-data ") {
+			res.Content = security.WrapUntrustedData(name, res.Content)
+		}
+	}
+	redactedHits := 0
+	if res != nil && res.Content != "" {
+		res.Content, redactedHits = security.RedactSecrets(res.Content)
+		if redactedHits > 0 && g.guard != nil {
+			g.guard.mu.Lock()
+			g.guard.turnMetrics.RedactedSecrets += redactedHits
+			g.guard.mu.Unlock()
+		}
+	}
+	if g.guard != nil && res != nil && err == nil {
+		switch name {
+		case "bash", "run_code":
+			if !boolArg(args, "background") {
+				g.guard.recordCommandObservation(name, args, res)
+			}
+		case "write_file", "edit_file", "apply_patch":
+			if !res.IsError {
+				g.guard.mu.Lock()
+				g.guard.workspaceMutations++
+				g.guard.mu.Unlock()
+			}
+		}
+	}
+	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
+		var diagParts []string
+		for _, mp := range extractModifiedPaths(name, args) {
+			if diag := lsp.AutoDiagnoseIfAvailable(ctx, g.guard.Cfg.Cwd, mp); diag != "" {
+				diagParts = append(diagParts, diag)
+			}
+		}
+		if len(diagParts) > 0 {
+			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n[LSP 自动诊断]\n" + strings.Join(diagParts, "\n")
+		}
+	}
+	if g.guard != nil && g.guard.Cfg != nil && res != nil {
+		if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
+			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
+		}
+	}
+	if dupMode != "off" && dupCount >= 2 && !dupBlocked && res != nil {
+		res.Content = strings.TrimRight(res.Content, "\n") + fmt.Sprintf(
+			"\n\n[重复调用提示] 本回合已第 %d 次用相同参数调用 %s；如无新信息请改用其他策略，避免浪费轮次。", dupCount, name)
+	}
+	if g.guard != nil && res != nil {
+		if steers := g.guard.DrainSteer(); len(steers) > 0 {
+			res.Content = strings.TrimRight(res.Content, "\n") +
+				"\n\n<user-steering-instruction>\n" +
+				strings.Join(steers, "\n---\n") +
+				"\n</user-steering-instruction>\n请立即根据用户最新纠偏指令调整后续步骤。"
+		}
+	}
+	isErr := err != nil || (res != nil && res.IsError)
+	if g.guard != nil {
+		g.guard.mu.Lock()
+		if isErr {
+			g.guard.turnMetrics.ToolErrors++
+			if g.guard.consecutiveErrTool == name {
+				g.guard.consecutiveErrCount++
+			} else {
+				g.guard.consecutiveErrTool = name
+				g.guard.consecutiveErrCount = 1
+			}
+			consec := g.guard.consecutiveErrCount
+			g.guard.mu.Unlock()
+			if consec >= 2 && res != nil {
+				var hint string
+				switch name {
+				case "edit_file":
+					hint = fmt.Sprintf("\n\n[熔断提示] edit_file 已连续失败 %d 次。请先 read_file 核对最新文件内容，或改用 write_file 一次性写入，切勿重复相同的失败匹配。", consec)
+				case "bash":
+					hint = fmt.Sprintf("\n\n[熔断提示] bash 已连续失败 %d 次。请停止盲目重试，先仔细分析上方报错根因（当前平台 %s；注意 Windows 下 filepath.IsAbs(\"/etc/passwd\") 为 false，需显式拦截前导 '/' 或 '\\'），定位根因后再修改测试。", consec, runtime.GOOS)
+				default:
+					hint = fmt.Sprintf("\n\n[熔断提示] 工具 %s 已连续失败 %d 次，请停止重复尝试并调整解决策略。", name, consec)
+				}
+				res.Content = strings.TrimRight(res.Content, "\n") + hint
+			}
+		} else {
+			g.guard.consecutiveErrTool = ""
+			g.guard.consecutiveErrCount = 0
+			g.guard.mu.Unlock()
+		}
+	}
+	g.guard.recordAudit(security.AuditEntry{
+		Tool:         name,
+		Target:       auditTarget(name, args),
+		ReadOnly:     effReadOnly,
+		Tainted:      tainted || isUntrustedSourceTool(name),
+		Decision:     decisionLabel,
+		Rule:         ruleLabel,
+		UserChoice:   userChoiceStr,
+		IsError:      isErr,
+		RedactedHits: redactedHits,
+		DurationMs:   time.Since(startTime).Milliseconds(),
+	})
+	return res, err
+}
+
+func extractModifiedPaths(toolName string, args map[string]any) []string {
+	if toolName == "write_file" || toolName == "edit_file" {
+		if p, _ := strArg(args, "path"); strings.TrimSpace(p) != "" {
+			return []string{p}
+		}
+		return nil
+	}
+	if toolName == "apply_patch" {
+		patch, _ := strArg(args, "patch")
+		seen := map[string]bool{}
+		var out []string
+		for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+			if strings.HasPrefix(line, "+++ ") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+				p = strings.TrimPrefix(p, "b/")
+				if p != "" && p != "/dev/null" && !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+					if len(out) >= 3 {
+						break
+					}
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
