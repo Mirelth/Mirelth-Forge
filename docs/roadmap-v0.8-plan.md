@@ -132,7 +132,8 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
     3. 输出结构化评测指标：**Pass@1、每任务 Token 与费用、工具调用报错率、重复读率、超轮/截断率**；
     4. 确立工程纪律：后续所有 Prompt、工具裁剪、PTC 与 Memory 改动必须附带 `eval-compare` 前后对比数据。
   - **实施记录**：27 题已归档为 `smoke`；新增 `realworld` 10 题（跨包重命名、并发通道、CI/时区、长上下文 ADR、失败日志回放、接口抽取、配置迁移、全局注册表、代码生成、事务回滚），每题在临时目录生成嵌套包、`_test.go`、CI 配置与失败日志，验证时跑仓库自己的 `go test ./...`，关键种子做 SHA-256 防篡改。报告输出 Pass@1、Token、费用、工具错误率、重复读率、截断率与分类通过率，并支持 baseline JSON 往返与 `--eval-compare` 回归门禁。另有 3 个离线 Harness 守卫回归（PTC thenable、Windows MSYS、记忆脱敏），见 [eval.md](eval.md) 与 [self-bootstrap.md](self-bootstrap.md)。
-  - **未闭环**：当前环境没有真实 provider API Key，`realworld` 只用脚本化 provider 验证了管线与 3/3 基线，**尚未产出真实模型的 `eval-compare` 分数**；该项需在配置 Key 后补跑并记录 provider/model/日期。
+  - **真实基线（2026-12-12）**：`openai / openkodo/deepseek-v4.1-flash-1017`（`promptVersion v2.1`，本地 OpenAI 兼容网关）在 10 题上 **10/10**、148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms；逐题结果与复现命令见 [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md)。
+  - **未闭环**：套件对该模型已饱和（10/10、零截断），Pass@1 不再提供回归信号；需补充更难的多文件/长程用例，并对同题重复采样或扩大题量后再设门禁阈值。
 
 - [x] **P1-2：基于纯 Go 沙箱引擎实现真正的 PTC（Programmatic Tool Calling）**
   - **涉及文件**：`go.mod`、`internal/tools/run_code.go`（重构为沙箱 PTC）、`internal/runtime/`
@@ -142,6 +143,8 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
     3. 实现并发批处理调度器（支持 JS 侧并行发起多路只读工具调用）与进程内 `store`/`load` 键值缓存，避免大文件内容污染主对话上下文；
     4. 施加硬性资源上限：最大执行步数/指令配额、内存上限、单程序墙钟超时与输出字节截断。
   - **实施记录**：新增 `internal/ptc`，基于 `github.com/dop251/goja`（零 CGO）实现进程内 JS VM；桥接 `read_file`/`grep`/`glob`/`list_dir`/`edit_file`/`bash`/`web_search`，每次调用都走原 `guardedTool`（路径沙箱、审批、快照、审计不变）；`tools.parallel` 只并发只读工具（写/执行串行，`approval=all` 下整体拒绝），`store`/`load` 提供单程序 JSON 缓存。上限：墙钟 60s（最大 300s）、CPU 时间片 60s、采样内存 128MiB、工具调用 200、并行 8、单结果 4MiB、输出 16KiB、源码 256KiB、缓存 64MiB；超限以不可捕获的 limit 终止 VM。最终值渲染（thenable/getter）在 watchdog 仍启用时执行，修复了 thenable 死循环绕过超时的问题；`regression-ptc-thenable-timeout` 锁定该回归。使用文档见 [run-code.md](run-code.md)。
+  - **M17 嵌套工具死锁修复（`35ef7f5`）**：`run_code` 本身在 `guardedTool` 写屏障内，JS 脚本再对同一 `Guard` 调用 `bash` / `write_file` / `edit_file` 会重入非重入的 `sync.RWMutex`，曾自死锁 28 分钟无输出。现在用绑定 `Guard` 的 context 标记跳过内层 barrier，审批、路径锁、写前快照与审计不变；同时把 `write_file` 挂进 PTC 执行器，并新增带 deadline 的真实 `Guard` 回归（嵌套 bash、write_file/edit_file、并行读、标记作用域）。
+  - **真实模型 A/B（2026-12-12，同题 `realworld-global-registry-flake`）**：启用 PTC 为 37 次调用、错误率 21.6%、重复读率 29.7%、358,190 tokens、241,523ms；未启用为 35 次、11.4%、17.1%、291,457 tokens、241,712ms。**往返次数未下降，错误率、重复读率与 tokens 反而上升**，未达 DoD 的“显著下降”；列为后续调优（prompt/工具描述引导批量检索、扩到多题并重复采样、区分脚本调用与桥接工具调用）。
 
 - [x] **P1-3：升级 Memory v2（两阶段异步 LLM 抽取 + 整合）**
   - **涉及文件**：`internal/session/memory_extract.go`、`internal/session/fts_memory.go`、`internal/runtime/engine.go`
@@ -170,7 +173,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 - Memory v2 能准确区分“本会话临时要求”与“持久化全局偏好”，不误存代码片段或密钥；
 - Goal 续轮能在工作区真实变更未达标时准确拦截，并在连续阻塞 3 次后可靠退出。
 
-**当前状态**：`realworld` 管线、脚本化 3/3 基线与 baseline JSON 往返已通过；真实模型前后对比因缺少 API Key 未产出。PTC 零 CGO 编译与离线测试通过，但“往返轮次/重复读率显著下降”尚无真实模型 A/B 数据。Memory v2 的四类、作用域、证据与脱敏由单测锁定；Goal 证据包、预算、三连阻塞与 `ask_user` 由 `internal/runtime/engine_goal_test.go` 锁定。
+**当前状态**：`realworld` 管线、脚本化 3/3 基线与 baseline JSON 往返已通过；真实模型基线已于 2026-12-12 产出（10/10、148 次调用、错误率 10.8%、重复读率 11.5%、0 截断、$0.1725、453,342ms），但**套件对该模型已饱和**，Pass@1 不再提供回归信号，需更难用例与更多样本。PTC 零 CGO 编译与离线测试通过；同题真实 A/B 显示往返次数未下降（37 vs 35）、错误率与重复读率上升，**未达 DoD**，列为后续调优；M17 嵌套工具死锁已由 `35ef7f5` 修复并有带 deadline 的回归测试。Memory v2 的四类、作用域、证据与脱敏由单测锁定；Goal 证据包、预算、三连阻塞与 `ask_user` 由 `internal/runtime/engine_goal_test.go` 锁定。
 
 ---
 
@@ -223,7 +226,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | 阶段 | 状态 | 周期建议 | 核心交付物 | 关键验收指标 |
 | --- | --- | --- | --- | --- |
 | **P0 止血收敛** | 已完成（4/4） | 第 1 周 | `run_code` 安全对齐、流式单测修绿、`tool_search` 同回合生效、多源 `web_search`、仓库清理 | `go test ./... -count=1` 全绿；无虚假安全声明 |
-| **P1 能力跃升** | 已完成（4/4，真实模型基线待 Key） | 第 2–4 周 | `realworld` 评测套件、纯 Go 真 PTC 沙箱、Memory v2 异步抽取整合、证据驱动 Goal + `ask_user` | 真实仓库基准上线且指标可对比；PTC 零 CGO 跑通 |
+| **P1 能力跃升** | 已完成（4/4；真实基线已产出，套件饱和；PTC 效果待调优） | 第 2–4 周 | `realworld` 评测套件、纯 Go 真 PTC 沙箱、Memory v2 异步抽取整合、证据驱动 Goal + `ask_user` | 真实仓库基准上线且指标可对比（10/10 已饱和）；PTC 零 CGO 跑通 |
 | **P2 加固精进** | 已完成（3/3） | 第 5–8 周 | Landlock/Windows 隔离补齐、Browser `observe`/`ref`/多步脚本、核心代码拆分与 TUI 手感优化 | 跨平台沙箱状态透明；核心文件解耦；自举开发流畅 |
 
 ---
@@ -238,8 +241,8 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | P0-2 流式超时 | 完成 | `go test ./internal/config -run TestIdleStreamTimesOut -count=3` 通过 |
 | P0-3 `tool_search` 同回合 | 完成 | `internal/runtime/engine.go` 动态 schema 重新发布；`engine_tool_search_test.go` |
 | P0-4 仓库卫生 + 多源搜索 | 完成 | `.gitignore` 屏蔽根产物；`internal/tools/web_search.go` 后端链 + 降级单测 |
-| P1-1 `realworld` 评测 | 完成（管线） | 10 个多文件用例 + 指标 + `--eval-compare`；真实模型基线未产出 |
-| P1-2 纯 Go PTC | 完成 | `internal/ptc`（goja、零 CGO）、`run_code.go` JS 主路径；`go test ./internal/ptc` 通过 |
+| P1-1 `realworld` 评测 | 完成（基线已产出，套件饱和） | 10 个多文件用例 + 指标 + `--eval-compare`；真实基线 10/10（2026-12-12），见 [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md) |
+| P1-2 纯 Go PTC | 完成（效果待调优） | `internal/ptc`（goja、零 CGO）、`run_code.go` JS 主路径；`go test ./internal/ptc` 通过；M17 死锁修复 `35ef7f5`；同题 A/B 往返未下降（37 vs 35） |
 | P1-3 Memory v2 | 完成 | `internal/session/memory_llm.go` 四类/证据/作用域/脱敏/整合；`memory_v2_test.go` |
 | P1-4 Goal + `ask_user` | 完成 | `internal/runtime/engine.go` 证据审计、预算、三连阻塞；TUI/CLI/RPC 对齐 |
 | P2-1 跨平台沙箱 | 完成（有边界） | Landlock 包装层、Windows 受限令牌与 MSYS 降级、TUI 状态标签 |
@@ -263,7 +266,8 @@ go build ./...
 
 | 风险 | 影响 | 处理 |
 | --- | --- | --- |
-| 无真实 provider API Key | 无法产出 `realworld` 真实模型基线或 PTC/Memory 的 `eval-compare` 前后对比 | 配置 Key 后按 [eval.md](eval.md) 补跑并记录 provider/model/日期 |
+| `realworld` 套件对当前模型饱和 | 10/10、零截断后 Pass@1 不再提供回归信号 | 补充更难用例与更多样本；暂以错误率/重复读/tokens 观察，见 [eval.md](eval.md) |
+| PTC 同题未减少往返 | 37 vs 35 次调用，错误率、重复读率与 tokens 上升，P1 DoD 未达标 | prompt/工具描述引导批量检索，扩到多题并重复采样，区分脚本调用与桥接工具调用 |
 | Windows 无读隔离与网络隔离 | `run_code` 宿主解释器可读工作区外文件、可联网；受限令牌只隔离写入 | 每次调用强制人工审批；`approval=never`/`--yes` 直接拒绝；边界写入 [sandbox.md](sandbox.md) |
 | Windows `Everyone` 可写目录 | 写入受限令牌无法撤销 Everyone 写权限 | 作为平台 ACL 边界明示，不作为完整写隔离宣传 |
 | Landlock 无 UDP 限制 | 断网承诺不完整，DNS/QUIC 仍可用 | 不标 `net-off`；断网请求保留人工审批 |
@@ -272,4 +276,4 @@ go build ./...
 
 ### 文档一致性
 
-本次同步的入口：`docs/README.md`、`docs/index.md`、`docs/security.md`、`docs/eval.md`、`docs/roadmap-v0.8-plan.md`，以及新增的 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。`docs/browser.md` 的 observe/ref/program 内容来自 main `315bff8`，本次仅核对未改动。文档中的默认值、限制与降级条件均以当前实现为准。
+本次同步的入口：`docs/README.md`、`docs/index.md`、`docs/security.md`、`docs/eval.md`、`docs/roadmap-v0.8-plan.md`，以及新增的 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`、`docs/eval-baselines/`（真实模型基线 JSON 与 Markdown）。`docs/browser.md` 的 observe/ref/program 内容来自 main `315bff8`，本次仅核对未改动。文档中的默认值、限制与降级条件均以当前实现为准。

@@ -18,6 +18,7 @@ title: Forge 文档
 | 子代理与团队 | [agents](agents.md) |
 | MCP | [mcp](mcp.md) |
 | 评测与回归门禁 | [eval](eval.md) |
+| 真实模型评测基线 | [realworld-2026-12-12](eval-baselines/realworld-2026-12-12.md) |
 | 发版与自更新 | [release](release.md) |
 | 常见错误 | [troubleshooting](troubleshooting.md) |
 | 插件编写 / 安装 | [plugin-authoring](plugin-authoring.md) · [plugins](plugins.md) |

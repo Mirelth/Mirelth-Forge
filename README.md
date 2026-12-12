@@ -154,7 +154,9 @@ forge language en
 >
 > **v0.7.0 复测（当时 `all`=27 个合成用例，现归入 `smoke`）**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
 >
-> 当前 `all` = `smoke` 27 + `realworld` 10 = 37 题；realworld 套件尚无公开模型基线。
+> **v0.8 真实基线（2026-12-12，`realworld` 10 题）**：`openkodo/deepseek-v4.1-flash-1017` 取得 **10/10 (100.0%)**，148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms；套件对该模型已饱和，需更难用例与更多样本。逐题结果、复现命令与 PTC 同题负结果见 [docs/eval-baselines/realworld-2026-12-12.md](docs/eval-baselines/realworld-2026-12-12.md)。
+>
+> 当前 `all` = `smoke` 27 + `realworld` 10 = 37 题。
 >
 > 另有 3 个不调用模型的离线守卫回归（PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏），由 `go test ./internal/eval` 执行；如何把真实卡点沉淀成回归见 [docs/self-bootstrap.md](docs/self-bootstrap.md)。
 

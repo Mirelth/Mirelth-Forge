@@ -88,7 +88,7 @@ go test ./internal/eval -count=1
 go vet ./internal/eval
 go build ./...
 
-# 需要真实模型的基线（无 API Key 时无法产出）
+# 需要真实模型或本地 OpenAI 兼容网关；已产出基线见 docs/eval-baselines/
 forge --eval --eval-suite realworld --eval-json baseline.json
 ```
 

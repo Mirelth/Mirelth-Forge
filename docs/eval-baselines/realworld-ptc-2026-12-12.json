@@ -1,0 +1,47 @@
+{
+  "suiteName": "realworld",
+  "promptVersion": "v2.1",
+  "provider": "openai",
+  "model": "openkodo/deepseek-v4.1-flash-1017",
+  "total": 1,
+  "passed": 1,
+  "passRate": 100,
+  "passAt1": 100,
+  "totalToolCalls": 37,
+  "totalToolErrors": 8,
+  "toolErrorRate": 21.62162162162162,
+  "totalDuplicateReads": 11,
+  "duplicateReadRate": 29.72972972972973,
+  "truncationRate": 0,
+  "totalInputTokens": 347335,
+  "totalOutputTokens": 10855,
+  "totalTokens": 358190,
+  "totalCostUsd": 0.05861325,
+  "costPerTaskUsd": 0.05861325,
+  "totalMs": 241523,
+  "byCategory": {
+    "concurrency": {
+      "total": 1,
+      "passed": 1,
+      "passRate": 100
+    }
+  },
+  "results": [
+    {
+      "id": "realworld-global-registry-flake",
+      "category": "concurrency",
+      "title": "修复包级全局注册表导致的重复注册 Panic",
+      "passed": true,
+      "passAt1": true,
+      "toolCalls": 37,
+      "toolErrors": 8,
+      "toolErrorRate": 21.62162162162162,
+      "duplicateReads": 11,
+      "duplicateReadRate": 29.72972972972973,
+      "inputTokens": 347335,
+      "outputTokens": 10855,
+      "costUsd": 0.05861325,
+      "durationMs": 241523
+    }
+  ]
+}

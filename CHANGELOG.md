@@ -10,6 +10,7 @@
 - **批量与缓存**：`tools.parallel([{tool,args},...])` 并发只读调用（写/执行仍串行，`approval=all` 下整体拒绝）；`store(key,value)/load(key)` 与 `{store:"key"}` 把大结果留在沙箱内，只把结论返回主上下文。
 - **硬性上限**：墙钟 60s（最大 300s）、CPU 时间片 60s、采样内存 128MiB、工具调用 200、并行 8、单结果 4MiB、输出 16KiB、源码 256KiB、缓存 64MiB；超限以不可捕获的 limit 终止 VM。
 - **修复 thenable 死循环**：最终值渲染（thenable/getter）在看门狗仍启用时执行，自定义 thenable 不再绕过超时无限挂起。
+- **修复嵌套工具自死锁（M17，`35ef7f5`）**：`run_code` 在 `guardedTool` 写屏障内重入同一 `Guard` 的 `bash`/`write_file`/`edit_file` 会因非重入 `sync.RWMutex` 自死锁（曾 28 分钟无输出）；现用绑定 Guard 的 context 标记跳过内层 barrier，审批、路径锁、写前快照与审计不变，并把 `write_file` 挂进 PTC 执行器。新增带 deadline 的真实 Guard 回归（嵌套 bash、write_file/edit_file、并行读、标记作用域）。
 - **宿主解释器如实描述隔离级别**：`python/node/bash` 按 Seatbelt/bwrap/Landlock/Windows 受限令牌/无隔离分支生成工具描述与审批预览；无隔离时强制人工确认，`approval=never` / `--yes` 直接拒绝。
 
 ### 新增：Memory v2
@@ -45,6 +46,7 @@
 ### 新增：评测与自举
 
 - **realworld 套件 10 题**：多文件仓库、CI/失败日志、长上下文、并发与事务等；输出 Pass@1、Token、费用、工具错误率、重复读率、截断率与分类通过率，支持 `--eval-compare`。
+- **真实模型基线（2026-12-12）**：`openai / openkodo/deepseek-v4.1-flash-1017`（`promptVersion v2.1`）在 `realworld` 上 **10/10**、148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms；套件对该模型已饱和。同题 PTC A/B 为负结果：37 vs 35 次调用、错误率 21.6% vs 11.4%、重复读率 29.7% vs 17.1%、tokens 358,190 vs 291,457，往返未下降，列为后续调优。报告与复现命令见 `docs/eval-baselines/realworld-2026-12-12.md`。
 - **3 个离线守卫回归**：`regression-ptc-thenable-timeout`、`regression-windows-msys-launcher`、`regression-memory-secret-redaction`，不调用模型、无需网络，`go test ./internal/eval` 直接运行。
 - **自举工作流**：新增 `docs/self-bootstrap.md`，记录用 Forge 开发 Forge 的闭环与“真实卡点 → 离线回归/realworld 用例”的沉淀规则。
 
@@ -55,7 +57,7 @@
 
 ### 文档
 
-- 新增 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。
+- 新增 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md` 与 `docs/eval-baselines/`（真实模型基线 JSON 与 Markdown）。
 - 同步 `docs/roadmap-v0.8-plan.md` 的勾选、实施记录与未闭环风险；更新 `docs/security.md`、`docs/eval.md`、`docs/README.md`、`docs/index.md` 与 README。`docs/browser.md` 的 observe/ref/program 内容来自 main `315bff8`，本次仅核对未改动。
 
 ### 测试
