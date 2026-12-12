@@ -19,10 +19,44 @@ import (
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
+// defaultForegroundTimeout is the foreground bash deadline when the caller did
+// not pass an explicit timeout.
+func defaultForegroundTimeout(cfg *config.Config) int {
+	if cfg != nil && cfg.ShellTimeout > 0 {
+		return clampTimeout(cfg.ShellTimeout)
+	}
+	return 120
+}
+
+func clampTimeout(sec int) int {
+	if sec < 1 {
+		return 1
+	}
+	if sec > 600 {
+		return 600
+	}
+	return sec
+}
+
+// formatBashBody applies output offloading/truncation to a completed command.
+func formatBashBody(guard *Guard, raw string) string {
+	body := strings.TrimSpace(raw)
+	if body == "" {
+		return "(无输出)"
+	}
+	if guard != nil && guard.Outputs != nil {
+		return guard.Outputs.FormatOffloaded("bash", body, 16000)
+	}
+	if trunc, ok := textutil.TruncateBytes(body, 16000); ok {
+		body = trunc + "\n…(输出已截断)"
+	}
+	return body
+}
+
 func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "bash",
-		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。",
+		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。前台命令达到超时仍在运行时会自动移交后台任务并返回 task_id，不会被杀掉。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"network":{"type":"boolean"},"background":{"type":"boolean"}},"required":["command"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -43,11 +77,9 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				return synth.NewToolResult(fmt.Sprintf("✓ 已在后台启动任务 %s：%s\n使用 task_output(id=%q) 查看实时输出，kill_task(id=%q) 终止任务。", info.ID, info.Command, info.ID, info.ID)), nil
 			}
 
-			timeoutSec := intArg(args, "timeout", 120)
-			if timeoutSec < 1 {
-				timeoutSec = 1
-			} else if timeoutSec > 600 {
-				timeoutSec = 600
+			timeoutSec := clampTimeout(intArg(args, "timeout", defaultForegroundTimeout(cfg)))
+			if guard != nil && guard.Tasks != nil {
+				return runForegroundBash(ctx, guard, cfg, command, netAllowed, timeoutSec)
 			}
 
 			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -121,6 +153,58 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			return synth.NewToolResult(out), nil
 		},
 	}
+}
+
+// runForegroundBash executes a command through the TaskManager so that reaching
+// the foreground deadline hands the live process (and everything it already
+// printed) to the background instead of killing it.
+func runForegroundBash(
+	ctx context.Context,
+	guard *Guard,
+	cfg *config.Config,
+	command string,
+	netAllowed bool,
+	timeoutSec int,
+) (*synth.ToolResult, error) {
+	res, err := guard.Tasks.RunForeground(ctx, cfg, command, netAllowed, time.Duration(timeoutSec)*time.Second, guard.OnShellOutput)
+	if err != nil {
+		return synth.NewToolErrorResult("执行命令失败：" + err.Error()), nil
+	}
+	body := strings.TrimSpace(res.Output)
+	if body == "" {
+		body = "(无输出)"
+	}
+	handoffBody := body
+	if trunc, ok := textutil.TruncateBytes(handoffBody, 8000); ok {
+		handoffBody = trunc + "\n…(输出已截断)"
+	}
+	switch {
+	case res.Handoff:
+		logLine := ""
+		if res.Info.LogPath != "" {
+			logLine = "\n完整日志：" + res.Info.LogPath
+		}
+		return synth.NewToolResult(fmt.Sprintf(
+			"[前台超时 %ds，命令仍在运行，已移交后台任务 %s]\n%s\n\n使用 task_output(id=%q) 查看后续输出与退出状态，kill_task(id=%q) 终止任务。%s",
+			timeoutSec, res.Info.ID, handoffBody, res.Info.ID, res.Info.ID, logLine,
+		)), nil
+	case res.Canceled:
+		return &synth.ToolResult{Content: "[已取消]\n" + handoffBody, IsError: true}, nil
+	}
+	noteLine := ""
+	if res.Info.Note != "" {
+		noteLine = "\n[" + res.Info.Note + "]"
+	}
+	out := fmt.Sprintf("[exit %d]%s\n%s", res.Info.ExitCode, noteLine, formatBashBody(guard, body))
+	if res.Info.LogPath != "" {
+		if st, serr := os.Stat(res.Info.LogPath); serr == nil && st.Size() > 16000 {
+			out += "\n[完整日志] " + res.Info.LogPath
+		}
+	}
+	if res.Info.ExitCode != 0 || res.Info.Status == BGStatusKilled {
+		return &synth.ToolResult{Content: out, IsError: true}, nil
+	}
+	return synth.NewToolResult(out), nil
 }
 
 func runStreamingCmd(cmd *exec.Cmd, stdoutBuf, stderrBuf *bytes.Buffer, onLine func(string)) error {

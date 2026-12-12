@@ -257,6 +257,14 @@ func (e *Engine) RunTurn(
 			}
 		}
 	}
+	// Background tasks that finished since the last turn and cron prompts whose
+	// slot arrived are delivered to the model here, at the turn boundary.
+	if notices := e.TakeIdleNotifications(); notices != "" {
+		msg.Content = notices + "\n\n" + msg.Content
+		if onThought != nil {
+			onThought(i18n.T("[后台/定时通知] 已注入后台任务完成与定时任务提醒\n"))
+		}
+	}
 	if msg.HasMultimodal() && !config.ModelSupports(e.Cfg.Model, "vision") {
 		warnings = append(warnings, i18n.T("当前模型未声明视觉输入能力，已忽略图片附件，仅使用文本上下文。"))
 		msg.ContentParts = nil

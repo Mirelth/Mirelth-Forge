@@ -303,6 +303,13 @@ type Config struct {
 	DeferTools bool `json:"deferTools"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
 	RunCode bool `json:"runCode"`
+	// ShellTimeout is the default foreground `bash` deadline in seconds
+	// (1-600). A per-call timeout argument still overrides it.
+	ShellTimeout int `json:"shellTimeout,omitempty"`
+	// CronMaxTasks caps session-scheduled cron tasks (hard cap 50).
+	CronMaxTasks int `json:"cronMaxTasks,omitempty"`
+	// CronTTLDays expires scheduled cron tasks after N days (default 7).
+	CronTTLDays int `json:"cronTTLDays,omitempty"`
 	// WebSearchBackend pins the preferred web_search backend (auto/searxng/
 	// tavily/brave/bing/duckduckgo). Empty and "auto" behave the same.
 	WebSearchBackend string `json:"webSearchBackend,omitempty"`
@@ -385,6 +392,9 @@ type fileConfig struct {
 	MemoryExtraction    string         `json:"memoryExtraction,omitempty"`
 	DeferTools          bool           `json:"deferTools,omitempty"`
 	RunCode             bool           `json:"runCode,omitempty"`
+	ShellTimeout        int            `json:"shellTimeout,omitempty"`
+	CronMaxTasks        int            `json:"cronMaxTasks,omitempty"`
+	CronTTLDays         int            `json:"cronTTLDays,omitempty"`
 	WebSearchBackend    string         `json:"webSearchBackend,omitempty"`
 	SearXNGURL          string         `json:"searxngURL,omitempty"`
 	SearXNGAllowPrivate bool           `json:"searxngAllowPrivate,omitempty"`
@@ -833,6 +843,25 @@ func Load(ov Overrides) Config {
 		runCode = true
 	}
 
+	shellTimeout := NormalizeShellTimeout(fc.ShellTimeout)
+	if v := strings.TrimSpace(os.Getenv("FORGE_SHELL_TIMEOUT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			shellTimeout = NormalizeShellTimeout(n)
+		}
+	}
+	cronMaxTasks := NormalizeCronMaxTasks(fc.CronMaxTasks)
+	if v := strings.TrimSpace(os.Getenv("FORGE_CRON_MAX_TASKS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cronMaxTasks = NormalizeCronMaxTasks(n)
+		}
+	}
+	cronTTLDays := NormalizeCronTTLDays(fc.CronTTLDays)
+	if v := strings.TrimSpace(os.Getenv("FORGE_CRON_TTL_DAYS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cronTTLDays = NormalizeCronTTLDays(n)
+		}
+	}
+
 	return Config{
 		Provider:            provider,
 		BaseURL:             baseURL,
@@ -858,6 +887,9 @@ func Load(ov Overrides) Config {
 		MemoryExtraction:    memoryExtraction,
 		DeferTools:          deferTools,
 		RunCode:             runCode,
+		ShellTimeout:        shellTimeout,
+		CronMaxTasks:        cronMaxTasks,
+		CronTTLDays:         cronTTLDays,
 		WebSearchBackend:    webSearch.Backend,
 		SearXNGURL:          webSearch.SearXNGURL,
 		SearXNGAllowPrivate: webSearch.SearXNGAllowPrivate,
@@ -872,6 +904,39 @@ func Load(ov Overrides) Config {
 		PromptAgent:         agent,
 		ResumeSession:       ov.ResumeSession,
 	}
+}
+
+// NormalizeShellTimeout clamps the default foreground bash deadline to 1-600s.
+func NormalizeShellTimeout(sec int) int {
+	if sec <= 0 {
+		return 120
+	}
+	if sec > 600 {
+		return 600
+	}
+	return sec
+}
+
+// NormalizeCronMaxTasks clamps the per-session scheduled task cap to 1-50.
+func NormalizeCronMaxTasks(n int) int {
+	if n <= 0 {
+		return 50
+	}
+	if n > 50 {
+		return 50
+	}
+	return n
+}
+
+// NormalizeCronTTLDays clamps scheduled task expiry to 1-90 days.
+func NormalizeCronTTLDays(days int) int {
+	if days <= 0 {
+		return 7
+	}
+	if days > 90 {
+		return 90
+	}
+	return days
 }
 
 // MemoryExtractionMode is the effective extraction mechanism for this config.
@@ -921,6 +986,9 @@ func SaveNonSensitive(cfg Config) error {
 		MemoryExtraction:    cfg.MemoryExtraction,
 		DeferTools:          cfg.DeferTools,
 		RunCode:             cfg.RunCode,
+		ShellTimeout:        cfg.ShellTimeout,
+		CronMaxTasks:        cfg.CronMaxTasks,
+		CronTTLDays:         cfg.CronTTLDays,
 		WebSearchBackend:    searchBackend,
 		SearXNGURL:          cfg.SearXNGURL,
 		SearXNGAllowPrivate: cfg.SearXNGAllowPrivate,

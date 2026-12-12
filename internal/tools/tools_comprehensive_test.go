@@ -297,7 +297,7 @@ func TestBashExecutionTimeoutAndUTF8Truncation(t *testing.T) {
 		t.Fatalf("expected exit 7 error, got %+v", errRes)
 	}
 
-	// Timeout kills process tree promptly
+	// Without a TaskManager the timeout falls back to killing the process tree
 	sleepCmd := "sleep 10"
 	if runtime.GOOS == "windows" && currentShell().Kind == "cmd" {
 		sleepCmd = "ping -n 10 127.0.0.1 >nul"

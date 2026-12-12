@@ -198,6 +198,9 @@ func RegisterAll(
 	if guard != nil && guard.Tasks != nil {
 		builtins = append(builtins, newTaskOutputTool(guard), newKillTaskTool(guard))
 	}
+	if guard != nil {
+		builtins = append(builtins, newCronCreateTool(guard), newCronListTool(guard), newCronDeleteTool(guard))
+	}
 	if guard != nil && guard.Todos != nil {
 		builtins = append(builtins, newTodoWriteTool(guard))
 	}

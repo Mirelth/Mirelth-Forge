@@ -29,7 +29,8 @@ func requireWindowsGitBash(t *testing.T) string {
 }
 
 // runBG starts a command on a fresh TaskManager and waits for it to exit,
-// returning the final task info and the captured output.
+// returning the final task info and the captured output. The manager is closed
+// by the test cleanup so no task outlives the test.
 func runBG(t *testing.T, cfg *config.Config, command string) (BGTaskInfo, string) {
 	t.Helper()
 	tm := NewTaskManager()
