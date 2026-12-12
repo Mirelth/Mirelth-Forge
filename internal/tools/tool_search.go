@@ -24,12 +24,12 @@ var coreToolNames = map[string]bool{
 func CoreToolName(name string) bool { return coreToolNames[name] }
 
 // newToolSearchTool discovers on-demand tools by name/description and reveals
-// them for the next turn. It keeps large optional tool families (LSP, browser,
+// them immediately. It keeps large optional tool families (LSP, browser,
 // desktop control, media) out of the per-request schema until they are needed.
 func newToolSearchTool(reg *synth.ToolRegistry, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "tool_search",
-		desc:     "按关键词搜索当前未展开的可选工具（如 lsp/browser/computer/media/memory/web），命中后该工具会在下一回合可用。仅当延迟工具模式开启时需要。",
+		desc:     "按关键词搜索当前未展开的可选工具（如 lsp/browser/computer/media/memory/web），命中后该工具在本回合后续请求中即可调用。仅当延迟工具模式开启时需要。",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -76,7 +76,7 @@ func newToolSearchTool(reg *synth.ToolRegistry, guard *Guard) *simpleTool {
 				return synth.NewToolResult("未找到匹配的可选工具：" + query), nil
 			}
 			var sb strings.Builder
-			sb.WriteString("已启用以下可选工具（下一回合起可直接调用）：\n")
+			sb.WriteString("已启用以下可选工具（本回合后续请求即可直接调用）：\n")
 			for _, h := range hits {
 				if guard != nil {
 					guard.RevealTool(h.name)
