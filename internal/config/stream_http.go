@@ -132,18 +132,39 @@ func newStreamHTTPClient() *http.Client {
 	}
 }
 
+// cancelBody ties a response body to its attempt context. Closing the body
+// cancels the attempt, and an idle timeout can cancel the attempt directly so
+// the transport aborts a read that is parked on a half-open connection.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelBody) Close() error {
+	// Cancel first: it is guaranteed to unblock a read parked in the transport,
+	// while closing a body can wait on that read.
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 // doStreamRequest issues a request and retries transient failures. build is
-// called once per attempt so the body can be re-read safely.
+// called once per attempt so the body can be re-read safely. Each attempt gets
+// its own context so a watchdog firing on one response cannot tear down a
+// later retry.
 func doStreamRequest(ctx context.Context, build func() (*http.Request, error)) (*http.Response, error) {
 	attempts := streamRetryAttempts()
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
+		attemptCtx, cancel := context.WithCancel(ctx)
 		req, err := build()
 		if err != nil {
+			cancel()
 			return nil, err
 		}
+		req = req.WithContext(attemptCtx)
 		resp, err := newStreamHTTPClient().Do(req)
 		if err != nil {
+			cancel()
 			if ctx.Err() != nil {
 				return nil, err
 			}
@@ -154,10 +175,12 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error)) (
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			resp.Body = &cancelBody{ReadCloser: resp.Body, cancel: cancel}
 			return resp, nil
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = resp.Body.Close()
+		cancel()
 		httpErr := &streamHTTPError{
 			Status:     resp.StatusCode,
 			Body:       strings.TrimSpace(string(raw)),
@@ -178,15 +201,31 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error)) (
 	return nil, lastErr
 }
 
-// idleBody closes the response body when no read made progress for d. It turns
-// a half-open gateway connection into a normal read error instead of a hang.
+// errStreamIdle is surfaced when the peer stops sending data for longer than
+// the idle watchdog window. It is terminal for the response: the watchdog
+// abandons the blocked read instead of waiting for the transport to notice a
+// half-open connection.
+var errStreamIdle = errors.New("provider stream idle timeout")
+
+// errStreamClosed is returned by a read that happens after the body was closed.
+var errStreamClosed = errors.New("provider stream body closed")
+
+// idleBody enforces an idle-read deadline on a response body. The underlying
+// read runs on a helper goroutine and the timer is armed per read, so the
+// deadline is reported immediately even when the ReadCloser does not interrupt
+// a blocked Read on Close (a half-open gateway can keep a read parked
+// indefinitely). When the body carries an attempt context, the timeout cancels
+// it so the transport tears the connection down and the abandoned read does
+// not linger.
 type idleBody struct {
-	body    io.ReadCloser
-	timer   *time.Timer
-	d       time.Duration
-	mu      sync.Mutex
-	closed  bool
-	onClose func()
+	body   io.ReadCloser
+	d      time.Duration
+	cancel context.CancelFunc
+
+	mu        sync.Mutex
+	err       error
+	closed    bool
+	closeOnce sync.Once
 }
 
 func newIdleBody(body io.ReadCloser, d time.Duration) io.ReadCloser {
@@ -194,35 +233,97 @@ func newIdleBody(body io.ReadCloser, d time.Duration) io.ReadCloser {
 		return body
 	}
 	ib := &idleBody{body: body, d: d}
-	ib.timer = time.AfterFunc(d, func() {
-		ib.mu.Lock()
-		if !ib.closed {
-			ib.closed = true
-			_ = body.Close()
-		}
-		ib.mu.Unlock()
-	})
+	if cb, ok := body.(*cancelBody); ok {
+		ib.cancel = cb.cancel
+	}
 	return ib
 }
 
+type idleReadResult struct {
+	n   int
+	err error
+}
+
 func (b *idleBody) Read(p []byte) (int, error) {
-	n, err := b.body.Read(p)
-	if n > 0 {
-		b.mu.Lock()
-		if !b.closed {
-			b.timer.Reset(b.d)
-		}
-		b.mu.Unlock()
+	b.mu.Lock()
+	terminal := b.err
+	b.mu.Unlock()
+	if terminal != nil {
+		return 0, terminal
 	}
-	return n, err
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	// The helper reads into a private buffer so an abandoned read can never
+	// write into p after Read has returned the timeout error.
+	buf := make([]byte, len(p))
+	done := make(chan idleReadResult, 1)
+	go func() {
+		n, err := b.body.Read(buf)
+		done <- idleReadResult{n: n, err: err}
+	}()
+
+	timer := time.NewTimer(b.d)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		if r.n > 0 {
+			copy(p, buf[:r.n])
+		}
+		return r.n, r.err
+	case <-timer.C:
+		b.expire()
+		return 0, errStreamIdle
+	}
+}
+
+// expire records the timeout once and unblocks the transport. Closing a body
+// can itself block while a read is parked, so it only ever happens on a helper
+// goroutine: the caller's Read must return without waiting for the peer.
+func (b *idleBody) expire() {
+	b.mu.Lock()
+	if b.err != nil {
+		b.mu.Unlock()
+		return
+	}
+	b.err = errStreamIdle
+	cancel := b.cancel
+	b.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+		return
+	}
+	go func() { _ = b.closeBody() }()
+}
+
+// closeBody closes the underlying body exactly once; an explicit Close racing
+// a watchdog timeout never closes the peer twice. Callers that did not run the
+// close observe a nil error, which every current caller discards.
+func (b *idleBody) closeBody() error {
+	var err error
+	b.closeOnce.Do(func() { err = b.body.Close() })
+	return err
 }
 
 func (b *idleBody) Close() error {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
 	b.closed = true
-	b.timer.Stop()
+	if b.err == nil {
+		b.err = errStreamClosed
+	}
+	cancel := b.cancel
 	b.mu.Unlock()
-	return b.body.Close()
+
+	if cancel != nil {
+		cancel()
+	}
+	return b.closeBody()
 }
 
 // streamPeek is the buffered prefix produced while waiting for the first
