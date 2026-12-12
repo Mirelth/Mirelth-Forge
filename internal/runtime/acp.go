@@ -133,6 +133,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		pendingClientReqs = map[string]chan rpcFrame{}
 		activeTurnCancel  context.CancelFunc
 		activeTurnAbort   chan struct{}
+		activeTurnSeq     int
 		activeSessionID   = eng.Tree.ID
 		readerClosed      bool
 		activeTurnWG      sync.WaitGroup
@@ -424,6 +425,8 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			}
 			turnCtx, turnCancel := context.WithCancel(ctx)
 			abortCh := make(chan struct{})
+			activeTurnSeq++
+			turnSeq := activeTurnSeq
 			activeTurnCancel = turnCancel
 			activeTurnAbort = abortCh
 			sid := activeSessionID
@@ -437,19 +440,49 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			reqID := frame.ID
 			go func() {
 				defer activeTurnWG.Done()
-				defer func() {
-					for _, fp := range cleanupImgs {
-						_ = os.Remove(fp)
-					}
-					turnCancel()
+				// releaseTurnSlot frees the single active-turn slot so the client may
+				// start the next prompt. It must happen before the terminal response is
+				// written: clients (and tests) may send the next prompt as soon as they
+				// observe the response, which would otherwise be rejected as
+				// "a prompt turn is already active". The sequence guard keeps a finished
+				// turn from clearing the state of a turn that already replaced it.
+				releaseTurnSlot := func() {
 					stateMu.Lock()
-					activeTurnCancel = nil
-					if activeTurnAbort == abortCh {
-						close(abortCh)
+					if activeTurnSeq == turnSeq {
+						activeTurnCancel = nil
+						if activeTurnAbort == abortCh {
+							close(abortCh)
+						}
 						activeTurnAbort = nil
 					}
 					stateMu.Unlock()
-				}()
+				}
+				var finishOnce sync.Once
+				finishTurn := func() {
+					finishOnce.Do(func() {
+						for _, fp := range cleanupImgs {
+							_ = os.Remove(fp)
+						}
+						turnCancel()
+						releaseTurnSlot()
+					})
+				}
+				defer finishTurn()
+
+				// sendFinalResponse releases the turn slot and writes the terminal frame
+				// under writeMu, so the response is ordered before any notification of a
+				// turn that starts immediately afterwards.
+				sendFinalResponse := func(v any) {
+					b, merr := json.Marshal(v)
+					if merr != nil {
+						finishTurn()
+						return
+					}
+					writeMu.Lock()
+					releaseTurnSlot()
+					_, _ = w.Write(append(b, '\n'))
+					writeMu.Unlock()
+				}
 
 				toolSeq := 0
 				_, err := eng.RunTurn(turnCtx, promptText, imgPaths,
@@ -483,15 +516,16 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 						}
 					},
 				)
-				if turnCtx.Err() != nil {
-					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "cancelled"}})
+				cancelled := turnCtx.Err() != nil
+				if cancelled {
+					sendFinalResponse(rpcResponse{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "cancelled"}})
 					return
 				}
 				if err != nil {
-					sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error()}})
+					sendFinalResponse(rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32000, Message: err.Error()}})
 					return
 				}
-				sendJSON(rpcResponse{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "end_turn"}})
+				sendFinalResponse(rpcResponse{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "end_turn"}})
 			}()
 		default:
 			if frame.ID != nil {
