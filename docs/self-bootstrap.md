@@ -5,7 +5,7 @@
 ## 准备
 
 ```bash
-# 用源码构建并先跑零网络自检
+# 在仓库根目录构建一次，并先跑零网络自检
 go build -o bin/forge ./cmd/forge
 ./bin/forge --selftest
 
@@ -14,10 +14,15 @@ git worktree add .tower/worktrees/wt-01 -b feat/my-change
 cd .tower/worktrees/wt-01
 ```
 
-推荐把 Forge 直接跑在目标 worktree 上：
+推荐把 Forge 直接跑在目标 worktree 上。worktree 位于 `<repo>/.tower/worktrees/<name>`，向上三级才是主仓库根：
 
 ```bash
-../../bin/forge --cwd "$(pwd)" --run-code --browser
+# 可复制执行：从当前 worktree 指回主仓库的 bin/forge
+../../../bin/forge --cwd "$(pwd)" --run-code --browser
+
+# 若 worktree 深度不同，用 git 公共目录显式定位主仓库
+FORGE_BIN="$(git rev-parse --path-format=absolute --git-common-dir)/../bin/forge"
+"$FORGE_BIN" --cwd "$(pwd)" --run-code --browser
 ```
 
 - Plan/Build 切换：`Ctrl+P` 或 `/plan` / `/build`；只读调研可交给 `--agent explore` 或 `spawn_agent` 的 `explorer`。

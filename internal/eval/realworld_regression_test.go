@@ -36,10 +36,8 @@ func TestRealworldRegressionSuite(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.ID, func(t *testing.T) {
-			for _, goos := range tc.SkipOn {
-				if goruntime.GOOS == goos {
-					t.Skipf("%s does not apply on %s", tc.ID, goos)
-				}
+			if tc.OnlyOS != "" && goruntime.GOOS != tc.OnlyOS {
+				t.Skipf("%s only runs on %s", tc.ID, tc.OnlyOS)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

@@ -56,7 +56,7 @@
 ### 文档
 
 - 新增 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。
-- 同步 `docs/roadmap-v0.8-plan.md` 的勾选、实施记录与未闭环风险；更新 `docs/security.md`、`docs/eval.md`、`docs/browser.md`、`docs/README.md`、`docs/index.md` 与 README。
+- 同步 `docs/roadmap-v0.8-plan.md` 的勾选、实施记录与未闭环风险；更新 `docs/security.md`、`docs/eval.md`、`docs/README.md`、`docs/index.md` 与 README。`docs/browser.md` 的 observe/ref/program 内容来自 main `315bff8`，本次仅核对未改动。
 
 ### 测试
 

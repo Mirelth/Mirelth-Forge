@@ -858,9 +858,10 @@ FAIL	example.com/repo/internal/service
 type RealworldRegression struct {
 	ID    string
 	Title string
-	// SkipOn lists GOOS values where the regression cannot run (for example a
-	// Windows sandbox-detection check).
-	SkipOn []string
+	// OnlyOS, when set, restricts the regression to that GOOS. Windows
+	// sandbox-detection checks must skip every other platform (freebsd, js,
+	// wasip1, ...), not just the three release targets.
+	OnlyOS string
 	Run    func(context.Context) error
 }
 
@@ -880,7 +881,7 @@ func RealworldRegressionSuite() []RealworldRegression {
 		{
 			ID:     "regression-windows-msys-launcher",
 			Title:  "Git Bash 启动器必须按 MSYS 识别并降级，而不是套用受限令牌",
-			SkipOn: []string{"linux", "darwin"},
+			OnlyOS: "windows",
 			Run:    runWindowsMSYSLauncherRegression,
 		},
 		{

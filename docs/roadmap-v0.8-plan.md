@@ -272,4 +272,4 @@ go build ./...
 
 ### 文档一致性
 
-本次同步的入口：`docs/README.md`、`docs/index.md`、`docs/security.md`、`docs/eval.md`、`docs/browser.md`、`docs/roadmap-v0.8-plan.md`，以及新增的 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。文档中的默认值、限制与降级条件均以当前实现为准。
+本次同步的入口：`docs/README.md`、`docs/index.md`、`docs/security.md`、`docs/eval.md`、`docs/roadmap-v0.8-plan.md`，以及新增的 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。`docs/browser.md` 的 observe/ref/program 内容来自 main `315bff8`，本次仅核对未改动。文档中的默认值、限制与降级条件均以当前实现为准。
