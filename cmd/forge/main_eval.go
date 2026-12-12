@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/eval"
+)
+
+func runEvalCompare(baselinePath, currentPath string) int {
+	baseRep, berr := eval.LoadSuiteReport(baselinePath)
+	if berr != nil {
+		fmt.Fprintf(os.Stderr, "读取 Baseline 报告失败：%v\n", berr)
+		return 1
+	}
+	curRep, cerr := eval.LoadSuiteReport(currentPath)
+	if cerr != nil {
+		fmt.Fprintf(os.Stderr, "读取 Current 报告失败：%v\n", cerr)
+		return 1
+	}
+	cmp := eval.CompareReports(baseRep, curRep)
+	fmt.Println(cmp.RenderMarkdown())
+	if len(cmp.Regressions) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// runEval implements `forge --eval`.
+func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
+	suiteName, cases, serr := eval.SuiteByName(opts.evalSuite)
+	if serr != nil {
+		fmt.Fprintln(os.Stderr, serr)
+		return 1
+	}
+	if opts.evalCase != "" {
+		var filtered []eval.EvalCase
+		for _, c := range cases {
+			if c.ID == opts.evalCase {
+				filtered = append(filtered, c)
+			}
+		}
+		if len(filtered) == 0 {
+			fmt.Fprintf(os.Stderr, "未找到评测用例 %q\n", opts.evalCase)
+			return 1
+		}
+		cases = filtered
+	}
+	runOpts := eval.RunOptions{
+		Concurrency: opts.evalWorkers,
+		Progress:    os.Stderr,
+	}
+	if opts.evalJudge {
+		if jp, jerr := config.BuildProvider(cfg); jerr == nil && jp != nil {
+			runOpts.Judge = eval.NewLLMJudge(jp, cfg.Model)
+		}
+	}
+	rep := eval.RunSuiteWithOptions(ctx, suiteName, cfg, cases, runOpts)
+	fmt.Println(rep.RenderMarkdown())
+	if opts.evalJSON != "" {
+		if raw, jerr := rep.MarshalJSONBytes(); jerr != nil {
+			fmt.Fprintf(os.Stderr, "序列化 Eval JSON 失败：%v\n", jerr)
+			return 1
+		} else if werr := os.WriteFile(opts.evalJSON, append(raw, '\n'), 0o600); werr != nil {
+			fmt.Fprintf(os.Stderr, "写入 Eval JSON 失败：%v\n", werr)
+			return 1
+		}
+	}
+	if rep.Passed < rep.Total {
+		return 1
+	}
+	return 0
+}
