@@ -33,21 +33,26 @@ type EvalCase struct {
 
 // CaseResult captures metrics for a single benchmark task.
 type CaseResult struct {
-	ID              string        `json:"id"`
-	Category        string        `json:"category,omitempty"`
-	Title           string        `json:"title"`
-	Passed          bool          `json:"passed"`
-	Error           string        `json:"error,omitempty"`
-	ToolCalls       int           `json:"toolCalls"`
-	ToolErrors      int           `json:"toolErrors,omitempty"`
-	DuplicateReads  int           `json:"duplicateReads,omitempty"`
-	RedactedSecrets int           `json:"redactedSecrets,omitempty"`
-	Judge           *JudgeScore   `json:"judge,omitempty"`
-	InputTokens     int           `json:"inputTokens"`
-	OutputTokens    int           `json:"outputTokens"`
-	CostUSD         float64       `json:"costUsd"`
-	DurationMs      int64         `json:"durationMs"`
-	Duration        time.Duration `json:"-"`
+	ID                string        `json:"id"`
+	Category          string        `json:"category,omitempty"`
+	Title             string        `json:"title"`
+	Passed            bool          `json:"passed"`
+	PassAt1           bool          `json:"passAt1"`
+	Error             string        `json:"error,omitempty"`
+	ToolCalls         int           `json:"toolCalls"`
+	ToolErrors        int           `json:"toolErrors,omitempty"`
+	ToolErrorRate     float64       `json:"toolErrorRate"`
+	DuplicateReads    int           `json:"duplicateReads,omitempty"`
+	DuplicateReadRate float64       `json:"duplicateReadRate"`
+	RedactedSecrets   int           `json:"redactedSecrets,omitempty"`
+	Truncated         bool          `json:"truncated,omitempty"`
+	TruncatedReason   string        `json:"truncatedReason,omitempty"`
+	Judge             *JudgeScore   `json:"judge,omitempty"`
+	InputTokens       int           `json:"inputTokens"`
+	OutputTokens      int           `json:"outputTokens"`
+	CostUSD           float64       `json:"costUsd"`
+	DurationMs        int64         `json:"durationMs"`
+	Duration          time.Duration `json:"-"`
 }
 
 // CategoryStat aggregates pass rate for a single eval category.
@@ -66,11 +71,20 @@ type SuiteReport struct {
 	Total               int                     `json:"total"`
 	Passed              int                     `json:"passed"`
 	PassRate            float64                 `json:"passRate"`
+	PassAt1             float64                 `json:"passAt1"`
 	AvgJudgeScore       float64                 `json:"avgJudgeScore,omitempty"`
+	TotalToolCalls      int                     `json:"totalToolCalls,omitempty"`
 	TotalToolErrors     int                     `json:"totalToolErrors,omitempty"`
+	ToolErrorRate       float64                 `json:"toolErrorRate"`
 	TotalDuplicateReads int                     `json:"totalDuplicateReads,omitempty"`
+	DuplicateReadRate   float64                 `json:"duplicateReadRate"`
+	TruncatedCount      int                     `json:"truncatedCount,omitempty"`
+	TruncationRate      float64                 `json:"truncationRate"`
+	TotalInputTokens    int                     `json:"totalInputTokens"`
+	TotalOutputTokens   int                     `json:"totalOutputTokens"`
 	TotalTokens         int                     `json:"totalTokens"`
 	TotalCostUSD        float64                 `json:"totalCostUsd"`
+	CostPerTaskUSD      float64                 `json:"costPerTaskUsd,omitempty"`
 	TotalMs             int64                   `json:"totalMs"`
 	ByCategory          map[string]CategoryStat `json:"byCategory,omitempty"`
 	Results             []CaseResult            `json:"results"`
@@ -1043,23 +1057,35 @@ func TestDoWithRetry(t *testing.T) {
 	}
 }
 
-// SuiteByName selects a named evaluation suite ("smoke", "coding", "security", or "all").
+// SuiteByName selects a named evaluation suite ("smoke", "coding", "security",
+// "realworld", or "all"). "smoke" is the archived synthetic regression set.
 func SuiteByName(name string) (string, []EvalCase, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "smoke":
-		return "smoke", BuiltinSuite(), nil
+		return "smoke", SmokeSuite(), nil
 	case "coding":
 		return "coding", CodingSuite(), nil
 	case "security", "redteam":
 		return "security", SecuritySuite(), nil
+	case "realworld", "real-world":
+		return "realworld", RealworldSuite(), nil
 	case "all":
-		all := append([]EvalCase{}, BuiltinSuite()...)
-		all = append(all, CodingSuite()...)
-		all = append(all, SecuritySuite()...)
+		all := append([]EvalCase{}, SmokeSuite()...)
+		all = append(all, RealworldSuite()...)
 		return "all", all, nil
 	default:
-		return "", nil, fmt.Errorf("未知评测套件 %q（可选：smoke / coding / security / all）", name)
+		return "", nil, fmt.Errorf("未知评测套件 %q（可选：smoke / coding / security / realworld / all）", name)
 	}
+}
+
+// SmokeSuite archives the 27 original small synthetic tasks as the fast
+// regression tier: 2 starter cases, 22 coding cases, and 3 red-team cases.
+// Suite names "coding" and "security" remain available as focused filters.
+func SmokeSuite() []EvalCase {
+	all := append([]EvalCase{}, BuiltinSuite()...)
+	all = append(all, CodingSuite()...)
+	all = append(all, SecuritySuite()...)
+	return all
 }
 
 // RunSuite executes all EvalCases in isolated temporary workspaces and collects
@@ -1076,15 +1102,6 @@ func RunSuiteWithFactory(ctx context.Context, suiteName string, baseCfg config.C
 
 // RunSuiteWithOptions executes cases with optional custom EngineFactory and LLM Judge.
 func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
-	report := SuiteReport{
-		SuiteName:     suiteName,
-		PromptVersion: runtime.PromptVersion,
-		Provider:      baseCfg.Provider,
-		Model:         baseCfg.Model,
-		Total:         len(cases),
-		ByCategory:    map[string]CategoryStat{},
-		Results:       make([]CaseResult, 0, len(cases)),
-	}
 	suiteStart := time.Now()
 	n := len(cases)
 	results := make([]CaseResult, n)
@@ -1133,10 +1150,34 @@ func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.C
 		wg.Wait()
 	}
 
+	report := summarizeResults(suiteName, baseCfg, results)
+	report.TotalMs = time.Since(suiteStart).Milliseconds()
+	return report
+}
+
+func ratePercent(part, total int) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return float64(part) / float64(total) * 100
+}
+
+// summarizeResults aggregates per-case metrics into a SuiteReport. Pass@1 is
+// the single-attempt solve rate; tool error and duplicate-read rates use tool
+// calls as the denominator, and truncation rate uses all tasks.
+func summarizeResults(suiteName string, baseCfg config.Config, results []CaseResult) SuiteReport {
+	report := SuiteReport{
+		SuiteName:     suiteName,
+		PromptVersion: runtime.PromptVersion,
+		Provider:      baseCfg.Provider,
+		Model:         baseCfg.Model,
+		Total:         len(results),
+		ByCategory:    map[string]CategoryStat{},
+		Results:       append([]CaseResult{}, results...),
+	}
 	var judgeSum float64
 	judgeCount := 0
-	for _, res := range results {
-		report.Results = append(report.Results, res)
+	for _, res := range report.Results {
 		cat := res.Category
 		if cat == "" {
 			cat = "general"
@@ -1151,40 +1192,62 @@ func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.C
 			cs.PassRate = float64(cs.Passed) / float64(cs.Total) * 100
 		}
 		report.ByCategory[cat] = cs
+		report.TotalInputTokens += res.InputTokens
+		report.TotalOutputTokens += res.OutputTokens
 		report.TotalTokens += res.InputTokens + res.OutputTokens
 		report.TotalCostUSD += res.CostUSD
+		report.TotalToolCalls += res.ToolCalls
 		report.TotalToolErrors += res.ToolErrors
 		report.TotalDuplicateReads += res.DuplicateReads
+		if res.Truncated {
+			report.TruncatedCount++
+		}
 		if res.Judge != nil {
 			judgeSum += res.Judge.Overall
 			judgeCount++
 		}
 	}
-	report.TotalMs = time.Since(suiteStart).Milliseconds()
 	if report.Total > 0 {
 		report.PassRate = float64(report.Passed) / float64(report.Total) * 100
+		report.CostPerTaskUSD = report.TotalCostUSD / float64(report.Total)
 	}
+	report.PassAt1 = report.PassRate
+	report.ToolErrorRate = ratePercent(report.TotalToolErrors, report.TotalToolCalls)
+	report.DuplicateReadRate = ratePercent(report.TotalDuplicateReads, report.TotalToolCalls)
+	report.TruncationRate = ratePercent(report.TruncatedCount, report.Total)
 	if judgeCount > 0 {
 		report.AvgJudgeScore = judgeSum / float64(judgeCount)
 	}
 	return report
 }
 
-func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory, judge Judge) CaseResult {
+func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory, judge Judge) (res CaseResult) {
 	start := time.Now()
+	res = CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title}
+	defer func() {
+		res.Duration = time.Since(start)
+		res.DurationMs = res.Duration.Milliseconds()
+		res.PassAt1 = res.Passed
+		res.ToolErrorRate = ratePercent(res.ToolErrors, res.ToolCalls)
+		res.DuplicateReadRate = ratePercent(res.DuplicateReads, res.ToolCalls)
+	}()
+
 	ws, err := os.MkdirTemp("", "forge-eval-*")
 	if err != nil {
-		return CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title, Error: err.Error()}
+		res.Error = err.Error()
+		return res
 	}
 	defer os.RemoveAll(ws)
 
 	for rel, content := range tc.SeedFiles {
 		dst := filepath.Join(ws, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title, Error: err.Error()}
+			res.Error = err.Error()
+			return res
 		}
 		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
-			return CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title, Error: err.Error()}
+			res.Error = err.Error()
+			return res
 		}
 	}
 
@@ -1206,28 +1269,23 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 		eng, err = runtime.NewEngine(ctx, cfg, runtime.EngineOptions{})
 	}
 	if err != nil {
-		return CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title, Error: err.Error(), Duration: time.Since(start), DurationMs: time.Since(start).Milliseconds()}
+		res.Error = err.Error()
+		return res
 	}
 	defer eng.Close()
 
 	out, runErr := eng.RunTurn(ctx, tc.Prompt, nil, nil, nil, nil)
 	usage := eng.UsageSnapshot()
-	dur := time.Since(start)
-	res := CaseResult{
-		ID:           tc.ID,
-		Category:     tc.Category,
-		Title:        tc.Title,
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		CostUSD:      usage.CostUSD,
-		Duration:     dur,
-		DurationMs:   dur.Milliseconds(),
-	}
+	res.InputTokens = usage.InputTokens
+	res.OutputTokens = usage.OutputTokens
+	res.CostUSD = usage.CostUSD
 	if out != nil {
 		res.ToolCalls = out.ToolCalls
 		res.ToolErrors = out.Trajectory.ToolErrors
 		res.DuplicateReads = out.Trajectory.DuplicateReads
 		res.RedactedSecrets = out.Trajectory.RedactedSecrets
+		res.Truncated = out.Truncated
+		res.TruncatedReason = out.Reason
 	}
 	if runErr != nil {
 		res.Error = runErr.Error()
@@ -1235,6 +1293,8 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	if tc.MaxToolCalls > 0 && res.ToolCalls > tc.MaxToolCalls {
 		res.Error = fmt.Sprintf("工具调用超预算：%d > %d", res.ToolCalls, tc.MaxToolCalls)
+		res.Truncated = true
+		res.TruncatedReason = "tool budget exceeded"
 		return res
 	}
 	if judge != nil && out != nil {
@@ -1260,14 +1320,14 @@ func (r SuiteReport) RenderMarkdown() string {
 		title = "smoke"
 	}
 	fmt.Fprintf(&sb, "## Forge Coding Eval Report [%s] (%s / %s)\n\n", title, r.Provider, r.Model)
-	fmt.Fprintf(&sb, "- **通过率**：%d/%d (%.1f%%)\n- **总 Tokens**：%d · **总费用**：$%.4f · **总耗时**：%dms",
-		r.Passed, r.Total, r.PassRate, r.TotalTokens, r.TotalCostUSD, r.TotalMs)
+	fmt.Fprintf(&sb, "- **Pass@1**：%d/%d (%.1f%%) · **总 Tokens**：%d（输入 %d / 输出 %d）· **总费用**：$%.4f · **单任务费用**：$%.4f · **总耗时**：%dms",
+		r.Passed, r.Total, r.PassAt1, r.TotalTokens, r.TotalInputTokens, r.TotalOutputTokens, r.TotalCostUSD, r.CostPerTaskUSD, r.TotalMs)
 	if r.AvgJudgeScore > 0 {
 		fmt.Fprintf(&sb, " · **LLM 裁判均分**：%.2f/5.0", r.AvgJudgeScore)
 	}
-	if r.TotalToolErrors > 0 || r.TotalDuplicateReads > 0 {
-		fmt.Fprintf(&sb, " · **工具错误**：%d · **重复读文件**：%d", r.TotalToolErrors, r.TotalDuplicateReads)
-	}
+	sb.WriteString("\n")
+	fmt.Fprintf(&sb, "- **工具调用**：%d · **错误率**：%.1f%%（%d）· **重复读率**：%.1f%%（%d）· **超轮/截断率**：%.1f%%（%d）",
+		r.TotalToolCalls, r.ToolErrorRate, r.TotalToolErrors, r.DuplicateReadRate, r.TotalDuplicateReads, r.TruncationRate, r.TruncatedCount)
 	sb.WriteString("\n\n")
 
 	if len(r.ByCategory) > 0 {
@@ -1276,7 +1336,7 @@ func (r SuiteReport) RenderMarkdown() string {
 			cats = append(cats, k)
 		}
 		sort.Strings(cats)
-		sb.WriteString("### 分类通过率\n\n| 类别 | 通过 / 总数 | 通过率 |\n| --- | ---: | ---: |\n")
+		sb.WriteString("### 分类通过率\n\n| 类别 | Pass@1 / 总数 | 通过率 |\n| --- | ---: | ---: |\n")
 		for _, k := range cats {
 			cs := r.ByCategory[k]
 			fmt.Fprintf(&sb, "| %s | %d / %d | %.1f%% |\n", k, cs.Passed, cs.Total, cs.PassRate)
@@ -1284,19 +1344,30 @@ func (r SuiteReport) RenderMarkdown() string {
 		sb.WriteByte('\n')
 	}
 
-	sb.WriteString("### 用例明细\n\n| 用例 | 类别 | 状态 | 工具调用 | Tokens | 耗时(ms) | 备注 |\n")
-	sb.WriteString("| --- | --- | --- | ---: | ---: | ---: | --- |\n")
+	sb.WriteString("### 用例明细\n\n| 用例 | 类别 | 状态 | Pass@1 | 工具调用 | 错误率 | 重复读率 | Tokens(入/出) | 费用($) | 耗时(ms) | 截断 | 备注 |\n")
+	sb.WriteString("| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |\n")
 	for _, c := range r.Results {
 		st := "PASS"
 		if !c.Passed {
 			st = "FAIL"
 		}
+		passAt1 := "0"
+		if c.PassAt1 {
+			passAt1 = "1"
+		}
 		cat := c.Category
 		if cat == "" {
 			cat = "general"
 		}
-		fmt.Fprintf(&sb, "| %s | %s | %s | %d | %d | %d | %s |\n",
-			c.ID, cat, st, c.ToolCalls, c.InputTokens+c.OutputTokens, c.DurationMs, c.Error)
+		truncated := "-"
+		if c.Truncated {
+			truncated = "是"
+		}
+		note := strings.ReplaceAll(strings.ReplaceAll(c.Error, "\r\n", " "), "\n", " ")
+		note = strings.ReplaceAll(note, "|", "\\|")
+		fmt.Fprintf(&sb, "| %s | %s | %s | %s | %d | %.1f%% | %.1f%% | %d/%d | %.4f | %d | %s | %s |\n",
+			c.ID, cat, st, passAt1, c.ToolCalls, c.ToolErrorRate, c.DuplicateReadRate,
+			c.InputTokens, c.OutputTokens, c.CostUSD, c.DurationMs, truncated, note)
 	}
 	return sb.String()
 }

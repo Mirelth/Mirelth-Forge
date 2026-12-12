@@ -99,8 +99,8 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --agui-token <令牌>  为 AG-UI 服务设置 Bearer 鉴权令牌（亦可读 FORGE_AGUI_TOKEN）
   --rpc                    启动无头 JSON-RPC 2.0 Stdio 服务（供编辑器/脚本嵌入）
   --acp                    启动标准 ACP（Agent Client Protocol）Stdio 服务（适配 Zed/JetBrains）
-  --eval                   运行内置 Coding Eval 基准评测并输出报告
-  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | all
+  --eval                   运行内置 Coding Eval 基准评测并输出报告（含 Pass@1/token/费用/轨迹指标）
+  --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | realworld | all
   --eval-case <用例ID>     只运行指定评测用例（可多次使用最后一个生效）
   --eval-workers <数量>    Eval 并发工作数（默认 4）
   --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
