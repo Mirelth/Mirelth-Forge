@@ -985,14 +985,19 @@ func (e *Engine) memoryCompleter() (session.MemoryCompleter, bool) {
 		return nil, false
 	}
 	provider := e.Provider
-	model := e.Cfg.Model
-	// Capture attribution now: a model switch or branch change while the pass is
-	// in flight must not move this call's cost to the new model/session.
-	sid := e.MemorySessionID()
+	// Capture attribution now: a model switch, branch change or ResumeSession
+	// while the pass is in flight must not move this call's cost to the new
+	// model/session/tree.
+	attribution := memoryUsageAttribution{
+		model: e.Cfg.Model,
+		sid:   e.MemorySessionID(),
+		tree:  e.Tree,
+		cost:  e.Cost,
+	}
 	temp := 0.0
 	return func(ctx context.Context, system, user string) (string, error) {
 		resp, err := provider.Complete(ctx, &synth.CompletionRequest{
-			Model: model,
+			Model: attribution.model,
 			Messages: []synth.ChatMessage{
 				{Role: "system", Content: system},
 				{Role: "user", Content: user},
@@ -1006,15 +1011,24 @@ func (e *Engine) memoryCompleter() (session.MemoryCompleter, bool) {
 		if resp == nil {
 			return "", errors.New("记忆抽取返回为空")
 		}
-		e.recordMemoryExtractionUsage(resp, system+"\n"+user, model, sid)
+		e.recordMemoryExtractionUsage(resp, system+"\n"+user, attribution)
 		return resp.Content, nil
 	}, true
+}
+
+// memoryUsageAttribution is the attribution captured when an extraction request
+// is issued, so a later model/branch/tree switch cannot re-point its usage.
+type memoryUsageAttribution struct {
+	model string
+	sid   string
+	tree  *session.Tree
+	cost  *synth.CostTracker
 }
 
 // recordMemoryExtractionUsage books the extra provider call so /cost and usage
 // snapshots reflect reality. The extraction record is tagged and skipped by the
 // turn-level diff in recordTurnUsage to avoid double counting.
-func (e *Engine) recordMemoryExtractionUsage(resp *synth.CompletionResponse, promptText, model, sid string) {
+func (e *Engine) recordMemoryExtractionUsage(resp *synth.CompletionResponse, promptText string, attr memoryUsageAttribution) {
 	if resp == nil {
 		return
 	}
@@ -1026,12 +1040,12 @@ func (e *Engine) recordMemoryExtractionUsage(resp *synth.CompletionResponse, pro
 	if in == 0 && out == 0 {
 		return
 	}
-	cost := config.EstimateCostUSD(model, in, out, 0)
-	if e.Tree != nil {
-		e.Tree.RecordUsage(in, out, cost)
+	cost := config.EstimateCostUSD(attr.model, in, out, 0)
+	if attr.tree != nil {
+		attr.tree.RecordUsage(in, out, cost)
 	}
-	if e.Cost != nil {
-		_ = e.Cost.Record(model, sid, memoryExtractionAgent, synth.Usage{
+	if attr.cost != nil {
+		_ = attr.cost.Record(attr.model, attr.sid, memoryExtractionAgent, synth.Usage{
 			PromptTokens:     in,
 			CompletionTokens: out,
 			TotalTokens:      in + out,

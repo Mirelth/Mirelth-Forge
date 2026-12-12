@@ -446,3 +446,77 @@ func TestExtractionUsageKeepsRequestAttribution(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestExtractionUsageStaysOnRequestTreeAfterResume(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "work")
+	home := filepath.Join(root, "home")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Load(config.Overrides{
+		Provider: "openai", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k",
+		Model: "gpt-4o-mini", Cwd: cwd, DataDir: home, Yes: true,
+	})
+	eng, err := NewEngine(context.Background(), cfg, EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	provider := &memoryCaptureProvider{
+		reply: `{"memories":[]}`,
+		usage: synth.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		delay: 300 * time.Millisecond,
+	}
+	eng.Provider = provider
+	oldTree := eng.Tree
+	wantSID := eng.MemorySessionID()
+	eng.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(provider.snapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("extraction call never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	newTree := session.NewTree(cwd)
+	if err := eng.ResumeSession(context.Background(), newTree); err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+
+	for {
+		var rec *synth.CostRecord
+		for _, r := range eng.Cost.Records() {
+			if r.AgentName == memoryExtractionAgent {
+				rec = &r
+				break
+			}
+		}
+		if rec != nil {
+			if rec.Model != "gpt-4o-mini" || rec.SessionID != wantSID {
+				t.Fatalf("record = model %q sid %q, want gpt-4o-mini/%q", rec.Model, rec.SessionID, wantSID)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no memory-extraction cost record")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if in, out, _ := oldTree.UsageTotals(); in < 100 || out < 20 {
+		t.Fatalf("request-time tree usage = %d/%d, want the extraction tokens", in, out)
+	}
+	if eng.Tree != newTree {
+		t.Fatal("ResumeSession did not replace the active tree")
+	}
+	if in, out, _ := newTree.UsageTotals(); in != 0 || out != 0 {
+		t.Fatalf("resumed tree usage = %d/%d, want 0", in, out)
+	}
+}
