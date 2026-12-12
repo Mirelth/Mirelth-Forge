@@ -355,3 +355,56 @@ func TestWindowsSandboxCommandLatency(t *testing.T) {
 		t.Fatalf("repeated sandboxed command must reuse the ACL grant, took %v", second)
 	}
 }
+
+func TestWindowsMSYSExecutableDetection(t *testing.T) {
+	msys := []string{
+		`C:\Program Files\Git\bin\bash.exe`,
+		`C:\Program Files\Git\usr\bin\sh.exe`,
+		`C:\Program Files\Git\cmd\git.exe`,
+		`C:\Program Files\Git\mingw64\bin\bash.exe`,
+		`C:\tools\bash.exe`,
+	}
+	for _, p := range msys {
+		if !windowsIsMSYSExecutable(p) {
+			t.Errorf("expected MSYS executable: %s", p)
+		}
+	}
+	native := []string{
+		`C:\Python314\python.exe`,
+		`C:\Windows\System32\cmd.exe`,
+		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+	}
+	for _, p := range native {
+		if windowsIsMSYSExecutable(p) {
+			t.Errorf("native executable misclassified as MSYS: %s", p)
+		}
+	}
+}
+
+func findGitBashForTest(t *testing.T) string {
+	t.Helper()
+	if p, err := exec.LookPath("bash"); err == nil && p != "" {
+		return p
+	}
+	for _, p := range []string{
+		`C:\Program Files\Git\bin\bash.exe`,
+		`C:\Program Files\Git\usr\bin\bash.exe`,
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	t.Skip("no Git Bash found")
+	return ""
+}
+
+func TestWindowsBashPlanDegradesToJobObject(t *testing.T) {
+	bash := findGitBashForTest(t)
+	plan := PlanSandbox(quotedArgv(bash, "-lc", "echo ok"), SandboxOptions{Cwd: t.TempDir()})
+	if plan.Kind != SandboxJobObject || plan.File != "" || plan.WriteIsolated() || plan.HasRealIsolation() {
+		t.Fatalf("MSYS bash must degrade to jobobject-only: %+v", plan)
+	}
+	if !strings.Contains(plan.Note, "0xC0000142") {
+		t.Fatalf("bash plan note must explain the crash: %q", plan.Note)
+	}
+}

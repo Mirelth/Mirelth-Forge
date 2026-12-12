@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -616,8 +617,10 @@ func TestRunCodeWriteIsolatedPlanKeepsApproval(t *testing.T) {
 	py := requirePython(t)
 	cfg := runCodeTestConfig(t, config.ApprovalWrites)
 	var prompts int
-	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+	var detail string
+	guard := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
 		prompts++
+		detail = req.Detail
 		return ChoiceYes
 	})
 	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
@@ -626,7 +629,7 @@ func TestRunCodeWriteIsolatedPlanKeepsApproval(t *testing.T) {
 			File:    py,
 			Args:    []string{"-c", "print('write-isolated-ok')"},
 			Network: true,
-			Note:    "test: write isolation only",
+			Note:    "test: partial isolation only",
 		}
 	})
 	res := executeRunCode(t, tool, "print(6*7)")
@@ -638,6 +641,12 @@ func TestRunCodeWriteIsolatedPlanKeepsApproval(t *testing.T) {
 	}
 	if prompts != 1 {
 		t.Fatalf("write-only isolation must keep the approval gate, got %d prompt(s)", prompts)
+	}
+	if !strings.Contains(detail, "部分隔离") {
+		t.Fatalf("approval detail must describe partial isolation: %q", detail)
+	}
+	if strings.Contains(detail, "文件读取未隔离") || strings.Contains(detail, "工作目录外的文件") {
+		t.Fatalf("approval detail must not hardcode a boundary: %q", detail)
 	}
 }
 
@@ -664,22 +673,106 @@ func TestRunCodeWriteIsolatedPlanDeniedWithoutHuman(t *testing.T) {
 }
 
 func TestRunCodeDescriptionDistinguishesWriteIsolation(t *testing.T) {
+	const note = "Windows 写入隔离：可写=工作目录+ExtraWritable；Everyone 可写目录仍可写，其余位置写入=拒绝"
 	desc := runCodeDescription(security.SandboxPlan{
 		Kind:    security.SandboxRestrictedToken,
 		File:    "forge.exe",
 		Network: true,
-		Note:    "Windows 写入隔离：可写=工作目录+临时目录，网络未隔离",
+		Note:    note,
 	})
-	if !strings.Contains(desc, "写入隔离的沙箱内执行") {
-		t.Fatalf("write isolation missing from description: %s", desc)
+	if !strings.Contains(desc, "部分隔离的沙箱内执行") {
+		t.Fatalf("partial isolation missing from description: %s", desc)
+	}
+	if !strings.Contains(desc, note) {
+		t.Fatalf("description must carry the plan note verbatim: %s", desc)
 	}
 	if strings.Contains(desc, "脚本在 OS 沙箱内执行") {
 		t.Fatalf("write-only level must not be described as full isolation: %s", desc)
 	}
-	if strings.Contains(desc, "可读写工作目录外的文件") {
-		t.Fatalf("write-only level must not claim writes outside the workdir: %s", desc)
+	for _, forbidden := range []string{
+		"文件写入受限于工作目录/临时目录",
+		"文件读取未隔离",
+		"可读写工作目录外的文件",
+		"可读取工作目录外的文件",
+	} {
+		if strings.Contains(desc, forbidden) {
+			t.Fatalf("description contains hardcoded boundary %q: %s", forbidden, desc)
+		}
 	}
 	if !strings.Contains(desc, "仍会强制人工审批") {
 		t.Fatalf("write-only level must keep mandatory approval: %s", desc)
+	}
+}
+
+func TestRunCodeDescriptionMatchesRealPlanNote(t *testing.T) {
+	dir := t.TempDir()
+	plan := security.PlanSandbox(runCodeNativeProbe(), security.SandboxOptions{Cwd: dir, Network: false})
+	if !plan.WriteIsolated() {
+		t.Skipf("no write-isolated plan on this host: %s", plan.Kind)
+	}
+	desc := runCodeDescription(plan)
+	if plan.Note != "" && !strings.Contains(desc, plan.Note) {
+		t.Fatalf("description does not match the real plan note: %s (note: %s)", desc, plan.Note)
+	}
+	for _, forbidden := range []string{"文件写入受限于工作目录/临时目录", "文件读取未隔离"} {
+		if strings.Contains(desc, forbidden) {
+			t.Fatalf("description contradicts the real plan note (%q): %s", forbidden, desc)
+		}
+	}
+}
+
+func TestRunCodeRealPlanBashWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific bash regression")
+	}
+	shell := currentShell()
+	if shell.Kind != "bash" {
+		t.Skipf("no Git Bash available: %s", shell.Kind)
+	}
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := newRunCodeTool(&cfg, guard)
+	res := executeRunCodeLang(t, tool, "bash", "echo bash-real-plan-ok", 0)
+	if res.IsError || !strings.Contains(res.Content, "bash-real-plan-ok") {
+		t.Fatalf("real-plan bash script did not run: %+v", res)
+	}
+	if strings.Contains(res.Content, "[exit 3221225794]") || strings.Contains(res.Content, "[exit -1073741502]") {
+		t.Fatalf("bash crashed under the Windows token sandbox: %s", res.Content)
+	}
+	if prompts != 1 {
+		t.Fatalf("bash must keep the approval gate, got %d prompt(s)", prompts)
+	}
+	plan := security.PlanSandbox(runCodeShellCommand([]string{shell.Path, "script.sh"}), security.SandboxOptions{Cwd: cfg.Cwd})
+	if plan.Kind != security.SandboxJobObject || plan.File != "" || plan.WriteIsolated() {
+		t.Fatalf("MSYS bash must degrade to jobobject-only: %+v", plan)
+	}
+}
+
+func TestRunCodeRealPlanPythonWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific restricted-token check")
+	}
+	py := requirePython(t)
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := newRunCodeTool(&cfg, guard)
+	res := executeRunCodeLang(t, tool, "python", "print('real-plan-ok')", 0)
+	if res.IsError || !strings.Contains(res.Content, "real-plan-ok") {
+		t.Fatalf("real-plan python script did not run: %+v", res)
+	}
+	if prompts != 1 {
+		t.Fatalf("write-only isolation must keep the approval gate, got %d prompt(s)", prompts)
+	}
+	plan := security.PlanSandbox(runCodeShellCommand([]string{py, "script.py"}), security.SandboxOptions{Cwd: cfg.Cwd})
+	if plan.Kind != security.SandboxRestrictedToken || !plan.WriteIsolated() || plan.HasRealIsolation() {
+		t.Fatalf("python should use the write-isolated token plan: %+v", plan)
 	}
 }

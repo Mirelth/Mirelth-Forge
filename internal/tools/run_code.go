@@ -221,9 +221,12 @@ func runCodeDescription(plan security.SandboxPlan) string {
 		sb.WriteString(runCodeIsolationNote(plan))
 		sb.WriteString("）：文件写入受限，默认禁止联网。")
 	case plan.WriteIsolated():
-		sb.WriteString("脚本在写入隔离的沙箱内执行（")
+		// Partial isolation: the exact write/read/network boundary varies by
+		// level (Windows allows Everyone-writable dirs, Landlock confines reads
+		// but not UDP), so defer to the plan note instead of hardcoding one.
+		sb.WriteString("脚本在部分隔离的沙箱内执行（")
 		sb.WriteString(runCodeIsolationNote(plan))
-		sb.WriteString("）：文件写入受限于工作目录/临时目录，但网络与文件读取未隔离。交互式会话中每次调用仍会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
+		sb.WriteString("）：可写/可读/联网边界以上述说明为准。交互式会话中每次调用仍会强制人工审批；无人工确认通道的运行模式（approval=never / --yes，含 MCP 自动允许）会直接拒绝执行。该工具默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启。")
 	default:
 		sb.WriteString("当前平台没有真实的文件系统/网络 OS 隔离（")
 		sb.WriteString(runCodeIsolationNote(plan))
@@ -258,7 +261,7 @@ func runCodeApproveUnisolated(cfg *config.Config, guard *Guard, lang, code strin
 	}
 	detail := fmt.Sprintf("当前平台无真实沙箱隔离，执行 %s 脚本（高风险：可读写工作目录外的文件并联网）", lang)
 	if plan.WriteIsolated() {
-		detail = fmt.Sprintf("脚本只做了写入隔离，网络与文件读取未隔离，执行 %s 脚本（高风险：可读取工作目录外的文件并联网）", lang)
+		detail = fmt.Sprintf("脚本只做了部分隔离（具体边界见下方说明），执行 %s 脚本", lang)
 	}
 	choice := guard.confirm(ApprovalPrompt{
 		ToolName: "run_code",

@@ -122,22 +122,6 @@ func ParsePosixSingleQuotedArgv(command string) ([]string, bool) {
 	return argv, true
 }
 
-// windowsNativeArgv decodes the POSIX-quoted command line run_code produces
-// into a direct argv, but only when the first element is an absolute existing
-// executable. Shell command lines are rejected: the Windows token sandbox is
-// only applied to native direct execution (Git Bash/MSYS break under it).
-func windowsNativeArgv(command string) ([]string, bool) {
-	argv, ok := ParsePosixSingleQuotedArgv(command)
-	if !ok || len(argv) == 0 || !filepath.IsAbs(argv[0]) {
-		return nil, false
-	}
-	info, err := os.Stat(argv[0])
-	if err != nil || info.IsDir() {
-		return nil, false
-	}
-	return argv, true
-}
-
 // init installs the wrapper entry point. It fires only when argv[1] is the
 // marker, so normal forge startup is untouched.
 func init() {

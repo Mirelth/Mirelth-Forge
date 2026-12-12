@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -220,6 +221,47 @@ func windowsSandboxEnv(tmpDir string) []string {
 	return append(env, "TMP="+tmpDir, "TEMP="+tmpDir, "TMPDIR="+tmpDir)
 }
 
+// windowsIsMSYSExecutable reports whether path is an MSYS2 / Git for Windows
+// binary. Those binaries fail under the restricted token with 0xC0000142 (DLL
+// initialization), so they must never be wrapped.
+func windowsIsMSYSExecutable(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case "bash.exe", "sh.exe", "dash.exe", "git.exe", "git-bash.exe", "mintty.exe":
+		return true
+	}
+	p := strings.ToLower(filepath.ToSlash(path))
+	return strings.Contains(p, "/git/bin/") ||
+		strings.Contains(p, "/git/usr/") ||
+		strings.Contains(p, "/git/mingw")
+}
+
+// windowsNativeArgv decodes the POSIX-quoted command line run_code produces
+// into a direct argv, but only when the first element is an absolute existing
+// executable that can survive the restricted token. MSYS/Git Bash binaries are
+// rejected here so callers degrade to jobobject-only instead of crashing.
+func windowsNativeArgv(command string) ([]string, bool) {
+	argv, ok := ParsePosixSingleQuotedArgv(command)
+	if !ok || len(argv) == 0 || !filepath.IsAbs(argv[0]) {
+		return nil, false
+	}
+	if windowsIsMSYSExecutable(argv[0]) {
+		return nil, false
+	}
+	info, err := os.Stat(argv[0])
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	return argv, true
+}
+
+func windowsMSYSDegradePlan() SandboxPlan {
+	return SandboxPlan{
+		Kind: SandboxJobObject,
+		Note: "MSYS/Git Bash 二进制在 Windows 写入受限令牌下无法启动（0xC0000142），已降级为仅进程树清理，无文件系统与网络隔离；run_code 仍要求人工审批",
+	}
+}
+
 // detectSandboxKind reports the level used by shell commands. The Windows
 // write-restricted token breaks Git Bash/MSYS binaries (0xC0000142) and the
 // default shell is Git Bash, so shell commands honestly degrade to
@@ -227,6 +269,9 @@ func windowsSandboxEnv(tmpDir string) []string {
 func detectSandboxKind() SandboxKind { return SandboxJobObject }
 
 func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
+	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsIsMSYSExecutable(argv[0]) {
+		return windowsMSYSDegradePlan()
+	}
 	if argv, ok := windowsNativeArgv(command); ok {
 		return planRestrictedTokenSandboxArgv(argv, opts)
 	}
@@ -258,6 +303,9 @@ func degradeWindowsPlan(reason string) SandboxPlan {
 }
 
 func planRestrictedTokenSandbox(command string, opts SandboxOptions) SandboxPlan {
+	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsIsMSYSExecutable(argv[0]) {
+		return windowsMSYSDegradePlan()
+	}
 	argv, ok := windowsNativeArgv(command)
 	if !ok {
 		return SandboxPlan{
