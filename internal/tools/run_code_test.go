@@ -776,3 +776,84 @@ func TestRunCodeRealPlanPythonWindows(t *testing.T) {
 		t.Fatalf("python should use the write-isolated token plan: %+v", plan)
 	}
 }
+
+func TestRunCodeLanguageCaveats(t *testing.T) {
+	if currentShell().Kind == "cmd" {
+		t.Skip("no POSIX shell available")
+	}
+	opts := security.SandboxOptions{Cwd: t.TempDir()}
+	native := security.SandboxPlan{Kind: security.SandboxRestrictedToken, File: "forge.exe"}
+	degraded := func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: 降级"}
+	}
+	caveats := runCodeLanguageCaveats(degraded, opts, native)
+	if !strings.Contains(caveats, "language=bash") || !strings.Contains(caveats, "无隔离执行") {
+		t.Fatalf("bash caveat missing or incomplete: %q", caveats)
+	}
+	if strings.Contains(caveats, "language=python") && !strings.Contains(caveats, "language=python 在当前平台无法套用沙箱隔离") {
+		t.Fatalf("malformed python caveat: %q", caveats)
+	}
+	isolated := func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxRestrictedToken, File: "forge.exe"}
+	}
+	if got := runCodeLanguageCaveats(isolated, opts, native); got != "" {
+		t.Fatalf("no caveat expected when every interpreter is isolated: %q", got)
+	}
+	unisolatedNative := security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: none"}
+	if got := runCodeLanguageCaveats(degraded, opts, unisolatedNative); got != "" {
+		t.Fatalf("no language caveat needed when nothing is isolated: %q", got)
+	}
+}
+
+func TestRunCodeDescriptionCaveatsOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows runtime caveats")
+	}
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	tool := newRunCodeTool(&cfg, guard)
+	if currentShell().Kind == "bash" {
+		if !strings.Contains(tool.desc, "language=bash") || !strings.Contains(tool.desc, "无隔离执行") {
+			t.Fatalf("bash caveat missing from the static description: %s", tool.desc)
+		}
+	}
+	if _, err := exec.LookPath("node"); err == nil {
+		if !strings.Contains(tool.desc, "language=node") || !strings.Contains(tool.desc, "无隔离执行") {
+			t.Fatalf("node caveat missing from the static description: %s", tool.desc)
+		}
+	}
+	if _, err := exec.LookPath("python"); err == nil && strings.Contains(tool.desc, "language=python 在当前平台无法套用") {
+		t.Fatalf("python is write-isolated and must not get a no-isolation caveat: %s", tool.desc)
+	}
+	if !strings.Contains(tool.desc, "部分隔离") {
+		t.Fatalf("native languages should still be described as partially isolated: %s", tool.desc)
+	}
+}
+
+func TestRunCodeRealPlanNodeWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows restricted-token check")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node interpreter")
+	}
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	tool := newRunCodeTool(&cfg, guard)
+	res := executeRunCodeLang(t, tool, "node", "console.log('node-real-plan-ok')", 0)
+	if res.IsError || !strings.Contains(res.Content, "node-real-plan-ok") {
+		t.Fatalf("real-plan node script did not run: %+v", res)
+	}
+	if prompts != 1 {
+		t.Fatalf("node must keep the approval gate, got %d prompt(s)", prompts)
+	}
+	plan := security.PlanSandbox(runCodeShellCommand([]string{node, "script.mjs"}), security.SandboxOptions{Cwd: cfg.Cwd})
+	if plan.Kind != security.SandboxJobObject || plan.File != "" || plan.WriteIsolated() {
+		t.Fatalf("node cannot initialize under the token and must degrade to jobobject-only: %+v", plan)
+	}
+}

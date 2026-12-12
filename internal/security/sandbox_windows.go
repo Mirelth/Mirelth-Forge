@@ -221,19 +221,144 @@ func windowsSandboxEnv(tmpDir string) []string {
 	return append(env, "TMP="+tmpDir, "TEMP="+tmpDir, "TMPDIR="+tmpDir)
 }
 
-// windowsIsMSYSExecutable reports whether path is an MSYS2 / Git for Windows
-// binary. Those binaries fail under the restricted token with 0xC0000142 (DLL
-// initialization), so they must never be wrapped.
+// windowsIsMSYSExecutable reports whether path is an MSYS2 / Cygwin binary (or
+// a native launcher that spawns one) and therefore fails under the restricted
+// token (0xC0000142). Two anchored signals are used: the PE import table
+// (msys-2.0.dll / cygwin1.dll) catches real MSYS binaries, and install-root
+// markers catch native launchers such as Git's binash.exe, which execs
+// usrinash.exe. Arbitrary "...\gitin" path components are not matched,
+// so a native binary under a directory merely named "git" keeps its isolation.
 func windowsIsMSYSExecutable(path string) bool {
-	base := strings.ToLower(filepath.Base(path))
-	switch base {
-	case "bash.exe", "sh.exe", "dash.exe", "git.exe", "git-bash.exe", "mintty.exe":
+	if libs, err := windowsPEImports(path); err == nil {
+		for _, lib := range libs {
+			if windowsIsMSYSRuntimeDLL(lib) {
+				return true
+			}
+		}
+	}
+	return windowsHasMSYSRuntimeRoot(path)
+}
+
+// windowsPEImports parses the PE import directory directly. debug/pe's
+// ImportedLibraries returns an empty list for the Windows system binaries and
+// MSYS executables on this toolchain, so the (small) parser is inlined.
+func windowsPEImports(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 64 || data[0] != 'M' || data[1] != 'Z' {
+		return nil, fmt.Errorf("不是 PE 映像")
+	}
+	peOff := int(binary.LittleEndian.Uint32(data[0x3c:]))
+	if peOff+24 > len(data) || data[peOff] != 0x50 || data[peOff+1] != 0x45 || data[peOff+2] != 0 || data[peOff+3] != 0 {
+		return nil, fmt.Errorf("不是 PE 映像")
+	}
+	coff := data[peOff+4:]
+	numSections := int(binary.LittleEndian.Uint16(coff[2:]))
+	optSize := int(binary.LittleEndian.Uint16(coff[16:]))
+	optOff := peOff + 24
+	if optOff+optSize > len(data) || optSize < 2 {
+		return nil, fmt.Errorf("PE 可选头被截断")
+	}
+	var ddOff int
+	switch magic := binary.LittleEndian.Uint16(data[optOff:]); magic {
+	case 0x10b:
+		ddOff = optOff + 96
+	case 0x20b:
+		ddOff = optOff + 112
+	default:
+		return nil, fmt.Errorf("未知 PE 魔数 %#x", magic)
+	}
+	if ddOff+16 > len(data) {
+		return nil, fmt.Errorf("PE 数据目录被截断")
+	}
+	impRVA := binary.LittleEndian.Uint32(data[ddOff+8:])
+	if impRVA == 0 {
+		return nil, nil
+	}
+	sectionsOff := optOff + optSize
+	rvaToOff := func(rva uint32) (int, bool) {
+		for i := 0; i < numSections; i++ {
+			base := sectionsOff + i*40
+			if base+40 > len(data) {
+				break
+			}
+			vsize := binary.LittleEndian.Uint32(data[base+8:])
+			va := binary.LittleEndian.Uint32(data[base+12:])
+			rawSize := binary.LittleEndian.Uint32(data[base+16:])
+			rawPtr := binary.LittleEndian.Uint32(data[base+20:])
+			span := vsize
+			if span == 0 {
+				span = rawSize
+			}
+			if rva >= va && rva < va+span {
+				off := int(rawPtr + (rva - va))
+				if off >= 0 && off < len(data) {
+					return off, true
+				}
+			}
+		}
+		return 0, false
+	}
+	off, ok := rvaToOff(impRVA)
+	if !ok {
+		return nil, fmt.Errorf("导入表超出映像范围")
+	}
+	var libs []string
+	for off+20 <= len(data) {
+		nameRVA := binary.LittleEndian.Uint32(data[off+12:])
+		if nameRVA == 0 {
+			break
+		}
+		nameOff, ok := rvaToOff(nameRVA)
+		if !ok {
+			break
+		}
+		end := nameOff
+		for end < len(data) && data[end] != 0 {
+			end++
+		}
+		if end > nameOff {
+			libs = append(libs, string(data[nameOff:end]))
+		}
+		off += 20
+	}
+	return libs, nil
+}
+
+func windowsIsMSYSRuntimeDLL(lib string) bool {
+	switch strings.ToLower(filepath.Base(lib)) {
+	case "msys-2.0.dll", "cygwin1.dll":
 		return true
 	}
-	p := strings.ToLower(filepath.ToSlash(path))
-	return strings.Contains(p, "/git/bin/") ||
-		strings.Contains(p, "/git/usr/") ||
-		strings.Contains(p, "/git/mingw")
+	return false
+}
+
+// windowsHasMSYSRuntimeRoot looks for the MSYS/Cygwin runtime DLL in the
+// executable's install root: Git and MSYS2 keep msys-2.0.dll in usrin,
+// Cygwin keeps cygwin1.dll in bin. This anchors the detection to a real
+// installation instead of matching arbitrary "git" path components.
+func windowsHasMSYSRuntimeRoot(path string) bool {
+	dir := filepath.Dir(path)
+	for i := 0; i < 5; i++ {
+		for _, candidate := range []string{
+			filepath.Join(dir, "usr", "bin", "msys-2.0.dll"),
+			filepath.Join(dir, "bin", "msys-2.0.dll"),
+			filepath.Join(dir, "usr", "bin", "cygwin1.dll"),
+			filepath.Join(dir, "bin", "cygwin1.dll"),
+		} {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return true
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return false
 }
 
 // windowsNativeArgv decodes the POSIX-quoted command line run_code produces
@@ -255,10 +380,28 @@ func windowsNativeArgv(command string) ([]string, bool) {
 	return argv, true
 }
 
-func windowsMSYSDegradePlan() SandboxPlan {
+// windowsRestrictedTokenUnsupported reports executables that cannot initialize
+// under the write-restricted token on Windows. MSYS/Cygwin binaries fail because
+// their runtime DLL cannot initialize, and Node.js fails the same way
+// (STATUS_DLL_INIT_FAILED, 0xC0000142) on this Windows build.
+func windowsRestrictedTokenUnsupported(path string) bool {
+	if windowsIsMSYSExecutable(path) {
+		return true
+	}
+	return strings.EqualFold(filepath.Base(path), "node.exe")
+}
+
+func windowsUnsupportedReason(path string) string {
+	if strings.EqualFold(filepath.Base(path), "node.exe") {
+		return "Node.js 在 Windows 写入受限令牌下无法启动（0xC0000142）"
+	}
+	return "MSYS/Git Bash 二进制在 Windows 写入受限令牌下无法启动（0xC0000142）"
+}
+
+func windowsRuntimeDegradePlan(reason string) SandboxPlan {
 	return SandboxPlan{
 		Kind: SandboxJobObject,
-		Note: "MSYS/Git Bash 二进制在 Windows 写入受限令牌下无法启动（0xC0000142），已降级为仅进程树清理，无文件系统与网络隔离；run_code 仍要求人工审批",
+		Note: reason + "，已降级为仅进程树清理，无文件系统与网络隔离；run_code 仍要求人工审批",
 	}
 }
 
@@ -269,8 +412,8 @@ func windowsMSYSDegradePlan() SandboxPlan {
 func detectSandboxKind() SandboxKind { return SandboxJobObject }
 
 func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
-	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsIsMSYSExecutable(argv[0]) {
-		return windowsMSYSDegradePlan()
+	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsRestrictedTokenUnsupported(argv[0]) {
+		return windowsRuntimeDegradePlan(windowsUnsupportedReason(argv[0]))
 	}
 	if argv, ok := windowsNativeArgv(command); ok {
 		return planRestrictedTokenSandboxArgv(argv, opts)
@@ -303,8 +446,8 @@ func degradeWindowsPlan(reason string) SandboxPlan {
 }
 
 func planRestrictedTokenSandbox(command string, opts SandboxOptions) SandboxPlan {
-	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsIsMSYSExecutable(argv[0]) {
-		return windowsMSYSDegradePlan()
+	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsRestrictedTokenUnsupported(argv[0]) {
+		return windowsRuntimeDegradePlan(windowsUnsupportedReason(argv[0]))
 	}
 	argv, ok := windowsNativeArgv(command)
 	if !ok {

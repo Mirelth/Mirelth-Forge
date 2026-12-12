@@ -45,14 +45,17 @@ func newRunCodeToolWithPlanner(cfg *config.Config, guard *Guard, planner runCode
 	if planner == nil {
 		planner = security.PlanSandbox
 	}
-	initialPlan := planner(runCodeNativeProbe(), security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: false})
+	planOpts := security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: false}
+	initialPlan := planner(runCodeNativeProbe(), planOpts)
+	desc := runCodeDescription(initialPlan)
+	desc += runCodeLanguageCaveats(planner, planOpts, initialPlan)
 	var ptcExec *ptcRegistryExecutor
 	if guard != nil {
 		ptcExec = newPTCExecutor(cfg, guard)
 	}
 	return &simpleTool{
 		name:     "run_code",
-		desc:     runCodeDescription(initialPlan),
+		desc:     desc,
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -234,6 +237,59 @@ func runCodeDescription(plan security.SandboxPlan) string {
 	}
 	sb.WriteString("返回脚本输出与最终表达式值；宿主模式另含退出码。")
 	return sb.String()
+}
+
+// runCodeLanguageCaveats names every language whose interpreter cannot be
+// sandboxed on this host while the native plan is isolated. The static tool
+// description is shared across languages, so it must not let "partial
+// isolation" overstate e.g. Windows Git Bash or Node.js.
+func runCodeLanguageCaveats(planner runCodePlanner, opts security.SandboxOptions, nativePlan security.SandboxPlan) string {
+	if !nativePlan.WriteIsolated() && !nativePlan.HasRealIsolation() {
+		return "" // the description already states there is no isolation
+	}
+	interpreters := []struct{ language, path string }{
+		{"python", runCodePythonPath()},
+		{"node", runCodeNodePath()},
+		{"bash", currentShell().Path},
+	}
+	if currentShell().Kind == "cmd" {
+		interpreters[2].path = ""
+	}
+	seen := map[string]bool{}
+	var sb strings.Builder
+	for _, interp := range interpreters {
+		if interp.path == "" || seen[interp.path] {
+			continue
+		}
+		seen[interp.path] = true
+		plan := planner(runCodeShellCommand([]string{interp.path, "run_code_probe"}), opts)
+		if plan.WriteIsolated() || plan.HasRealIsolation() {
+			continue
+		}
+		sb.WriteString("注意：language=" + interp.language + " 在当前平台无法套用沙箱隔离")
+		if note := strings.TrimSpace(plan.Note); note != "" {
+			sb.WriteString("（" + note + "）")
+		}
+		sb.WriteString("，实际为无隔离执行，每次调用仍需人工审批。")
+	}
+	return sb.String()
+}
+
+func runCodePythonPath() string {
+	if p, err := exec.LookPath("python"); err == nil {
+		return p
+	}
+	if p, err := exec.LookPath("python3"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func runCodeNodePath() string {
+	if p, err := exec.LookPath("node"); err == nil {
+		return p
+	}
+	return ""
 }
 
 func runCodeIsolationNote(plan security.SandboxPlan) string {

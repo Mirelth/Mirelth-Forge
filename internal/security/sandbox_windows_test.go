@@ -356,28 +356,78 @@ func TestWindowsSandboxCommandLatency(t *testing.T) {
 	}
 }
 
+func copyFileForTest(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowsMSYSExecutableDetection(t *testing.T) {
-	msys := []string{
-		`C:\Program Files\Git\bin\bash.exe`,
-		`C:\Program Files\Git\usr\bin\sh.exe`,
-		`C:\Program Files\Git\cmd\git.exe`,
-		`C:\Program Files\Git\mingw64\bin\bash.exe`,
-		`C:\tools\bash.exe`,
+	if bash := findGitBashForTest(t); !windowsIsMSYSExecutable(bash) {
+		t.Fatalf("real Git Bash must be detected as MSYS: %s", bash)
 	}
-	for _, p := range msys {
-		if !windowsIsMSYSExecutable(p) {
-			t.Errorf("expected MSYS executable: %s", p)
-		}
+	native := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	if windowsIsMSYSExecutable(native) {
+		t.Fatalf("cmd.exe misclassified as MSYS: %s", native)
 	}
-	native := []string{
-		`C:\Python314\python.exe`,
-		`C:\Windows\System32\cmd.exe`,
-		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+
+	// A native binary that merely lives under a directory named git/bin must not
+	// lose write isolation.
+	root := t.TempDir()
+	gitBin := filepath.Join(root, "work", "git", "bin")
+	if err := os.MkdirAll(gitBin, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range native {
-		if windowsIsMSYSExecutable(p) {
-			t.Errorf("native executable misclassified as MSYS: %s", p)
-		}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeCopy := filepath.Join(gitBin, "python.exe")
+	copyFileForTest(t, self, nativeCopy)
+	if windowsIsMSYSExecutable(nativeCopy) {
+		t.Fatalf("native PE under git/bin misclassified as MSYS: %s", nativeCopy)
+	}
+
+	// MSYS2 install whose interpreter does not parse as PE: the anchored
+	// install-root marker (usr/bin/msys-2.0.dll) must still catch it.
+	msysRoot := filepath.Join(root, "msys64")
+	msysRuntime := filepath.Join(msysRoot, "usr", "bin")
+	if err := os.MkdirAll(msysRuntime, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(msysRuntime, "msys-2.0.dll"), []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msysPython := filepath.Join(msysRoot, "mingw64", "bin", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(msysPython), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(msysPython, []byte("not-a-pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !windowsIsMSYSExecutable(msysPython) {
+		t.Fatalf("msys64 interpreter not detected: %s", msysPython)
+	}
+
+	// Cygwin install marker (bin/cygwin1.dll).
+	cygRoot := filepath.Join(root, "cygwin64", "bin")
+	if err := os.MkdirAll(cygRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cygRoot, "cygwin1.dll"), []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cygPython := filepath.Join(cygRoot, "python.exe")
+	if err := os.WriteFile(cygPython, []byte("not-a-pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !windowsIsMSYSExecutable(cygPython) {
+		t.Fatalf("cygwin64 interpreter not detected: %s", cygPython)
 	}
 }
 
@@ -406,5 +456,31 @@ func TestWindowsBashPlanDegradesToJobObject(t *testing.T) {
 	}
 	if !strings.Contains(plan.Note, "0xC0000142") {
 		t.Fatalf("bash plan note must explain the crash: %q", plan.Note)
+	}
+}
+
+func TestWindowsMSYSLauncherDetection(t *testing.T) {
+	// Git's bin\bash.exe is a native launcher that execs usr\bin\bash.exe; the PE
+	// import table alone cannot see the MSYS runtime, so the install-root marker
+	// must catch it.
+	launcher := filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
+	if _, err := os.Stat(launcher); err == nil {
+		if !windowsIsMSYSExecutable(launcher) {
+			t.Fatalf("Git launcher not detected as MSYS: %s", launcher)
+		}
+	}
+}
+
+func TestWindowsNodePlanDegradesToJobObject(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node interpreter")
+	}
+	plan := PlanSandbox(quotedArgv(node, "-e", "console.log(1)"), SandboxOptions{Cwd: t.TempDir()})
+	if plan.Kind != SandboxJobObject || plan.File != "" || plan.WriteIsolated() || plan.HasRealIsolation() {
+		t.Fatalf("node cannot initialize under the restricted token and must degrade: %+v", plan)
+	}
+	if !strings.Contains(plan.Note, "Node.js") || !strings.Contains(plan.Note, "0xC0000142") {
+		t.Fatalf("node degradation note must be explicit: %q", plan.Note)
 	}
 }
