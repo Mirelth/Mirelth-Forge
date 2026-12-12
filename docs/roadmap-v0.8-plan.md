@@ -68,7 +68,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 - **H1 已闭环**：JS PTC 主路径无宿主能力；宿主解释器按真实沙箱级别描述并在无隔离时强制审批。
 - **H2 已闭环**：空闲超时改为终止性错误，单测 3 次稳定通过。
 - **H3 已闭环**：`tool_search` 揭示的工具在同一回合的动态工具 schema 中生效。
-- **H4 已闭环（编排文件）**：`engine.go` 2323→499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395（`c1caf02`）；`registry.go` 1507→252，`registry_exec.go` 448 为拆分后最大（`064dad1`）；`cli.go` 1644→153、`cmd/forge/main.go` 1413→125，`cli_*` 最大 389、`main_flags.go` 468（`1d1dd97`、`b9376fc`）。`tui/app.go` 仍为 UI 聚合文件（1464 行），TUI 手感由 `15ae3ab` 独立打磨。
+- **H4 已闭环（编排文件）**：`engine.go` 2323→499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395（`c1caf02`）；`registry.go` 1507→252，`registry_exec.go` 448 为拆分后最大（`064dad1`）；`cli.go` 1644→153、`cmd/forge/main.go` 1413→125，`cli_*` 最大 389、`main_flags.go` 468（`1d1dd97`、`b9376fc`）。`tui/app.go` 仍为 UI 聚合文件（1539 行），TUI 手感由 `de215bd`（M14，合并 `f960490`）独立打磨。
 - **H5 已闭环**：`-p/` 已移除，根目录产物被 `.gitignore` 屏蔽；本地仍可能存在未入库的 `forge.exe`。
 - **H6 已闭环**：`web_search` 已有多后端链与自动降级，SearXNG 支持内网 opt-in。
 
@@ -203,8 +203,8 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
        - `engine.go` 2323 → **499 行**，拆出 `engine_loop.go`（535）、`engine_goal.go`（500）、`engine_compact.go`（460）、`engine_subagent.go`（395），提交 `c1caf02`。
        - `registry.go` 1507 → **252 行**，拆出 `registry_exec.go`（448）、`registry_approval.go`（373）、`registry_register.go`（250）、`registry_spawn.go`（233），提交 `064dad1`。
        - `cli.go` 1644 → **153 行**、`cmd/forge/main.go` 1413 → **125 行**，按职责拆为 `cli_*.go` 与 `main_*.go`；`cli_*` 最大 `cli_slash_session.go` 389 行、`cmd/forge` 最大 `main_flags.go` 468 行，提交 `1d1dd97`、`b9376fc`。
-       - `tui/app.go` 不在编排文件拆分范围，仍为 UI 聚合文件（1464 行）。
-    2. **TUI 核心手感打磨（已完成）**：提交 `15ae3ab`（`feat/p2-3d-tui-daily-polish`）实现长工具输出折叠/展开（`Ctrl+O`，默认保留首尾各 4 行，展开上限 400 行）、彩色 Diff 审阅视图（窄终端去掉背景色）、流式 token 合帧与相同帧去重、Windows/macOS/Linux 文本剪贴板回退与粘贴归一化（CRLF/NUL/括号标记）、多行输入 Home/End 行感知、窄终端 20 列下限与紧凑团队面板。
+       - `tui/app.go` 不在编排文件拆分范围，仍为 UI 聚合文件（1539 行）。
+    2. **TUI 核心手感打磨（已完成）**：提交 `de215bd`（M14，合并 `f960490`）实现长工具输出折叠/展开（`Ctrl+O`，默认保留首尾各 4 行，展开上限 400 行）、彩色 Diff 审阅视图（窄终端去掉背景色）、流式 token 合帧与相同帧去重、Windows/macOS/Linux 文本剪贴板回退与粘贴归一化（CRLF/NUL/括号标记）、多行输入 Home/End 行感知、窄终端 20 列下限与紧凑团队面板。
     3. **自举验证（已完成）**：建立“日常使用 Forge 开发与重构 Forge 自身”的工作流，把真实卡点沉淀为离线守卫回归与 `realworld` 用例；见 [self-bootstrap.md](self-bootstrap.md)。
   - **实施记录（P2-3e）**：基于合并 `main`（`a314ab7`）重新测量行数；新增自举工作流文档；在 `internal/eval/realworld.go` 增加 3 个离线回归：`regression-ptc-thenable-timeout`（thenable 死循环必须被超时中断）、`regression-windows-msys-launcher`（Git Bash 启动器必须按 MSYS 识别并降级）、`regression-memory-secret-redaction`（记忆内容脱敏、密钥证据条目丢弃），`go test ./internal/eval` 可离线运行。roadmap/README/CHANGELOG 与 PTC、Memory v2、Goal/ask_user、沙箱、浏览器、搜索文档一并统一。
 
@@ -214,7 +214,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 - 浏览器工具可在单次调用内完成登录前页面交互、等待异步渲染并提取结构化数据；
 - 核心单文件代码行数回归合理区间（核心编排文件均控制在 400–600 行以内），TUI 日常自举编码流畅稳定。
 
-**当前状态**：Landlock 文件隔离已落地（UDP 边界见上）；浏览器程序化与密码脱敏已完成；编排文件拆分完成，按合并后 `main` 实测：`engine.go` 499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395，`registry.go` 252、`registry_exec.go` 448 为 registry 族最大，`cli.go` 153、`cli_slash_session.go` 389 为 cli 族最大，`cmd/forge/main.go` 125、`main_flags.go` 468 为 cmd 族最大，均在 400–600 行目标内或以下；TUI 手感打磨见 `15ae3ab`。因此 P2-3 三项全部勾选。
+**当前状态**：Landlock 文件隔离已落地（UDP 边界见上）；浏览器程序化与密码脱敏已完成；编排文件拆分完成，按合并后 `main` 实测：`engine.go` 499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395，`registry.go` 252、`registry_exec.go` 448 为 registry 族最大，`cli.go` 153、`cli_slash_session.go` 389 为 cli 族最大，`cmd/forge/main.go` 125、`main_flags.go` 468 为 cmd 族最大，均在 400–600 行目标内或以下；TUI 手感打磨见 `de215bd`（M14）。因此 P2-3 三项全部勾选。
 
 ---
 
@@ -245,7 +245,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | P2-1 跨平台沙箱 | 完成（有边界） | Landlock 包装层、Windows 受限令牌与 MSYS 降级、TUI 状态标签 |
 | P2-2 浏览器程序化 | 完成 | `internal/browser/observe.go` / `program.go`，`observe_test.go` / `program_test.go` |
 | P2-3 模块化拆分 | 完成 | `c1caf02`（engine 2323→499）、`064dad1`（registry 1507→252）、`1d1dd97`/`b9376fc`（cli 1644→153、main 1413→125）；行数见上 |
-| P2-3 TUI 手感 | 完成 | TUI 打磨提交 `15ae3ab`（`feat/p2-3d-tui-daily-polish`）：折叠、Diff 审阅、合帧、粘贴归一化 |
+| P2-3 TUI 手感 | 完成 | TUI 打磨提交 `de215bd`（M14，合并 `f960490`）：折叠、Diff 审阅、合帧、粘贴归一化 |
 | P2-3 自举验证 | 完成 | `docs/self-bootstrap.md` + 3 个 `RealworldRegression` |
 
 ### 本次验证命令
@@ -267,7 +267,7 @@ go build ./...
 | Windows 无读隔离与网络隔离 | `run_code` 宿主解释器可读工作区外文件、可联网；受限令牌只隔离写入 | 每次调用强制人工审批；`approval=never`/`--yes` 直接拒绝；边界写入 [sandbox.md](sandbox.md) |
 | Windows `Everyone` 可写目录 | 写入受限令牌无法撤销 Everyone 写权限 | 作为平台 ACL 边界明示，不作为完整写隔离宣传 |
 | Landlock 无 UDP 限制 | 断网承诺不完整，DNS/QUIC 仍可用 | 不标 `net-off`；断网请求保留人工审批 |
-| `tui/app.go` 仍为 1464 行 | TUI 聚合层未被拆分，但与编排逻辑解耦；手感打磨已完成 | 若后续继续膨胀，再按 screen/state 拆分 |
+| `tui/app.go` 仍为 1539 行 | TUI 聚合层未被拆分，但与编排逻辑解耦；手感打磨已完成 | 若后续继续膨胀，再按 screen/state 拆分 |
 | 全仓 `go test ./...` 受外部条件影响 | 不能作为本机唯一绿灯判据 | 以 CI、分包含集与 `--eval` 门禁组合验证 |
 
 ### 文档一致性
