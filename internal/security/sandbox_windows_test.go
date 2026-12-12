@@ -478,9 +478,6 @@ func TestWindowsPEImportsDetectsMSYSRuntime(t *testing.T) {
 
 func findGitBashForTest(t *testing.T) string {
 	t.Helper()
-	if p, err := exec.LookPath("bash"); err == nil && p != "" {
-		return p
-	}
 	for _, p := range []string{
 		`C:\Program Files\Git\bin\bash.exe`,
 		`C:\Program Files\Git\usr\bin\bash.exe`,
@@ -488,6 +485,11 @@ func findGitBashForTest(t *testing.T) string {
 		if _, err := os.Stat(p); err == nil {
 			return p
 		}
+	}
+	// PATH 上的 bash 可能是 System32 下的 WSL 启动器，不是 MSYS，需排除。
+	if p, err := exec.LookPath("bash"); err == nil && p != "" &&
+		!strings.Contains(strings.ToLower(p), `\windows\system32\`) {
+		return p
 	}
 	t.Skip("no Git Bash found")
 	return ""
