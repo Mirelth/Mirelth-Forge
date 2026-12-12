@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"time"
@@ -145,13 +146,17 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	if meta.CostUSD > 0 {
 		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
 	}
+	// The status bar always states the isolation level actually in effect, so a
+	// degraded host (jobobject-only / unsupported) is never shown as sandboxed.
+	// It leads the right-side badge group so narrow terminals keep it visible.
+	sandboxBadge := security.SandboxStatusLabel()
 	var rightStatus string
 	if m.CompactStatus {
-		rightStatus = fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m %s ",
-			modeColor, meta.Mode, meta.Model, ctxUsage)
+		rightStatus = fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m \x1b[90m·\x1b[0m %s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m %s ",
+			sandboxBadge, modeColor, meta.Mode, meta.Model, ctxUsage)
 	} else {
-		rightStatus = fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
-			modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
+		rightStatus = fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m \x1b[90m·\x1b[0m %s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
+			sandboxBadge, modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
 	}
 
 	footer := joinLeftRight(leftStatus, rightStatus, w)
