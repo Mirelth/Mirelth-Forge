@@ -90,7 +90,9 @@ type Limits struct {
 	Timeout time.Duration
 	// MaxCPUTime is the CPU time-slice budget: the amount of wall time the VM
 	// may spend executing JavaScript (time blocked inside tool calls is not
-	// charged). It is the step-quota equivalent for pure-computation loops.
+	// charged). It is the step-quota equivalent for pure-computation loops and
+	// is enforced only when strictly tighter than Timeout; otherwise the wall
+	// clock governs and a pure loop reports a plain timeout.
 	MaxCPUTime     time.Duration
 	MaxMemoryBytes int64
 	MaxToolCalls   int
@@ -216,20 +218,26 @@ func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result
 	wd.start()
 
 	start := time.Now()
-	value, err := vm.RunString(source)
+	value, runErr := vm.RunString(source)
+	var rendered string
+	var renderErr error
+	if runErr == nil {
+		// finalValue re-enters user JS (thenable.then, getters via Export), so it
+		// must run while the watchdog is still armed; otherwise a custom thenable
+		// or getter can loop forever with no limit and no cancellation.
+		rendered, renderErr = b.renderFinal(value)
+	}
 	elapsed := time.Since(start)
 	wd.stop()
 
 	if le := firstLimit(wd.limitError(), b.limitError()); le != nil {
 		return nil, le
 	}
-	if err != nil {
-		return nil, runtimeError(err)
+	if runErr != nil {
+		return nil, runtimeError(runErr)
 	}
-
-	rendered, err := b.finalValue(value)
-	if err != nil {
-		return nil, err
+	if renderErr != nil {
+		return nil, renderErr
 	}
 	if rej := b.unhandledRejection(); rej != "" {
 		return nil, fmt.Errorf("未处理的 Promise 拒绝：%s", rej)
@@ -265,9 +273,10 @@ func firstLimit(errs ...*LimitError) *LimitError {
 }
 
 // contextLimitError distinguishes a caller cancellation (Ctrl+C, turn abort)
-// from the program's own wall-clock deadline.
+// from the program's own wall-clock deadline. It is the single source of the
+// limit wording used by both the watchdog and the tool bridge.
 func contextLimitError(ctx context.Context, lim Limits) *LimitError {
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return &LimitError{Kind: LimitCanceled, Detail: "脚本已取消（调用方 context 取消），已终止 VM"}
 	}
 	return &LimitError{Kind: LimitTimeout, Detail: fmt.Sprintf("脚本执行超过墙钟上限 %s，已终止 VM", lim.Timeout)}
@@ -307,6 +316,25 @@ func renderValue(v goja.Value) string {
 		return string(b)
 	}
 	return v.String()
+}
+
+// renderFinal resolves and renders the final value. Both steps can re-enter
+// user JavaScript (thenable.then, or a getter read by Export), so goja panics
+// there — including uncatchable interrupts — are converted to Go errors.
+func (b *bridge) renderFinal(v goja.Value) (out string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			switch p := r.(type) {
+			case error:
+				err = p
+			case goja.Value:
+				err = fmt.Errorf("%s", p.String())
+			default:
+				err = fmt.Errorf("%v", p)
+			}
+		}
+	}()
+	return b.finalValue(v)
 }
 
 // finalValue resolves the script's last expression. Thenable results (for

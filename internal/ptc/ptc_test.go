@@ -383,3 +383,72 @@ try {
 		t.Fatalf("store must not turn a tool error into success: %q", res.Output)
 	}
 }
+
+func TestThenableLoopIsInterruptedByCPU(t *testing.T) {
+	start := time.Now()
+	_, err := Run(context.Background(),
+		`({then: function () { while (true) {} }})`,
+		EmptyExecutor{},
+		Limits{Timeout: 10 * time.Second, MaxCPUTime: 200 * time.Millisecond})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCPU {
+		t.Fatalf("thenable loop escaped the CPU budget: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("thenable loop was not interrupted promptly: %s", elapsed)
+	}
+}
+
+func TestThenableLoopIsInterruptedByWallClock(t *testing.T) {
+	// A tool wait is not charged to the CPU budget, so only the wall clock can
+	// end this thenable. The fake tool honours the program deadline.
+	exec := newFakeExecutor(map[string]string{"a.txt": "A"})
+	exec.delay = 5 * time.Second
+	start := time.Now()
+	_, err := Run(context.Background(),
+		`({then: function () { tools.read_file({path: "a.txt"}); }})`,
+		exec,
+		Limits{Timeout: 300 * time.Millisecond, MaxCPUTime: 10 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitTimeout {
+		t.Fatalf("thenable escaped the wall clock: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("wall-clock limit did not fire promptly: %s", elapsed)
+	}
+}
+
+func TestThenableLoopIsInterruptedByCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := Run(ctx,
+		`({then: function () { while (true) {} }})`,
+		EmptyExecutor{},
+		Limits{Timeout: 30 * time.Second, MaxCPUTime: 30 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCanceled {
+		t.Fatalf("thenable loop escaped cancellation: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("cancellation did not interrupt the thenable: %s", elapsed)
+	}
+}
+
+func TestGetterLoopIsInterrupted(t *testing.T) {
+	start := time.Now()
+	_, err := Run(context.Background(),
+		`({get value() { while (true) {} }})`,
+		EmptyExecutor{},
+		Limits{Timeout: 10 * time.Second, MaxCPUTime: 200 * time.Millisecond})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCPU {
+		t.Fatalf("final-value getter escaped the CPU budget: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("getter loop was not interrupted promptly: %s", elapsed)
+	}
+}

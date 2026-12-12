@@ -43,23 +43,27 @@ type watchdog struct {
 	ctx      context.Context // program deadline (wall clock)
 	parent   context.Context // caller context: distinguishes cancel from timeout
 	activity *toolActivity
-	baseline uint64
-	cpuLeft  time.Duration
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	fired    atomic.Value // *LimitError
+	// cpuEnforced is false when the CPU budget is not tighter than the wall
+	// clock: a pure loop is then reported as a plain timeout, deterministically.
+	cpuEnforced bool
+	baseline    uint64
+	cpuLeft     time.Duration
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	fired       atomic.Value // *LimitError
 }
 
 func newWatchdog(vm *goja.Runtime, lim Limits, ctx, parent context.Context, activity *toolActivity) *watchdog {
 	return &watchdog{
-		vm:       vm,
-		lim:      lim,
-		ctx:      ctx,
-		parent:   parent,
-		activity: activity,
-		cpuLeft:  lim.MaxCPUTime,
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		vm:          vm,
+		lim:         lim,
+		ctx:         ctx,
+		parent:      parent,
+		activity:    activity,
+		cpuEnforced: lim.MaxCPUTime > 0 && lim.MaxCPUTime < lim.Timeout,
+		cpuLeft:     lim.MaxCPUTime,
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
 	}
 }
 
@@ -89,7 +93,7 @@ func (w *watchdog) loop() {
 			w.fire(contextLimitError(w.parent, w.lim))
 			return
 		case <-tick.C:
-			if !w.activity.busy() {
+			if w.cpuEnforced && !w.activity.busy() {
 				w.cpuLeft -= memorySampleInterval
 				if w.cpuLeft <= 0 {
 					w.fire(&LimitError{

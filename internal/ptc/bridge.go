@@ -246,13 +246,14 @@ func (b *bridge) fail(le *LimitError) *LimitError {
 	return le
 }
 
-// ctxLimit maps a dead program context to the right limit kind: a caller
-// cancellation (Ctrl+C, turn abort) is not a wall-clock timeout and must say so.
+// ctxLimit maps a dead program context to the right limit kind using the same
+// wording as the watchdog: a caller cancellation is not a wall-clock timeout.
 func (b *bridge) ctxLimit() *LimitError {
-	if b.parent != nil && b.parent.Err() != nil {
-		return &LimitError{Kind: LimitCanceled, Detail: "脚本已取消（调用方 context 取消），工具调用被终止"}
+	parent := b.parent
+	if parent == nil {
+		parent = context.Background()
 	}
-	return &LimitError{Kind: LimitTimeout, Detail: "脚本已超时，已终止 VM"}
+	return contextLimitError(parent, b.lim)
 }
 
 func (b *bridge) recordContextLimit() *LimitError {
