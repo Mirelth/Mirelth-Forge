@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -35,28 +36,32 @@ func TestGovernToolOutputLineAndTotalCaps(t *testing.T) {
 
 	long := strings.Repeat("x", 5000)
 	out := store.GovernToolOutput("list_dir", "head\n"+long+"\ntail", toolOutputMaxChars, toolOutputMaxLineChars)
-	if !strings.Contains(out, "单行超长") {
-		t.Fatalf("expected per-line truncation marker:\n%s", out)
+	if !strings.Contains(out, "单行超长") || !strings.Contains(out, `id="out-1"`) || !strings.Contains(out, "read_tool_output") {
+		t.Fatalf("single long line must be offloaded with a handle:\n%s", out)
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if utf8.RuneCountInString(line) > toolOutputMaxLineChars+100 {
 			t.Fatalf("line still too long (%d runes)", utf8.RuneCountInString(line))
 		}
 	}
+	full, err := store.Read("out-1", 1, 3, "")
+	if err != nil || !strings.Contains(full, long) {
+		t.Fatalf("offloaded single long line not retrievable: err=%v", err)
+	}
 
 	var b strings.Builder
 	for i := 0; i < 5000; i++ {
 		b.WriteString("0123456789abcdefghij\n")
 	}
-	full := b.String()
-	out = store.GovernToolOutput("web_search", full, toolOutputMaxChars, toolOutputMaxLineChars)
+	big := b.String()
+	out = store.GovernToolOutput("web_search", big, toolOutputMaxChars, toolOutputMaxLineChars)
 	if utf8.RuneCountInString(out) > toolOutputMaxChars+1000 {
 		t.Fatalf("governed output still %d runes", utf8.RuneCountInString(out))
 	}
-	if !strings.Contains(out, "输出过长") || !strings.Contains(out, `id="out-1"`) || !strings.Contains(out, "read_tool_output") {
+	if !strings.Contains(out, "输出过长") || !strings.Contains(out, `id="out-2"`) || !strings.Contains(out, "read_tool_output") {
 		t.Fatalf("missing offload pointer:\n%s", out)
 	}
-	stored, err := store.Read("out-1", 1, 3, "")
+	stored, err := store.Read("out-2", 1, 3, "")
 	if err != nil || !strings.Contains(stored, "0123456789abcdefghij") {
 		t.Fatalf("stored output unreadable: %q err=%v", stored, err)
 	}
@@ -388,5 +393,196 @@ func TestApplyPatchStaleCheckAndRecord(t *testing.T) {
 	delPatch := "*** Begin Patch\n*** Delete File: drop.txt\n*** End Patch"
 	if res := runSimpleTool(t, ap, map[string]any{"patch": delPatch}); !res.IsError || !strings.Contains(res.Content, "外部修改") {
 		t.Fatalf("expected stale check to block delete, got %+v", res)
+	}
+}
+
+func TestGuardedToolOffloadsHugeSingleLineMCPResult(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: cwd, Mode: config.ModeBuild, Yes: true})
+	guard := &Guard{
+		Cfg:     &cfg,
+		Policy:  security.NewPolicy(config.ApprovalNever),
+		Locks:   synth.NewFileLockManager(),
+		Outputs: NewOutputStore(t.TempDir()),
+	}
+	guard.ResetLastSnapshot()
+	for _, size := range []int{10_000, 100_000} {
+		payload := strings.Repeat("Q", size)
+		gt := &guardedTool{
+			readOnly: true,
+			guard:    guard,
+			inner: &simpleTool{
+				name:     "mcp__demo",
+				readOnly: true,
+				fn: func(context.Context, map[string]any) (*synth.ToolResult, error) {
+					return synth.NewToolResult(payload), nil
+				},
+			},
+		}
+		res, err := gt.Execute(context.Background(), json.RawMessage(`{}`))
+		if err != nil || res == nil {
+			t.Fatalf("size %d: res=%v err=%v", size, res, err)
+		}
+		if !strings.Contains(res.Content, "read_tool_output") {
+			t.Fatalf("size %d: missing offload handle:\n%.400s", size, res.Content)
+		}
+		id := ""
+		if idx := strings.Index(res.Content, `id="`); idx >= 0 {
+			rest := res.Content[idx+4:]
+			if end := strings.Index(rest, `"`); end > 0 {
+				id = rest[:end]
+			}
+		}
+		if id == "" {
+			t.Fatalf("size %d: no output id in reply", size)
+		}
+		full, rerr := guard.Outputs.Read(id, 1, 1000, "")
+		if rerr != nil {
+			t.Fatalf("size %d: read_tool_output failed: %v", size, rerr)
+		}
+		if !strings.Contains(full, payload) {
+			t.Fatalf("size %d: offloaded text does not contain the original payload", size)
+		}
+	}
+}
+
+func TestWriteFileNormalizesLF(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lf.txt")
+	if err := os.WriteFile(path, []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guard := &Guard{Files: NewFileReadTracker()}
+	if res := runSimpleTool(t, newReadFileTool(dir, guard), map[string]any{"path": "lf.txt"}); res.IsError {
+		t.Fatal(res.Content)
+	}
+	res := runSimpleTool(t, newWriteFileTool(dir, guard), map[string]any{"path": "lf.txt", "content": "x\r\ny\r\n"})
+	if res.IsError {
+		t.Fatalf("write_file failed: %s", res.Content)
+	}
+	got, _ := os.ReadFile(path)
+	if strings.Contains(string(got), "\r") {
+		t.Fatalf("LF file gained CRLF line endings: %q", got)
+	}
+	if string(got) != "x\ny\n" {
+		t.Fatalf("unexpected LF content: %q", got)
+	}
+}
+
+func TestRepeatReadCounterResetsWhenContentChanges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "moving.txt")
+	tool := newReadFileTool(dir, &Guard{Files: NewFileReadTracker()})
+	for i := 1; i <= 14; i++ {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("value-%02d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := runSimpleTool(t, tool, map[string]any{"path": "moving.txt", "offset": 1, "limit": 1})
+		if res.IsError {
+			t.Fatalf("read %d blocked: %s", i, res.Content)
+		}
+		if strings.Contains(res.Content, "重复读取警示") {
+			t.Fatalf("read %d warned despite changed content: %s", i, res.Content)
+		}
+	}
+}
+
+func TestRepeatReadCounterResetsAfterWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rw.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guard := &Guard{Files: NewFileReadTracker()}
+	read := newReadFileTool(dir, guard)
+	for i := 1; i <= 3; i++ {
+		res := runSimpleTool(t, read, map[string]any{"path": "rw.txt", "offset": 1, "limit": 2})
+		if i == 3 && !strings.Contains(res.Content, "重复读取警示 3/12") {
+			t.Fatalf("third unchanged read should warn: %s", res.Content)
+		}
+		if i < 3 && strings.Contains(res.Content, "重复读取警示") {
+			t.Fatalf("read %d warned too early", i)
+		}
+	}
+	if res := runSimpleTool(t, newEditFileTool(dir, guard), map[string]any{"path": "rw.txt", "old_str": "beta", "new_str": "BETA"}); res.IsError {
+		t.Fatalf("edit_file failed: %s", res.Content)
+	}
+	res := runSimpleTool(t, read, map[string]any{"path": "rw.txt", "offset": 1, "limit": 2})
+	if res.IsError || strings.Contains(res.Content, "重复读取警示") {
+		t.Fatalf("counter should reset after a write: %+v", res)
+	}
+}
+
+func TestReadFileStreamedOffsetBeyondEOF(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a >16MB fixture")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	const totalLines = 200000
+	for i := 1; i <= totalLines; i++ {
+		if _, err := fmt.Fprintf(bw, "%09d %s\n", i, strings.Repeat("q", 90)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res := runSimpleTool(t, newReadFileTool(dir, &Guard{Files: NewFileReadTracker()}), map[string]any{
+		"path": "huge.log", "offset": totalLines + 50, "limit": 5,
+	})
+	if res.IsError {
+		t.Fatalf("beyond-EOF read failed: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "之前已结束") || !strings.Contains(res.Content, fmt.Sprintf("共 %d 行", totalLines)) {
+		t.Fatalf("missing explicit beyond-EOF hint:\n%s", res.Content)
+	}
+}
+
+func TestReadFileLargeUTF16RecordsFingerprintBeforeRefusing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a >16MB fixture")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wide16.txt")
+	line := make([]byte, 0, 200)
+	for _, r := range strings.Repeat("a", 99) + "\n" {
+		line = append(line, byte(r), 0)
+	}
+	raw := append([]byte{0xFF, 0xFE}, bytes.Repeat(line, 100000)...)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() <= readFileStreamThreshold {
+		t.Fatalf("fixture not large enough: %v err=%v", info, err)
+	}
+	guard := &Guard{Files: NewFileReadTracker()}
+	res := runSimpleTool(t, newReadFileTool(dir, guard), map[string]any{"path": "wide16.txt"})
+	if !res.IsError || !strings.Contains(res.Content, "UTF-16") {
+		t.Fatalf("expected UTF-16 streaming refusal, got %+v", res)
+	}
+	if !strings.Contains(res.Content, "write_file") {
+		t.Fatalf("refusal should suggest an actionable path: %s", res.Content)
+	}
+	if !guard.Files.Known(path) {
+		t.Fatal("refused large UTF-16 read did not record a fingerprint")
+	}
+	wres := runSimpleTool(t, newWriteFileTool(dir, guard), map[string]any{"path": "wide16.txt", "content": "small"})
+	if wres.IsError {
+		t.Fatalf("write_file after refused read still blocked: %s", wres.Content)
+	}
+	if !strings.Contains(wres.Content, "超过 16MB") {
+		t.Fatalf("large-file write should explain its UTF-8 fallback: %s", wres.Content)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "small" {
+		t.Fatalf("unexpected rewritten content: %q", got)
 	}
 }

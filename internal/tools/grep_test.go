@@ -143,3 +143,71 @@ func TestParseGrepCountLineHandlesColons(t *testing.T) {
 		}
 	}
 }
+
+func TestGrepContextDedupePrefersMatches(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dup.txt"), []byte("l1\nmatch-a\nmatch-b\nl4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := runSimpleTool(t, newGrepTool(dir, nil), map[string]any{"pattern": "^match", "context": 1})
+	if res.IsError {
+		t.Fatalf("grep failed: %s", res.Content)
+	}
+	lines := strings.Split(strings.TrimSpace(res.Content), "\n")
+	want := []string{
+		"dup.txt-1- l1",
+		"dup.txt:2: match-a",
+		"dup.txt:3: match-b",
+		"dup.txt-4- l4",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("expected no duplicate lines, got %q", res.Content)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("line %d = %q, want %q (full: %q)", i, lines[i], want[i], res.Content)
+		}
+	}
+}
+
+func TestGrepOffsetBeyondTotal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := runSimpleTool(t, newGrepTool(dir, nil), map[string]any{"pattern": "needle", "offset": 99})
+	if res.IsError {
+		t.Fatalf("grep failed: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "超出结果总数") || !strings.Contains(res.Content, "99") {
+		t.Fatalf("missing explicit offset-beyond message: %q", res.Content)
+	}
+}
+
+func TestBuildRGArgs(t *testing.T) {
+	args := buildRGArgs(grepOptions{pattern: "needle", outputMode: "content", context: 2, multiline: true}, "sub")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--json", "-C 2", "--multiline", "--ignore-case", "--", "needle sub"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("content args missing %q: %v", want, args)
+		}
+	}
+	if args[len(args)-3] != "--" || args[len(args)-2] != "needle" || args[len(args)-1] != "sub" {
+		t.Fatalf("pattern and target must follow --: %v", args)
+	}
+
+	args = buildRGArgs(grepOptions{pattern: "needle", outputMode: "content", caseSensitive: true, glob: "*.go"}, ".")
+	joined = strings.Join(args, " ")
+	if strings.Contains(joined, "--ignore-case") || !strings.Contains(joined, "-g *.go") {
+		t.Fatalf("case-sensitive/glob args wrong: %v", args)
+	}
+
+	args = buildRGArgs(grepOptions{pattern: "needle", outputMode: "files_with_matches"}, ".")
+	if joined := strings.Join(args, " "); !strings.Contains(joined, "--files-with-matches") || strings.Contains(joined, "--json") {
+		t.Fatalf("files mode args wrong: %v", args)
+	}
+	args = buildRGArgs(grepOptions{pattern: "needle", outputMode: "count", multiline: true}, ".")
+	if joined := strings.Join(args, " "); !strings.Contains(joined, "--count-matches") || !strings.Contains(joined, "--multiline") {
+		t.Fatalf("count mode args wrong: %v", args)
+	}
+}

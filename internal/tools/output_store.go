@@ -150,30 +150,45 @@ func (s *OutputStore) FormatOffloaded(toolName, fullText string, maxInlineBytes 
 }
 
 // GovernToolOutput enforces the session-wide budget on a tool result before it
-// reaches the model: each line is capped at maxLineChars runes, and text longer
-// than maxChars runes is written to the OutputStore in exchange for a head+tail
-// preview plus a read_tool_output handle.
+// reaches the model: each line is capped at maxLineChars runes, and any text
+// that crosses either budget is written to the OutputStore in exchange for a
+// head+tail preview plus a read_tool_output handle. Truncation never loses the
+// full text: the stored copy is always the original result.
 func (s *OutputStore) GovernToolOutput(toolName, text string, maxChars, maxLineChars int) string {
-	text = capLineLengths(text, maxLineChars)
+	capped, linesTruncated := capLineLengths(text, maxLineChars)
 	if maxChars <= 0 {
 		maxChars = toolOutputMaxChars
 	}
-	if utf8.RuneCountInString(text) <= maxChars {
+	overBudget := utf8.RuneCountInString(capped) > maxChars
+	if !linesTruncated && !overBudget {
 		return text
 	}
+	// Preview the original, not the capped copy, so the head/tail budgets stay
+	// meaningful; only the preview itself gets long-line markers.
 	head, _ := textutil.TruncateBytes(text, toolOutputHeadBytes)
-	tail := tailPreview(text, toolOutputTailBytes)
+	head, _ = capLineLengths(head, maxLineChars)
+	tail := ""
+	if len(text) > toolOutputHeadBytes {
+		tail, _ = capLineLengths(tailPreview(text, toolOutputTailBytes), maxLineChars)
+	}
 	totalLines := strings.Count(text, "\n") + 1
 	totalRunes := utf8.RuneCountInString(text)
 	totalBytes := len(text)
+	reason := "输出过长"
+	if linesTruncated && !overBudget {
+		reason = "存在超长单行"
+	}
+	summary := fmt.Sprintf("… [%s：共 %d 行 / %d 字符 / %d 字节] …", reason, totalLines, totalRunes, totalBytes)
+	preview := head + "\n\n" + summary
+	if tail != "" {
+		preview += "\n\n" + tail
+	}
 	id := ""
 	if s != nil {
 		if savedID, _, err := s.Save(toolName, text); err == nil {
 			id = savedID
 		}
 	}
-	preview := fmt.Sprintf("%s\n\n… [输出过长：共 %d 行 / %d 字符 / %d 字节，中间部分已省略] …\n\n%s",
-		strings.TrimRight(head, "\n"), totalLines, totalRunes, totalBytes, strings.TrimLeft(tail, "\n"))
 	if id == "" {
 		return preview + "\n\n[提示：完整输出未能落盘，请缩小查询范围或改用 offset/head_limit 分页]"
 	}
@@ -181,11 +196,11 @@ func (s *OutputStore) GovernToolOutput(toolName, text string, maxChars, maxLineC
 		id, id)
 }
 
-// capLineLengths truncates every line longer than maxRunes code points. It
-// returns the original string untouched when no line exceeds the cap.
-func capLineLengths(text string, maxRunes int) string {
+// capLineLengths truncates every line longer than maxRunes code points and
+// reports whether anything changed.
+func capLineLengths(text string, maxRunes int) (string, bool) {
 	if maxRunes <= 0 || text == "" {
-		return text
+		return text, false
 	}
 	var b strings.Builder
 	written := 0
@@ -210,10 +225,10 @@ func capLineLengths(text string, maxRunes int) string {
 		lineStart = i + 1
 	}
 	if !changed {
-		return text
+		return text, false
 	}
 	b.WriteString(text[written:])
-	return b.String()
+	return b.String(), true
 }
 
 // tailPreview returns the last maxBytes of text starting on a rune and line
