@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
@@ -58,4 +59,33 @@ close access f`, dst)
 	}
 	_ = os.Remove(dst)
 	return "", fmt.Errorf(i18n.T("未检测到剪贴板图片（macOS 可装 pngpaste，Linux 可装 wl-paste/xclip）"))
+}
+
+// ReadClipboardText returns the clipboard as UTF-8 text using the platform
+// clipboard tool, keeping Ctrl+V usable in terminals that do not deliver
+// bracketed paste.
+func ReadClipboardText() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	switch runtime.GOOS {
+	case "darwin":
+		if out, err := exec.CommandContext(ctx, "pbpaste").Output(); err == nil {
+			return NormalizePasteText(string(out)), nil
+		}
+	default:
+		if bin, err := exec.LookPath("wl-paste"); err == nil {
+			if out, err := exec.CommandContext(ctx, bin, "--no-newline", "--type", "text/plain").Output(); err == nil {
+				return NormalizePasteText(string(out)), nil
+			}
+			if out, err := exec.CommandContext(ctx, bin, "--no-newline").Output(); err == nil {
+				return NormalizePasteText(string(out)), nil
+			}
+		}
+		if bin, err := exec.LookPath("xclip"); err == nil {
+			if out, err := exec.CommandContext(ctx, bin, "-selection", "clipboard", "-o").Output(); err == nil {
+				return NormalizePasteText(string(out)), nil
+			}
+		}
+	}
+	return "", fmt.Errorf(i18n.T("未检测到剪贴板文本（macOS 使用 pbpaste，Linux 可装 wl-paste/xclip）"))
 }

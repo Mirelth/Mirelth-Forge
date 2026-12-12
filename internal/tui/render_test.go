@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 )
 
 func statusTestMeta() HeaderMeta {
@@ -55,5 +57,102 @@ func TestStatusBarKeepsSandboxBadgeWhenNarrow(t *testing.T) {
 	label := "sb:" + security.SandboxStatusLabel()
 	if !strings.Contains(plain, label) {
 		t.Fatalf("narrow status bar must keep the sandbox badge %q:\n%s", label, plain)
+	}
+}
+
+func TestRenderToolOutputFoldsAndExpands(t *testing.T) {
+	m := NewModel(90, 60)
+	var body strings.Builder
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&body, "out-%02d\n", i)
+	}
+	m.AppendToolCall("bash")
+	m.AppendToolResult(body.String())
+
+	plain := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(plain, "⚙ bash") {
+		t.Fatalf("tool header missing:\n%s", plain)
+	}
+	if !strings.Contains(plain, "30 行") {
+		t.Fatalf("tool header must summarize the line count:\n%s", plain)
+	}
+	if !strings.Contains(plain, "已折叠") || !strings.Contains(plain, "Ctrl+O 展开") {
+		t.Fatalf("folded tool output must explain its state:\n%s", plain)
+	}
+	if !strings.Contains(plain, "out-00") || !strings.Contains(plain, "out-29") {
+		t.Fatalf("folded tool output must keep head and tail lines:\n%s", plain)
+	}
+	if strings.Contains(plain, "out-15") {
+		t.Fatalf("folded tool output must hide middle lines:\n%s", plain)
+	}
+
+	m.ToggleToolOutput()
+	expanded := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(expanded, "out-15") {
+		t.Fatalf("expanded tool output must show middle lines:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "已展开") || !strings.Contains(expanded, "Ctrl+O 收起") {
+		t.Fatalf("expanded tool output must explain its state:\n%s", expanded)
+	}
+}
+
+func TestRenderToolDiffReviewView(t *testing.T) {
+	body := "--- a/x.go\n+++ b/x.go\n@@ -1,3 +1,3 @@\n-old line\n+new line\n context\n"
+	m := NewModel(90, 40)
+	m.AppendToolCall("edit_file")
+	m.AppendToolResult(body)
+
+	wide, _, _ := Render(m, statusTestMeta())
+	if !strings.Contains(wide, "48;2;22;46;28m+new line") {
+		t.Fatalf("wide diff view must tint added lines:\n%q", wide)
+	}
+	if !strings.Contains(wide, "48;2;52;24;26m-old line") {
+		t.Fatalf("wide diff view must tint removed lines:\n%q", wide)
+	}
+	if plain := StripANSI(wide); !strings.Contains(plain, "+1") || !strings.Contains(plain, "−1") {
+		t.Fatalf("diff header must summarize +/- stats:\n%s", plain)
+	}
+
+	m.Width = 48
+	narrow, _, _ := Render(m, statusTestMeta())
+	if strings.Contains(narrow, "48;2;22;46;28") || strings.Contains(narrow, "48;2;52;24;26") {
+		t.Fatalf("narrow diff view must drop background tint:\n%q", narrow)
+	}
+	if !strings.Contains(narrow, "\x1b[32m+new line") || !strings.Contains(narrow, "\x1b[31m-old line") {
+		t.Fatalf("narrow diff view must keep +/- colors:\n%q", narrow)
+	}
+}
+
+func TestRenderApprovalPreviewColorizesDiff(t *testing.T) {
+	m := NewModel(90, 24)
+	m.Modal = &ApprovalState{
+		Prompt: tools.ApprovalPrompt{
+			ToolName: "edit_file",
+			Detail:   "x.go",
+			Preview:  "+new line\n-old line",
+		},
+	}
+	frame, _, _ := Render(m, statusTestMeta())
+	if !strings.Contains(frame, "48;2;22;46;28m+new line") || !strings.Contains(frame, "48;2;52;24;26m-old line") {
+		t.Fatalf("approval preview must use the colored diff view:\n%q", frame)
+	}
+}
+
+func TestRenderNarrowTerminalStaysWithinWidth(t *testing.T) {
+	m := NewModel(30, 24)
+	m.AppendEntry(RoleUser, "", "请把很长的工具输出折叠起来")
+	m.AppendEntry(RoleThought, "", "思考第一行\n思考第二行")
+	m.AppendToolCall("bash")
+	m.AppendToolResult(strings.Repeat("col-"+strings.Repeat("x", 40)+"\n", 20))
+	m.Todos = []tools.TodoItem{{Content: "实现折叠交互与窄终端降级", Status: "in_progress"}}
+
+	frame, row, col := Render(m, statusTestMeta())
+	for i, line := range strings.Split(frame, "\r\n") {
+		if w := DisplayWidth(StripANSI(line)); w > 30 {
+			t.Fatalf("line %d exceeds narrow width 30 (w=%d): %q", i, w, StripANSI(line))
+		}
+	}
+	if row < 1 || row > 24 || col < 1 || col > 30 {
+		t.Fatalf("cursor out of bounds on narrow terminal: row=%d col=%d", row, col)
 	}
 }

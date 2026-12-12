@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
@@ -31,4 +32,18 @@ func PasteClipboardImage(dataDir string) (string, error) {
 		return "", fmt.Errorf("%s", i18n.T("剪贴板图片保存失败"))
 	}
 	return dst, nil
+}
+
+// ReadClipboardText returns the clipboard as UTF-8 text via PowerShell
+// Get-Clipboard, keeping Ctrl+V usable on Windows consoles that do not deliver
+// bracketed paste. Output encoding is forced to UTF-8 so CJK text survives.
+func ReadClipboardText() (string, error) {
+	script := `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script).Output()
+	if err != nil {
+		return "", err
+	}
+	return NormalizePasteText(string(out)), nil
 }

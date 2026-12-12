@@ -31,12 +31,12 @@ func TestWidthAndWrappingCJK(t *testing.T) {
 func TestInputEditorOperationsAndHistory(t *testing.T) {
 	ed := NewInputEditor()
 	ed.InsertString("hello")
-	ed.MoveHome()
+	ed.MoveLineHome()
 	ed.InsertString("say ")
 	if ed.Text() != "say hello" || ed.Cursor() != 4 {
 		t.Fatalf("unexpected text/cursor: %q %d", ed.Text(), ed.Cursor())
 	}
-	ed.MoveEnd()
+	ed.MoveLineEnd()
 	ed.MoveLeft()
 	ed.KillToEnd()
 	if ed.Text() != "say hell" {
@@ -413,6 +413,43 @@ func TestHandleKeyEventInteractiveFlows(t *testing.T) {
 	}
 	if quit := handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlC}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner); !quit {
 		t.Fatal("second Ctrl+C within 1.5s should quit")
+	}
+}
+
+func TestInputEditorLineHomeEnd(t *testing.T) {
+	ed := NewInputEditor()
+	ed.InsertString("first line")
+	ed.InsertNewline()
+	ed.InsertString("second line")
+	if l, c := ed.CursorLineCol(); l != 1 || c != 11 {
+		t.Fatalf("expected cursor (1,11), got (%d,%d)", l, c)
+	}
+	if !ed.MoveLineHome() {
+		t.Fatal("MoveLineHome should move within the line")
+	}
+	if l, c := ed.CursorLineCol(); l != 1 || c != 0 {
+		t.Fatalf("expected cursor (1,0) after MoveLineHome, got (%d,%d)", l, c)
+	}
+	if ed.MoveLineHome() {
+		t.Fatal("MoveLineHome at line start must report no movement")
+	}
+	if !ed.MoveLineEnd() {
+		t.Fatal("MoveLineEnd should move within the line")
+	}
+	if l, c := ed.CursorLineCol(); l != 1 || c != 11 {
+		t.Fatalf("expected cursor (1,11) after MoveLineEnd, got (%d,%d)", l, c)
+	}
+	if ed.MoveLineEnd() {
+		t.Fatal("MoveLineEnd at line end must report no movement")
+	}
+	// The cursor never crosses the newline that ends the current line.
+	ed.MoveLineUp()
+	ed.MoveLineEnd()
+	if l, c := ed.CursorLineCol(); l != 0 || c != 10 {
+		t.Fatalf("expected cursor (0,10) on first line, got (%d,%d)", l, c)
+	}
+	if ed.Cursor() != 10 {
+		t.Fatalf("MoveLineEnd must stop before the newline, cursor=%d", ed.Cursor())
 	}
 }
 
