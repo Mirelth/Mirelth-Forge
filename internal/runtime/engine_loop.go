@@ -1,0 +1,535 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// advertisedRegistry returns the tools published to the model. With deferred
+// tool loading only core tools plus discovered ones are advertised; the full
+// registry stays available for slash commands and subagents.
+func (e *Engine) advertisedRegistry(reg *synth.ToolRegistry) *synth.ToolRegistry {
+	if !e.Cfg.DeferTools || reg == nil {
+		return reg
+	}
+	adv := synth.NewToolRegistry()
+	revealed := map[string]bool{}
+	for _, name := range e.Guard.RevealedTools() {
+		revealed[name] = true
+	}
+	for _, name := range reg.List() {
+		if !tools.CoreToolName(name) && !revealed[name] {
+			continue
+		}
+		if t, ok := reg.Get(name); ok {
+			_ = adv.Register(t)
+		}
+	}
+	return adv
+}
+
+// currentToolDefinitions returns the tool schemas for the next model request.
+// In deferred mode it re-derives the advertised registry from the guard's
+// revealed set. Revealed tools are registered into the existing registry
+// (instead of replacing it) so the running agent's toolkit and executor see
+// them as well.
+func (e *Engine) currentToolDefinitions() []synth.ToolDefinition {
+	if e == nil || e.Registry == nil || !config.ModelSupports(e.Cfg.Model, "tools") {
+		return nil
+	}
+	e.advertisedMu.Lock()
+	defer e.advertisedMu.Unlock()
+	if !e.Cfg.DeferTools {
+		return config.ToolDefinitionsFromRegistry(e.Registry.Definitions())
+	}
+	adv := e.advertised
+	if adv == nil {
+		adv = e.advertisedRegistry(e.Registry)
+		e.advertised = adv
+	}
+	if e.Guard != nil {
+		for _, name := range e.Guard.RevealedTools() {
+			if _, ok := adv.Get(name); ok {
+				continue
+			}
+			if t, ok := e.Registry.Get(name); ok {
+				_ = adv.Register(t)
+			}
+		}
+	}
+	return config.ToolDefinitionsFromRegistry(adv.Definitions())
+}
+
+// publishToolDefinitions hands the current schemas to providers that can
+// attach tools to a streaming request.
+func (e *Engine) publishToolDefinitions() {
+	sp, ok := e.Provider.(interface {
+		SetToolDefinitions([]synth.ToolDefinition)
+	})
+	if !ok {
+		return
+	}
+	sp.SetToolDefinitions(e.currentToolDefinitions())
+}
+
+// dynamicToolProvider republishes the advertised tool schemas before every
+// model request. Synth snapshots the run's toolkit definitions up front, so
+// without this a tool revealed by tool_search mid-turn would only appear on
+// the next RunTurn.
+type dynamicToolProvider struct {
+	synth.Provider
+	refresh func() []synth.ToolDefinition
+}
+
+func (p *dynamicToolProvider) publish() []synth.ToolDefinition {
+	if p.refresh == nil {
+		return nil
+	}
+	defs := p.refresh()
+	if sp, ok := p.Provider.(interface {
+		SetToolDefinitions([]synth.ToolDefinition)
+	}); ok {
+		sp.SetToolDefinitions(defs)
+	}
+	return defs
+}
+
+func (p *dynamicToolProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	p.publish()
+	return p.Provider.Stream(ctx, req)
+}
+
+func (p *dynamicToolProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	defs := p.publish()
+	if req != nil && defs != nil {
+		// Synth snapshots tool definitions at Run start; send the refreshed set so
+		// this call and the preceding stream share the same tools fingerprint
+		// (and providers that answer CallTools directly see mid-turn reveals).
+		cp := *req
+		cp.Tools = defs
+		req = &cp
+	}
+	return p.Provider.CallTools(ctx, req)
+}
+
+func (e *Engine) RebuildAgent() error {
+	reg, err := tools.RegisterAll(&e.Cfg, e.Guard, e.MCP, e.WASM.Tools)
+	if err != nil {
+		return err
+	}
+	advertised := e.advertisedRegistry(reg)
+	e.advertisedMu.Lock()
+	e.Registry = reg
+	e.advertised = advertised
+	e.advertisedMu.Unlock()
+
+	hooks := synth.NewHookManager()
+	sysPrompt := BuildSystemPrompt(e.Cfg)
+	opts := []synth.AgentOption{
+		synth.WithMaxTurns(e.Cfg.MaxTurns),
+		synth.WithTemperature(e.Cfg.Temperature),
+		synth.WithMemory(e.Memory),
+		synth.WithSessionID(e.MemorySessionID()),
+		synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
+		synth.WithHooks(hooks),
+		synth.WithCostTracker(e.Cost),
+	}
+	// Only advertise tools to models that declare tool-calling support. The
+	// registry stays available to slash commands and subagents regardless.
+	if config.ModelSupports(e.Cfg.Model, "tools") {
+		opts = append(opts, synth.WithToolkit(advertised))
+	}
+	// Publish the tool schemas to the provider so one streaming request can
+	// carry tools; the following CallTools is then answered from that stream.
+	e.publishToolDefinitions()
+	agentProvider := e.Provider
+	if e.Cfg.DeferTools {
+		// Refresh before every request so tools discovered by tool_search during
+		// this turn are advertised on the very next model request.
+		agentProvider = &dynamicToolProvider{Provider: e.Provider, refresh: e.currentToolDefinitions}
+	}
+	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
+	if err != nil {
+		return err
+	}
+	e.metaMu.Lock()
+	e.Agent = agent
+	e.sysPromptTokens = session.EstimateTokens(sysPrompt)
+	e.metaMu.Unlock()
+	if e.Tree != nil {
+		e.agentBranch = e.Tree.CurrentBranch
+	}
+	return nil
+}
+
+func sanitizeTurnError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := textutil.SanitizeFmtArtifacts(err.Error())
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
+}
+
+// RunTurn executes a single user turn through Synth's EventsSeq iterator while
+// expanding @refs/multimodal images and recording results in the nonlinear session Tree.
+
+func (e *Engine) RunTurn(
+	ctx context.Context,
+	userInput string,
+	imagePaths []string,
+	onToken func(string),
+	onThought func(string),
+	onTool func(name, detail string),
+) (*TurnOutput, error) {
+	turnStart := time.Now()
+	if e.goalDepth == 0 {
+		e.goalTurnSig = ""
+		if e.Cfg.GoalContinuations > 0 && e.Guard != nil && strings.TrimSpace(e.Guard.Goal()) != "" {
+			e.goalTurnSig = e.goalProgressSignature(ctx)
+		}
+	}
+	if e.Cfg.DeferTools && e.Guard.TakeRevealPending() {
+		if err := e.RebuildAgent(); err != nil {
+			return nil, err
+		}
+	}
+	e.Guard.ResetLastSnapshot()
+	if pre := tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookUserPromptSubmit, map[string]any{
+		"prompt": userInput,
+		"branch": e.Tree.CurrentBranch,
+	}); pre.Blocked {
+		return nil, fmt.Errorf(i18n.T("UserPromptSubmit hook 拦截：%s"), pre.Message)
+	}
+	if e.Tree != nil {
+		branchChanged := e.agentBranch != e.Tree.CurrentBranch
+		headDiverged := e.syncedHeadID != e.Tree.HeadID
+		if branchChanged {
+			if err := e.RebuildAgent(); err != nil {
+				return nil, err
+			}
+		}
+		if branchChanged || headDiverged {
+			_ = e.SyncMemoryFromTree(ctx)
+		}
+	}
+
+	// Auto-compact when estimated context exceeds 80% of the configured window
+	active := e.Tree.ActiveContextPath()
+	if e.Cfg.ContextLength > 0 && len(active) >= 6 {
+		est := e.Tree.EstimatedContextTokens() + session.EstimateTokens(BuildSystemPrompt(e.Cfg))
+		if est >= (e.Cfg.ContextLength*80)/100 {
+			if _, compacted, saved, cerr := e.Compact(ctx, ""); cerr == nil && compacted > 0 {
+				if onThought != nil {
+					onThought(fmt.Sprintf(i18n.T("[自动上下文压缩] 已归档 %d 条早期消息，释放约 %d tokens\n"), compacted, saved))
+				}
+				active = e.Tree.ActiveContextPath()
+			}
+		}
+	}
+
+	msg, refs, warnings, err := fctx.BuildUserMessage(e.Cfg.Cwd, userInput, imagePaths)
+	if err != nil {
+		return nil, err
+	}
+	if goal := e.Guard.Goal(); goal != "" {
+		msg.Content = "<session-goal>\n" + goal + "\n</session-goal>\n完成前请调用 goal(action=\"check\") 做独立达成判定。\n\n" + msg.Content
+	}
+	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
+		if block := e.recallMemoryBlock(userInput); block != "" {
+			msg.Content = block + "\n\n" + msg.Content
+			if onThought != nil {
+				onThought(i18n.T("[记忆召回] 已注入相关长期记忆\n"))
+			}
+		}
+	}
+	if msg.HasMultimodal() && !config.ModelSupports(e.Cfg.Model, "vision") {
+		warnings = append(warnings, i18n.T("当前模型未声明视觉输入能力，已忽略图片附件，仅使用文本上下文。"))
+		msg.ContentParts = nil
+	}
+	if msg.HasMultimodal() && e.Multimodal != nil {
+		// If the turn also references code files/directories, bridge vision into
+		// the full tool-capable Agent loop instead of bypassing coding tools.
+		hasCodeRef := false
+		for _, r := range refs {
+			if r.Kind == "file" || r.Kind == "dir" {
+				hasCodeRef = true
+				break
+			}
+		}
+		if !hasCodeRef {
+			return e.runMultimodalTurn(ctx, msg, userInput, imagePaths, active, refs, warnings, onToken)
+		}
+		if visionObs, verr := e.describeMultimodalParts(ctx, msg, userInput); verr == nil && strings.TrimSpace(visionObs) != "" {
+			if onThought != nil {
+				onThought(i18n.T("[视觉分析]\n") + visionObs + "\n")
+			}
+			msg.Content = "<attached-image-analysis>\n" + visionObs + "\n</attached-image-analysis>\n\n" + msg.Content
+			msg.ContentParts = nil
+		}
+	}
+
+	e.Tree.Append("user", userInput, "", 0, imagePaths...)
+
+	var answerBuf strings.Builder
+	var finalBuf strings.Builder
+	var completeText string
+	var thoughtBuf strings.Builder
+	toolCalls := 0
+	var streamErr error
+
+	for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
+		if evErr != nil {
+			streamErr = evErr
+			break
+		}
+		switch ev.Type {
+		case synth.StreamEventThought:
+			if ev.Content != "" {
+				thoughtBuf.WriteString(ev.Content)
+				if onThought != nil {
+					onThought(ev.Content)
+				}
+			}
+		case synth.StreamEventToken:
+			if ev.Content != "" {
+				answerBuf.WriteString(ev.Content)
+				finalBuf.WriteString(ev.Content)
+				if onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventToolCall:
+			toolCalls++
+			// Reset final-turn buffer so pre-tool-call narration or intermediate
+			// chatter is not concatenated onto the final assistant answer.
+			finalBuf.Reset()
+			if onTool != nil {
+				onTool("call", ev.Content)
+			}
+		case synth.StreamEventToolResult:
+			if onTool != nil {
+				onTool("result", ev.Content)
+			}
+		case synth.StreamEventComplete:
+			if c := strings.TrimSpace(ev.Content); c != "" {
+				completeText = c
+				if answerBuf.Len() == 0 && onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventError:
+			streamErr = fmt.Errorf("%s", ev.Content)
+		}
+	}
+
+	rawAnswer := strings.TrimSpace(finalBuf.String())
+	if toolCalls > 0 && completeText != "" {
+		rawAnswer = completeText
+	} else if rawAnswer == "" {
+		if completeText != "" {
+			rawAnswer = completeText
+		} else {
+			rawAnswer = strings.TrimSpace(answerBuf.String())
+		}
+	}
+	ans := dedupRepeatedAnswer(rawAnswer)
+
+	snapID := e.Guard.LastSnapshotID()
+	traj := e.Guard.TrajectorySnapshot()
+	if streamErr != nil || ctx.Err() != nil {
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
+		// Persist partial work and its usage. Without this an aborted turn
+		// (max turns, network failure, cancellation) leaves the session with
+		// only the user message, so the effort is lost on restart and /cost
+		// reports nothing for the tokens already spent.
+		if ans != "" {
+			e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+			e.syncedHeadID = e.Tree.HeadID
+		}
+		e.recordTurnUsage(msg.Content, ans)
+		_ = e.saveSession()
+		if e.Trace != nil {
+			sid, br, _ := e.Tree.SnapshotMeta()
+			_ = e.Trace.Record(TraceSpan{
+				TraceID:    sid,
+				Name:       "turn.run",
+				SessionID:  sid,
+				Branch:     br,
+				StartTime:  turnStart.UTC().Format(time.RFC3339Nano),
+				DurationMs: time.Since(turnStart).Milliseconds(),
+				Status:     "error",
+				Error:      textutil.SanitizeFmtArtifacts(streamErr.Error()),
+				Attributes: map[string]any{"provider": e.Cfg.Provider, "model": e.Cfg.Model, "toolCalls": toolCalls, "promptVersion": PromptVersion},
+			})
+		}
+		_ = telemetry.Record(e.Cfg.DataDir, "turn", map[string]any{
+			"status":        "error",
+			"durationMs":    time.Since(turnStart).Milliseconds(),
+			"toolCalls":     toolCalls,
+			"promptVersion": PromptVersion,
+			"provider":      e.Cfg.Provider,
+			"model":         e.Cfg.Model,
+		})
+		return &TurnOutput{
+			Answer:     answerBuf.String(),
+			Reasoning:  thoughtBuf.String(),
+			SnapshotID: snapID,
+			ToolCalls:  toolCalls,
+			Trajectory: traj,
+			Warnings:   warnings,
+			Refs:       refs,
+			Truncated:  true,
+			Reason:     textutil.SanitizeFmtArtifacts(streamErr.Error()),
+		}, sanitizeTurnError(streamErr)
+	}
+
+	_ = telemetry.Record(e.Cfg.DataDir, "turn", map[string]any{
+		"status":        "ok",
+		"durationMs":    time.Since(turnStart).Milliseconds(),
+		"toolCalls":     toolCalls,
+		"toolErrors":    traj.ToolErrors,
+		"promptVersion": PromptVersion,
+		"provider":      e.Cfg.Provider,
+		"model":         e.Cfg.Model,
+	})
+
+	e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+	e.syncedHeadID = e.Tree.HeadID
+	e.recordTurnUsage(msg.Content, ans)
+	_ = e.saveSession()
+	if e.Trace != nil {
+		sid, br, _ := e.Tree.SnapshotMeta()
+		var cacheRead, cacheCreate int
+		if csp, ok := e.Provider.(config.CacheStatsProvider); ok {
+			cs := csp.CacheStats()
+			cacheRead, cacheCreate = cs.CacheReadTokens, cs.CacheCreationTokens
+		}
+		_ = e.Trace.Record(TraceSpan{
+			TraceID:    sid,
+			Name:       "turn.run",
+			SessionID:  sid,
+			Branch:     br,
+			StartTime:  turnStart.UTC().Format(time.RFC3339Nano),
+			DurationMs: time.Since(turnStart).Milliseconds(),
+			Status:     "ok",
+			Attributes: map[string]any{
+				"provider":            e.Cfg.Provider,
+				"model":               e.Cfg.Model,
+				"promptVersion":       PromptVersion,
+				"toolCalls":           toolCalls,
+				"toolErrors":          traj.ToolErrors,
+				"duplicateReads":      traj.DuplicateReads,
+				"taintedEscalations":  traj.TaintedEscalations,
+				"redactedSecrets":     traj.RedactedSecrets,
+				"cacheReadTokens":     cacheRead,
+				"cacheCreationTokens": cacheCreate,
+			},
+		})
+	}
+	_ = tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookStop, map[string]any{
+		"sessionId":  e.Tree.ID,
+		"branch":     e.Tree.CurrentBranch,
+		"toolCalls":  toolCalls,
+		"snapshotId": snapID,
+	})
+	// Extract durable preferences/facts off the critical path. The write is
+	// best-effort: a failed extraction never affects the turn result.
+	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
+		e.rememberTurnAsync(userInput, ans)
+	}
+
+	out := &TurnOutput{
+		Answer:     ans,
+		Reasoning:  thoughtBuf.String(),
+		SnapshotID: snapID,
+		ToolCalls:  toolCalls,
+		Trajectory: traj,
+		Warnings:   warnings,
+		Refs:       refs,
+	}
+	if cont := e.autoContinueGoal(ctx, onToken, onThought, onTool); cont != nil {
+		out.Answer = strings.TrimSpace(out.Answer + "\n\n" + cont.Answer)
+		out.ToolCalls += cont.ToolCalls
+		out.SnapshotID = cont.SnapshotID
+		out.Truncated = cont.Truncated
+		out.Reason = cont.Reason
+	}
+	return out, nil
+}
+
+// dedupRepeatedAnswer collapses exact duplicated completions (e.g. A+"\n"+A or A+A)
+// that can occur when streaming relays echo a final assistant message twice.
+func dedupRepeatedAnswer(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) < 16 {
+		return s
+	}
+	if len(s)%2 == 0 {
+		half := len(s) / 2
+		if s[:half] == s[half:] {
+			return strings.TrimSpace(s[:half])
+		}
+	}
+	// Check repeated halves separated by whitespace/newlines
+	mid := len(s) / 2
+	for delta := -4; delta <= 4; delta++ {
+		idx := mid + delta
+		if idx <= 8 || idx >= len(s)-8 {
+			continue
+		}
+		left := strings.TrimSpace(s[:idx])
+		right := strings.TrimSpace(s[idx:])
+		if len(left) >= 8 && left == right {
+			return left
+		}
+	}
+	return s
+}
+
+func (e *Engine) recordTurnUsage(promptText, answerText string) {
+	if e.Tree == nil {
+		return
+	}
+	var inTok, outTok int
+	var costUSD float64
+	if e.Cost != nil {
+		recs := e.Cost.Records()
+		if len(recs) > e.costRecSeen {
+			for _, r := range recs[e.costRecSeen:] {
+				if r.AgentName == memoryExtractionAgent {
+					// Already booked directly by recordMemoryExtractionUsage.
+					continue
+				}
+				inTok += r.PromptTokens
+				outTok += r.CompletionTokens
+				costUSD += r.CostUSD
+			}
+			e.costRecSeen = len(recs)
+		}
+	}
+	if inTok == 0 && outTok == 0 {
+		inTok = session.EstimateTokens(promptText)
+		outTok = session.EstimateTokens(answerText)
+	}
+	if costUSD == 0 && (inTok > 0 || outTok > 0) {
+		costUSD = config.EstimateCostUSD(e.Cfg.Model, inTok, outTok, 0)
+	}
+	e.Tree.RecordUsage(inTok, outTok, costUSD)
+}
