@@ -48,6 +48,11 @@
 - **3 个离线守卫回归**：`regression-ptc-thenable-timeout`、`regression-windows-msys-launcher`、`regression-memory-secret-redaction`，不调用模型、无需网络，`go test ./internal/eval` 直接运行。
 - **自举工作流**：新增 `docs/self-bootstrap.md`，记录用 Forge 开发 Forge 的闭环与“真实卡点 → 离线回归/realworld 用例”的沉淀规则。
 
+### 重构与 TUI
+
+- **编排文件拆分**：`engine.go` 2323 → 499 行，拆出 `engine_loop.go`（535）、`engine_goal.go`（500）、`engine_compact.go`（460）、`engine_subagent.go`（395）；`registry.go` 1507 → 252 行，拆出 `registry_exec.go`（448）、`registry_approval.go`（373）、`registry_register.go`（250）、`registry_spawn.go`（233）；`cli.go` 1644 → 153 行、`cmd/forge/main.go` 1413 → 125 行，按职责拆为 `cli_*.go` 与 `main_*.go`（`cli_*` 最大 389，`main_flags.go` 468）。
+- **TUI 日常手感**：长工具输出默认折叠为摘要 + 首尾各 4 行，`Ctrl+O` 展开（上限 400 行）；彩色 Diff 审阅视图在窄终端去掉背景色；流式 token 按帧合并、相同帧去重；Windows/macOS/Linux 文本剪贴板回退与粘贴归一化（CRLF/NUL/括号标记）；多行输入 Home/End 行感知；窄终端 20 列下限与紧凑团队面板。
+
 ### 文档
 
 - 新增 `docs/run-code.md`、`docs/memory.md`、`docs/goal.md`、`docs/sandbox.md`、`docs/web-search.md`、`docs/self-bootstrap.md`。
@@ -55,7 +60,7 @@
 
 ### 测试
 
-- `go test ./internal/eval`、`go test ./internal/ptc`、`go test ./internal/session`、`go test ./internal/config -run TestIdleStreamTimesOut -count=3`、`go vet ./internal/eval`、`go build ./...` 通过。
+- `go test ./internal/eval ./internal/i18n`、`go test ./internal/ptc ./internal/session`、`go test ./internal/config -run TestIdleStreamTimesOut -count=3`、`go vet ./...`、`go build ./...` 通过（基于合并 `main` `a314ab7`）。
 - 新增 PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏的离线回归。
 
 

@@ -59,7 +59,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | **H1** | **高危（安全失实）** | `run_code` 工具描述宣称“只能访问工作目录，禁止联网”，但实现层直接通过 `exec.CommandContext` 在宿主机裸跑 `python`/`node`/`bash`，未套用 `security.PlanSandbox` 或网络隔离 | `internal/tools/run_code.go`（L27, L99-L106） | 误导模型与用户安全预期，存在宿主机越权读写与外联风险 |
 | **H2** | **高（测试红灯）** | `go test ./...` 未全绿：`TestIdleStreamTimesOut` 在 Windows 并发测试下失败（`idle watchdog too slow: 4.4381243s > 2.5s`） | `internal/config/stream_http_test.go`（L191-L193）、`internal/config/stream_http.go` | CI/本地测试基线不可信，掩盖流式传输超时真实回归 |
 | **H3** | **中（工具效率）** | 延迟工具模式（`--defer-tools`）下，`tool_search` 揭示的新工具仅标记为“下一回合起可用”，模型无法在同回合立即调用 | `internal/tools/tool_search.go`（L79-L85） | 每次发现工具强制多浪费 1 轮完整 LLM 往返与首字延迟 |
-| **H4** | **中（架构膨胀）** | 核心文件上帝化：单文件体量过大、职责高度耦合，后续叠加 PTC / Memory v2 / Goal 审计将显著放大改动风险 | `internal/runtime/engine.go`（53KB）、`cli.go`（52KB）、`internal/tools/registry.go`（44KB）、`internal/tui/app.go`（36KB） | 可读性下降，单元测试难以隔离，并行开发易冲突 |
+| **H4** | **中（架构膨胀）** | 核心文件上帝化：单文件体量过大、职责高度耦合，后续叠加 PTC / Memory v2 / Goal 审计将显著放大改动风险 | v0.7 基线：`internal/runtime/engine.go`、`cli.go`、`internal/tools/registry.go`、`internal/tui/app.go`；v0.8 已完成编排文件拆分 | 可读性下降，单元测试难以隔离，并行开发易冲突 |
 | **H5** | **低–中（仓库卫生）** | 根目录存在疑似命令误建的 `-p/` 目录、39MB 未清理编译产物 `forge.exe`，以及 `.tmp/`、`dist-docs/`、`dist-release/` 等混合产物 | 仓库根目录 | 易误提交大文件或污染源码检索与发布打包 |
 | **H6** | **中（搜索脆弱）** | 联网搜索 `web_search` 仅依赖 DuckDuckGo HTML 正则抓取，无多源回退、无结构化搜索 API 可选配置 | `internal/tools/web_search.go`（L33-L78） | 网络波动、验证码或 DDG 页面改版时联网能力直接不可用 |
 
@@ -68,7 +68,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 - **H1 已闭环**：JS PTC 主路径无宿主能力；宿主解释器按真实沙箱级别描述并在无隔离时强制审批。
 - **H2 已闭环**：空闲超时改为终止性错误，单测 3 次稳定通过。
 - **H3 已闭环**：`tool_search` 揭示的工具在同一回合的动态工具 schema 中生效。
-- **H4 未闭环**：核心文件仍未拆分，`engine.go`/`registry.go`/`cli.go`/`tui/app.go` 体量依旧偏大。
+- **H4 已闭环（编排文件）**：`engine.go` 2323→499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395（`c1caf02`）；`registry.go` 1507→252，`registry_exec.go` 448 为拆分后最大（`064dad1`）；`cli.go` 1644→153、`cmd/forge/main.go` 1413→125，`cli_*` 最大 389、`main_flags.go` 468（`1d1dd97`、`b9376fc`）。`tui/app.go` 仍为 UI 聚合文件（1464 行），TUI 手感由 `15ae3ab` 独立打磨。
 - **H5 已闭环**：`-p/` 已移除，根目录产物被 `.gitignore` 屏蔽；本地仍可能存在未入库的 `forge.exe`。
 - **H6 已闭环**：`web_search` 已有多后端链与自动降级，SearXNG 支持内网 opt-in。
 
@@ -196,13 +196,17 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
     4. 增加敏感输入字段（`type="password"`）读取自动 `[REDACTED]` 脱敏与单程序操作次数上限保护。
   - **实施记录**：`browser_observe` 合并 DOM 与 Accessibility 树，生成文档生命周期内稳定的 `@e1…` ref，定位优先级 ref → selector → role/name → text；`browser_program` 复用 PTC 的 goja 运行时执行 `page.goto/observe/click/fill/press/waitFor/extract/screenshot`，单次调用完成“导航→等待→操作→提取”。每程序默认 200 次操作（可调，最大 2000），墙钟默认 120s（最大 300s）；密码字段的 value 在 observe/extract/程序返回值中始终 `[REDACTED]`，输入不回显，且不提供 `evaluate`。网络仍走 CDP `Fetch.enable` 逐请求 SSRF 拦截。文档见 [browser.md](browser.md)。
 
-- [ ] **P2-3：上帝文件拆分与 TUI 日常手感打磨（部分完成：模块化拆分尚未开始）**
-  - **涉及文件**：`internal/runtime/engine.go`、`cli.go`、`internal/tools/registry.go`、`internal/tui/`
+- [x] **P2-3：上帝文件拆分与 TUI 日常手感打磨**
+  - **涉及文件**：`internal/runtime/engine.go`、`cli.go`、`internal/tools/registry.go`、`cmd/forge/main.go`、`internal/tui/`
   - **实施动作**：
-    1. **模块化拆分（未完成）**：将 `engine.go` 拆分为 `engine_loop.go`、`engine_compact.go`、`engine_goal.go`、`engine_subagent.go`；将 `registry.go` 按工具域拆分为独立注册文件；将 `cli.go` 的子命令处理与标志解析解耦；**现状**：`engine.go` 约 2323 行、`registry.go` 约 1507 行、`cli.go` 约 1644 行、`tui/app.go` 约 1464 行，尚未拆分，仍是后续改动风险。
-    2. **TUI 核心手感打磨（部分完成）**：长工具输出折叠/展开、彩色 Diff、流式输出与多行编辑/粘贴已有基础实现，但尚无系统性的长会话/高频流式基准与跨平台手感验收。
+    1. **模块化拆分（已完成）**：
+       - `engine.go` 2323 → **499 行**，拆出 `engine_loop.go`（535）、`engine_goal.go`（500）、`engine_compact.go`（460）、`engine_subagent.go`（395），提交 `c1caf02`。
+       - `registry.go` 1507 → **252 行**，拆出 `registry_exec.go`（448）、`registry_approval.go`（373）、`registry_register.go`（250）、`registry_spawn.go`（233），提交 `064dad1`。
+       - `cli.go` 1644 → **153 行**、`cmd/forge/main.go` 1413 → **125 行**，按职责拆为 `cli_*.go` 与 `main_*.go`；`cli_*` 最大 `cli_slash_session.go` 389 行、`cmd/forge` 最大 `main_flags.go` 468 行，提交 `1d1dd97`、`b9376fc`。
+       - `tui/app.go` 不在编排文件拆分范围，仍为 UI 聚合文件（1464 行）。
+    2. **TUI 核心手感打磨（已完成）**：提交 `15ae3ab`（`feat/p2-3d-tui-daily-polish`）实现长工具输出折叠/展开（`Ctrl+O`，默认保留首尾各 4 行，展开上限 400 行）、彩色 Diff 审阅视图（窄终端去掉背景色）、流式 token 合帧与相同帧去重、Windows/macOS/Linux 文本剪贴板回退与粘贴归一化（CRLF/NUL/括号标记）、多行输入 Home/End 行感知、窄终端 20 列下限与紧凑团队面板。
     3. **自举验证（已完成）**：建立“日常使用 Forge 开发与重构 Forge 自身”的工作流，把真实卡点沉淀为离线守卫回归与 `realworld` 用例；见 [self-bootstrap.md](self-bootstrap.md)。
-  - **实施记录（P2-3e）**：新增自举工作流文档；在 `internal/eval/realworld.go` 增加 3 个离线回归：`regression-ptc-thenable-timeout`（thenable 死循环必须被超时中断）、`regression-windows-msys-launcher`（Git Bash 启动器必须按 MSYS 识别并降级）、`regression-memory-secret-redaction`（记忆内容脱敏、密钥证据条目丢弃），`go test ./internal/eval` 可离线运行。roadmap/README/CHANGELOG 与 PTC、Memory v2、Goal/ask_user、沙箱、浏览器、搜索文档一并统一。
+  - **实施记录（P2-3e）**：基于合并 `main`（`a314ab7`）重新测量行数；新增自举工作流文档；在 `internal/eval/realworld.go` 增加 3 个离线回归：`regression-ptc-thenable-timeout`（thenable 死循环必须被超时中断）、`regression-windows-msys-launcher`（Git Bash 启动器必须按 MSYS 识别并降级）、`regression-memory-secret-redaction`（记忆内容脱敏、密钥证据条目丢弃），`go test ./internal/eval` 可离线运行。roadmap/README/CHANGELOG 与 PTC、Memory v2、Goal/ask_user、沙箱、浏览器、搜索文档一并统一。
 
 
 **P2 验收标准（DoD）**：
@@ -210,7 +214,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 - 浏览器工具可在单次调用内完成登录前页面交互、等待异步渲染并提取结构化数据；
 - 核心单文件代码行数回归合理区间（核心编排文件均控制在 400–600 行以内），TUI 日常自举编码流畅稳定。
 
-**当前状态**：Landlock 文件隔离已落地（UDP 边界见上）；浏览器程序化与密码脱敏已完成；核心文件拆分**未完成**（仍远超 400–600 行），因此 P2-3 保持未勾选。
+**当前状态**：Landlock 文件隔离已落地（UDP 边界见上）；浏览器程序化与密码脱敏已完成；编排文件拆分完成，按合并后 `main` 实测：`engine.go` 499、`engine_loop.go` 535、`engine_goal.go` 500、`engine_compact.go` 460、`engine_subagent.go` 395，`registry.go` 252、`registry_exec.go` 448 为 registry 族最大，`cli.go` 153、`cli_slash_session.go` 389 为 cli 族最大，`cmd/forge/main.go` 125、`main_flags.go` 468 为 cmd 族最大，均在 400–600 行目标内或以下；TUI 手感打磨见 `15ae3ab`。因此 P2-3 三项全部勾选。
 
 ---
 
@@ -220,7 +224,7 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | --- | --- | --- | --- | --- |
 | **P0 止血收敛** | 已完成（4/4） | 第 1 周 | `run_code` 安全对齐、流式单测修绿、`tool_search` 同回合生效、多源 `web_search`、仓库清理 | `go test ./... -count=1` 全绿；无虚假安全声明 |
 | **P1 能力跃升** | 已完成（4/4，真实模型基线待 Key） | 第 2–4 周 | `realworld` 评测套件、纯 Go 真 PTC 沙箱、Memory v2 异步抽取整合、证据驱动 Goal + `ask_user` | 真实仓库基准上线且指标可对比；PTC 零 CGO 跑通 |
-| **P2 加固精进** | 部分完成（P2-1/P2-2 完成，P2-3 部分） | 第 5–8 周 | Landlock/Windows 隔离补齐、Browser `observe`/`ref`/多步脚本、核心代码拆分与 TUI 手感优化 | 跨平台沙箱状态透明；核心文件解耦；自举开发流畅 |
+| **P2 加固精进** | 已完成（3/3） | 第 5–8 周 | Landlock/Windows 隔离补齐、Browser `observe`/`ref`/多步脚本、核心代码拆分与 TUI 手感优化 | 跨平台沙箱状态透明；核心文件解耦；自举开发流畅 |
 
 ---
 
@@ -240,19 +244,18 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
 | P1-4 Goal + `ask_user` | 完成 | `internal/runtime/engine.go` 证据审计、预算、三连阻塞；TUI/CLI/RPC 对齐 |
 | P2-1 跨平台沙箱 | 完成（有边界） | Landlock 包装层、Windows 受限令牌与 MSYS 降级、TUI 状态标签 |
 | P2-2 浏览器程序化 | 完成 | `internal/browser/observe.go` / `program.go`，`observe_test.go` / `program_test.go` |
+| P2-3 模块化拆分 | 完成 | `c1caf02`（engine 2323→499）、`064dad1`（registry 1507→252）、`1d1dd97`/`b9376fc`（cli 1644→153、main 1413→125）；行数见上 |
+| P2-3 TUI 手感 | 完成 | TUI 打磨提交 `15ae3ab`（`feat/p2-3d-tui-daily-polish`）：折叠、Diff 审阅、合帧、粘贴归一化 |
 | P2-3 自举验证 | 完成 | `docs/self-bootstrap.md` + 3 个 `RealworldRegression` |
-| P2-3 模块化拆分 | **未完成** | 核心文件行数仍远超目标 |
-| P2-3 TUI 手感 | 部分 | 无系统性基准 |
 
 ### 本次验证命令
 
 ```bash
-go test ./internal/eval -count=1
+go test ./internal/eval ./internal/i18n -count=1
 go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v
-go test ./internal/ptc -count=1
-go test ./internal/session -run 'Test.*Memory|Test.*Redact' -count=1
+go test ./internal/ptc ./internal/session -count=1
 go test ./internal/config -run TestIdleStreamTimesOut -count=3
-go vet ./internal/eval
+go vet ./...
 go build ./...
 ```
 
@@ -264,8 +267,7 @@ go build ./...
 | Windows 无读隔离与网络隔离 | `run_code` 宿主解释器可读工作区外文件、可联网；受限令牌只隔离写入 | 每次调用强制人工审批；`approval=never`/`--yes` 直接拒绝；边界写入 [sandbox.md](sandbox.md) |
 | Windows `Everyone` 可写目录 | 写入受限令牌无法撤销 Everyone 写权限 | 作为平台 ACL 边界明示，不作为完整写隔离宣传 |
 | Landlock 无 UDP 限制 | 断网承诺不完整，DNS/QUIC 仍可用 | 不标 `net-off`；断网请求保留人工审批 |
-| 核心文件未拆分 | `engine.go`/`registry.go`/`cli.go`/`tui/app.go` 体量大，并行改动易冲突 | 列为 P2-3 未完成项，后续独立任务拆分 |
-| TUI 手感未量化 | 长输出、流式与多行编辑缺少跨平台基准 | 后续用真实会话与截图/延迟基准补验 |
+| `tui/app.go` 仍为 1464 行 | TUI 聚合层未被拆分，但与编排逻辑解耦；手感打磨已完成 | 若后续继续膨胀，再按 screen/state 拆分 |
 | 全仓 `go test ./...` 受外部条件影响 | 不能作为本机唯一绿灯判据 | 以 CI、分包含集与 `--eval` 门禁组合验证 |
 
 ### 文档一致性

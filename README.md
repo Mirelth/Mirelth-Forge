@@ -304,7 +304,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 ## 全屏终端 TUI 与快捷键
 
-直接运行 `forge` 默认进入零 CGO 全屏备用屏幕 TUI（支持 Windows Terminal / macOS / Linux，也可通过 `--no-tui` 回退为轻量行式 REPL）：
+直接运行 `forge` 默认进入零 CGO 全屏备用屏幕 TUI（支持 Windows Terminal / macOS / Linux，也可通过 `--no-tui` 回退为轻量行式 REPL）。长工具输出默认折叠为摘要 + 首尾上下文（`Ctrl+O` 展开），审批与 `/diff` 使用彩色 Diff 审阅视图；流式 token 合帧去重，粘贴文本会先归一化 CRLF/NUL 与括号标记，避免误触发快捷键：
 
 | 快捷键 | 作用 |
 | --- | --- |
