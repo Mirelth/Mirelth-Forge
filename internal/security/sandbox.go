@@ -43,6 +43,19 @@ type SandboxOptions struct {
 	ExtraWritable []string
 }
 
+// HasRealIsolation reports whether the plan wraps the command in an OS sandbox
+// that enforces filesystem isolation and, when Network=false, network isolation.
+// Plans without a launcher (Landlock probe, Windows Job Object, unsupported)
+// only describe hints or process-tree cleanup and must not be presented as
+// real isolation.
+func (p SandboxPlan) HasRealIsolation() bool {
+	switch p.Kind {
+	case SandboxSeatbelt, SandboxBubblewrap:
+		return p.File != ""
+	}
+	return false
+}
+
 func isInsideDir(base, target string) bool {
 	if base == "" || target == "" {
 		return false
@@ -176,7 +189,12 @@ func SeatbeltProfile(opts SandboxOptions) string {
 }
 
 func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
-	kind := DetectSandbox()
+	return planSandboxForKind(DetectSandbox(), command, opts)
+}
+
+// planSandboxForKind builds the plan for an already-detected kind. It is split
+// out so tests can assert each isolation level deterministically.
+func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) SandboxPlan {
 	switch kind {
 	case SandboxSeatbelt:
 		netLabel := "禁止"
@@ -231,17 +249,17 @@ func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
 	case SandboxLandlock:
 		return SandboxPlan{
 			Kind: kind,
-			Note: fmt.Sprintf("OS 沙箱：Linux Landlock LSM (ABI v%d) 就绪 + 敏感环境变量剥离（未检测到 bwrap，命令安全结合审批与快照）", DetectLandlockABI()),
+			Note: fmt.Sprintf("仅检测到 Linux Landlock LSM ABI v%d，未启用 Landlock 规则：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行", DetectLandlockABI()),
 		}
 	case SandboxJobObject:
 		return SandboxPlan{
 			Kind: kind,
-			Note: "OS 沙箱：Windows Job Object 进程树隔离 + 敏感环境变量剥离（文件写入依赖路径沙箱、审批与快照）",
+			Note: "仅提供 Windows 进程树清理（超时/取消时终止子进程），无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
 		}
 	default:
 		return SandboxPlan{
 			Kind: SandboxUnsupported,
-			Note: "无 OS 沙箱：未检测到 sandbox-exec / bwrap / Landlock，已启用敏感环境变量剥离，命令安全依赖审批与快照",
+			Note: "未检测到 sandbox-exec / bwrap / Landlock：无文件系统与网络隔离，仅剥离敏感环境变量，命令以当前用户权限执行",
 		}
 	}
 }
