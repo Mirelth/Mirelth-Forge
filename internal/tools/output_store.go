@@ -9,10 +9,20 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// Session-wide budget for tool results that reach the model. read_file and
+// read_tool_output enforce their own pagination and are exempt.
+const (
+	toolOutputMaxChars     = 50_000
+	toolOutputMaxLineChars = 2_000
+	toolOutputHeadBytes    = 4_000
+	toolOutputTailBytes    = 1_000
 )
 
 // OutputStore persists oversized tool outputs under <dataDir>/tool-outputs/
@@ -137,6 +147,89 @@ func (s *OutputStore) FormatOffloaded(toolName, fullText string, maxInlineBytes 
 	totalLines := strings.Count(fullText, "\n") + 1
 	return fmt.Sprintf("%s\n\n… [已省略中间部分；共 %d 行 / %d 字节，完整输出已落盘 id=%s] …\n\n%s\n\n[提示：调用 read_tool_output(id=%q, offset=1, limit=200) 或传入 grep 正则查阅完整日志]",
 		strings.TrimRight(head, "\n"), totalLines, totalBytes, id, strings.TrimLeft(tailRaw, "\n"), id)
+}
+
+// GovernToolOutput enforces the session-wide budget on a tool result before it
+// reaches the model: each line is capped at maxLineChars runes, and text longer
+// than maxChars runes is written to the OutputStore in exchange for a head+tail
+// preview plus a read_tool_output handle.
+func (s *OutputStore) GovernToolOutput(toolName, text string, maxChars, maxLineChars int) string {
+	text = capLineLengths(text, maxLineChars)
+	if maxChars <= 0 {
+		maxChars = toolOutputMaxChars
+	}
+	if utf8.RuneCountInString(text) <= maxChars {
+		return text
+	}
+	head, _ := textutil.TruncateBytes(text, toolOutputHeadBytes)
+	tail := tailPreview(text, toolOutputTailBytes)
+	totalLines := strings.Count(text, "\n") + 1
+	totalRunes := utf8.RuneCountInString(text)
+	totalBytes := len(text)
+	id := ""
+	if s != nil {
+		if savedID, _, err := s.Save(toolName, text); err == nil {
+			id = savedID
+		}
+	}
+	preview := fmt.Sprintf("%s\n\n… [输出过长：共 %d 行 / %d 字符 / %d 字节，中间部分已省略] …\n\n%s",
+		strings.TrimRight(head, "\n"), totalLines, totalRunes, totalBytes, strings.TrimLeft(tail, "\n"))
+	if id == "" {
+		return preview + "\n\n[提示：完整输出未能落盘，请缩小查询范围或改用 offset/head_limit 分页]"
+	}
+	return preview + fmt.Sprintf("\n\n[提示：完整输出已落盘 id=%q，可调用 read_tool_output(id=%q, offset=1, limit=200) 或传入 grep 正则查阅]",
+		id, id)
+}
+
+// capLineLengths truncates every line longer than maxRunes code points. It
+// returns the original string untouched when no line exceeds the cap.
+func capLineLengths(text string, maxRunes int) string {
+	if maxRunes <= 0 || text == "" {
+		return text
+	}
+	var b strings.Builder
+	written := 0
+	changed := false
+	lineStart := 0
+	for i := 0; i <= len(text); i++ {
+		if i < len(text) && text[i] != '\n' {
+			continue
+		}
+		line := text[lineStart:i]
+		if n := utf8.RuneCountInString(line); n > maxRunes {
+			if !changed {
+				changed = true
+				b.Grow(len(text) + 64)
+			}
+			b.WriteString(text[written:lineStart])
+			head, _ := textutil.TruncateRunes(line, maxRunes)
+			b.WriteString(head)
+			fmt.Fprintf(&b, " …[单行超长，已省略 %d 字符]", n-maxRunes)
+			written = i
+		}
+		lineStart = i + 1
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[written:])
+	return b.String()
+}
+
+// tailPreview returns the last maxBytes of text starting on a rune and line
+// boundary so the preview is readable.
+func tailPreview(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	tail := text[len(text)-maxBytes:]
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl < len(tail)-1 {
+		tail = tail[nl+1:]
+	}
+	return tail
 }
 
 func (s *OutputStore) Read(id string, offsetLine, limitLines int, grepPattern string) (string, error) {

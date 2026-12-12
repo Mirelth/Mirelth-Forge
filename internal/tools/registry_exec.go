@@ -145,6 +145,12 @@ func isUntrustedSourceTool(name string) bool {
 	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__")
 }
 
+// governanceExemptTool reports tools that enforce their own output budget
+// (pagination or offload) and therefore skip the session-wide cap.
+func governanceExemptTool(name string) bool {
+	return name == "read_file" || name == "read_tool_output"
+}
+
 func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
 	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "apply_patch" {
 		return true
@@ -434,6 +440,13 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			g.guard.consecutiveErrCount = 0
 			g.guard.mu.Unlock()
 		}
+	}
+
+	// 4. Session-wide output governance: cap the total characters and per-line
+	// length of every tool result before it reaches the model. read_file and
+	// read_tool_output already paginate themselves and are exempt.
+	if err == nil && res != nil && res.Content != "" && g.guard != nil && g.guard.Outputs != nil && !governanceExemptTool(name) {
+		res.Content = g.guard.Outputs.GovernToolOutput(name, res.Content, toolOutputMaxChars, toolOutputMaxLineChars)
 	}
 	g.guard.recordAudit(security.AuditEntry{
 		Tool:         name,
