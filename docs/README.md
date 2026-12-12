@@ -18,6 +18,12 @@
 | 编写 WASM 插件 | [plugin-authoring.md](plugin-authoring.md) |
 | 安装签名插件 | [plugins.md](plugins.md) |
 | 无头浏览器工具 | [browser.md](browser.md) |
+| 程序化工具调用 / run_code | [run-code.md](run-code.md) |
+| 长期记忆 v2 | [memory.md](memory.md) |
+| 目标续轮与 ask_user | [goal.md](goal.md) |
+| OS 沙箱级别与降级 | [sandbox.md](sandbox.md) |
+| 联网搜索与 SearXNG | [web-search.md](web-search.md) |
+| 用 Forge 开发 Forge | [self-bootstrap.md](self-bootstrap.md) |
 | 媒体生成与理解 | [media.md](media.md) |
 | 本地匿名遥测 | [telemetry.md](telemetry.md) |
 | 中英界面与语言切换 | [i18n.md](i18n.md) |

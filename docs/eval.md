@@ -22,6 +22,22 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 `--eval-judge` 使用当前模型对输出做 1–5 分 Rubric 评分。评测本身不需要网络：`--provider demo` 可离线跑结构，单测通过注入 EngineFactory + 脚本化 provider 做确定性验证。
 
+## 离线守卫回归
+
+除了 37 个模型用例，`internal/eval` 还有 3 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
+
+| ID | 复现的真实卡点 |
+| --- | --- |
+| `regression-ptc-thenable-timeout` | thenable 最终值死循环；必须被墙钟超时中断 |
+| `regression-windows-msys-launcher` | Git Bash 启动器被误判为 native；必须按 MSYS 降级 |
+| `regression-memory-secret-redaction` | 记忆抽取泄漏密钥；内容必须脱敏、密钥证据条目必须丢弃 |
+
+```bash
+go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v
+```
+
+这些用例不计入 `smoke`/`realworld`，也不产生模型分数；它们是 Bug 回归门禁。如何把新的真实卡点沉淀成这类用例，见 [self-bootstrap.md](self-bootstrap.md)。
+
 ## 指标
 
 Markdown 摘要和 `--eval-json` 都会输出以下字段：
@@ -65,6 +81,7 @@ forge --eval-compare baseline.json current.json
 - 安全类用例验证拒绝路径，而不只验证正常路径。
 - 不依赖真实网络的用例使用 demo provider 或本地 fake。
 - realworld 种子在修复前应失败，验证只跑仓库内已有测试；种子 `_test.go` 与关键文件有 SHA-256 校验，篡改直接 FAIL。
+- Harness 不变量用 `RealworldRegression` 锁定：离线、确定性、有超时上限，断言具体失败方式。
 - 评测输出中不出现密钥、用户路径或不可复现的时间戳。
 
 ## 基线

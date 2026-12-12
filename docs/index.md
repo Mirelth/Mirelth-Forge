@@ -22,13 +22,19 @@ title: Forge 文档
 | 常见错误 | [troubleshooting](troubleshooting.md) |
 | 插件编写 / 安装 | [plugin-authoring](plugin-authoring.md) · [plugins](plugins.md) |
 | 浏览器工具 | [browser](browser.md) |
+| 程序化工具调用 / run_code | [run-code](run-code.md) |
+| 长期记忆 v2 | [memory](memory.md) |
+| 目标续轮与 ask_user | [goal](goal.md) |
+| OS 沙箱级别与降级 | [sandbox](sandbox.md) |
+| 联网搜索与 SearXNG | [web-search](web-search.md) |
+| 自举开发工作流 | [self-bootstrap](self-bootstrap.md) |
 | 本地遥测 | [telemetry](telemetry.md) |
 | 中英界面 | [i18n](i18n.md) |
 | 十个端到端流程 | [cookbook](cookbook/README.md) |
 
 ## 联网搜索（web_search）
 
-`web_search` 使用统一后端链：显式配置的后端优先，其后是其它已配置后端，最终以免密钥 DuckDuckGo 兜底。单个后端失败或返回空结果会自动降级，全部失败时才报错并汇总各后端原因；输出标明实际使用的 `backend`。
+`web_search` 使用统一后端链：显式配置的后端优先，其后是其它已配置后端，最终以免密钥 DuckDuckGo 兜底。单个后端失败或返回空结果会自动降级，全部失败时才报错并汇总各后端原因；输出标明实际使用的 `backend`。完整配置、SearXNG opt-in 与 SSRF 边界见 [web-search.md](web-search.md)。
 
 | config.json | 环境变量 | 说明 |
 | --- | --- | --- |

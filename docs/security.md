@@ -1,6 +1,6 @@
 # 安全模型
 
-Forge 的安全默认值是 fail-closed。理解这四层能解释绝大多数“为什么被拒绝”。
+Forge 的安全默认值是 fail-closed。理解这五层能解释绝大多数“为什么被拒绝”。
 
 ## 1. 路径沙箱
 
@@ -12,7 +12,22 @@ Forge 的安全默认值是 fail-closed。理解这四层能解释绝大多数�
 
 会话内可用 `/allow`、`/deny` 管理规则；`--save` 持久化到项目 `permissions.json`。
 
-## 3. 项目配置信任（SHA-256）
+## 3. OS 沙箱级别
+
+沙箱不是“有/没有”二值，Forge 只声明当前平台实际能落地的边界：
+
+| 级别 | 平台 | 隔离范围 |
+| --- | --- | --- |
+| `seatbelt` | macOS | 文件读（敏感目录拒绝）、写（工作目录+临时目录）、网络（默认拒绝） |
+| `bwrap+net-off` | Linux 有 bubblewrap | 只读根文件系统、工作目录可写、独立网络命名空间 |
+| `landlock` | Linux 无 bwrap | 文件读写规则；仅 TCP，UDP 不受限，因此不标 `net-off` |
+| `restricted-token` | Windows native 直接执行 | 仅写入隔离；读取与网络不隔离，`Everyone` 可写目录仍可写 |
+| `jobobject-only` | Windows shell / 降级 | 仅进程树清理，无文件系统与网络隔离 |
+| `unsupported` | 其它 | 无隔离 |
+
+工具描述、审批弹窗与 TUI 状态栏都显示实际级别；没有完整隔离时 `run_code` 的宿主解释器必须人工审批，`approval=never` / `--yes` 直接拒绝执行。完整边界、降级原因与平台差异见 [sandbox.md](sandbox.md)。
+
+## 4. 项目配置信任（SHA-256）
 
 以下项目级文件默认不生效，必须显式信任；文件内容变化后信任自动失效：
 
@@ -21,7 +36,7 @@ Forge 的安全默认值是 fail-closed。理解这四层能解释绝大多数�
 - `.forge/hooks.json`：`/hooks-trust`
 - `.forge/wasm/*`：`/wasm-trust`
 
-## 4. 污点追踪与脱敏
+## 5. 污点追踪与脱敏
 
 读取网页或外部 MCP 数据后，会话被标记为 tainted；后续写文件、联网或非只读命令会从 Allow 升级为 Ask。工具输出与导出内容会脱敏 API Key、Token、私钥与 `.env` 密钥。
 

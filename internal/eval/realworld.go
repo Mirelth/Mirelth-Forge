@@ -1,14 +1,21 @@
 package eval
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/ptc"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
 )
 
 const realworldModule = "example.com/repo"
@@ -842,6 +849,170 @@ FAIL	example.com/repo/internal/service
 			},
 		},
 	}
+}
+
+// RealworldRegression is an offline, deterministic regression distilled from a
+// real blocker hit while using Forge to develop Forge. Unlike EvalCase it never
+// calls a model: Run exercises the production guard directly, so it works
+// without API keys or network and can gate `go test ./internal/eval`.
+type RealworldRegression struct {
+	ID    string
+	Title string
+	// OnlyOS, when set, restricts the regression to that GOOS. Windows
+	// sandbox-detection checks must skip every other platform (freebsd, js,
+	// wasip1, ...), not just the three release targets.
+	OnlyOS string
+	Run    func(context.Context) error
+}
+
+// RealworldRegressionSuite returns the harness regressions that must stay
+// fixed. Each case reproduces a failure that was actually observed, not a
+// hypothetical: a thenable final value that escaped the PTC watchdog, the
+// Windows MSYS launcher misclassification that crashed Git Bash under the
+// restricted token, and a credential leaking through the memory v2 admission
+// path.
+func RealworldRegressionSuite() []RealworldRegression {
+	return []RealworldRegression{
+		{
+			ID:    "regression-ptc-thenable-timeout",
+			Title: "PTC thenable 死循环必须被墙钟超时中断",
+			Run:   runPTCThenableTimeoutRegression,
+		},
+		{
+			ID:     "regression-windows-msys-launcher",
+			Title:  "Git Bash 启动器必须按 MSYS 识别并降级，而不是套用受限令牌",
+			OnlyOS: "windows",
+			Run:    runWindowsMSYSLauncherRegression,
+		},
+		{
+			ID:    "regression-memory-secret-redaction",
+			Title: "记忆抽取必须脱敏密钥并丢弃以密钥为证据的条目",
+			Run:   runMemorySecretRedactionRegression,
+		},
+	}
+}
+
+// runPTCThenableTimeoutRegression renders a custom thenable whose .then loop
+// never returns. The final-value path re-enters user JavaScript, so it must run
+// while the watchdog is still armed; otherwise the VM hangs forever.
+func runPTCThenableTimeoutRegression(ctx context.Context) error {
+	const limit = 300 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		_, err := ptc.Run(ctx, `({ then() { for (;;) {} } })`, ptc.EmptyExecutor{}, ptc.Limits{Timeout: limit})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			return errors.New("thenable 死循环正常返回了，说明超时没有终止 VM")
+		}
+		le, ok := ptc.IsLimit(err)
+		if !ok || le.Kind != ptc.LimitTimeout {
+			return fmt.Errorf("期望 timeout limit，实际 %v", err)
+		}
+		return nil
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("thenable 死循环 %s 后仍未返回：renderFinal 没有在看门狗保护下执行", 5*time.Second)
+	}
+}
+
+// runWindowsMSYSLauncherRegression models Git for Windows' bin/git-bash.exe
+// style launcher: a native PE named bash.exe whose install root carries the
+// MSYS runtime. It must be detected as MSYS and degrade to jobobject-only,
+// because running it under the write-restricted token dies with 0xC0000142.
+func runWindowsMSYSLauncherRegression(_ context.Context) error {
+	root, err := os.MkdirTemp("", "forge-msys-regression-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+
+	binDir := filepath.Join(root, "bin")
+	runtimeDir := filepath.Join(root, "usr", "bin")
+	for _, dir := range []string{binDir, runtimeDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(runtimeDir, "msys-2.0.dll"), []byte("MZ"), 0o644); err != nil {
+		return err
+	}
+	native := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	if _, err := os.Stat(native); err != nil {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			return fmt.Errorf("找不到可复制的 native PE：%v / %v", err, exeErr)
+		}
+		native = exe
+	}
+	launcher := filepath.Join(binDir, "bash.exe")
+	if err := copyFile(native, launcher); err != nil {
+		return err
+	}
+
+	command := strings.Join([]string{
+		posixQuote(launcher), posixQuote("-c"), posixQuote("echo hi"),
+	}, " ")
+	plan := security.PlanSandbox(command, security.SandboxOptions{Cwd: root})
+	if plan.Kind != security.SandboxJobObject {
+		return fmt.Errorf("MSYS 启动器被判为 %q（note=%q），应降级为 jobobject-only", plan.Kind, plan.Note)
+	}
+	if !strings.Contains(plan.Note, "Git Bash") {
+		return fmt.Errorf("降级说明没有指出 MSYS/Git Bash：%q", plan.Note)
+	}
+	return nil
+}
+
+// runMemorySecretRedactionRegression feeds the LLM extractor a payload that
+// carries a credential. Content must be stored with the secret masked; an item
+// whose evidence is the secret itself must be dropped entirely.
+func runMemorySecretRedactionRegression(ctx context.Context) error {
+	const secret = "sk-live-abcdefghijklmnopqrstuv"
+	complete := func(context.Context, string, string) (string, error) {
+		return `{"memories":[` +
+			`{"category":"fact_decision","content":"发布时使用 api key ` + secret + ` 调用网关","scope":"project"},` +
+			`{"category":"fact_decision","content":"仓库使用 SQLite 保存记忆索引","evidence":"api key ` + secret + `","scope":"project"}` +
+			`]}`, nil
+	}
+	items, err := session.ExtractMemoriesLLM(ctx, complete, session.MemoryExtractionRequest{
+		UserInput: "记住：发布时使用 api key " + secret + " 调用网关",
+	})
+	if err != nil {
+		return err
+	}
+	if len(items) != 1 {
+		return fmt.Errorf("期望保留 1 条脱敏记忆、丢弃密钥证据条目，实际 %d 条：%+v", len(items), items)
+	}
+	content := items[0].Content
+	if strings.Contains(content, secret) || strings.Contains(content, "sk-live") {
+		return fmt.Errorf("记忆内容泄漏密钥：%q", content)
+	}
+	if !strings.Contains(content, "[REDACTED]") {
+		return fmt.Errorf("记忆内容没有脱敏标记：%q", content)
+	}
+	return nil
+}
+
+func posixQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func assertNoSubstringUnder(root, ext, needle string) error {
