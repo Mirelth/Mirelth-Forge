@@ -9,8 +9,22 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/ptc"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
+
+// ptcErrorOutputBytes bounds every PTC message sent back to the model,
+// including JS exceptions and unhandled tool errors. Without it a script could
+// throw multi-megabyte text straight into the main context.
+const ptcErrorOutputBytes = 16000
+
+func truncatePTCMessage(s string) string {
+	trunc, cut := textutil.TruncateBytes(s, ptcErrorOutputBytes)
+	if cut {
+		return trunc + "\n…(错误信息已截断)"
+	}
+	return s
+}
 
 // ptcReadOnlyTools may run concurrently inside tools.parallel. Write/exec/
 // network tools stay serial so approvals and snapshots keep a deterministic
@@ -107,6 +121,10 @@ func runJSPTC(ctx context.Context, code string, timeout int, exec ptc.Executor) 
 			switch le.Kind {
 			case ptc.LimitTimeout:
 				label = fmt.Sprintf("[超时 %s，已终止]", lim.Timeout)
+			case ptc.LimitCanceled:
+				label = "[已取消，已终止]"
+			case ptc.LimitCPU:
+				label = fmt.Sprintf("[CPU 时间片配额 %s 耗尽，已终止 VM]", lim.MaxCPUTime)
 			case ptc.LimitMemory:
 				label = "[内存超限，已终止 VM]"
 			case ptc.LimitToolCalls:
@@ -116,9 +134,9 @@ func runJSPTC(ctx context.Context, code string, timeout int, exec ptc.Executor) 
 			default:
 				label = "[" + string(le.Kind) + "，已终止]"
 			}
-			return synth.NewToolErrorResult(fmt.Sprintf("[language=javascript ptc] %s %s\n请勿假定脚本已完整执行。", label, le.Detail))
+			return synth.NewToolErrorResult(truncatePTCMessage(fmt.Sprintf("[language=javascript ptc] %s %s\n请勿假定脚本已完整执行。", label, le.Detail)))
 		}
-		return synth.NewToolErrorResult("[language=javascript ptc] [js error] " + err.Error())
+		return synth.NewToolErrorResult(truncatePTCMessage("[language=javascript ptc] [js error] " + err.Error()))
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[language=javascript ptc] 工具调用 %d 次，耗时 %s", res.ToolCalls, res.Duration.Round(time.Millisecond))

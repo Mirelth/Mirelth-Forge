@@ -23,6 +23,7 @@ const (
 	DefaultTimeout        = 60 * time.Second
 	MaxTimeout            = 300 * time.Second
 	DefaultMaxMemoryBytes = 128 << 20
+	DefaultMaxCPUTime     = 60 * time.Second
 	DefaultMaxToolCalls   = 200
 	DefaultMaxParallel    = 8
 	DefaultMaxResultBytes = 4 << 20
@@ -56,7 +57,9 @@ type LimitKind string
 
 const (
 	LimitTimeout   LimitKind = "timeout"
+	LimitCanceled  LimitKind = "canceled"
 	LimitMemory    LimitKind = "memory"
+	LimitCPU       LimitKind = "cpu"
 	LimitToolCalls LimitKind = "tool_calls"
 	LimitSource    LimitKind = "source"
 	LimitStore     LimitKind = "store"
@@ -84,7 +87,11 @@ func IsLimit(err error) (*LimitError, bool) {
 // Limits are the hard resource bounds applied to one program. Zero values fall
 // back to the Default* constants.
 type Limits struct {
-	Timeout        time.Duration
+	Timeout time.Duration
+	// MaxCPUTime is the CPU time-slice budget: the amount of wall time the VM
+	// may spend executing JavaScript (time blocked inside tool calls is not
+	// charged). It is the step-quota equivalent for pure-computation loops.
+	MaxCPUTime     time.Duration
 	MaxMemoryBytes int64
 	MaxToolCalls   int
 	MaxParallel    int
@@ -99,6 +106,7 @@ type Limits struct {
 func DefaultLimits() Limits {
 	return Limits{
 		Timeout:        DefaultTimeout,
+		MaxCPUTime:     DefaultMaxCPUTime,
 		MaxMemoryBytes: DefaultMaxMemoryBytes,
 		MaxToolCalls:   DefaultMaxToolCalls,
 		MaxParallel:    DefaultMaxParallel,
@@ -117,6 +125,12 @@ func (l Limits) normalized() Limits {
 	}
 	if l.Timeout > MaxTimeout {
 		l.Timeout = MaxTimeout
+	}
+	if l.MaxCPUTime <= 0 {
+		l.MaxCPUTime = DefaultMaxCPUTime
+	}
+	if l.MaxCPUTime > l.Timeout {
+		l.MaxCPUTime = l.Timeout
 	}
 	if l.MaxMemoryBytes <= 0 {
 		l.MaxMemoryBytes = d.MaxMemoryBytes
@@ -178,6 +192,9 @@ func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result
 		exec = EmptyExecutor{}
 	}
 	lim = lim.normalized()
+	if err := ctx.Err(); err != nil {
+		return nil, contextLimitError(ctx, lim)
+	}
 	if len(source) > lim.MaxSourceBytes {
 		return nil, &LimitError{
 			Kind:   LimitSource,
@@ -191,10 +208,11 @@ func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result
 	vm := goja.New()
 	vm.SetMaxCallStackSize(lim.MaxCallStack)
 
-	b := newBridge(vm, exec, runCtx, lim)
+	activity := &toolActivity{}
+	b := newBridge(vm, exec, runCtx, ctx, lim, activity)
 	b.install()
 
-	wd := newWatchdog(vm, lim)
+	wd := newWatchdog(vm, lim, runCtx, ctx, activity)
 	wd.start()
 
 	start := time.Now()
@@ -244,6 +262,15 @@ func firstLimit(errs ...*LimitError) *LimitError {
 		}
 	}
 	return nil
+}
+
+// contextLimitError distinguishes a caller cancellation (Ctrl+C, turn abort)
+// from the program's own wall-clock deadline.
+func contextLimitError(ctx context.Context, lim Limits) *LimitError {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return &LimitError{Kind: LimitCanceled, Detail: "脚本已取消（调用方 context 取消），已终止 VM"}
+	}
+	return &LimitError{Kind: LimitTimeout, Detail: fmt.Sprintf("脚本执行超过墙钟上限 %s，已终止 VM", lim.Timeout)}
 }
 
 // runtimeError turns a goja exception or interrupt into a readable error.

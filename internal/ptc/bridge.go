@@ -16,11 +16,13 @@ import (
 // Executor. All VM access happens on the Run goroutine; tools.parallel fan-out
 // goroutines only produce plain Go values.
 type bridge struct {
-	vm    *goja.Runtime
-	exec  Executor
-	ctx   context.Context
-	lim   Limits
-	store *valueStore
+	vm       *goja.Runtime
+	exec     Executor
+	ctx      context.Context
+	parent   context.Context
+	lim      Limits
+	store    *valueStore
+	activity *toolActivity
 
 	calls     atomic.Int64
 	truncated atomic.Bool
@@ -31,13 +33,15 @@ type bridge struct {
 	rejected map[*goja.Promise]string
 }
 
-func newBridge(vm *goja.Runtime, exec Executor, ctx context.Context, lim Limits) *bridge {
+func newBridge(vm *goja.Runtime, exec Executor, ctx, parent context.Context, lim Limits, activity *toolActivity) *bridge {
 	return &bridge{
 		vm:       vm,
 		exec:     exec,
 		ctx:      ctx,
+		parent:   parent,
 		lim:      lim,
 		store:    newValueStore(lim.MaxStoreBytes),
+		activity: activity,
 		rejected: map[*goja.Promise]string{},
 	}
 }
@@ -168,9 +172,20 @@ func (b *bridge) invoke(name string, args map[string]any, opts callOpts) goja.Va
 	if le := b.reserve(); le != nil {
 		return goja.Undefined()
 	}
-	res := b.exec.Execute(b.ctx, name, args)
-	if le := b.recordContextTimeout(); le != nil {
+	res := b.execute(name, args)
+	if le := b.recordContextLimit(); le != nil {
 		return goja.Undefined()
+	}
+	content := b.truncateResult(name, res.Content)
+	if res.IsError {
+		// A failed tool must never read as success: even when the caller asked
+		// for {store}, keep the JS error semantics and only cache the full text.
+		if opts.Store != "" {
+			if n, err := b.store.put(opts.Store, res.Content); err == nil {
+				panic(b.toolError(name, fmt.Sprintf("%s\n（错误全文已缓存到 %q：%d 字节，可用 load(%q) 读取）", content, opts.Store, n, opts.Store)))
+			}
+		}
+		panic(b.toolError(name, content))
 	}
 	if opts.Store != "" {
 		key := opts.Store
@@ -180,11 +195,15 @@ func (b *bridge) invoke(name string, args map[string]any, opts callOpts) goja.Va
 		}
 		return b.vm.ToValue(fmt.Sprintf("[结果已缓存到 %q：%d 字节，使用 load(%q) 读取]", key, n, key))
 	}
-	content := b.truncateResult(name, res.Content)
-	if res.IsError {
-		panic(b.toolError(name, content))
-	}
 	return b.vm.ToValue(content)
+}
+
+// execute runs one tool while marking the VM as blocked, so the CPU budget
+// does not charge time spent in approvals, shells or network calls.
+func (b *bridge) execute(name string, args map[string]any) ToolResult {
+	b.activity.enter()
+	defer b.activity.exit()
+	return b.exec.Execute(b.ctx, name, args)
 }
 
 func (b *bridge) truncateResult(name, content string) string {
@@ -208,7 +227,7 @@ func (b *bridge) toolError(name, msg string) *goja.Object {
 // throwing, so a retry loop cannot swallow the limit.
 func (b *bridge) reserve() *LimitError {
 	if b.ctx.Err() != nil {
-		return b.fail(&LimitError{Kind: LimitTimeout, Detail: "脚本已超时，工具调用被拒绝"})
+		return b.fail(b.ctxLimit())
 	}
 	if n := b.calls.Add(1); int(n) > b.lim.MaxToolCalls {
 		return b.fail(&LimitError{
@@ -227,11 +246,20 @@ func (b *bridge) fail(le *LimitError) *LimitError {
 	return le
 }
 
-func (b *bridge) recordContextTimeout() *LimitError {
+// ctxLimit maps a dead program context to the right limit kind: a caller
+// cancellation (Ctrl+C, turn abort) is not a wall-clock timeout and must say so.
+func (b *bridge) ctxLimit() *LimitError {
+	if b.parent != nil && b.parent.Err() != nil {
+		return &LimitError{Kind: LimitCanceled, Detail: "脚本已取消（调用方 context 取消），工具调用被终止"}
+	}
+	return &LimitError{Kind: LimitTimeout, Detail: "脚本已超时，已终止 VM"}
+}
+
+func (b *bridge) recordContextLimit() *LimitError {
 	if b.ctx.Err() == nil {
 		return nil
 	}
-	return b.fail(&LimitError{Kind: LimitTimeout, Detail: "脚本已超时，已终止 VM"})
+	return b.fail(b.ctxLimit())
 }
 
 func (b *bridge) limitError() *LimitError {
@@ -315,10 +343,11 @@ func (b *bridge) parallel(call goja.FunctionCall) goja.Value {
 				results[i] = parallelResult{err: le.Error()}
 				return
 			}
-			res := b.exec.Execute(b.ctx, it.name, it.args)
+			res := b.execute(it.name, it.args)
 			if b.ctx.Err() != nil {
-				b.fail(&LimitError{Kind: LimitTimeout, Detail: "脚本已超时，已终止 VM"})
-				results[i] = parallelResult{err: "脚本已超时"}
+				le := b.ctxLimit()
+				b.fail(le)
+				results[i] = parallelResult{err: le.Detail}
 				return
 			}
 			if res.IsError {

@@ -303,3 +303,83 @@ func TestConsoleAndFinalValueOutput(t *testing.T) {
 		t.Fatalf("unexpected output: %q", res.Output)
 	}
 }
+
+func TestContextCancelInterruptsVM(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := Run(ctx, `let n = 0; while (true) { n = (n + 1) % 1000; }`, exec, Limits{Timeout: 30 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCanceled {
+		t.Fatalf("expected canceled limit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancellation did not interrupt promptly: %s", elapsed)
+	}
+}
+
+func TestContextCancelDuringToolCall(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A"})
+	exec.delay = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := Run(ctx, `tools.read_file({path: "a.txt"})`, exec, Limits{Timeout: 30 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCanceled {
+		t.Fatalf("expected canceled limit during tool call, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancellation waited for the tool: %s", elapsed)
+	}
+}
+
+func TestCPUTimeBudgetInterruptsPureComputation(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	start := time.Now()
+	_, err := Run(context.Background(),
+		`let n = 0; while (true) { n = (n * 3 + 1) % 1000003; }`,
+		exec, Limits{MaxCPUTime: 150 * time.Millisecond, Timeout: 10 * time.Second})
+	le, ok := IsLimit(err)
+	if !ok || le.Kind != LimitCPU {
+		t.Fatalf("expected CPU budget limit, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("CPU budget took too long to fire: %s", elapsed)
+	}
+}
+
+func TestCPUBudgetIgnoresToolWait(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A"})
+	exec.delay = 80 * time.Millisecond
+	// 6 x 80ms of tool waiting exceeds the 200ms CPU budget if tool time were
+	// charged; the script must still complete.
+	res := runT(t, exec,
+		`let out = []; for (let i = 0; i < 6; i++) out.push(tools.read_file({path: "a.txt"})); out.length`,
+		Limits{MaxCPUTime: 200 * time.Millisecond, Timeout: 10 * time.Second})
+	if res.Output != "6" {
+		t.Fatalf("tool wait consumed the CPU budget: %q", res.Output)
+	}
+}
+
+func TestStoreOptionDoesNotSwallowToolErrors(t *testing.T) {
+	exec := newFakeExecutor(nil)
+	res := runT(t, exec, `
+try {
+  tools.bash({command: "echo hi"}, {store: "err"});
+  "no-error";
+} catch (e) {
+  [e.isError, e.message.indexOf("已缓存") >= 0, load("err")].join("|");
+}
+`, Limits{})
+	if res.Output != "true|true|fake bash" {
+		t.Fatalf("store must not turn a tool error into success: %q", res.Output)
+	}
+}

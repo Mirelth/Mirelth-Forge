@@ -19,14 +19,14 @@ import (
 
 const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处理、批量文件变换、计算），只产生一次工具往返。" +
 	"默认 language=javascript（别名 js）走 PTC 主路径：脚本在 Forge 进程内的纯 Go JS VM（goja，零 CGO）中执行，不启动宿主 python/node 进程；" +
-	"可用 tools.<name>(args) 调用 Forge 工具、Promise.all / tools.parallel([{tool,args},...]) 并发只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
+	"可用 tools.<name>(args) 调用 Forge 工具、Promise.all 做同步批量编排（顺序执行，无实际重叠）、tools.parallel([{tool,args},...]) 做真正并发的只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
 	"language=python/node/bash 仍在宿主解释器中运行，受 OS 沙箱与审批策略约束。"
 
 // runCodePTCDescription states the JS sandbox boundary: the VM itself has no
 // host capabilities, and every tool call re-enters the normal Guard path.
 const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.edit_file / tools.bash / tools.web_search 发起。" +
 	"这些调用与直接调用工具走完全相同的 Guard 路径：路径沙箱、审批策略（写文件与执行命令照常按规则询问）、写前快照与审计。" +
-	"资源上限：墙钟超时（默认 60s，上限 300s）、工具调用配额、内存上限、单次工具结果（4MB）与总输出（16KB 级）截断；超限会终止 VM 并返回明确错误。"
+	"资源上限：墙钟超时（默认 60s，上限 300s）、CPU 时间片配额（默认 60s，只在执行 JS 时计时）、工具调用配额、采样式内存上限（非硬上限，单次超大分配可能在采样前越过）、单次工具结果（4MB）与总输出（16KB 级）截断；超限会终止 VM 并返回明确错误。"
 
 // runCodePlanner resolves the OS sandbox plan for a run_code invocation.
 // It is injectable so tests can exercise both the real-sandbox wrapping path
