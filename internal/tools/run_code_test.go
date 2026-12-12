@@ -6,37 +6,239 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
-func TestRunCodePython(t *testing.T) {
-	if _, err := exec.LookPath("python"); err != nil {
-		if _, err := exec.LookPath("python3"); err != nil {
+func requirePython(t *testing.T) string {
+	t.Helper()
+	py, err := exec.LookPath("python")
+	if err != nil {
+		py3, e2 := exec.LookPath("python3")
+		if e2 != nil {
 			t.Skip("no python interpreter")
 		}
+		py = py3
 	}
+	return py
+}
+
+func runCodeTestConfig(t *testing.T) config.Config {
+	t.Helper()
 	dir := t.TempDir()
-	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Mode: config.ModeBuild, Yes: true, RunCode: true})
-	tool := newRunCodeTool(&cfg, nil)
-	raw, _ := json.Marshal(map[string]any{"language": "python", "code": "print(6*7)"})
+	return config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Mode: config.ModeBuild, Yes: true, RunCode: true})
+}
+
+func runCodeTestGuard(cfg *config.Config, confirm ConfirmFunc) *Guard {
+	return &Guard{Cfg: cfg, Policy: security.NewPolicy(cfg.Approval), Locks: synth.NewFileLockManager(), Confirm: confirm}
+}
+
+func executeRunCode(t *testing.T, tool *simpleTool, code string) *synth.ToolResult {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"language": "python", "code": code})
 	res, err := tool.Execute(context.Background(), raw)
 	if err != nil || res == nil {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("err=%v res=%v", err, res)
 	}
+	return res
+}
+
+func TestRunCodePython(t *testing.T) {
+	requirePython(t)
+	cfg := runCodeTestConfig(t)
+	var prompts int
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		prompts++
+		return ChoiceYes
+	})
+	// Force the unsandboxed path so this test exercises the host interpreter
+	// deterministically on every OS.
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: no isolation"}
+	})
+
+	res := executeRunCode(t, tool, "print(6*7)")
 	if res.IsError || !strings.Contains(res.Content, "42") {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if !strings.Contains(res.Content, "[exit 0]") {
 		t.Fatalf("missing exit marker: %s", res.Content)
 	}
+	if prompts != 1 {
+		t.Fatalf("unsandboxed execution must ask once, got %d prompt(s)", prompts)
+	}
 
-	raw, _ = json.Marshal(map[string]any{"language": "python", "code": "import sys; sys.exit(3)"})
-	res, _ = tool.Execute(context.Background(), raw)
+	res = executeRunCode(t, tool, "import sys; sys.exit(3)")
 	if !res.IsError || !strings.Contains(res.Content, "[exit 3]") {
 		t.Fatalf("non-zero exit not surfaced: %+v", res)
+	}
+}
+
+func TestRunCodeWrapsRealSandboxPlan(t *testing.T) {
+	py := requirePython(t)
+	cfg := runCodeTestConfig(t)
+	cfg.SandboxNetwork = true // run_code never grants network access
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("sandboxed execution must not require manual approval")
+		return ChoiceNo
+	})
+	var gotCommand string
+	var gotOpts security.SandboxOptions
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(command string, opts security.SandboxOptions) security.SandboxPlan {
+		gotCommand, gotOpts = command, opts
+		return security.SandboxPlan{
+			Kind: security.SandboxSeatbelt,
+			File: py,
+			Args: []string{"-c", "print('wrapped-ok')"},
+			Note: "test: real isolation",
+		}
+	})
+
+	res := executeRunCode(t, tool, "print(6*7)")
+	if res.IsError {
+		t.Fatalf("sandboxed run failed: %+v", res)
+	}
+	if !strings.Contains(res.Content, "wrapped-ok") {
+		t.Fatalf("plan.File/plan.Args were not used: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "42") {
+		t.Fatalf("raw interpreter ran instead of the sandbox plan: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "test: real isolation") {
+		t.Fatalf("sandbox note missing from output: %s", res.Content)
+	}
+	if gotOpts.Network {
+		t.Fatal("run_code must plan with Network=false")
+	}
+	if gotOpts.Cwd != cfg.Cwd || gotOpts.DataDir != cfg.DataDir {
+		t.Fatalf("unexpected sandbox options: %+v", gotOpts)
+	}
+	if len(gotOpts.ExtraWritable) != 1 {
+		t.Fatalf("script temp dir must be exposed to the sandbox, got %+v", gotOpts.ExtraWritable)
+	}
+	if !strings.Contains(gotCommand, gotOpts.ExtraWritable[0]) {
+		t.Fatalf("sandbox command does not reference the writable temp dir: %q", gotCommand)
+	}
+	if !strings.Contains(gotCommand, "script.py") {
+		t.Fatalf("sandbox command does not reference the script: %q", gotCommand)
+	}
+}
+
+func TestRunCodeUnisolatedDeniedByApproval(t *testing.T) {
+	requirePython(t)
+	cfg := runCodeTestConfig(t)
+	var prompts []ApprovalPrompt
+	guard := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
+		prompts = append(prompts, req)
+		return ChoiceNo
+	})
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxJobObject, Note: "test: no FS/network isolation"}
+	})
+
+	res := executeRunCode(t, tool, "print(6*7)")
+	if !res.IsError {
+		t.Fatalf("denied run must be an error result: %+v", res)
+	}
+	if !strings.Contains(res.Content, "已拒绝执行 run_code") {
+		t.Fatalf("missing refusal message: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "42") {
+		t.Fatalf("denied script executed anyway: %s", res.Content)
+	}
+	if len(prompts) != 1 {
+		t.Fatalf("expected exactly one approval prompt, got %d", len(prompts))
+	}
+	if prompts[0].ToolName != "run_code" || !strings.Contains(prompts[0].Detail, "无真实沙箱隔离") {
+		t.Fatalf("unexpected approval prompt: %+v", prompts[0])
+	}
+	if !strings.Contains(prompts[0].Preview, "test: no FS/network isolation") {
+		t.Fatalf("prompt must state the actual isolation level: %q", prompts[0].Preview)
+	}
+}
+
+func TestRunCodeUnisolatedFailsClosedWithoutConfirmer(t *testing.T) {
+	requirePython(t)
+	for _, tc := range []struct {
+		name  string
+		guard func(*config.Config) *Guard
+	}{
+		{"nil guard", func(*config.Config) *Guard { return nil }},
+		{"nil confirm", func(cfg *config.Config) *Guard { return runCodeTestGuard(cfg, nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := runCodeTestConfig(t)
+			tool := newRunCodeToolWithPlanner(&cfg, tc.guard(&cfg), func(string, security.SandboxOptions) security.SandboxPlan {
+				return security.SandboxPlan{Kind: security.SandboxUnsupported, Note: "test: unsupported"}
+			})
+			res := executeRunCode(t, tool, "print(6*7)")
+			if !res.IsError || !strings.Contains(res.Content, "已拒绝执行 run_code") {
+				t.Fatalf("must fail closed without a human confirmer: %+v", res)
+			}
+			if strings.Contains(res.Content, "42") {
+				t.Fatalf("script executed without approval: %s", res.Content)
+			}
+		})
+	}
+}
+
+func TestRunCodeTimeoutStillTerminates(t *testing.T) {
+	requirePython(t)
+	cfg := runCodeTestConfig(t)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	tool := newRunCodeToolWithPlanner(&cfg, guard, func(string, security.SandboxOptions) security.SandboxPlan {
+		return security.SandboxPlan{Kind: security.SandboxUnsupported, Note: "test: unsupported"}
+	})
+
+	raw, _ := json.Marshal(map[string]any{
+		"language": "python",
+		"code":     "import time; time.sleep(30)",
+		"timeout":  1,
+	})
+	start := time.Now()
+	res, err := tool.Execute(context.Background(), raw)
+	if err != nil || res == nil {
+		t.Fatalf("err=%v res=%v", err, res)
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Fatalf("timeout did not terminate the script promptly: %s", time.Since(start))
+	}
+	if !strings.Contains(res.Content, "[超时 1s，已终止]") {
+		t.Fatalf("timeout marker missing: %+v", res)
+	}
+}
+
+func TestRunCodeDescriptionStatesActualIsolation(t *testing.T) {
+	realDesc := runCodeDescription(security.SandboxPlan{
+		Kind: security.SandboxSeatbelt,
+		File: "sandbox-exec",
+		Note: "macOS Seatbelt（可写=工作目录+临时目录，网络=禁止）",
+	})
+	if !strings.Contains(realDesc, "脚本在 OS 沙箱内执行") {
+		t.Fatalf("real isolation not advertised: %s", realDesc)
+	}
+	if strings.Contains(realDesc, "没有真实的文件系统/网络 OS 隔离") {
+		t.Fatalf("real isolation described as unsandboxed: %s", realDesc)
+	}
+
+	for _, plan := range []security.SandboxPlan{
+		{Kind: security.SandboxJobObject, Note: "仅 Windows Job Object 进程树清理，无文件系统与网络隔离"},
+		{Kind: security.SandboxLandlock, Note: "仅检测到 Linux Landlock LSM ABI v1"},
+		{Kind: security.SandboxUnsupported},
+	} {
+		desc := runCodeDescription(plan)
+		if !strings.Contains(desc, "没有真实的文件系统/网络 OS 隔离") {
+			t.Fatalf("%s: actual isolation missing from description: %s", plan.Kind, desc)
+		}
+		if !strings.Contains(desc, "强制要求人工审批") {
+			t.Fatalf("%s: forced approval missing from description: %s", plan.Kind, desc)
+		}
+		if strings.Contains(desc, "只能访问工作目录") || strings.Contains(desc, "禁止联网") {
+			t.Fatalf("%s: retained false isolation promise: %s", plan.Kind, desc)
+		}
 	}
 }
 
