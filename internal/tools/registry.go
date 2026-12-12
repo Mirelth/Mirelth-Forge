@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,7 @@ type Guard struct {
 	consecutiveErrCount int
 	SubagentRunner      func(ctx context.Context, prompts []string) ([]string, error)
 	JudgeGoal           func(ctx context.Context, goal string) (bool, string, error)
+	AskUser             AskUserFunc
 	SubagentDispatch    func(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error)
 	AnalyzeImage        func(ctx context.Context, path, question string) (string, error)
 	TeamBoard           *team.Board
@@ -92,6 +94,20 @@ type Guard struct {
 	Browser             *browser.Session
 	computerAuthorized  bool
 	computerDenied      bool
+	goalBlocked         bool
+	goalBlockReason     string
+	cmdObs              []CommandObservation
+	workspaceMutations  int
+}
+
+// CommandObservation records one executed shell/script command so the goal
+// evaluator can audit real exit codes and output instead of trusting the model.
+type CommandObservation struct {
+	Tool       string    `json:"tool"`
+	Command    string    `json:"command"`
+	ExitCode   int       `json:"exitCode"`
+	OutputTail string    `json:"outputTail,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 func (g *Guard) ResetLastSnapshot() {
@@ -181,13 +197,16 @@ func toolCallSignature(name string, args map[string]any) string {
 	return name + "\x00" + string(b)
 }
 
-// SetGoal stores the session goal used by the goal tool.
+// SetGoal stores the session goal used by the goal tool. Setting a goal (even
+// an empty one, via clear) also clears the blocked state.
 func (g *Guard) SetGoal(goal string) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	g.goal = strings.TrimSpace(goal)
+	g.goalBlocked = false
+	g.goalBlockReason = ""
 	g.mu.Unlock()
 }
 
@@ -199,6 +218,113 @@ func (g *Guard) Goal() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.goal
+}
+
+// SetGoalBlocked marks the session goal as blocked and records why. Automatic
+// continuation stops until the goal is set again or cleared.
+func (g *Guard) SetGoalBlocked(reason string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.goalBlocked = true
+	g.goalBlockReason = strings.TrimSpace(reason)
+	g.mu.Unlock()
+}
+
+// GoalBlocked reports the blocked flag and its recorded reason.
+func (g *Guard) GoalBlocked() (bool, string) {
+	if g == nil {
+		return false, ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.goalBlocked, g.goalBlockReason
+}
+
+// RecordCommandObservation stores the exit code and output tail of a shell or
+// script tool call for the goal evaluator's evidence bundle.
+func (g *Guard) RecordCommandObservation(obs CommandObservation) {
+	if g == nil {
+		return
+	}
+	obs.Command = strings.TrimSpace(obs.Command)
+	if obs.Command == "" {
+		return
+	}
+	if trunc, ok := textutil.TruncateBytes(strings.TrimSpace(obs.OutputTail), 700); ok {
+		obs.OutputTail = trunc + "…"
+	}
+	if obs.At.IsZero() {
+		obs.At = time.Now()
+	}
+	g.mu.Lock()
+	g.cmdObs = append(g.cmdObs, obs)
+	if len(g.cmdObs) > 8 {
+		g.cmdObs = append([]CommandObservation(nil), g.cmdObs[len(g.cmdObs)-8:]...)
+	}
+	g.mu.Unlock()
+}
+
+// RecentCommandObservations returns up to n most recent observations, oldest
+// first.
+func (g *Guard) RecentCommandObservations(n int) []CommandObservation {
+	if g == nil || n <= 0 {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	start := len(g.cmdObs) - n
+	if start < 0 {
+		start = 0
+	}
+	return append([]CommandObservation(nil), g.cmdObs[start:]...)
+}
+
+// WorkspaceMutations counts successful write/edit/patch operations; it is part
+// of the goal loop's progress fingerprint.
+func (g *Guard) WorkspaceMutations() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.workspaceMutations
+}
+
+// recordCommandObservation parses the tool result's [exit N] header and keeps a
+// bounded tail of the output.
+func (g *Guard) recordCommandObservation(name string, args map[string]any, res *synth.ToolResult) {
+	command, _ := strArg(args, "command")
+	if name == "run_code" {
+		lang, _ := strArg(args, "language")
+		command = fmt.Sprintf("run_code(%s)", strings.TrimSpace(lang))
+	}
+	if strings.TrimSpace(command) == "" {
+		return
+	}
+	content := res.Content
+	exit := -1
+	if strings.HasPrefix(content, "[exit ") {
+		if idx := strings.IndexByte(content, ']'); idx > len("[exit ") {
+			if n, err := strconv.Atoi(strings.TrimSpace(content[len("[exit "):idx])); err == nil {
+				exit = n
+			}
+			if nl := strings.IndexByte(content, '\n'); nl >= 0 {
+				content = content[nl+1:]
+			} else {
+				content = ""
+			}
+		}
+	} else if !res.IsError {
+		exit = 0
+	}
+	g.RecordCommandObservation(CommandObservation{
+		Tool:       name,
+		Command:    command,
+		ExitCode:   exit,
+		OutputTail: content,
+	})
 }
 
 // RevealTool marks an optional tool as discovered; the engine advertises it
@@ -874,6 +1000,20 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			g.guard.mu.Unlock()
 		}
 	}
+	if g.guard != nil && res != nil && err == nil {
+		switch name {
+		case "bash", "run_code":
+			if !boolArg(args, "background") {
+				g.guard.recordCommandObservation(name, args, res)
+			}
+		case "write_file", "edit_file", "apply_patch":
+			if !res.IsError {
+				g.guard.mu.Lock()
+				g.guard.workspaceMutations++
+				g.guard.mu.Unlock()
+			}
+		}
+	}
 	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
 		var diagParts []string
 		for _, mp := range extractModifiedPaths(name, args) {
@@ -981,6 +1121,28 @@ func extractModifiedPaths(toolName string, args map[string]any) []string {
 // parallel research subagents (excludes mutating tools and spawn_agent to avoid recursion).
 func ReadOnlyTools(cfg *config.Config, guard *Guard) []synth.Tool {
 	return ScopedSubagentTools(cfg, guard, cfg.Cwd, true)
+}
+
+// EvaluatorReadOnlyTools builds the read-only verification toolset used by the
+// goal evaluator. It uses an isolated Guard clone so evaluator lookups are not
+// throttled by the agent's duplicate-call guard, do not mutate the agent's turn
+// metrics, and cannot trigger write approvals.
+func EvaluatorReadOnlyTools(cfg *config.Config, guard *Guard) []synth.Tool {
+	if cfg == nil {
+		return nil
+	}
+	subCfg := *cfg
+	clone := &Guard{Cfg: &subCfg}
+	if guard != nil {
+		clone.Policy = guard.Policy
+		clone.Confirm = guard.Confirm
+		clone.Locks = guard.Locks
+		clone.Snapshots = guard.Snapshots
+	}
+	if clone.Policy == nil {
+		clone.Policy = security.NewPolicy(config.ApprovalNever)
+	}
+	return ScopedSubagentTools(&subCfg, clone, subCfg.Cwd, true)
 }
 
 // ScopedSubagentTools constructs the guarded toolset for a subagent operating
@@ -1320,7 +1482,7 @@ func RegisterAll(
 		}
 	}
 	if guard != nil {
-		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard))
+		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard), newAskUserTool(guard))
 	}
 	for _, bt := range builtins {
 		wrapped := &guardedTool{inner: bt, readOnly: bt.readOnly, guard: guard}

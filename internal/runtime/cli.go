@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"io"
@@ -120,6 +121,7 @@ func PromptInteractiveConfirm(in io.Reader, out io.Writer) tools.ConfirmFunc {
 func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string, initialImages []string) int {
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: PromptInteractiveConfirm(os.Stdin, os.Stderr),
+		AskUser: tools.PromptAskUser(os.Stdin, os.Stderr),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, i18n.T("启动失败：%v\n"), err)
@@ -1195,6 +1197,176 @@ func memoryAutoState(on bool) string {
 		return i18n.T("已开启")
 	}
 	return i18n.T("已关闭")
+}
+
+// rpcSyncWriter serializes JSON-RPC frames written by both the server loop and
+// ask_user requests emitted from tool execution.
+type rpcSyncWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (w *rpcSyncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.w.Write(p)
+}
+
+// rpcAskIO multiplexes one JSON-RPC stream: responses addressed to ask-user-*
+// are routed to the suspended tool call, everything else is forwarded unchanged
+// to ServeRPCStream.
+type rpcAskIO struct {
+	reader   *io.PipeReader
+	writer   *rpcSyncWriter
+	mu       sync.Mutex
+	seq      int
+	waiters  map[string]chan rpcFrame
+	closed   bool
+	closedCh chan struct{}
+}
+
+func newRPCAskIO(in io.Reader, out io.Writer) *rpcAskIO {
+	pr, pw := io.Pipe()
+	x := &rpcAskIO{
+		reader:   pr,
+		writer:   &rpcSyncWriter{mu: &sync.Mutex{}, w: out},
+		waiters:  map[string]chan rpcFrame{},
+		closedCh: make(chan struct{}),
+	}
+	go x.pump(in, pw)
+	return x
+}
+
+func (x *rpcAskIO) pump(in io.Reader, pw *io.PipeWriter) {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := append([]byte(nil), sc.Bytes()...)
+		if x.route(line) {
+			continue
+		}
+		if _, err := pw.Write(append(line, '\n')); err != nil {
+			break
+		}
+	}
+	x.close()
+	_ = pw.Close()
+}
+
+func (x *rpcAskIO) route(line []byte) bool {
+	var frame rpcFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
+		return false
+	}
+	if frame.Method != "" || frame.ID == nil {
+		return false
+	}
+	id, ok := frame.ID.(string)
+	if !ok || !strings.HasPrefix(id, "ask-user-") {
+		return false
+	}
+	x.mu.Lock()
+	ch := x.waiters[id]
+	delete(x.waiters, id)
+	x.mu.Unlock()
+	if ch == nil {
+		return false
+	}
+	ch <- frame
+	return true
+}
+
+func (x *rpcAskIO) close() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.closed {
+		return
+	}
+	x.closed = true
+	close(x.closedCh)
+	for id, ch := range x.waiters {
+		close(ch)
+		delete(x.waiters, id)
+	}
+}
+
+func (x *rpcAskIO) ask(ctx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
+	x.mu.Lock()
+	if x.closed {
+		x.mu.Unlock()
+		return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
+	}
+	x.seq++
+	id := fmt.Sprintf("ask-user-%d", x.seq)
+	ch := make(chan rpcFrame, 1)
+	x.waiters[id] = ch
+	x.mu.Unlock()
+
+	payload, err := json.Marshal(rpcServerRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  "ask_user/request",
+		Params: map[string]any{
+			"question":      req.Question,
+			"options":       req.Options,
+			"allowFreeText": req.AllowFreeText,
+		},
+	})
+	if err == nil {
+		_, err = x.writer.Write(append(payload, '\n'))
+	}
+	if err != nil {
+		x.mu.Lock()
+		delete(x.waiters, id)
+		x.mu.Unlock()
+		return tools.AskUserResponse{SelectedIndex: -1}, err
+	}
+
+	remove := func() {
+		x.mu.Lock()
+		delete(x.waiters, id)
+		x.mu.Unlock()
+	}
+	select {
+	case <-ctx.Done():
+		remove()
+		return tools.AskUserResponse{SelectedIndex: -1}, ctx.Err()
+	case <-x.closedCh:
+		return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
+	case frame, ok := <-ch:
+		if !ok {
+			return tools.AskUserResponse{SelectedIndex: -1}, errors.New("RPC 客户端已断开，无法回答 ask_user")
+		}
+		if frame.Error != nil {
+			return tools.AskUserResponse{SelectedIndex: -1}, fmt.Errorf("RPC ask_user 失败：%s", frame.Error.Message)
+		}
+		var resp tools.AskUserResponse
+		if err := json.Unmarshal(frame.Result, &resp); err != nil {
+			return tools.AskUserResponse{SelectedIndex: -1}, fmt.Errorf("RPC ask_user 响应无效：%v", err)
+		}
+		return resp, nil
+	}
+}
+
+// ServeRPCWithAskUser runs the JSON-RPC server with a structured ask_user
+// bridge: the client receives ask_user/request and answers with a normal
+// JSON-RPC response carrying {answer, selectedIndex, freeText}.
+func ServeRPCWithAskUser(ctx context.Context, cfg config.Config) int {
+	x := newRPCAskIO(os.Stdin, os.Stdout)
+	eng, err := NewEngine(ctx, cfg, EngineOptions{
+		Confirm: func(_ tools.ApprovalPrompt) tools.ApprovalChoice { return tools.ChoiceNo },
+		AskUser: x.ask,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "RPC 初始化失败：%v\n", err)
+		return 1
+	}
+	defer eng.Close()
+	if err := ServeRPCStream(ctx, eng, x.reader, x.writer); err != nil {
+		fmt.Fprintf(os.Stderr, "RPC 错误：%v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []string) int {

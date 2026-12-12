@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -45,6 +47,69 @@ type turnDoneMsg struct {
 type approvalReqMsg struct {
 	prompt tools.ApprovalPrompt
 	reply  chan tools.ApprovalChoice
+}
+type askUserReqMsg struct {
+	req   tools.AskUserRequest
+	reply chan askUserReply
+}
+type askUserReply struct {
+	resp tools.AskUserResponse
+	err  error
+}
+
+// askUserPending associates the picker modal currently showing an ask_user
+// question with the blocked tool call and its UI-agnostic session state.
+var askUserPending sync.Map
+
+type pendingAskUser struct {
+	msg askUserReqMsg
+	ui  *tools.AskUserSession
+}
+
+func newAskUserPicker(req tools.AskUserRequest) *PickerState {
+	items := make([]PickerItem, 0, len(req.Options))
+	for i, opt := range req.Options {
+		items = append(items, PickerItem{ID: fmt.Sprintf("%d", i), Label: opt.Label, Detail: opt.Description})
+	}
+	hint := i18n.T("↑/↓ 选择 · Enter 确认 · Esc 取消")
+	if req.AllowFreeText {
+		hint = i18n.T("↑/↓ 选择 · 直接输入文字=自由回答 · Enter 确认 · Esc 取消")
+	}
+	return &PickerState{Kind: "ask_user", Title: req.Question, Hint: hint, Items: items}
+}
+
+func pendingAskFor(m *Model) *pendingAskUser {
+	if m.Picker == nil {
+		return nil
+	}
+	v, ok := askUserPending.Load(m.Picker)
+	if !ok {
+		return nil
+	}
+	pending, _ := v.(*pendingAskUser)
+	return pending
+}
+
+func resolveAskUser(m *Model, pending *pendingAskUser, resp tools.AskUserResponse, err error) {
+	if m.Picker == nil {
+		return
+	}
+	picker := m.Picker
+	m.Picker = nil
+	askUserPending.Delete(picker)
+	if pending == nil {
+		return
+	}
+	select {
+	case pending.msg.reply <- askUserReply{resp: resp, err: err}:
+	default:
+	}
+	switch {
+	case err != nil:
+		m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+	case resp.Answer != "":
+		m.AppendEntry(RoleNotice, "", "ask_user → "+resp.Answer)
+	}
 }
 
 // Run launches the zero-CGO full-screen terminal TUI powered by Mirelth-Synth v8.0.
@@ -136,9 +201,25 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 	}
 
+	askUserFn := func(actx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
+		reply := make(chan askUserReply, 1)
+		select {
+		case msgCh <- askUserReqMsg{req: req, reply: reply}:
+		case <-actx.Done():
+			return tools.AskUserResponse{SelectedIndex: -1}, actx.Err()
+		}
+		select {
+		case r := <-reply:
+			return r.resp, r.err
+		case <-actx.Done():
+			return tools.AskUserResponse{SelectedIndex: -1}, actx.Err()
+		}
+	}
+
 	var err error
 	eng, err = runtime.NewEngine(ctx, cfg, runtime.EngineOptions{
 		Confirm:           confirmFn,
+		AskUser:           askUserFn,
 		AllowUnconfigured: true,
 	})
 	if err != nil {
@@ -543,6 +624,18 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			} else {
 				m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply}
 			}
+		case askUserReqMsg:
+			immediateRender = true
+			if m.Picker != nil || m.Modal != nil || m.Setup != nil {
+				select {
+				case ev.reply <- askUserReply{err: errors.New("当前已有交互弹窗，无法展示 ask_user")}:
+				default:
+				}
+			} else {
+				p := newAskUserPicker(ev.req)
+				askUserPending.Store(p, &pendingAskUser{msg: ev, ui: tools.NewAskUserSession(ev.req)})
+				m.Picker = p
+			}
 		case turnDoneMsg:
 			immediateRender = true
 			if turnCancel != nil {
@@ -553,6 +646,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			if m.Modal != nil {
 				m.Modal.Reply <- tools.ChoiceNo
 				m.Modal = nil
+			}
+			if m.Picker != nil && m.Picker.Kind == "ask_user" {
+				resolveAskUser(m, pendingAskFor(m), tools.AskUserResponse{SelectedIndex: -1}, errors.New("本轮已结束，未收到回答"))
 			}
 			for _, q := range approvalQueue {
 				q.reply <- tools.ChoiceNo
@@ -741,20 +837,45 @@ func handleKeyEvent(
 		return false
 	}
 
-	// 1.5 Picker modal (/tree or /resume interactive selector)
+	// 1.5 Picker modal (/tree or /resume interactive selector, ask_user prompt)
 	if m.Picker != nil {
 		switch k.Kind {
 		case KeyEsc, KeyCtrlC:
+			if m.Picker.Kind == "ask_user" {
+				pending := pendingAskFor(m)
+				var err error
+				if pending != nil {
+					err = pending.ui.Cancel()
+				} else {
+					err = errors.New("用户取消了提问")
+				}
+				resolveAskUser(m, pending, tools.AskUserResponse{SelectedIndex: -1}, err)
+				return false
+			}
 			m.Picker = nil
 		case KeyUp:
-			if len(m.Picker.Items) > 0 {
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Prev()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
 				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
 			}
 		case KeyDown:
-			if len(m.Picker.Items) > 0 {
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Next()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
 				m.Picker.Idx = (m.Picker.Idx + 1) % len(m.Picker.Items)
 			}
 		case KeyEnter:
+			if m.Picker.Kind == "ask_user" {
+				handleAskUserEnter(m)
+				return false
+			}
 			if len(m.Picker.Items) > 0 {
 				sel := m.Picker.Items[m.Picker.Idx]
 				kind := m.Picker.Kind
@@ -790,12 +911,36 @@ func handleKeyEvent(
 				m.Picker = nil
 			}
 		case KeyBackspace:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil && pending.ui.Backspace() {
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
 			if m.Picker.Kind == "model" && len(m.Picker.Filter) > 0 {
 				rs := []rune(m.Picker.Filter)
 				m.Picker.Filter = string(rs[:len(rs)-1])
 				filterModelPicker(m.Picker)
 			}
+		case KeyPaste:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					for _, r := range strings.TrimRight(k.Text, "\r\n") {
+						if !pending.ui.TypeRune(r) {
+							break
+						}
+					}
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
 		case KeyRune:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil && pending.ui.TypeRune(k.Rune) {
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
 			if m.Picker.Kind == "model" {
 				m.Picker.Filter += string(k.Rune)
 				filterModelPicker(m.Picker)
@@ -1201,6 +1346,20 @@ func hydrateFromTree(eng *runtime.Engine, m *Model) {
 			m.AppendEntry(RoleNotice, i18n.T("上下文压缩摘要"), n.Content)
 		}
 	}
+}
+
+func handleAskUserEnter(m *Model) {
+	pending := pendingAskFor(m)
+	if pending == nil {
+		m.Picker = nil
+		return
+	}
+	resp, err := pending.ui.Confirm()
+	if err != nil {
+		m.StatusNote = err.Error()
+		return
+	}
+	resolveAskUser(m, pending, resp, nil)
 }
 
 func buildTreePicker(tree *session.Tree) *PickerState {

@@ -638,7 +638,7 @@ func run(args []string) int {
 		return 0
 	}
 	if rpcMode {
-		return runtime.ServeRPC(ctx, cfg)
+		return runtime.ServeRPCWithAskUser(ctx, cfg)
 	}
 	if acpMode {
 		return runtime.ServeACP(ctx, cfg)

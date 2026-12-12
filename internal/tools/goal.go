@@ -4,18 +4,104 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
+// GoalBudget is the explicit resource budget parsed from the goal text, e.g.
+// "30 分钟内完成", "最多 10 轮", "最多 20 次工具调用". Zero values mean unbounded.
+type GoalBudget struct {
+	MaxMinutes   int
+	MaxRounds    int
+	MaxToolCalls int
+}
+
+// Empty reports whether the goal text declared no explicit limits.
+func (b GoalBudget) Empty() bool {
+	return b.MaxMinutes == 0 && b.MaxRounds == 0 && b.MaxToolCalls == 0
+}
+
+// String renders the parsed budget for prompts and tool output.
+func (b GoalBudget) String() string {
+	var parts []string
+	if b.MaxMinutes > 0 {
+		parts = append(parts, fmt.Sprintf("%d 分钟", b.MaxMinutes))
+	}
+	if b.MaxRounds > 0 {
+		parts = append(parts, fmt.Sprintf("%d 轮", b.MaxRounds))
+	}
+	if b.MaxToolCalls > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次工具调用", b.MaxToolCalls))
+	}
+	if len(parts) == 0 {
+		return "未声明"
+	}
+	return strings.Join(parts, " · ")
+}
+
+var (
+	goalMinutesRe     = regexp.MustCompile(`(?i)(\d+)\s*(?:分钟|minutes?|mins?)`)
+	goalRoundsRe      = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合|rounds?|turns?)`)
+	goalRoundsInnerRe = regexp.MustCompile(`(?i)(\d+)\s*(?:轮|回合)(?:内|以内)`)
+	goalToolCallRe    = regexp.MustCompile(`(?i)(\d+)\s*(?:次\s*)?(?:工具调用|tool\s*calls?)`)
+	goalBudgetHint    = regexp.MustCompile(`(?i)(不要超过|不超过|最多|上限|预算|限制|budget|max(?:imum)?|up\s*to|at\s*most).{0,20}$`)
+)
+
+// ParseGoalBudget extracts explicit limits from goal text. Numbers are only
+// treated as budgets when the unit is unambiguous and, for rounds/tool calls,
+// a budget marker ("最多", "预算", "max", ...) or the "N 轮内" form is present.
+func ParseGoalBudget(goal string) GoalBudget {
+	var b GoalBudget
+	text := strings.TrimSpace(goal)
+	if text == "" {
+		return b
+	}
+	b.MaxMinutes = firstBudgetNumber(goalMinutesRe, text, false)
+	b.MaxRounds = firstBudgetNumber(goalRoundsRe, text, true)
+	if inner := firstBudgetNumber(goalRoundsInnerRe, text, false); inner > 0 && (b.MaxRounds == 0 || inner < b.MaxRounds) {
+		b.MaxRounds = inner
+	}
+	b.MaxToolCalls = firstBudgetNumber(goalToolCallRe, text, true)
+	return b
+}
+
+func firstBudgetNumber(re *regexp.Regexp, text string, requireMarker bool) int {
+	best := 0
+	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 {
+			continue
+		}
+		num, err := strconv.Atoi(text[m[2]:m[3]])
+		if err != nil || num <= 0 {
+			continue
+		}
+		if requireMarker {
+			prefixStart := m[0] - 16
+			if prefixStart < 0 {
+				prefixStart = 0
+			}
+			if !goalBudgetHint.MatchString(text[prefixStart:m[0]]) {
+				continue
+			}
+		}
+		if best == 0 || num < best {
+			best = num
+		}
+	}
+	return best
+}
+
 // newGoalTool exposes session-goal management plus an independent completion
 // evaluator, so the agent can ask "is this actually done?" instead of stopping
-// at "I think I am done".
+// at "I think I am done". The evaluator independently audits workspace evidence;
+// session-goal budgets and a blocked state are surfaced through get/check.
 func newGoalTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "goal",
-		desc:     "管理当前会话目标并做独立达成判定。action=set 设置目标，get 查看，check 让独立评估器判断目标是否真正完成，clear 清除。目标未达成时评估器会给出还缺什么。",
+		desc:     "管理当前会话目标并做独立达成判定。action=set 设置目标（可在文本中声明预算，如“30 分钟内”“最多 10 轮”“最多 20 次工具调用”），get 查看目标/预算/blocked 状态，check 让独立评估器结合 git 变更、命令退出码与测试输出判断目标是否真正完成（必要时会只读查证文件），clear 清除。目标未达成时评估器会给出还缺什么。",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -34,13 +120,28 @@ func newGoalTool(guard *Guard) *simpleTool {
 					return synth.NewToolErrorResult("action=set 需要 text 参数"), nil
 				}
 				guard.SetGoal(text)
-				return synth.NewToolResult("✓ 已设置会话目标：" + strings.TrimSpace(text)), nil
+				msg := "✓ 已设置会话目标：" + strings.TrimSpace(text)
+				if budget := ParseGoalBudget(text); !budget.Empty() {
+					msg += "\n解析到预算上限：" + budget.String()
+				}
+				return synth.NewToolResult(msg), nil
 			case "get", "":
 				goal := guard.Goal()
 				if goal == "" {
 					return synth.NewToolResult("(当前未设置会话目标)"), nil
 				}
-				return synth.NewToolResult(goal), nil
+				var sb strings.Builder
+				sb.WriteString(goal)
+				if budget := ParseGoalBudget(goal); !budget.Empty() {
+					sb.WriteString("\n预算上限：" + budget.String())
+				}
+				if blocked, reason := guard.GoalBlocked(); blocked {
+					sb.WriteString("\n状态：blocked（已停止自动续轮）")
+					if reason != "" {
+						sb.WriteString(" — " + reason)
+					}
+				}
+				return synth.NewToolResult(sb.String()), nil
 			case "clear":
 				guard.SetGoal("")
 				return synth.NewToolResult("已清除会话目标"), nil
@@ -48,6 +149,16 @@ func newGoalTool(guard *Guard) *simpleTool {
 				goal := guard.Goal()
 				if goal == "" {
 					return synth.NewToolErrorResult("当前未设置目标；先调用 goal(action=\"set\", text=...)"), nil
+				}
+				if blocked, reason := guard.GoalBlocked(); blocked {
+					msg := "目标已标记 blocked："
+					if strings.TrimSpace(reason) == "" {
+						msg += "(无详细原因)"
+					} else {
+						msg += reason
+					}
+					msg += "\n已停止自动续轮。请补充信息后重新调用 goal(action=\"set\", text=...) 设定目标，或由用户明确解除阻塞。"
+					return synth.NewToolResult(msg), nil
 				}
 				if guard.JudgeGoal == nil {
 					return synth.NewToolErrorResult("当前运行环境不支持目标评估"), nil
