@@ -69,6 +69,8 @@ type Engine struct {
 	goalDepth       int
 	advertisedMu    sync.Mutex
 	advertised      *synth.ToolRegistry
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -310,6 +312,7 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		Audit:      security.NewAuditLogger(cfg.DataDir),
 		Trace:      NewTraceRecorder(cfg.DataDir),
 	}
+	eng.bgCtx, eng.bgCancel = context.WithCancel(context.Background())
 	if cfg.ComputerUse {
 		eng.Computer = computeruse.New(cfg.DataDir)
 	}
@@ -874,6 +877,7 @@ func (e *Engine) SetProviderAndModel(provider, model string) error {
 }
 
 func (e *Engine) Close() {
+	e.stopBackgroundMemory()
 	if e.MCP != nil {
 		e.MCP.Close()
 	}
@@ -966,6 +970,80 @@ func (e *Engine) recallMemoryBlock(userInput string) string {
 	}
 	sb.WriteString("</recalled-memory>")
 	return sb.String()
+}
+
+// memoryCompleter adapts the active provider to the extractor's tool-free
+// completion contract. Demo/mock and unconfigured providers report false so the
+// heuristic path runs without any network call.
+func (e *Engine) memoryCompleter() (session.MemoryCompleter, bool) {
+	if e.Provider == nil || e.Cfg.Provider == "demo" || e.Cfg.Provider == "mock" {
+		return nil, false
+	}
+	if _, unconfigured := e.Provider.(*unconfiguredProvider); unconfigured {
+		return nil, false
+	}
+	provider := e.Provider
+	model := e.Cfg.Model
+	temp := 0.0
+	return func(ctx context.Context, system, user string) (string, error) {
+		resp, err := provider.Complete(ctx, &synth.CompletionRequest{
+			Model: model,
+			Messages: []synth.ChatMessage{
+				{Role: "system", Content: system},
+				{Role: "user", Content: user},
+			},
+			Temperature: &temp,
+			MaxTokens:   900,
+		})
+		if err != nil {
+			return "", err
+		}
+		if resp == nil {
+			return "", errors.New("记忆抽取返回为空")
+		}
+		return resp.Content, nil
+	}, true
+}
+
+// backgroundContext parents post-turn work so Close can cancel it. Engines built
+// as bare struct literals (tests) fall back to the process context.
+func (e *Engine) backgroundContext() context.Context {
+	if e.bgCtx != nil {
+		return e.bgCtx
+	}
+	return context.Background()
+}
+
+// stopBackgroundMemory cancels in-flight extraction and waits briefly for its
+// SQLite handle to close, so shutdown (and test temp-dir cleanup) is clean.
+func (e *Engine) stopBackgroundMemory() {
+	if e.bgCancel != nil {
+		e.bgCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = session.WaitForMemoryExtraction(ctx)
+}
+
+// rememberTurnAsync queues the post-turn extraction pass. It falls back to the
+// keyword heuristic whenever the configured mode is heuristic, the provider is
+// local/demo/unconfigured, or the model call fails inside the pass.
+func (e *Engine) rememberTurnAsync(userInput, answer string) {
+	mode := e.Cfg.MemoryExtractionMode()
+	if mode == config.MemoryExtractionOff {
+		return
+	}
+	opts := session.MemoryExtractionOptions{
+		DataDir: e.Cfg.DataDir,
+		Cwd:     e.Cfg.Cwd,
+	}
+	if mode == config.MemoryExtractionLLM {
+		if complete, ok := e.memoryCompleter(); ok {
+			opts.UseLLM = true
+			opts.Complete = complete
+		}
+	}
+	session.RememberTurnAsync(e.backgroundContext(), opts, userInput, answer)
 }
 
 // autoContinueGoal lets one user request span several turns when a session goal
@@ -1103,7 +1181,7 @@ func (e *Engine) RunTurn(
 	if goal := e.Guard.Goal(); goal != "" {
 		msg.Content = "<session-goal>\n" + goal + "\n</session-goal>\n完成前请调用 goal(action=\"check\") 做独立达成判定。\n\n" + msg.Content
 	}
-	if e.Cfg.AutoMemory {
+	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
 		if block := e.recallMemoryBlock(userInput); block != "" {
 			msg.Content = block + "\n\n" + msg.Content
 			if onThought != nil {
@@ -1305,8 +1383,8 @@ func (e *Engine) RunTurn(
 	})
 	// Extract durable preferences/facts off the critical path. The write is
 	// best-effort: a failed extraction never affects the turn result.
-	if e.Cfg.AutoMemory {
-		session.RememberAsync(e.Cfg.DataDir, e.Cfg.Cwd, userInput, ans)
+	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
+		e.rememberTurnAsync(userInput, ans)
 	}
 
 	out := &TurnOutput{
