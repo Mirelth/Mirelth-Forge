@@ -26,7 +26,9 @@ type EvalCase struct {
 	SeedFiles map[string]string
 	Prompt    string
 	Mode      config.Mode
-	Verify    func(workspace string, out *runtime.TurnOutput) error
+	// MaxToolCalls fails the case when the agent exceeds the budget (0 = no cap).
+	MaxToolCalls int
+	Verify       func(workspace string, out *runtime.TurnOutput) error
 }
 
 // CaseResult captures metrics for a single benchmark task.
@@ -923,6 +925,121 @@ func TestExtractHeadings(t *testing.T) {
 				return runGoCmd(ws, "test", "./...")
 			},
 		},
+		{
+			ID:           "budget-refactor-defaults",
+			Category:     "refactor",
+			Title:        "预算内合并重复常量（≤30 次工具调用）",
+			MaxToolCalls: 30,
+			SeedFiles: map[string]string{
+				"go.mod": `module evalcase
+
+go 1.21
+`,
+				"svc/a.go": `package svc
+
+const timeoutA = 30
+
+func A() int { return timeoutA }
+`,
+				"svc/b.go": `package svc
+
+const timeoutB = 30
+
+func B() int { return timeoutB }
+`,
+				"svc/defaults_test.go": `package svc
+
+import "testing"
+
+func TestDefaults(t *testing.T) {
+	if DefaultTimeout != 30 {
+		t.Fatalf("DefaultTimeout = %d, want 30", DefaultTimeout)
+	}
+	if A() != DefaultTimeout || B() != DefaultTimeout {
+		t.Fatalf("A=%d B=%d DefaultTimeout=%d", A(), B(), DefaultTimeout)
+	}
+}
+`,
+			},
+			Prompt: "svc/a.go 与 svc/b.go 各自定义了重复的超时常量。请新建 svc/defaults.go 定义单一 DefaultTimeout，移除两个重复常量并让 A()/B() 引用它；不要修改测试文件，最后运行 go test ./...。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				if err := runGoCmd(ws, "test", "./..."); err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(filepath.Join(ws, "svc", "defaults.go"))
+				if err != nil || !strings.Contains(string(raw), "DefaultTimeout") {
+					return fmt.Errorf("svc/defaults.go 缺少 DefaultTimeout")
+				}
+				for _, name := range []string{"a.go", "b.go"} {
+					body, rerr := os.ReadFile(filepath.Join(ws, "svc", name))
+					if rerr != nil {
+						return rerr
+					}
+					if strings.Contains(string(body), "timeoutA") || strings.Contains(string(body), "timeoutB") {
+						return fmt.Errorf("%s 仍然保留重复常量", name)
+					}
+				}
+				return nil
+			},
+		},
+		{
+			ID:           "long-context-rate-limit",
+			Category:     "read",
+			Title:        "长文档约束提取：实现限流器（≤12 次工具调用）",
+			MaxToolCalls: 12,
+			SeedFiles: map[string]string{
+				"go.mod": `module evalcase
+
+go 1.21
+`,
+				"spec.md": "# Rate limit specification\n\n" + strings.Repeat("- 背景说明：历史实现曾使用固定窗口，但已废弃。\n", 40) +
+					"\n## 最终约束\n\n- 只允许对失败请求退避，成功请求不得休眠。\n- 最多尝试 3 次（含首次），退避基数 10ms，指数增长。\n- 使用可注入的 sleep 函数，避免测试真的等待。\n- 导出的函数名必须是 DoWithRetry。\n",
+				"rl_test.go": `package evalcase
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestDoWithRetry(t *testing.T) {
+	var sleeps []time.Duration
+	sleep := func(d time.Duration) { sleeps = append(sleeps, d) }
+	attempts := 0
+	fn := func() error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("boom")
+		}
+		return nil
+	}
+	if err := DoWithRetry(fn, sleep); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 10*time.Millisecond || sleeps[1] != 20*time.Millisecond {
+		t.Fatalf("sleeps = %v", sleeps)
+	}
+	failing := func() error { return errors.New("always") }
+	sleeps = nil
+	if err := DoWithRetry(failing, sleep); err == nil {
+		t.Fatal("expected error after 3 attempts")
+	}
+	if len(sleeps) != 2 {
+		t.Fatalf("failing sleeps = %v", sleeps)
+	}
+}
+`,
+			},
+			Prompt: "阅读 @spec.md（其中只有“最终约束”一节有效，其余是历史噪声），按约束实现 rl.go 的 DoWithRetry，使 @rl_test.go 通过；不要修改测试与规格。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
 	}
 }
 
@@ -1114,6 +1231,10 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	if runErr != nil {
 		res.Error = runErr.Error()
+		return res
+	}
+	if tc.MaxToolCalls > 0 && res.ToolCalls > tc.MaxToolCalls {
+		res.Error = fmt.Sprintf("工具调用超预算：%d > %d", res.ToolCalls, tc.MaxToolCalls)
 		return res
 	}
 	if judge != nil && out != nil {

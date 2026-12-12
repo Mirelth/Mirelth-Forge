@@ -66,6 +66,7 @@ type Engine struct {
 	agentBranch     string
 	syncedHeadID    string
 	costRecSeen     int
+	goalDepth       int
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -209,9 +210,27 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 	// Ask the endpoint for the model's real context window when the caller did
 	// not configure one; this keeps 1M-token models from being compacted at the
 	// 128k fallback. Best-effort with a short deadline.
-	if cfg.ContextLength == 0 && cfg.Provider != "demo" && cfg.Provider != "mock" {
-		if n, perr := config.ProbeModelContext(ctx, cfg); perr == nil && n > 0 {
-			cfg.ContextLength = n
+	if cfg.Provider != "demo" && cfg.Provider != "mock" {
+		if probe, perr := config.ProbeModel(ctx, cfg); perr == nil {
+			if cfg.ContextLength == 0 && probe.Context > 0 {
+				cfg.ContextLength = probe.Context
+			}
+			// Unknown capability metadata keeps the permissive default: an
+			// unrecognised model is assumed to support tools/vision rather than
+			// having features silently removed.
+			spec := config.ModelSpec{
+				ID: cfg.Model, Provider: cfg.Provider, ContextWindow: probe.Context,
+				PromptPricePer1M:     probe.PromptPerToken * 1_000_000,
+				CompletionPricePer1M: probe.OutputPerToken * 1_000_000,
+				CacheReadPer1M:       probe.CacheReadPerTok * 1_000_000,
+				ToolCall:             probe.Tools || !probe.HasTools,
+				Vision:               probe.Vision || !probe.HasVision,
+				Reasoning:            probe.Reasoning || !probe.HasReasoning,
+			}
+			if spec.ContextWindow <= 0 {
+				spec.ContextWindow = cfg.ContextLength
+			}
+			config.RegisterRuntimeModel(spec)
 		}
 	}
 	provider, err := config.BuildProvider(cfg)
@@ -862,6 +881,36 @@ func (e *Engine) recallMemoryBlock(userInput string) string {
 	return sb.String()
 }
 
+// autoContinueGoal lets one user request span several turns when a session goal
+// is set and an independent evaluator says the goal is not met. Depth is bounded
+// by GoalContinuations (0 disables), so this can never loop forever.
+func (e *Engine) autoContinueGoal(ctx context.Context, onToken func(string), onThought func(string), onTool func(string, string)) *TurnOutput {
+	goal := strings.TrimSpace(e.Guard.Goal())
+	if goal == "" || e.Cfg.GoalContinuations <= 0 || e.goalDepth >= e.Cfg.GoalContinuations {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	done, reason, err := e.judgeGoal(ctx, goal)
+	if err != nil || done {
+		return nil
+	}
+	if onThought != nil {
+		onThought(fmt.Sprintf(i18n.T("\n[目标评估] 尚未达成：%s\n"), reason))
+	}
+	prompt := fmt.Sprintf(
+		"Continue working toward the session goal. Do not restate what is already done.\n\nGOAL: %s\n\nEVALUATOR: %s",
+		goal, reason)
+	e.goalDepth++
+	cont, cerr := e.RunTurn(ctx, prompt, nil, onToken, onThought, onTool)
+	e.goalDepth--
+	if cerr != nil {
+		return nil
+	}
+	return cont
+}
+
 // judgeGoal runs an independent completion check with the configured model. It
 // deliberately uses a fresh, tool-free request so the same agent cannot mark
 // its own work as done.
@@ -1173,7 +1222,7 @@ func (e *Engine) RunTurn(
 		session.RememberAsync(e.Cfg.DataDir, e.Cfg.Cwd, userInput, ans)
 	}
 
-	return &TurnOutput{
+	out := &TurnOutput{
 		Answer:     ans,
 		Reasoning:  thoughtBuf.String(),
 		SnapshotID: snapID,
@@ -1181,7 +1230,15 @@ func (e *Engine) RunTurn(
 		Trajectory: traj,
 		Warnings:   warnings,
 		Refs:       refs,
-	}, nil
+	}
+	if cont := e.autoContinueGoal(ctx, onToken, onThought, onTool); cont != nil {
+		out.Answer = strings.TrimSpace(out.Answer + "\n\n" + cont.Answer)
+		out.ToolCalls += cont.ToolCalls
+		out.SnapshotID = cont.SnapshotID
+		out.Truncated = cont.Truncated
+		out.Reason = cont.Reason
+	}
+	return out, nil
 }
 
 // dedupRepeatedAnswer collapses exact duplicated completions (e.g. A+"\n"+A or A+A)

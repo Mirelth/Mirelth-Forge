@@ -18,7 +18,7 @@ forge --version
 ## 2. 构建六个平台
 
 ```bash
-bash scripts/build_release.sh 0.6.0
+bash scripts/build_release.sh 0.7.0
 ```
 
 产物在 `dist-release/`：linux/darwin/windows × amd64/arm64，附 `SHA256SUMS.txt`。脚本、`.goreleaser.yml` 与 CI 使用相同命名与 `-trimpath`。
@@ -30,7 +30,7 @@ cd dist-release && sha256sum -c SHA256SUMS.txt
 ## 3. 包管理器清单
 
 ```bash
-node scripts/gen_packaging.mjs 0.6.0
+node scripts/gen_packaging.mjs 0.7.0
 ```
 
 从 `SHA256SUMS.txt` 生成 Scoop、Homebrew、winget 清单；缺任一哈希会直接失败，避免发布半成品。清单在 `dist-release/packaging/`。
@@ -38,8 +38,8 @@ node scripts/gen_packaging.mjs 0.6.0
 ## 4. 打 tag 与 CI
 
 ```bash
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
 `.github/workflows/release.yml` 会构建并上传；使用 GoReleaser 时：
@@ -52,7 +52,7 @@ goreleaser release --clean
 
 ## 5. 更新 CHANGELOG
 
-- 把 `[Unreleased]` 移到 `0.6.0`；
+- 把 `[Unreleased]` 移到 `0.7.0`；
 - 安全修复单独成节；
 - 破坏性变更写迁移方式，不只写“已变更”。
 

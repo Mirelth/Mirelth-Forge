@@ -198,7 +198,15 @@ type Config struct {
 	// keeping large tool families out of every request's schema.
 	DeferTools bool `json:"deferTools"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
-	RunCode           bool   `json:"runCode"`
+	RunCode bool `json:"runCode"`
+	// GoalContinuations is how many times a goal-checked turn may auto-continue
+	// when the independent evaluator says the goal is not met (0 disables).
+	GoalContinuations int `json:"goalContinuations,omitempty"`
+	// Theme selects the terminal presentation: "mono" strips colors, otherwise
+	// the automatic detection is used.
+	Theme string `json:"theme,omitempty"`
+	// StatuslineCompact hides cost and thinking detail in the status bar.
+	StatuslineCompact bool   `json:"statuslineCompact,omitempty"`
 	SystemPromptExtra string `json:"systemPrompt,omitempty"`
 	ResumeSession     string `json:"-"`
 	// PromptSurface selects the surface prompt pack: tui (default), acp, agui.
@@ -230,6 +238,9 @@ type Overrides struct {
 	PromptAgent        string
 	DeferTools         bool
 	RunCode            bool
+	GoalContinuations  int
+	Theme              string
+	StatuslineCompact  bool
 }
 
 type fileConfig struct {
@@ -253,6 +264,9 @@ type fileConfig struct {
 	AutoMemory         *bool          `json:"autoMemory,omitempty"`
 	DeferTools         bool           `json:"deferTools,omitempty"`
 	RunCode            bool           `json:"runCode,omitempty"`
+	GoalContinuations  int            `json:"goalContinuations,omitempty"`
+	Theme              string         `json:"theme,omitempty"`
+	StatuslineCompact  bool           `json:"statuslineCompact,omitempty"`
 	Agent              string         `json:"agent,omitempty"`
 	SystemPrompt       string         `json:"systemPrompt"`
 }
@@ -622,6 +636,20 @@ func Load(ov Overrides) Config {
 	if ov.RunCode {
 		runCode = true
 	}
+	goalContinuations := fc.GoalContinuations
+	if ov.GoalContinuations > 0 {
+		goalContinuations = ov.GoalContinuations
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGE_GOAL_CONTINUATIONS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			goalContinuations = n
+		}
+	}
+	if goalContinuations < 0 {
+		goalContinuations = 0
+	} else if goalContinuations > 5 {
+		goalContinuations = 5
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_RUN_CODE"))) {
 	case "1", "on", "true", "yes":
 		runCode = true
@@ -651,6 +679,9 @@ func Load(ov Overrides) Config {
 		AutoMemory:         autoMemory,
 		DeferTools:         deferTools,
 		RunCode:            runCode,
+		GoalContinuations:  goalContinuations,
+		Theme:              fc.Theme,
+		StatuslineCompact:  fc.StatuslineCompact,
 		SystemPromptExtra:  fc.SystemPrompt,
 		PromptAgent:        agent,
 		ResumeSession:      ov.ResumeSession,
@@ -683,6 +714,7 @@ func SaveNonSensitive(cfg Config) error {
 		AutoMemory:         &cfg.AutoMemory,
 		DeferTools:         cfg.DeferTools,
 		RunCode:            cfg.RunCode,
+		GoalContinuations:  cfg.GoalContinuations,
 		Agent:              cfg.PromptAgent,
 		SystemPrompt:       cfg.SystemPromptExtra,
 	}

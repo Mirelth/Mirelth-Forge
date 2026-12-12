@@ -145,8 +145,14 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	if meta.CostUSD > 0 {
 		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
 	}
-	rightStatus := fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
-		modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
+	var rightStatus string
+	if m.CompactStatus {
+		rightStatus = fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m %s ",
+			modeColor, meta.Mode, meta.Model, ctxUsage)
+	} else {
+		rightStatus = fmt.Sprintf("%s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
+			modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
+	}
 
 	footer := joinLeftRight(leftStatus, rightStatus, w)
 	bottomLines = append(bottomLines, footer)
@@ -530,4 +536,26 @@ func sliceVisibleInput(text string, cursorRune int, maxCols int) (string, int) {
 		totalW += rw
 	}
 	return vis.String(), wLeft
+}
+
+// StripSGR removes ANSI SGR color sequences while keeping cursor/erase codes,
+// so mono mode stays fully usable.
+func StripSGR(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] == ';' || (s[j] >= '0' && s[j] <= '9')) {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				i = j + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }

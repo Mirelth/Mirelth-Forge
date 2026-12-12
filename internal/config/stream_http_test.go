@@ -206,3 +206,94 @@ func drainError(t *testing.T, ch <-chan synth.Chunk) string {
 	}
 	return streamErr
 }
+
+func TestAzureStreamUsesApiKeyHeader(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	var gotAuth, gotKey, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotKey, gotPath = r.Header.Get("Authorization"), r.Header.Get("api-key"), r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"azure ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{
+		Provider: "azure", BaseURL: srv.URL + "/openai/deployments/dep", APIKey: "azkey", Model: "dep",
+	}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got strings.Builder
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+	}
+	if got.String() != "azure ok" {
+		t.Fatalf("content = %q", got.String())
+	}
+	if gotKey != "azkey" || gotAuth != "" {
+		t.Fatalf("api-key=%q authorization=%q", gotKey, gotAuth)
+	}
+	if gotPath != "/openai/deployments/dep/chat/completions" {
+		t.Fatalf("path = %q", gotPath)
+	}
+}
+
+func TestVertexStreamParsesFunctionCalls(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	var gotKey, gotQuery, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.URL.Query().Get("key")
+		gotQuery = r.URL.RawQuery
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Let me "}]}}]}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"check."},{"functionCall":{"name":"read_file","args":{"path":"a.txt"}}}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{
+		Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test",
+	}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var content strings.Builder
+	var usage *synth.Usage
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		content.WriteString(c.Content)
+		if c.Usage != nil {
+			u := *c.Usage
+			usage = &u
+		}
+	}
+	if content.String() != "Let me check." {
+		t.Fatalf("content = %q", content.String())
+	}
+	if usage == nil || usage.TotalTokens != 7 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if gotKey != "gk" || !strings.Contains(gotQuery, "alt=sse") {
+		t.Fatalf("key=%q query=%q", gotKey, gotQuery)
+	}
+	if !strings.HasSuffix(gotPath, ":streamGenerateContent") {
+		t.Fatalf("path = %q", gotPath)
+	}
+	resp, err := p.CallTools(context.Background(), &synth.ToolCallRequest{Messages: testMessages(), Tools: testTools()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "read_file" {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+}

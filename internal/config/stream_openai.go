@@ -101,14 +101,22 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 		if err != nil {
 			return nil, err
 		}
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, openAIStreamEndpoint(p.cfg), bytes.NewReader(body))
+		endpoint := openAIStreamEndpoint(p.cfg)
+		if p.cfg.Provider == "azure" || p.cfg.Provider == "azure-openai" {
+			endpoint = azureChatEndpoint(p.cfg)
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 		if p.cfg.APIKey != "" {
-			httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+			if p.cfg.Provider == "azure" || p.cfg.Provider == "azure-openai" {
+				httpReq.Header.Set("api-key", p.cfg.APIKey)
+			} else {
+				httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+			}
 		}
 		if p.cfg.Provider == "openrouter" {
 			httpReq.Header.Set("HTTP-Referer", "https://github.com/Mirelth/Mirelth-Forge")

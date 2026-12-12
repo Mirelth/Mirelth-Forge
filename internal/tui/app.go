@@ -48,6 +48,70 @@ type approvalReqMsg struct {
 }
 
 // Run launches the zero-CGO full-screen terminal TUI powered by Mirelth-Synth v8.0.
+// handleTUICommand implements presentation/queue commands that only exist in the
+// interactive surface, before they reach the runtime slash dispatcher.
+func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *runtime.Engine) bool {
+	switch firstCmd {
+	case "/queue":
+		text := strings.TrimSpace(strings.TrimPrefix(line, firstCmd))
+		if text == "" {
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/queue <要排队的问题>（本轮结束后自动发送）"))
+			return true
+		}
+		m.QueuedPrompts = append(m.QueuedPrompts, text)
+		m.StatusNote = i18n.T("⏳ 已排队 1 条追问")
+		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
+		return true
+	case "/hotkeys":
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出"))
+		return true
+	case "/statusline":
+		mode := ""
+		if len(fields) > 1 {
+			mode = strings.ToLower(fields[1])
+		}
+		switch mode {
+		case "compact", "on":
+			m.CompactStatus = true
+		case "full", "off":
+			m.CompactStatus = false
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/statusline compact|full（compact 隐藏费用与思考强度）"))
+			return true
+		}
+		eng.Cfg.StatuslineCompact = m.CompactStatus
+		if err := config.SaveNonSensitive(eng.Cfg); err != nil {
+			m.AppendEntry(RoleError, "", fmt.Sprintf(i18n.T("保存状态栏设置失败：%v"), err))
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("✓ 状态栏设置已更新"))
+		}
+		return true
+	case "/theme":
+		mode := ""
+		if len(fields) > 1 {
+			mode = strings.ToLower(fields[1])
+		}
+		switch mode {
+		case "mono", "light", "none":
+			m.Mono = true
+			eng.Cfg.Theme = "mono"
+		case "color", "dark", "auto":
+			m.Mono = false
+			eng.Cfg.Theme = "auto"
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/theme mono|color（mono 关闭 ANSI 颜色）"))
+			return true
+		}
+		if err := config.SaveNonSensitive(eng.Cfg); err != nil {
+			m.AppendEntry(RoleError, "", fmt.Sprintf(i18n.T("保存主题失败：%v"), err))
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("✓ 主题已更新"))
+		}
+		return true
+	}
+	return false
+}
+
 func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialImages []string, appVersion string, openSetup bool) int {
 	inFD := int(os.Stdin.Fd())
 	outFD := int(os.Stdout.Fd())
@@ -106,6 +170,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	w, h := GetSize(outFD)
 	m := NewModel(w, h)
+	m.Mono = strings.EqualFold(eng.Cfg.Theme, "mono")
+	m.CompactStatus = eng.Cfg.StatuslineCompact
 	m.IntroActive = true
 	m.IntroFrame = 0
 	m.PendingImages = append(m.PendingImages, initialImages...)
@@ -324,6 +390,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			CostUSD:        usage.CostUSD,
 		}
 		frame, _, _ := Render(m, meta)
+		if m.Mono {
+			frame = StripSGR(frame)
+		}
 		_, _ = os.Stdout.WriteString(frame)
 	}
 
@@ -973,6 +1042,10 @@ func handleKeyEvent(
 			if cmdSpec, expanded, ok := runtime.ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
 				m.StatusNote = fmt.Sprintf(i18n.T("执行自定义命令 /%s (%s)"), cmdSpec.Name, cmdSpec.Source)
 				startTurn(expanded)
+				return false
+			}
+			if handled := handleTUICommand(line, firstCmd, fields, m, eng); handled {
+				refreshBanner()
 				return false
 			}
 			out, quit := runtime.ExecuteSlash(ctx, eng, line, &m.PendingImages)

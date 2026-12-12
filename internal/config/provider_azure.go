@@ -33,8 +33,9 @@ func newAzureProvider(c synth.Config) (synth.Provider, error) {
 	return &azureOpenAIProvider{cfg: c, http: &http.Client{Timeout: 180 * time.Second}}, nil
 }
 
-func (p *azureOpenAIProvider) url() string {
-	base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+// azureChatEndpoint builds the deployment-scoped chat completions URL.
+func azureChatEndpoint(cfg Config) string {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/chat/completions") {
 		base += "/chat/completions"
 	}
@@ -49,6 +50,15 @@ func (p *azureOpenAIProvider) url() string {
 		return base
 	}
 	return base + "?api-version=" + version
+}
+
+func (p *azureOpenAIProvider) url() string {
+	return azureChatEndpoint(cfgFromSynth(p.cfg))
+}
+
+// cfgFromSynth adapts synth.Config for helpers shared with the streaming path.
+func cfgFromSynth(c synth.Config) Config {
+	return Config{Provider: "azure", BaseURL: c.BaseURL, Model: c.Model, MaxTokens: c.MaxTokens, Temperature: c.Temperature}
 }
 
 func (p *azureOpenAIProvider) post(ctx context.Context, payload map[string]any) ([]byte, error) {

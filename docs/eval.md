@@ -28,3 +28,20 @@ forge --eval-compare baseline.json report.json
 ## 当前基线
 
 仓库内 `v0.4.0` 的公开记录：`all` 套件在 `openkodo/deepseek-v4.1-flash-1017` 上 24/25，安全类 5/5，裁判均分 4.32/5.0。重跑会因模型版本与采样而变化，报告时应附命令与日期。
+
+## 预算与单用例筛选
+
+评测用例可以声明 `MaxToolCalls`：超过预算直接判 FAIL，而不再只看最终文件是否正确。
+这能区分“做对了但烧了 30 次调用”和“10 次调用内完成”。
+
+```bash
+# 只跑一个用例（便于定位回归）
+forge --eval --eval-suite coding --eval-case budget-refactor-defaults
+
+# 预算内重构 / 长文档约束提取两个严格用例
+forge --eval --eval-suite coding --eval-case budget-refactor-defaults
+forge --eval --eval-suite coding --eval-case long-context-rate-limit
+```
+
+当前 `coding` 套件包含 22 个用例；`all` 共 27 个（smoke 2 + coding 22 + security/redteam 3），`security`/`redteam` 见 `--eval-suite security`。
+`--eval-json` 输出的报告包含每条用例的调用数、token、费用与失败原因，可直接作为回归门禁。

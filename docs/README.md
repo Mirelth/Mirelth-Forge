@@ -18,6 +18,7 @@
 | 编写 WASM 插件 | [plugin-authoring.md](plugin-authoring.md) |
 | 安装签名插件 | [plugins.md](plugins.md) |
 | 无头浏览器工具 | [browser.md](browser.md) |
+| 媒体生成与理解 | [media.md](media.md) |
 | 本地匿名遥测 | [telemetry.md](telemetry.md) |
 | 中英界面与语言切换 | [i18n.md](i18n.md) |
 | 十个端到端流程 | [cookbook/](cookbook/README.md) |

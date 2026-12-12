@@ -18,7 +18,7 @@ CGO_ENABLED=0 go mod tidy
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.6.0" -o bin/forge ./cmd/forge
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.7.0" -o bin/forge ./cmd/forge
 ./bin/forge --version
 ./bin/forge --selftest
 ./bin/forge --provider demo -p "你好"
@@ -27,9 +27,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.6.0" -o bin/f
 ## 发布步骤
 
 1. 合并改动到 `main`，提交版本号、[`NOTICE`](NOTICE) 与 [`CHANGELOG.md`](CHANGELOG.md)。
-2. 手动运行 GitHub Actions 中的 `release-build` workflow（填入 `version`，如 `0.6.0`），确认 6 平台零 CGO 静态产物（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`）与 `SHA256SUMS.txt` 全部生成并通过自检。
+2. 手动运行 GitHub Actions 中的 `release-build` workflow（填入 `version`，如 `0.7.0`），确认 6 平台零 CGO 静态产物（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`）与 `SHA256SUMS.txt` 全部生成并通过自检。
 3. 下载上述构建产物及 `SHA256SUMS.txt`，打 tag 并创建 GitHub Release：
    ```bash
-   git tag v0.6.0 && git push origin v0.6.0
+   git tag v0.7.0 && git push origin v0.7.0
    ```
 4. 上传 6 平台归档包与 `SHA256SUMS.txt` 到 GitHub Release，并附带基于 Mirelth-Synth v8.0 的核心变更摘要。

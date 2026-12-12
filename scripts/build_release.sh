@@ -3,7 +3,7 @@
 # Mirrors .github/workflows/release.yml: same targets, layout, and SHA256SUMS.
 set -euo pipefail
 
-VERSION="${1:-0.6.0}"
+VERSION="${1:-0.7.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist-release"
 mkdir -p "$OUT"

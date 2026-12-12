@@ -165,7 +165,9 @@ func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRe
 	switch streamToolsProtocol(p.cfg) {
 	case "anthropic":
 		return p.streamAnthropicTools(ctx, req, tools, key)
-	case "openai":
+	case "vertex":
+		return p.streamVertexTools(ctx, req, tools, key)
+	case "openai", "azure":
 		return p.streamOpenAITools(ctx, req, tools, key)
 	default:
 		return p.streamSyntheticTools(ctx, req, tools, key)
@@ -225,6 +227,12 @@ func streamToolsProtocol(cfg Config) string {
 	switch cfg.Provider {
 	case "anthropic":
 		return "anthropic"
+	case "vertex":
+		return "vertex"
+	case "azure", "azure-openai":
+		return "azure"
+	case "bedrock":
+		return "synthetic"
 	case "gemini", "cohere", "ollama":
 		// Gemini/Cohere use different wire formats; the synthetic path is
 		// always correct and still single-request. Ollama is OpenAI-compatible

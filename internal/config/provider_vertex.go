@@ -30,8 +30,9 @@ func newVertexProvider(c synth.Config) (synth.Provider, error) {
 	return &vertexProvider{cfg: c, http: &http.Client{Timeout: 180 * time.Second}}, nil
 }
 
-func (p *vertexProvider) endpoint() (string, error) {
-	base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+// vertexModelBase returns the model resource URL without a method suffix.
+func vertexModelBase(cfg Config) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if base == "" {
 		project := strings.TrimSpace(os.Getenv("VERTEX_PROJECT"))
 		location := strings.TrimSpace(os.Getenv("VERTEX_LOCATION"))
@@ -42,12 +43,37 @@ func (p *vertexProvider) endpoint() (string, error) {
 			return "", fmt.Errorf("vertex 需要 VERTEX_PROJECT 或 --base-url")
 		}
 		base = fmt.Sprintf("https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/publishers/google/models/%s",
-			location, project, location, url.PathEscape(p.cfg.Model))
+			location, project, location, url.PathEscape(cfg.Model))
 	}
-	if !strings.HasSuffix(base, ":generateContent") {
-		base += ":generateContent"
+	if strings.HasSuffix(base, ":generateContent") {
+		base = strings.TrimSuffix(base, ":generateContent")
 	}
-	return base + "?key=" + url.QueryEscape(p.cfg.APIKey), nil
+	if strings.HasSuffix(base, ":streamGenerateContent") {
+		base = strings.TrimSuffix(base, ":streamGenerateContent")
+	}
+	return base, nil
+}
+
+func (p *vertexProvider) endpoint() (string, error) {
+	base, err := vertexModelBase(cfgFromSynthVertex(p.cfg))
+	if err != nil {
+		return "", err
+	}
+	return base + ":generateContent?key=" + url.QueryEscape(p.cfg.APIKey), nil
+}
+
+// cfgFromSynthVertex adapts synth.Config for the shared URL builder.
+func cfgFromSynthVertex(c synth.Config) Config {
+	return Config{Provider: "vertex", BaseURL: c.BaseURL, Model: c.Model}
+}
+
+// vertexStreamEndpoint is the SSE endpoint used by the single-request tool path.
+func vertexStreamEndpoint(cfg Config) (string, error) {
+	base, err := vertexModelBase(cfg)
+	if err != nil {
+		return "", err
+	}
+	return base + ":streamGenerateContent?alt=sse&key=" + url.QueryEscape(cfg.APIKey), nil
 }
 
 type vertexPart struct {

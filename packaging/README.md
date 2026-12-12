@@ -5,10 +5,10 @@
 
 ```bash
 # 先构建六个平台归档
-bash scripts/build_release.sh 0.6.0
+bash scripts/build_release.sh 0.7.0
 
 # 再生成 scoop / winget / homebrew 清单
-node scripts/gen_packaging.mjs 0.6.0
+node scripts/gen_packaging.mjs 0.7.0
 ```
 
 生成的清单：

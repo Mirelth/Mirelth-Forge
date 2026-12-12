@@ -95,7 +95,7 @@ forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 9. 运行内置 Coding Eval 基准评测（25 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
+# 9. 运行内置 Coding Eval 基准评测（27 用例 all 套件 / coding / security 红队 / smoke + 并发 + LLM 裁判 + 回归对比）
 forge --provider demo --eval --eval-suite security
 forge --eval --eval-suite all --eval-workers 4 --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
@@ -122,7 +122,10 @@ forge skills list
 forge mcp serve
 forge mcp serve --yes
 
-# 13. 自更新与媒体适配（需 GitHub / OpenAI 兼容端点）
+# 13. 媒体：图片/语音/视频/音乐生成与理解（需 FORGE_MEDIA_API_KEY；反搜需 BING_VISUAL_SEARCH_KEY）
+forge run "把 @ui.png 交给 images_understand 找问题，然后 generate_image 出一版深色稿"
+
+# 14. 自更新（需 GitHub）
 forge upgrade --check
 forge upgrade --yes
 FORGE_MEDIA_API_KEY=sk-... forge media image "深色终端 UI 概念图" --out ui.png
@@ -146,6 +149,8 @@ forge language en
 ```
 
 > **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
+>
+> **v0.7.0 复测**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
 
 首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。`config.json` 不包含任何密钥；若通过 `/setup` 选择保存凭证，API Key 会单独写入 `~/.forge/credentials.json`（`0600` 权限），且进程环境变量（如 `FORGE_API_KEY`）始终具有最高优先级。
 

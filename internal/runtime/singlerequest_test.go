@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -25,6 +26,11 @@ func TestEngineUsesSingleRequestPerTurn(t *testing.T) {
 	var requests atomic.Int32
 	var sawTools atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Startup model-metadata probing (GET /models) is not part of a turn.
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models") {
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o-mini","context_length":128000}]}`))
+			return
+		}
 		requests.Add(1)
 		if r.Header.Get("Authorization") != "Bearer sk-test" {
 			t.Errorf("missing bearer token: %q", r.Header.Get("Authorization"))

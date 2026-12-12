@@ -50,6 +50,10 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /allow [规则] [--save]       查看/新增授权规则（支持 allow:/ask:/deny: 与 web_fetch:<域名>）
   /deny <规则> [--block] [--save] 撤销授权规则，或新增拒绝黑名单规则
   /goal <目标> / /goal clear   设置会话目标；goal(check) 用独立评估器判定是否真正完成
+  /queue <文本>              排队一条追问，本轮结束后自动发送
+  /statusline compact|full   切换状态栏密度（compact 隐藏费用/思考强度）
+  /theme mono|color          切换单色/彩色主题
+  /hotkeys                   查看快捷键
   /memory [add|global|clear|auto] 查看或管理跨会话持久记忆；auto on|off 切换自动提取
   /at <关键词>                 模糊补全工作区文件（对话中可直接输入 @路径 自动展开）
   /image <图片路径>            挂载多模态图片到下一条消息（也支持 @shot.png）

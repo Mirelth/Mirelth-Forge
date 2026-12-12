@@ -6,6 +6,41 @@
 
 暂无。
 
+## [0.7.0] - 2026-12-12
+
+### 新增：媒体能力补齐（音乐、图像反搜、理解族）
+
+- **`generate_music`**：OpenAI 兼容音乐接口（默认 `/audio/music`，`FORGE_MUSIC_ENDPOINT` 可覆盖），接受音频字节、URL 或 base64 三种响应，内容寻址保存到 `media/music/`。
+- **`image_reverse_search`**：Bing Visual Search（`BING_VISUAL_SEARCH_KEY`，`FORGE_BING_VISUAL_URL` 仅用于测试/代理），上传图片返回相似页面/图片；图片外发按非只读工具走审批。
+- **`images_understand` / `audios_understand`**：把图片/音频交给独立理解模型（`FORGE_MEDIA_VISION_MODEL` 默认 `gpt-4o-mini`、`FORGE_MEDIA_AUDIO_UNDERSTAND_MODEL` 默认 `gpt-4o-audio-preview`），避免主模型上下文被媒体占满。
+- **`videos_understand`**：本机 `ffmpeg` 抽帧（默认 4 帧、上限 8）后逐帧交给视觉模型并汇总；缺 ffmpeg 时明确报错而不是静默失败。
+
+### 新增：目标自动续轮与模型元数据
+
+- **goal 自动续轮**：`--goal-continue N`（0..5，`FORGE_GOAL_CONTINUATIONS`）配合 `/goal`；每轮结束由独立评估器判定，未达成时代评估器给出的缺失项自动发起下一轮，深度有硬上限，用户可随时中止。
+- **模型元数据探测**：启动时读取 `/models` 的 `context_length`/pricing/modalities/`tool_call`，注册为运行时模型规格，优先级高于内置目录；未知模型也能得到正确的上下文与费用（实跑同一模型费用由 `$0.0000` 变为 `$0.0151`）。
+- **评测用例**：新增 `--eval-case <ID>`；新增两个严格用例（预算内合并重复常量 `≤20` 调用、长文档约束提取 `≤12` 调用），`EvalCase.MaxToolCalls` 超预算直接判 FAIL；两个用例实跑通过（15、9 次调用）。
+
+### 新增：TUI 交互补齐
+
+- `/queue <文本>`：本轮结束后自动发送的排队追问（复用既有队列渲染）。
+- `/statusline compact|full`：紧凑状态栏（隐藏费用/思考强度），持久化到 `config.json`。
+- `/theme mono|color`：mono 模式剥离 ANSI SGR（保留光标/清屏控制），持久化。
+- `/hotkeys`：快捷键速查；补充斜杠命令补全与帮助。
+
+### 新增：wire 协议流式
+
+- **Azure OpenAI 原生 SSE**：`--provider azure` 的工具回合直接走 `api-key` + deployment + `api-version` 的流式接口。
+- **Vertex AI SSE**：`:streamGenerateContent?alt=sse` 解析 text/functionCall/usage，工具回合不再退化为单次非流式。
+- **Bedrock** 仍为单次非流式（AWS event-stream 二进制帧未实现），`Stream` 由一次完成回放。
+- 均补充 httptest：头部/路径/查询、SSE 解析、functionCall 与 usage。
+
+### 变更
+
+- 版本号提升至 0.7.0；README、RELEASING、docs 示例同步。
+- `docs/media.md`（媒体工具与密钥/端点）与 `docs/eval.md` 的预算/筛选说明。
+
+
 ## [0.6.0] - 2026-12-12
 
 ### 修复：默认链路健壮性（0.5.0 回归）

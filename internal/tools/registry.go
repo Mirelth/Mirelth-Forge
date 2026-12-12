@@ -1281,7 +1281,11 @@ func RegisterAll(
 	// advertised when a dedicated media key is configured.
 	if cfg != nil && strings.TrimSpace(os.Getenv("FORGE_MEDIA_API_KEY")) != "" {
 		builtins = append(builtins, newGenerateImageTool(cfg), newEditImageTool(cfg), newTranscribeAudioTool(cfg),
-			newTextToSpeechTool(cfg), newGenerateVideoTool(cfg))
+			newTextToSpeechTool(cfg), newGenerateVideoTool(cfg), newGenerateMusicTool(cfg),
+			newImagesUnderstandTool(cfg), newAudiosUnderstandTool(cfg), newVideosUnderstandTool(cfg))
+	}
+	if cfg != nil && strings.TrimSpace(os.Getenv("BING_VISUAL_SEARCH_KEY")) != "" {
+		builtins = append(builtins, newImageReverseSearchTool(cfg))
 	}
 	if guard != nil && guard.Tasks != nil {
 		builtins = append(builtins, newTaskOutputTool(guard), newKillTaskTool(guard))

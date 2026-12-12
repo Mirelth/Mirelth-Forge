@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/media"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -290,6 +293,227 @@ func newGenerateVideoTool(cfg *config.Config) *simpleTool {
 				return synth.NewToolErrorResult("保存视频失败：" + err.Error()), nil
 			}
 			return synth.NewToolResult(fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(data), sum)), nil
+		},
+	}
+}
+
+func newGenerateMusicTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "generate_music",
+		desc:     "调用 OpenAI 兼容音乐接口（默认 /audio/music，可用 FORGE_MUSIC_ENDPOINT 覆盖）生成音乐并内容寻址保存。属于付费外部调用，需要用户批准。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"prompt":{"type":"string","description":"音乐描述（风格、乐器、情绪）"},
+				"duration":{"type":"string","description":"时长（秒），例如 30"},
+				"format":{"type":"string","description":"输出格式，默认 mp3"}
+			},
+			"required":["prompt"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			prompt, _ := strArg(args, "prompt")
+			if strings.TrimSpace(prompt) == "" {
+				return synth.NewToolErrorResult("缺少 prompt 参数"), nil
+			}
+			duration, _ := strArg(args, "duration")
+			format, _ := strArg(args, "format")
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			res, err := client.GenerateMusic(ctx, prompt, duration, format)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			data := res.Data
+			if len(data) == 0 && res.URL != "" {
+				data, err = client.DownloadLimited(ctx, res.URL, 256<<20)
+				if err != nil {
+					return synth.NewToolErrorResult(err.Error()), nil
+				}
+			}
+			ext := strings.TrimSpace(format)
+			if ext == "" {
+				ext = "mp3"
+			}
+			path, sum, err := media.StoreGeneratedFile(cfg.DataDir, "music", ext, data)
+			if err != nil {
+				return synth.NewToolErrorResult("保存音乐失败：" + err.Error()), nil
+			}
+			return synth.NewToolResult(fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(data), sum)), nil
+		},
+	}
+}
+
+func newImagesUnderstandTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "images_understand",
+		desc:     "把本地图片交给独立的视觉模型（FORGE_MEDIA_VISION_MODEL，默认 gpt-4o-mini）描述，避免主模型上下文塞满图片。属于外部付费调用。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string","description":"工作区内图片路径"},
+				"prompt":{"type":"string","description":"想了解什么（可选）"}
+			},
+			"required":["path"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			path, _ := strArg(args, "path")
+			if strings.TrimSpace(path) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			prompt, _ := strArg(args, "prompt")
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			text, err := client.UnderstandImage(ctx, prompt, path)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(text), nil
+		},
+	}
+}
+
+func newAudiosUnderstandTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "audios_understand",
+		desc:     "把本地音频交给独立的音频模型（FORGE_MEDIA_AUDIO_UNDERSTAND_MODEL，默认 gpt-4o-audio-preview）转写并总结。属于外部付费调用。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string","description":"工作区内音频路径"},
+				"prompt":{"type":"string","description":"关注点（可选）"}
+			},
+			"required":["path"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			path, _ := strArg(args, "path")
+			if strings.TrimSpace(path) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			prompt, _ := strArg(args, "prompt")
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			text, err := client.UnderstandAudio(ctx, prompt, path)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(text), nil
+		},
+	}
+}
+
+func newVideosUnderstandTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "videos_understand",
+		desc:     "用 ffmpeg 抽取本地视频的关键帧，再交给独立视觉模型逐帧描述并汇总；需要本机安装 ffmpeg。属于外部付费调用。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string","description":"工作区内视频路径"},
+				"prompt":{"type":"string","description":"关注点（可选）"},
+				"frames":{"type":"integer","description":"抽取帧数，默认 4，上限 8"}
+			},
+			"required":["path"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			path, _ := strArg(args, "path")
+			if strings.TrimSpace(path) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			ffmpeg, err := exec.LookPath("ffmpeg")
+			if err != nil {
+				return synth.NewToolErrorResult("未找到 ffmpeg，无法抽帧；可先安装 ffmpeg 或用 generate_video 的输出直接交付"), nil
+			}
+			frames := intArg(args, "frames", 4)
+			if frames < 1 {
+				frames = 1
+			} else if frames > 8 {
+				frames = 8
+			}
+			abs, err := security.ResolveWithin(cfg.Cwd, path)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			dir, err := os.MkdirTemp("", "forge-video-frames-*")
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			defer os.RemoveAll(dir)
+			pattern := filepath.Join(dir, "frame-%03d.jpg")
+			cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-i", abs,
+				"-vf", fmt.Sprintf("fps=1/2,scale='min(1280,iw)':-2"), "-frames:v", fmt.Sprintf("%d", frames), pattern)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return synth.NewToolErrorResult("ffmpeg 抽帧失败：" + textutil.DecodeConsoleOutput(out)), nil
+			}
+			entries, _ := filepath.Glob(pattern)
+			if len(entries) == 0 {
+				return synth.NewToolErrorResult("视频未抽到任何帧（可能太短或编码不支持）"), nil
+			}
+			client, err := mediaClientFromEnv()
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			prompt, _ := strArg(args, "prompt")
+			var sb strings.Builder
+			for i, frame := range entries {
+				q := prompt
+				if strings.TrimSpace(q) == "" {
+					q = fmt.Sprintf("Describe frame %d of %d of a screen recording. Include visible UI text, actions, and outcomes.", i+1, len(entries))
+				}
+				text, ierr := client.UnderstandImage(ctx, q, frame)
+				if ierr != nil {
+					return synth.NewToolErrorResult(fmt.Sprintf("第 %d 帧理解失败：%v", i+1, ierr)), nil
+				}
+				fmt.Fprintf(&sb, "frame %d: %s\n", i+1, strings.TrimSpace(text))
+			}
+			return synth.NewToolResult(strings.TrimSpace(sb.String())), nil
+		},
+	}
+}
+
+func newImageReverseSearchTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name:     "image_reverse_search",
+		desc:     "用 Bing Visual Search 对本地图片做反向搜索，返回相似图片/来源页面。图片会上传到外部服务，需要 BING_VISUAL_SEARCH_KEY 与用户批准。",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string","description":"工作区内图片路径"},
+				"limit":{"type":"integer","description":"返回条数，默认 10，上限 20"}
+			},
+			"required":["path"]
+		}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			path, _ := strArg(args, "path")
+			if strings.TrimSpace(path) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			abs, err := security.ResolveWithin(cfg.Cwd, path)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			hits, err := media.VisualSearch(ctx, abs, intArg(args, "limit", 10))
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			if len(hits) == 0 {
+				return synth.NewToolResult("未找到视觉相似的页面"), nil
+			}
+			var sb strings.Builder
+			for i, h := range hits {
+				fmt.Fprintf(&sb, "%d. %s\\n   %s\\n", i+1, h.Title, h.PageURL)
+			}
+			return synth.NewToolResult(strings.TrimSpace(sb.String())), nil
 		},
 	}
 }

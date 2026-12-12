@@ -31,7 +31,7 @@ import (
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=X.Y.Z".
-var version = "0.6.0"
+var version = "0.7.0"
 
 func init() {
 	// Propagate the link-time version into runtime packages (ACP, MCP, HTTP
@@ -78,6 +78,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --max-turns <数量>        单回合最大 LLM 轮数（默认 32，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
+  --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
   --setup                  启动全屏 TUI 并立即打开环境配置向导
   --cwd <目录>             工作目录（文件沙箱根目录）
@@ -100,6 +101,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --acp                    启动标准 ACP（Agent Client Protocol）Stdio 服务（适配 Zed/JetBrains）
   --eval                   运行内置 Coding Eval 基准评测并输出报告
   --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | all
+  --eval-case <用例ID>     只运行指定评测用例（可多次使用最后一个生效）
   --eval-workers <数量>    Eval 并发工作数（默认 4）
   --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
   --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
@@ -135,6 +137,7 @@ func run(args []string) int {
 	var evalWorkers = 4
 	var evalJudge bool
 	var evalJSON string
+	var evalCase string
 	var evalCompare [2]string
 	var serveAGUI string
 	var aguiToken string
@@ -244,6 +247,13 @@ func run(args []string) int {
 				return 1
 			}
 			evalSuite, i = v, ni
+		case "--eval-case":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			evalCase, i = v, ni
 		case "--eval-json":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -326,6 +336,18 @@ func run(args []string) int {
 			ov.DeferTools = true
 		case "--run-code":
 			ov.RunCode = true
+		case "--goal-continue":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n > 5 {
+				fmt.Fprintf(os.Stderr, "无效的 --goal-continue: %s（支持 0..5）\n", v)
+				return 1
+			}
+			ov.GoalContinuations, i = n, ni
 		case "--max-turns":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -576,6 +598,19 @@ func run(args []string) int {
 		if serr != nil {
 			fmt.Fprintln(os.Stderr, serr)
 			return 1
+		}
+		if evalCase != "" {
+			var filtered []eval.EvalCase
+			for _, c := range cases {
+				if c.ID == evalCase {
+					filtered = append(filtered, c)
+				}
+			}
+			if len(filtered) == 0 {
+				fmt.Fprintf(os.Stderr, "未找到评测用例 %q\n", evalCase)
+				return 1
+			}
+			cases = filtered
 		}
 		opts := eval.RunOptions{
 			Concurrency: evalWorkers,

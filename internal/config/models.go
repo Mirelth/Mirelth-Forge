@@ -109,6 +109,9 @@ func LookupModel(model string) (ModelSpec, bool) {
 	if low == "" {
 		return ModelSpec{}, false
 	}
+	if spec, ok := lookupRuntimeModel(low); ok {
+		return spec, true
+	}
 	for _, m := range ModelCatalog {
 		if strings.ToLower(m.ID) == low {
 			m.ToolCall = true

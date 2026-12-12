@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,5 +266,79 @@ func TestDeferredToolsAdvertiseCoreThenRevealed(t *testing.T) {
 	adv = eng.advertisedRegistry(eng.Registry)
 	if _, ok := adv.Get("lsp_symbols"); !ok {
 		t.Fatal("revealed tool should be advertised")
+	}
+}
+
+type goalLoopProvider struct {
+	verdicts []string
+	judges   int
+	streams  int
+}
+
+func (p *goalLoopProvider) Complete(_ context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "completion evaluator") {
+		v := p.verdicts[len(p.verdicts)-1]
+		if p.judges < len(p.verdicts) {
+			v = p.verdicts[p.judges]
+		}
+		p.judges++
+		return &synth.CompletionResponse{Content: v}, nil
+	}
+	return &synth.CompletionResponse{Content: "judge-other"}, nil
+}
+
+func (p *goalLoopProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	p.streams++
+	ch := make(chan synth.Chunk, 2)
+	ch <- synth.Chunk{Content: fmt.Sprintf("step%d", p.streams), Done: true}
+	close(ch)
+	return ch, nil
+}
+
+func (p *goalLoopProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	return &synth.ToolCallResponse{}, nil
+}
+func (p *goalLoopProvider) Info() synth.ModelInfo { return synth.ModelInfo{Name: "goal-loop"} }
+
+func TestGoalAutoContinueLoop(t *testing.T) {
+	root := t.TempDir()
+	cwd, home := filepath.Join(root, "work"), filepath.Join(root, "home")
+	_ = os.MkdirAll(cwd, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+	cfg := config.Load(config.Overrides{
+		Provider: "openai", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k",
+		Model: "gpt-4o-mini", Cwd: cwd, DataDir: home, Mode: config.ModeBuild, Yes: true,
+		GoalContinuations: 2,
+	})
+	cfg.AutoMemory = false
+	eng, err := NewEngine(context.Background(), cfg, EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	gp := &goalLoopProvider{verdicts: []string{"NOT_DONE missing report", "DONE finished"}}
+	eng.Provider = gp
+	if err := eng.RebuildAgent(); err != nil {
+		t.Fatal(err)
+	}
+	eng.Guard.SetGoal("write report and tests")
+	out, err := eng.RunTurn(context.Background(), "start", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gp.streams != 2 || gp.judges != 2 {
+		t.Fatalf("streams=%d judges=%d, want 2/2", gp.streams, gp.judges)
+	}
+	if !strings.Contains(out.Answer, "step1") || !strings.Contains(out.Answer, "step2") {
+		t.Fatalf("answer = %q", out.Answer)
+	}
+	var users int
+	for _, n := range eng.Tree.Nodes {
+		if n.Role == "user" {
+			users++
+		}
+	}
+	if users != 2 {
+		t.Fatalf("user nodes = %d, want 2 (original + continuation)", users)
 	}
 }

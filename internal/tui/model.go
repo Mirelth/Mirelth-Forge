@@ -104,6 +104,8 @@ type Model struct {
 	ShowTeamPanel bool
 	Todos         []tools.TodoItem
 	QueuedPrompts []string
+	Mono          bool
+	CompactStatus bool
 	MouseCapture  bool
 	StatusNote    string
 	LastCtrlC     time.Time

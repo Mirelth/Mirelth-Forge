@@ -1,0 +1,180 @@
+package config
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// streamVertexTools performs one SSE request against Vertex AI's
+// streamGenerateContent endpoint, carrying tool declarations.
+func (p *toolStreamProvider) streamVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
+	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
+		return p.openVertexTools(ctx, req, tools)
+	})
+	if err != nil {
+		return errorChunkStream(err), nil
+	}
+	return p.forwardEvents(ctx, events, key), nil
+}
+
+func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+	endpoint, err := vertexStreamEndpoint(p.cfg)
+	if err != nil {
+		return nil, err
+	}
+	contents, system := vertexContents(req.Messages)
+	payload := map[string]any{"contents": contents}
+	if system != "" {
+		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
+	}
+	if len(tools) > 0 {
+		payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
+	}
+	gen := map[string]any{}
+	if p.cfg.MaxTokens > 0 {
+		gen["maxOutputTokens"] = p.cfg.MaxTokens
+	}
+	if p.cfg.Temperature > 0 {
+		gen["temperature"] = p.cfg.Temperature
+	}
+	if len(gen) > 0 {
+		payload["generationConfig"] = gen
+	}
+	resp, err := doStreamRequest(ctx, func() (*http.Request, error) {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		return httpReq, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		// Some proxies ignore alt=sse; parse the single JSON body as one event.
+		return vertexJSONEvents(resp)
+	}
+	events := make(chan toolStreamEvent, 64)
+	go func() {
+		defer close(events)
+		body := newIdleBody(resp.Body, streamIdleTimeout())
+		defer body.Close()
+		send := func(ev toolStreamEvent) bool {
+			select {
+			case events <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		sawData := false
+		callIdx := 0
+		sc := bufio.NewScanner(body)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" || data == "[DONE]" {
+				continue
+			}
+			var parsed vertexResponse
+			if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+				continue
+			}
+			if parsed.Error != nil && parsed.Error.Message != "" {
+				_ = send(toolStreamEvent{Error: "vertex: " + parsed.Error.Message})
+				return
+			}
+			ev := toolStreamEvent{}
+			if len(parsed.Candidates) > 0 {
+				for _, part := range parsed.Candidates[0].Content.Parts {
+					if part.Text != "" {
+						ev.Content += part.Text
+					}
+					if part.FunctionCall != nil {
+						args := "{}"
+						if len(part.FunctionCall.Args) > 0 {
+							args = string(part.FunctionCall.Args)
+						}
+						ev.Calls = append(ev.Calls, toolCallDelta{Index: callIdx, Name: part.FunctionCall.Name, Arguments: args})
+						callIdx++
+					}
+				}
+			}
+			if parsed.UsageMetadata != nil {
+				ev.Usage = &synth.Usage{
+					PromptTokens:     parsed.UsageMetadata.PromptTokenCount,
+					CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount,
+					TotalTokens:      parsed.UsageMetadata.TotalTokenCount,
+				}
+			}
+			if ev.Content != "" || len(ev.Calls) > 0 || ev.Usage != nil {
+				if ev.Content != "" || len(ev.Calls) > 0 {
+					sawData = true
+				}
+				if !send(ev) {
+					return
+				}
+			}
+		}
+		if err := sc.Err(); err != nil {
+			_ = send(toolStreamEvent{Error: "provider stream read failed: " + err.Error()})
+			return
+		}
+		if sawData {
+			_ = send(toolStreamEvent{Done: true})
+		}
+	}()
+	return events, nil
+}
+
+func vertexJSONEvents(resp *http.Response) (<-chan toolStreamEvent, error) {
+	defer resp.Body.Close()
+	var parsed vertexResponse
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 16<<20))
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	events := make(chan toolStreamEvent, 4)
+	ev := toolStreamEvent{Done: true}
+	if len(parsed.Candidates) > 0 {
+		for i, part := range parsed.Candidates[0].Content.Parts {
+			if part.Text != "" {
+				ev.Content += part.Text
+			}
+			if part.FunctionCall != nil {
+				args := "{}"
+				if len(part.FunctionCall.Args) > 0 {
+					args = string(part.FunctionCall.Args)
+				}
+				ev.Calls = append(ev.Calls, toolCallDelta{Index: i, Name: part.FunctionCall.Name, Arguments: args})
+			}
+		}
+	}
+	if parsed.UsageMetadata != nil {
+		ev.Usage = &synth.Usage{
+			PromptTokens:     parsed.UsageMetadata.PromptTokenCount,
+			CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount,
+			TotalTokens:      parsed.UsageMetadata.TotalTokenCount,
+		}
+	}
+	events <- ev
+	close(events)
+	return events, nil
+}
