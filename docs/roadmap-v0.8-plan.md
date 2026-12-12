@@ -130,12 +130,17 @@ Forge v0.7.0 在“功能清单”层面已覆盖大部分条目，但在以下 
     3. 强制**准入与溯源规则**：偏好必须附带用户原话片段，区分 `global` 与 `project` 作用域，自动脱敏并过滤密钥/一次性指令；
     4. 新增定期/增量**整合管线**：合并同义条目、用新决策淘汰过期或冲突的旧记忆，提升 `<recalled-memory>` 注入信噪比。
 
-- [ ] **P1-4：可查证的 Goal 续轮审计 + `ask_user` 对齐机制**
+- [x] **P1-4：可查证的 Goal 续轮审计 + `ask_user` 对齐机制**
   - **涉及文件**：`internal/runtime/engine.go`、`internal/tools/goal.go`、新增 `internal/tools/ask_user.go`
   - **实施动作**：
     1. 升级 `judgeGoal`：评估器不再仅看截断聊天记录，自动注入工作区客观证据摘要（`git status`、`git diff --stat`、最近命令退出码与构建/测试输出），并允许评估器按需发起受限只读查证（`read_file`/`grep`）以确认“文件确实已改且测试确实通过”；
     2. 完善防失控与保真规则：支持从目标解析显式预算上限、禁止擅自缩水目标范围、实现**连续 3 轮无实质进展/同源阻塞自动标记 `blocked` 退出**；
     3. 新增结构化 `ask_user` 工具：当遇到需求歧义、多方案路线选择或高风险操作确认时，在 TUI/CLI/RPC 层挂起并向用户展示结构化选项或澄清问题，收到回复后无缝恢复执行。
+  - **实施记录**：
+    - 证据包上限 8KB，按 `git status --porcelain` / `git diff --stat` / 变更文件列表 / 最近 4 条命令（退出码 + 输出尾部）分节；命令观测由 `guardedTool` 自动记录，密钥先脱敏；预算紧张时优先保留命令退出码与测试输出，8KB 截断后仍补回闭合标签；
+    - 评估器最多发起 4 步 `VERIFY read_file|grep|list_dir`（经 `ReadOnlyTools` 执行），写文件、执行命令或查证失败一律按 `NOT_DONE` 处理；
+    - `goal(action=set)` 的文本会解析 `N 分钟` / `N 轮` / `N 次工具调用` 预算（分钟需 `内/以内` 或“最多/预算/within”等提示词，避免把“从 30 分钟改成 5 分钟”误判为预算）；续轮 prompt 固化 Fidelity 规则；连续 3 轮无进展或同一 blocker 重复 3 轮时写入 `blocked` 原因并停止续轮；未启用续轮时不采集 git 进度基线；
+    - `ask_user` 支持 `options[]`（label/description）与 `allow_free_text`，非交互环境返回明确错误；TUI 复用选择器弹窗并支持直接输入（自由输入显示为“回答”而非筛选），CLI 使用编号选择，RPC 通过 `ask_user/request` + 结构化响应恢复执行，并在 `initialize` 声明 `capabilities.askUser` 后才允许挂起；超时/cancel/shutdown/断连都会解除挂起。
 
 **P1 验收标准（DoD）**：
 - `realworld` 评测集可稳定运行并生成基线报告；
