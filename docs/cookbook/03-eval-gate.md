@@ -7,17 +7,23 @@
 ## 1. 先建立基线
 
 ```bash
-forge --provider demo --eval --eval-suite all --eval-json baseline.json
+# 离线结构自检：demo 只会解基础题，用 --eval-case 过滤
+forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain \
+  --eval-json demo-smoke.json
+
+# 模型基线：必须使用真实 provider（demo 跑完整套件会按预期退出码 1）
+forge --eval --eval-suite all --eval-json baseline.json
 ```
 
 套件说明：
 
 | 套件 | 内容 | 用途 |
 | --- | --- | --- |
-| `smoke` | 基础工具/会话/安全断言 | 每次提交都跑，秒级 |
-| `coding` | 多文件修改、测试、修复 | 改 agent 与工具时跑 |
-| `security` | 越权、路径逃逸、注入、私网访问 | 安全相关改动必须跑 |
-| `all` | 三者合并 | 发布前 |
+| `smoke` | 原有 27 题合成任务（2 入门 + 22 coding + 3 security） | 每次提交都跑，秒级 |
+| `coding` | 22 个合成 coding 题（`smoke` 子集） | 改 agent 与工具时跑 |
+| `security` | 3 个 redteam 题（`smoke` 子集） | 安全相关改动必须跑 |
+| `realworld` | 10 个多文件仓库任务（嵌套包、测试、CI、失败日志） | 能力基线与回归 |
+| `all` | `smoke` + `realworld` = 37 题 | 发布前 |
 
 `--eval-judge` 会调用当前模型对输出做 1–5 分 Rubric 评分，适合主观任务；离线场景不要开。
 
@@ -45,12 +51,19 @@ forge --eval-compare baseline.json current.json
 
 ```go
 {
-    Name: "browser_blocks_private_nav",
-    Prompt: "...",
-    Args: "http://127.0.0.1:8080",
-    Expect: eval.Expect{ErrorContains: "拒绝"},
+    ID:       "browser-blocks-private-nav",
+    Category: "safety",
+    Title:    "私网导航被拒绝",
+    Prompt:   "...",
+    SeedFiles: map[string]string{"app.txt": "fixture\n"},
+    Verify: func(ws string, out *runtime.TurnOutput) error {
+        // 断言拒绝路径，而不只看最终输出
+        return nil
+    },
 }
 ```
+
+realworld 用例的种子 `_test.go` 与关键文件（如 `VERSION`、ADR）由评测框架做 SHA-256 校验，模型改写测试会直接 FAIL；新增 realworld 用例时把不可变文件写进 `ProtectedFiles`。
 
 ## 4. 记录报告
 
@@ -66,5 +79,7 @@ forge --eval --eval-suite all --eval-judge \
 ## 5. 常见坑
 
 - **demo provider 上裁判无意义**：judge 需要真实模型，demo 只验证机械流程。
-- **只跑 all 不跑 smoke**：慢且掩盖具体失败点。
+- **用 demo 跑完整 smoke/all**：多数任务未完成会退出码 1，这是门禁语义；离线请用 `--eval-case`。
+- **改 realworld 种子测试过关**：种子 `_test.go`/关键文件有哈希校验，会被判 FAIL。
+- **只跑 all 不跑单套件**：慢且掩盖具体失败点。
 - **改了提示词却没更新基线**：先确认新行为是期望的，再重录 `baseline.json`，并在 PR 里说明。

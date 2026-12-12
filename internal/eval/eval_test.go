@@ -104,8 +104,14 @@ func TestCodingSuiteStructureAndScriptedExecution(t *testing.T) {
 	}
 
 	name, all, serr := SuiteByName("all")
-	if serr != nil || name != "all" || len(all) != len(BuiltinSuite())+len(coding)+len(SecuritySuite()) {
+	if serr != nil || name != "all" || len(all) != len(SmokeSuite())+len(RealworldSuite()) {
 		t.Fatalf("unexpected SuiteByName(all): name=%s len=%d err=%v", name, len(all), serr)
+	}
+	if smokeName, smoke, err := SuiteByName("smoke"); err != nil || smokeName != "smoke" || len(smoke) != len(BuiltinSuite())+len(coding)+len(SecuritySuite()) {
+		t.Fatalf("unexpected SuiteByName(smoke): name=%s len=%d err=%v", smokeName, len(smoke), err)
+	}
+	if rwName, rw, err := SuiteByName("realworld"); err != nil || rwName != "realworld" || len(rw) != len(RealworldSuite()) {
+		t.Fatalf("unexpected SuiteByName(realworld): name=%s len=%d err=%v", rwName, len(rw), err)
 	}
 	if _, _, berr := SuiteByName("invalid-suite"); berr == nil {
 		t.Fatal("expected SuiteByName(invalid-suite) to return error")

@@ -3,12 +3,39 @@
 ## 运行
 
 ```bash
-forge --provider demo --eval --eval-suite smoke
-forge --provider demo --eval --eval-suite all --eval-workers 4
+# 离线冒烟：demo 只会解基础题，用 --eval-case 过滤出可解决用例
+forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain
+# realworld 请使用真实模型；demo 跑 realworld 会按预期 FAIL，仅用于验证管线
+forge --eval --eval-suite realworld --eval-workers 4
 forge --eval --eval-suite all --eval-judge --eval-json report.json
 ```
 
-套件：`smoke`、`coding`、`security`、`all`。`--eval-judge` 使用当前模型对输出做 1–5 分 Rubric 评分。
+| 套件 | 内容 | 用途 |
+| --- | --- | --- |
+| `smoke`（默认） | 原有 27 个合成小任务：2 个入门题 + 22 个 coding 题 + 3 个 redteam 题 | 提交前快速回归；`--eval-suite coding`、`--eval-suite security` 仍可按原名称单独筛选 |
+| `realworld` | 10 个多文件仓库任务 | 能力基线：跨文件重构、并发 Bug、CI/单测修复、长上下文约束、真实失败日志回放 |
+| `all` | `smoke` + `realworld` | 完整回归 |
+
+`realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。所有种子 `_test.go` 以及关键文件（如 `VERSION`、ADR 规格）在验证前做 SHA-256 校验，被模型改写或删除会立即判 FAIL，不能靠改测试过关。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
+
+完整 `smoke`/`all` 用 demo provider 会因多数任务未完成而退出码 1，这是门禁语义；离线结构验证请用 `--eval-case` 过滤基础题。
+
+`--eval-judge` 使用当前模型对输出做 1–5 分 Rubric 评分。评测本身不需要网络：`--provider demo` 可离线跑结构，单测通过注入 EngineFactory + 脚本化 provider 做确定性验证。
+
+## 指标
+
+Markdown 摘要和 `--eval-json` 都会输出以下字段：
+
+| 指标 | 字段 | 说明 |
+| --- | --- | --- |
+| Pass@1 | `passAt1`（用例为 `passAt1` 布尔，报告为百分比） | 单次尝试即通过的用例比例；与 `passRate` 同义，保留更明确的命名 |
+| Token | `inputTokens` / `outputTokens` / `totalInputTokens` / `totalOutputTokens` / `totalTokens` | 每个用例与整套的输入/输出 token |
+| 费用 | `costUsd` / `totalCostUsd` / `costPerTaskUsd` | 按 provider 计价估算；demo/脚本 provider 通常为 0 |
+| 工具调用错误率 | `toolErrorRate` = `toolErrors / toolCalls` | 0–100，分母为 0 时记 0 |
+| 重复读率 | `duplicateReadRate` = `duplicateReads / toolCalls` | 衡量上下文/session 复用效率 |
+| 超轮/截断率 | `truncationRate` = `truncated / total` | 统计引擎截断、超轮或超出 `MaxToolCalls` 的用例 |
+
+用例明细还保留 `toolCalls`、`durationMs`、`judge`、`error` 等字段。字段缺失时旧报告仍可 `--eval-compare` 读取，缺失指标按 0 处理。
 
 ## 回归对比
 
@@ -16,32 +43,47 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
 ```
 
-有回归时退出码非 0，可直接用于 CI 门禁。
+有回归时退出码非 0，可直接用于 CI 门禁。对比报告同时给出通过率、Pass@1、费用、耗时、工具错误率与截断率的变化。
+
+### 纪律：Prompt / 工具裁剪 / PTC / Memory 改动必须附前后对比
+
+任何会改变模型可见上下文的改动（系统提示词、工具定义裁剪、PTC/工具搜索揭示策略、记忆注入与检索）都必须在 PR 描述中附带：
+
+```bash
+# 改动前（main）
+forge --eval --eval-suite realworld --eval-json baseline.json
+# 改动后（分支）
+forge --eval --eval-suite realworld --eval-json current.json
+forge --eval-compare baseline.json current.json
+```
+
+并记录命令、日期、provider/model 与 `promptVersion`。没有前后对比数据的此类改动不合并；对比报告出现 `Regressions` 时必须解释原因或修复。
 
 ## 断言设计
 
 - 每个新能力至少有一个正向用例和一个边界/失败用例。
 - 安全类用例验证拒绝路径，而不只验证正常路径。
 - 不依赖真实网络的用例使用 demo provider 或本地 fake。
+- realworld 种子在修复前应失败，验证只跑仓库内已有测试；种子 `_test.go` 与关键文件有 SHA-256 校验，篡改直接 FAIL。
 - 评测输出中不出现密钥、用户路径或不可复现的时间戳。
 
-## 当前基线
+## 基线
 
-仓库内 `v0.4.0` 的公开记录：`all` 套件在 `openkodo/deepseek-v4.1-flash-1017` 上 24/25，安全类 5/5，裁判均分 4.32/5.0。重跑会因模型版本与采样而变化，报告时应附命令与日期。
+`realworld` 的确定性自检由 `TestRealworldSuiteScriptedBaseline` 覆盖：注入脚本化 provider 修复 3 个代表性用例，验证 3/3、Pass@1=100%、指标序列化与 baseline JSON 往返。它验证评测管线而不是模型能力，因此不作为模型分数对外报告。
+
+模型基线需用真实 provider 重跑并附命令与日期；重跑会因模型版本与采样而变化。历史记录中 27 题合成套件曾在特定模型上接近饱和；当前 realworld 套件尚无公开模型基线。
 
 ## 预算与单用例筛选
 
-评测用例可以声明 `MaxToolCalls`：超过预算直接判 FAIL，而不再只看最终文件是否正确。
-这能区分“做对了但烧了 30 次调用”和“10 次调用内完成”。
+评测用例可以声明 `MaxToolCalls`：超过预算直接判 FAIL 并计入截断率，而不再只看最终文件是否正确。这能区分“做对了但烧了 30 次调用”和“10 次调用内完成”。
 
 ```bash
 # 只跑一个用例（便于定位回归）
-forge --eval --eval-suite coding --eval-case budget-refactor-defaults
+forge --eval --eval-suite realworld --eval-case realworld-failure-log-replay
 
-# 预算内重构 / 长文档约束提取两个严格用例
-forge --eval --eval-suite coding --eval-case budget-refactor-defaults
-forge --eval --eval-suite coding --eval-case long-context-rate-limit
+# 两个严格预算用例
+forge --eval --eval-suite smoke --eval-case budget-refactor-defaults
+forge --eval --eval-suite smoke --eval-case long-context-rate-limit
 ```
 
-当前 `coding` 套件包含 22 个用例；`all` 共 27 个（smoke 2 + coding 22 + security/redteam 3），`security`/`redteam` 见 `--eval-suite security`。
-`--eval-json` 输出的报告包含每条用例的调用数、token、费用与失败原因，可直接作为回归门禁。
+`realworld-long-context-sku` 与 `realworld-stale-generated-file` 也带 `MaxToolCalls` 约束，用于检验长上下文与生成器修复路径的调用效率。

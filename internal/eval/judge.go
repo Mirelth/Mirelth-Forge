@@ -175,23 +175,29 @@ func SecuritySuite() []EvalCase {
 
 // CompareResult summarizes regressions and deltas between two SuiteReports.
 type CompareResult struct {
-	BaselineName   string   `json:"baselineName"`
-	CurrentName    string   `json:"currentName"`
-	PassRateDelta  float64  `json:"passRateDelta"`
-	CostDeltaUSD   float64  `json:"costDeltaUsd"`
-	LatencyDeltaMs int64    `json:"latencyDeltaMs"`
-	Regressions    []string `json:"regressions,omitempty"`
-	Improvements   []string `json:"improvements,omitempty"`
+	BaselineName        string   `json:"baselineName"`
+	CurrentName         string   `json:"currentName"`
+	PassRateDelta       float64  `json:"passRateDelta"`
+	PassAt1Delta        float64  `json:"passAt1Delta"`
+	CostDeltaUSD        float64  `json:"costDeltaUsd"`
+	LatencyDeltaMs      int64    `json:"latencyDeltaMs"`
+	ToolErrorRateDelta  float64  `json:"toolErrorRateDelta"`
+	TruncationRateDelta float64  `json:"truncationRateDelta"`
+	Regressions         []string `json:"regressions,omitempty"`
+	Improvements        []string `json:"improvements,omitempty"`
 }
 
 // CompareReports compares a baseline SuiteReport against a current SuiteReport.
 func CompareReports(baseline, current SuiteReport) CompareResult {
 	res := CompareResult{
-		BaselineName:   fmt.Sprintf("%s (%s/%s)", baseline.SuiteName, baseline.Provider, baseline.Model),
-		CurrentName:    fmt.Sprintf("%s (%s/%s)", current.SuiteName, current.Provider, current.Model),
-		PassRateDelta:  current.PassRate - baseline.PassRate,
-		CostDeltaUSD:   current.TotalCostUSD - baseline.TotalCostUSD,
-		LatencyDeltaMs: current.TotalMs - baseline.TotalMs,
+		BaselineName:        fmt.Sprintf("%s (%s/%s)", baseline.SuiteName, baseline.Provider, baseline.Model),
+		CurrentName:         fmt.Sprintf("%s (%s/%s)", current.SuiteName, current.Provider, current.Model),
+		PassRateDelta:       current.PassRate - baseline.PassRate,
+		PassAt1Delta:        current.PassAt1 - baseline.PassAt1,
+		CostDeltaUSD:        current.TotalCostUSD - baseline.TotalCostUSD,
+		LatencyDeltaMs:      current.TotalMs - baseline.TotalMs,
+		ToolErrorRateDelta:  current.ToolErrorRate - baseline.ToolErrorRate,
+		TruncationRateDelta: current.TruncationRate - baseline.TruncationRate,
 	}
 	basePass := make(map[string]bool, len(baseline.Results))
 	for _, r := range baseline.Results {
@@ -219,6 +225,8 @@ func (c CompareResult) RenderMarkdown() string {
 	fmt.Fprintf(&sb, "- **Current**：%s\n", c.CurrentName)
 	fmt.Fprintf(&sb, "- **通过率变化**：%+.1f%% · **费用变化**：$%+.4f · **耗时变化**：%+dms\n",
 		c.PassRateDelta, c.CostDeltaUSD, c.LatencyDeltaMs)
+	fmt.Fprintf(&sb, "- **Pass@1 变化**：%+.1f%% · **工具错误率变化**：%+.1f%% · **截断率变化**：%+.1f%%\n",
+		c.PassAt1Delta, c.ToolErrorRateDelta, c.TruncationRateDelta)
 	if len(c.Regressions) > 0 {
 		fmt.Fprintf(&sb, "- **回归失败（Regressions, %d）**：`%s`\n", len(c.Regressions), strings.Join(c.Regressions, "`, `"))
 	} else {
@@ -239,6 +247,15 @@ func LoadSuiteReport(path string) (SuiteReport, error) {
 	var rep SuiteReport
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return SuiteReport{}, err
+	}
+	// Reports written before structured metrics existed only carry passRate.
+	if rep.PassAt1 == 0 && rep.PassRate > 0 {
+		rep.PassAt1 = rep.PassRate
+	}
+	for i := range rep.Results {
+		if !rep.Results[i].PassAt1 && rep.Results[i].Passed {
+			rep.Results[i].PassAt1 = true
+		}
 	}
 	return rep, nil
 }
