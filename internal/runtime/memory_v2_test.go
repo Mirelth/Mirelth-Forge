@@ -386,3 +386,63 @@ func TestMultimodalTurnTriggersExtraction(t *testing.T) {
 		t.Fatal("multimodal-only turn did not trigger memory extraction")
 	}
 }
+
+func TestExtractionUsageKeepsRequestAttribution(t *testing.T) {
+	dataDir, cwd := t.TempDir(), t.TempDir()
+	tree := session.NewTree(cwd)
+	provider := &memoryCaptureProvider{
+		reply: `{"memories":[]}`,
+		usage: synth.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120},
+		delay: 200 * time.Millisecond,
+	}
+	eng := &Engine{
+		Cfg: config.Config{
+			Provider: "openai", Model: "gpt-4o-mini", DataDir: dataDir, Cwd: cwd,
+			AutoMemory: true, MemoryExtraction: config.MemoryExtractionLLM,
+		},
+		Provider: provider,
+		Tree:     tree,
+		Cost:     synth.NewCostTracker(config.SynthPricingMap(), nil),
+	}
+	wantSID := eng.MemorySessionID()
+	eng.rememberTurnAsync("这个项目使用 pnpm 作为包管理器", "")
+
+	// Wait until the provider call is in flight, then switch model and branch.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(provider.snapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("extraction call never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	eng.Cfg.Model = "gpt-4o-mini-alt"
+	if err := tree.Fork("feature/cost", ""); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+
+	for {
+		var rec *synth.CostRecord
+		for _, r := range eng.Cost.Records() {
+			if r.AgentName == memoryExtractionAgent {
+				rec = &r
+				break
+			}
+		}
+		if rec != nil {
+			if rec.Model != "gpt-4o-mini" {
+				t.Fatalf("record model = %q, want the request model gpt-4o-mini", rec.Model)
+			}
+			if rec.SessionID != wantSID {
+				t.Fatalf("record session = %q, want the captured %q", rec.SessionID, wantSID)
+			}
+			if rec.PromptTokens != 100 || rec.CompletionTokens != 20 {
+				t.Fatalf("record tokens = %d/%d, want 100/20", rec.PromptTokens, rec.CompletionTokens)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no memory-extraction cost record")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
