@@ -116,3 +116,78 @@ func TestHeadlessChromeCDP(t *testing.T) {
 		t.Fatal("Navigate to loopback should be rejected")
 	}
 }
+
+// TestHeadlessChromeObserveAndProgram exercises observe, refs, redaction and a
+// multi-step program against real Chrome without any network access: the page
+// is built with document.body.innerHTML on about:blank. It skips when no
+// browser is installed.
+func TestHeadlessChromeObserveAndProgram(t *testing.T) {
+	if !Available() {
+		t.Skip("Chrome/Edge not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	s, err := New(ctx)
+	if err != nil {
+		t.Skipf("headless browser unavailable in this environment: %v", err)
+	}
+	defer s.Close()
+
+	const html = `document.body.innerHTML = '<button id="go">Submit</button>' +
+  '<input id="email" type="email">' +
+  '<input id="pw" type="password" value="hunter2">' +
+  '<div id="status">Ready</div>';`
+	if _, err := s.Evaluate(ctx, html); err != nil {
+		t.Fatalf("seed DOM: %v", err)
+	}
+	elements, err := s.Observe(ctx)
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if len(elements) != 3 {
+		t.Fatalf("Observe returned %d elements: %+v", len(elements), elements)
+	}
+	var buttonRef, pwRef string
+	for _, e := range elements {
+		switch {
+		case e.Role == "button" && e.Name == "Submit":
+			buttonRef = e.Ref
+		case e.Sensitive:
+			pwRef = e.Ref
+			if e.Value != Redacted {
+				t.Fatalf("password element = %+v, want redacted", e)
+			}
+		}
+	}
+	if buttonRef == "" || pwRef == "" {
+		t.Fatalf("missing refs in %+v", elements)
+	}
+	if err := s.ClickTarget(ctx, Target{Role: "button", Name: "Submit"}); err != nil {
+		t.Fatalf("click by role+name: %v", err)
+	}
+	if _, err := s.FillTarget(ctx, Target{Ref: pwRef}, "typed-secret", false); err != nil {
+		t.Fatalf("fill password: %v", err)
+	}
+	got, err := s.ExtractTarget(ctx, Target{Ref: pwRef})
+	if err != nil || got != Redacted {
+		t.Fatalf("extract password = %q, err=%v", got, err)
+	}
+	if text, err := s.ExtractTarget(ctx, Target{Text: "Ready"}); err != nil || !strings.Contains(text, "Ready") {
+		t.Fatalf("extract by text = %q, err=%v", text, err)
+	}
+
+	res, err := s.RunProgram(ctx, `
+page.click({ref: "`+buttonRef+`"});
+page.waitFor({text: "Ready"}, {timeout: 3000});
+page.observe().length;
+`, ProgramOptions{Timeout: 20 * time.Second, MaxOps: 20})
+	if err != nil {
+		t.Fatalf("RunProgram: %v", err)
+	}
+	if res.Operations < 3 {
+		t.Fatalf("operations = %d, want at least 3", res.Operations)
+	}
+	if strings.Contains(res.Output, "typed-secret") {
+		t.Fatalf("program output leaked a password: %q", res.Output)
+	}
+}

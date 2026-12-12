@@ -63,6 +63,10 @@ const (
 	LimitToolCalls LimitKind = "tool_calls"
 	LimitSource    LimitKind = "source"
 	LimitStore     LimitKind = "store"
+	// LimitOperations is the quota for Program operations (for example browser
+	// page.* calls). It is separate from LimitToolCalls so a browser program's
+	// budget does not mix with the tools.* quota.
+	LimitOperations LimitKind = "operations"
 )
 
 // LimitError reports a hard resource limit that stopped the program. It is
@@ -102,6 +106,9 @@ type Limits struct {
 	MaxSourceBytes int
 	MaxStoreBytes  int64
 	MaxCallStack   int
+	// MaxOperations bounds Program host calls (browser page.* operations).
+	// Zero means unlimited; run_code leaves it at zero.
+	MaxOperations int
 }
 
 // DefaultLimits returns the runtime defaults used by run_code.
@@ -168,6 +175,8 @@ type Result struct {
 	Output string
 	// ToolCalls counts every bridged call, including tools.parallel items.
 	ToolCalls int
+	// Operations counts Program host calls (0 for plain tool scripts).
+	Operations int
 	// Truncated reports whether a tool result or the final output was cut.
 	Truncated bool
 	// Duration is the wall-clock time spent inside the VM.
@@ -187,6 +196,17 @@ func (EmptyExecutor) Execute(context.Context, string, map[string]any) ToolResult
 // program failed (JS exception, unhandled rejection, or a hard limit); a
 // non-nil Result is always a completed run.
 func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result, error) {
+	return run(ctx, source, exec, nil, lim)
+}
+
+// RunWithProgram executes source with an extra Program's globals installed
+// (for example a browser page.* automation API). Everything else—limits,
+// watchdog, tool bridge, output rendering—is identical to Run.
+func RunWithProgram(ctx context.Context, source string, exec Executor, prog Program, lim Limits) (*Result, error) {
+	return run(ctx, source, exec, prog, lim)
+}
+
+func run(ctx context.Context, source string, exec Executor, prog Program, lim Limits) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -213,6 +233,13 @@ func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result
 	activity := &toolActivity{}
 	b := newBridge(vm, exec, runCtx, ctx, lim, activity)
 	b.install()
+	// The host must exist before the watchdog starts so a Program that blocks
+	// during Install cannot outlive the deadline unnoticed.
+	var host *Host
+	if prog != nil {
+		host = newHost(vm, b, runCtx, lim.MaxOperations, activity)
+		prog.Install(vm, host)
+	}
 
 	wd := newWatchdog(vm, lim, runCtx, ctx, activity)
 	wd.start()
@@ -256,11 +283,19 @@ func Run(ctx context.Context, source string, exec Executor, lim Limits) (*Result
 		truncated = true
 	}
 	return &Result{
-		Output:    strings.TrimSpace(out),
-		ToolCalls: int(b.calls.Load()),
-		Truncated: truncated,
-		Duration:  elapsed,
+		Output:     strings.TrimSpace(out),
+		ToolCalls:  int(b.calls.Load()),
+		Operations: hostOps(host),
+		Truncated:  truncated,
+		Duration:   elapsed,
 	}, nil
+}
+
+func hostOps(h *Host) int {
+	if h == nil {
+		return 0
+	}
+	return h.ops
 }
 
 func firstLimit(errs ...*LimitError) *LimitError {

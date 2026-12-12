@@ -197,15 +197,33 @@ func (c *cdpClient) close() {
 	}
 }
 
+// cdpConn is the subset of the DevTools client a Session uses. *cdpClient is
+// the production implementation; tests inject a scripted connection so the
+// observe/ref and program layers can be exercised without launching Chrome.
+type cdpConn interface {
+	call(ctx context.Context, method string, params any) (json.RawMessage, error)
+	on(method string, fn func(json.RawMessage))
+	waitEvent(ctx context.Context, method string) <-chan struct{}
+	close()
+}
+
 // Session is one headless browser instance with a single active page.
 type Session struct {
 	cmd         *exec.Cmd
 	userDataDir string
 	port        int
-	cdp         *cdpClient
+	cdp         cdpConn
 	mu          sync.Mutex
 	hostCache   map[string]bool
 	lastURL     string
+
+	// Ref registry for observe. refs is keyed by backendDOMNodeId; refInfo is
+	// keyed by the public @eN ref. Both are cleared when the document changes.
+	refMu    sync.Mutex
+	docToken string
+	refs     map[int]string
+	refInfo  map[string]refInfo
+	nextRef  int
 }
 
 // New launches the browser and connects to its first page target.
@@ -471,6 +489,14 @@ func (s *Session) Navigate(ctx context.Context, rawURL string) error {
 	s.mu.Lock()
 	s.lastURL = rawURL
 	s.mu.Unlock()
+	// Navigation starts a new document lifecycle: old refs are invalid even
+	// before the next observe assigns new ones.
+	s.refMu.Lock()
+	s.docToken = ""
+	s.refs = map[int]string{}
+	s.refInfo = map[string]refInfo{}
+	s.nextRef = 0
+	s.refMu.Unlock()
 	select {
 	case <-loaded:
 	case <-time.After(20 * time.Second):
