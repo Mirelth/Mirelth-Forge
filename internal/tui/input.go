@@ -159,8 +159,30 @@ func (e *InputEditor) Lines() []string {
 	return strings.Split(string(e.buf), "\n")
 }
 
-func (e *InputEditor) MoveHome() { e.cursor = 0 }
-func (e *InputEditor) MoveEnd()  { e.cursor = len(e.buf) }
+// MoveLineHome moves the cursor to the first rune of the current line, so
+// Home/Ctrl+A behave the same on every platform for multi-line prompts.
+func (e *InputEditor) MoveLineHome() bool {
+	_, col := e.CursorLineCol()
+	if col == 0 {
+		return false
+	}
+	e.cursor -= col
+	return true
+}
+
+// MoveLineEnd moves the cursor to the end of the current line, stopping before
+// the newline that terminates it.
+func (e *InputEditor) MoveLineEnd() bool {
+	end := e.cursor
+	for end < len(e.buf) && e.buf[end] != '\n' {
+		end++
+	}
+	if end == e.cursor {
+		return false
+	}
+	e.cursor = end
+	return true
+}
 
 func (e *InputEditor) KillToEnd() {
 	e.buf = e.buf[:e.cursor]

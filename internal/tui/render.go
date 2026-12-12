@@ -20,8 +20,8 @@ var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	w := m.Width
 	h := m.Height
-	if w < 40 {
-		w = 40
+	if w < 20 {
+		w = 20
 	}
 	if h < 12 {
 		h = 12
@@ -162,6 +162,11 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	footer := joinLeftRight(leftStatus, rightStatus, w)
 	bottomLines = append(bottomLines, footer)
 
+	// Narrow terminals degrade by truncation instead of overflowing the screen.
+	for i := range bottomLines {
+		bottomLines[i] = TruncateVisual(bottomLines[i], w)
+	}
+
 	// 2. Main transcript viewport (starts with Hero Logo Banner like agy!)
 	bodyHeight := max(1, h-len(bottomLines))
 	bodyLines := buildTranscriptLines(m, meta, max(20, w-2))
@@ -285,11 +290,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 				}
 			}
 		case RoleTool:
-			tag := "\x1b[38;2;64;214;178m  ⚙ " + e.Title + "\x1b[0m"
-			if e.Body != "" {
-				tag += " \x1b[90m" + e.Body + "\x1b[0m"
-			}
-			lines = append(lines, WrapText(tag, contentW)...)
+			lines = append(lines, renderToolEntry(e, contentW, m.ShowToolOutput)...)
 		case RoleAssistant:
 			lines = append(lines, RenderMarkdown(e.Body, contentW)...)
 		case RoleNotice, RoleSystem:
@@ -326,6 +327,59 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 		}
 	}
 	return lines
+}
+
+// renderToolEntry renders one tool call with its output. Long bodies are folded
+// to a one-line summary plus head/tail context until Ctrl+O expands them;
+// unified-diff bodies use the colored review view.
+func renderToolEntry(e Entry, contentW int, expanded bool) []string {
+	title := strings.TrimSpace(e.Title)
+	if title == "" {
+		title = i18n.T("工具")
+	}
+	raw := splitOutputLines(e.Body)
+	lineCount := len(raw)
+	foldable := lineCount > toolFoldThreshold
+
+	header := "\x1b[38;2;64;214;178m  ⚙ " + title + "\x1b[0m"
+	if summary := ToolOutputSummary(e.Body); summary != "" {
+		header += " \x1b[90m· " + summary + "\x1b[0m"
+	}
+	if e.Live {
+		header += fmt.Sprintf(i18n.T(" \x1b[38;2;255;162;54m⟳ 实时输出 %d 行\x1b[0m"), lineCount)
+	} else {
+		if e.Incomplete {
+			header += i18n.T(" \x1b[90m· 无结果（已中止）\x1b[0m")
+		}
+		switch {
+		case foldable && !expanded:
+			header += i18n.T(" \x1b[90m· 已折叠\x1b[0m \x1b[38;2;255;180;70mCtrl+O 展开\x1b[0m")
+		case foldable && expanded:
+			header += i18n.T(" \x1b[90m· 已展开 Ctrl+O 收起\x1b[0m")
+		}
+	}
+	out := []string{TruncateVisual(header, contentW)}
+	if lineCount == 0 {
+		return out
+	}
+
+	isDiff := LooksLikeDiff(e.Body)
+	gutter := "\x1b[90m  │ \x1b[0m"
+	bodyW := max(8, contentW-4)
+	if isDiff {
+		for _, l := range RenderDiffView(e.Body, bodyW, expanded) {
+			out = append(out, gutter+l)
+		}
+		return out
+	}
+	styled := make([]string, len(raw))
+	for i, l := range raw {
+		styled[i] = "\x1b[38;2;150;158;172m" + l + "\x1b[0m"
+	}
+	for _, l := range foldStyledLines(styled, bodyW, expanded) {
+		out = append(out, gutter+l)
+	}
+	return out
 }
 
 func renderTodoBar(items []tools.TodoItem, w int) string {
@@ -410,8 +464,9 @@ func renderCompletionPopup(m *Model, w int) []string {
 }
 
 func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
-	cardW := max(44, w-2)
+	cardW := max(28, w-2)
 	innerW := cardW - 4
+	narrow := w < 56
 	border := "\x1b[38;2;64;214;178m"
 	dim := "\x1b[90m"
 	reset := "\x1b[0m"
@@ -463,6 +518,9 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 		}
 		line := fmt.Sprintf("%s \x1b[1;37m%-13s\x1b[0m \x1b[38;2;255;162;54m[%-10s]\x1b[0m \x1b[90m%-12s %-6s\x1b[0m %s",
 			icon, wk.Name, roleBadge, wk.Model, durStr, detail)
+		if narrow {
+			line = fmt.Sprintf("%s \x1b[1;37m%s\x1b[0m %s", icon, TruncateVisual(wk.Name, max(8, innerW-16)), detail)
+		}
 		vis := TruncateVisual(line, innerW)
 		pad := max(0, innerW-DisplayWidth(StripANSI(vis)))
 		out = append(out, " "+border+"│ "+reset+vis+strings.Repeat(" ", pad)+border+" │"+reset)
@@ -488,7 +546,8 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 	out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[33;1m┌─ ⚠ 需要授权：%s %s \x1b[0m"), req.ToolName, req.Detail), w))
 
 	if req.Preview != "" {
-		previewLines := strings.Split(strings.ReplaceAll(req.Preview, "\r\n", "\n"), "\n")
+		previewLines := splitOutputLines(req.Preview)
+		previewIsDiff := LooksLikeDiffPreview(req.Preview)
 		avail := max(3, maxRows-3)
 		start := m.Modal.Scroll
 		if start > max(0, len(previewLines)-avail) {
@@ -497,6 +556,10 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 		}
 		end := min(len(previewLines), start+avail)
 		for _, pl := range previewLines[start:end] {
+			if previewIsDiff {
+				out = append(out, TruncateVisual("\x1b[33m│ \x1b[0m"+RenderDiffLine(pl, innerW), w))
+				continue
+			}
 			out = append(out, TruncateVisual("\x1b[33m│ \x1b[0m"+TruncateVisual(pl, innerW), w))
 		}
 		if len(previewLines) > avail {

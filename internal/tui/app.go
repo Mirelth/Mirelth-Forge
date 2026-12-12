@@ -25,13 +25,19 @@ import (
 
 type tuiMsg interface{}
 
+// streamFlushInterval bounds both token batching and stream-driven repaints.
+const streamFlushInterval = 33 * time.Millisecond
+
 type keyBatchMsg struct{ events []KeyEvent }
 type resizeMsg struct{ w, h int }
 type tickMsg struct{}
 type introTickMsg struct{}
 type renderFlushMsg struct{}
-type streamTokenMsg struct{ text string }
-type streamThoughtMsg struct{ text string }
+type streamFlushMsg struct {
+	answer  string
+	thought string
+	epoch   uint64
+}
 type streamToolMsg struct{ kind, detail string }
 type shellLineMsg struct{ line string }
 type todoUpdateMsg struct{ items []tools.TodoItem }
@@ -128,7 +134,7 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 		return true
 	case "/statusline":
 		mode := ""
@@ -288,6 +294,31 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	defer loopCancel()
 
+	// Batch provider tokens into at most one flush per frame. Without this every
+	// token would wake the event loop and force a full-screen repaint.
+	stream := &streamCoalescer{}
+	var streamEpoch uint64
+	go func() {
+		t := time.NewTicker(streamFlushInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-t.C:
+				if !stream.HasPending() {
+					continue
+				}
+				answer, thought, epoch := stream.Drain()
+				select {
+				case msgCh <- streamFlushMsg{answer: answer, thought: thought, epoch: epoch}:
+				case <-loopCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+
 	// Forward live subagent / team board updates directly into the TUI event loop
 	if eng.TeamBoard != nil {
 		eng.TeamBoard.SetOnUpdate(func(snap team.BoardSnapshot) {
@@ -356,13 +387,26 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
 				combined := append(leftover, buf[:n]...)
-				evs, rem := ParseKeys(combined)
-				leftover = rem
-				if len(evs) > 0 {
+				if text, partial, isPaste := detectPasteBurst(combined, leftover); isPaste {
+					// Terminals without bracketed-paste support deliver a paste as
+					// one raw burst. Insert it verbatim so pasted newlines cannot
+					// submit the prompt or fire shortcuts; an incomplete trailing
+					// UTF-8 rune is carried into the next read.
 					select {
-					case msgCh <- keyBatchMsg{events: evs}:
+					case msgCh <- keyBatchMsg{events: []KeyEvent{{Kind: KeyPaste, Text: text}}}:
 					case <-loopCtx.Done():
 						return
+					}
+					leftover = partial
+				} else {
+					evs, rem := ParseKeys(combined)
+					leftover = rem
+					if len(evs) > 0 {
+						select {
+						case msgCh <- keyBatchMsg{events: evs}:
+						case <-loopCtx.Done():
+							return
+						}
 					}
 				}
 			}
@@ -427,6 +471,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 
 	startTurn := func(prompt string) {
+		streamEpoch = stream.NewEpoch()
 		m.Input.PushHistory(prompt)
 		m.AppendEntry(RoleUser, "", prompt)
 		m.Streaming = true
@@ -441,14 +486,15 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		tctx, turnCancel = context.WithCancel(loopCtx)
 		go func() {
 			out, terr := eng.RunTurn(tctx, prompt, imgs,
-				func(tok string) { msgCh <- streamTokenMsg{text: tok} },
-				func(th string) { msgCh <- streamThoughtMsg{text: th} },
+				func(tok string) { stream.PushAnswer(tok) },
+				func(th string) { stream.PushThought(th) },
 				func(kind, detail string) { msgCh <- streamToolMsg{kind: kind, detail: detail} },
 			)
 			msgCh <- turnDoneMsg{out: out, err: terr}
 		}()
 	}
 
+	frames := &frameCache{}
 	renderFrame := func() {
 		usage := eng.UsageSnapshot()
 		_, branch, _ := eng.Tree.SnapshotMeta()
@@ -473,6 +519,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		frame, _, _ := Render(m, meta)
 		if m.Mono {
 			frame = StripSGR(frame)
+		}
+		if !frames.Changed(frame) {
+			return
 		}
 		_, _ = os.Stdout.WriteString(frame)
 	}
@@ -568,29 +617,25 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		case resizeMsg:
 			immediateRender = true
 			m.Width, m.Height = ev.w, ev.h
-		case streamTokenMsg:
-			m.StreamAnswer += ev.text
-		case streamThoughtMsg:
-			m.StreamThought += ev.text
+		case streamFlushMsg:
+			if !m.Streaming || ev.epoch != streamEpoch {
+				needRender = false
+			} else {
+				m.StreamAnswer += ev.answer
+				m.StreamThought += ev.thought
+			}
 		case streamToolMsg:
 			if ev.kind == "call" {
-				m.AppendEntry(RoleTool, ev.detail, "")
+				m.AppendToolCall(ev.detail)
 			} else {
-				needRender = false
+				m.AppendToolResult(ev.detail)
 			}
 		case shellLineMsg:
-			if len(m.Entries) > 0 && m.Entries[len(m.Entries)-1].Role == RoleTool {
-				last := &m.Entries[len(m.Entries)-1]
-				if last.Body != "" {
-					last.Body += "\n"
-				}
-				last.Body += ev.line
-				// Keep live preview bounded to last 20 lines
-				if lines := strings.Split(last.Body, "\n"); len(lines) > 20 {
-					last.Body = strings.Join(lines[len(lines)-20:], "\n")
-				}
+			if len(m.Entries) > 0 && m.Entries[len(m.Entries)-1].Role == RoleTool && m.Entries[len(m.Entries)-1].Live {
+				m.AppendToolLine(ev.line)
 			} else {
-				m.AppendEntry(RoleTool, "shell", ev.line)
+				m.AppendToolCall("shell")
+				m.AppendToolLine(ev.line)
 			}
 		case todoUpdateMsg:
 			m.Todos = ev.items
@@ -612,6 +657,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				turnCancel = nil
 			}
 			m.Streaming = false
+			m.FinalizeLiveTools()
 			if ev.err != nil {
 				m.AppendEntry(RoleError, "", ev.err.Error())
 			} else if strings.TrimSpace(ev.report) != "" {
@@ -642,7 +688,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				turnCancel()
 				turnCancel = nil
 			}
+			if extraA, extraT, _ := stream.Drain(); extraA != "" || extraT != "" {
+				m.StreamAnswer += extraA
+				m.StreamThought += extraT
+			}
 			m.Streaming = false
+			// A tool that errored or was aborted may never emit a result event;
+			// close its live entry so the transcript stops showing "live output".
+			m.FinalizeLiveTools()
 			if m.Modal != nil {
 				m.Modal.Reply <- tools.ChoiceNo
 				m.Modal = nil
@@ -657,7 +710,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			thought := strings.TrimSpace(m.StreamThought)
 			ans := m.StreamAnswer
 			if ev.out != nil {
-				if ans == "" {
+				if strings.TrimSpace(ev.out.Answer) != "" {
 					ans = ev.out.Answer
 				}
 				if thought == "" {
@@ -719,12 +772,12 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				renderPending = false
 				immediateRender = true
 				needRender = true
-			case streamTokenMsg:
-				m.StreamAnswer += nev.text
-				needRender = true
-			case streamThoughtMsg:
-				m.StreamThought += nev.text
-				needRender = true
+			case streamFlushMsg:
+				if m.Streaming && nev.epoch == streamEpoch {
+					m.StreamAnswer += nev.answer
+					m.StreamThought += nev.thought
+					needRender = true
+				}
 			case resizeMsg:
 				m.Width, m.Height = nev.w, nev.h
 				immediateRender = true
@@ -741,14 +794,18 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	paint:
 		if needRender {
-			const frameInterval = 33 * time.Millisecond
-			if immediateRender || time.Since(lastRender) >= frameInterval {
+			if immediateRender || time.Since(lastRender) >= streamFlushInterval {
+				if immediateRender {
+					// The screen may have been repainted by an external editor or
+					// resize; force the next identical-looking frame out too.
+					frames.Invalidate()
+				}
 				renderFrame()
 				lastRender = time.Now()
 				renderPending = false
 			} else if !renderPending {
 				renderPending = true
-				wait := frameInterval - time.Since(lastRender)
+				wait := streamFlushInterval - time.Since(lastRender)
 				time.AfterFunc(wait, func() {
 					select {
 					case msgCh <- renderFlushMsg{}:
@@ -1004,11 +1061,23 @@ func handleKeyEvent(
 	case KeyCtrlT:
 		m.ToggleThoughts()
 		return false
+	case KeyCtrlO:
+		m.ToggleToolOutput()
+		return false
 	case KeyCtrlP:
 		togglePlanBuild(eng, m)
 		return false
 	case KeyCtrlV:
-		if imgPath, perr := PasteClipboardImage(eng.Cfg.DataDir); perr != nil {
+		if txt, terr := readClipboardText(); terr == nil {
+			if paste := NormalizePasteText(txt); paste != "" {
+				m.Input.InsertString(paste)
+				m.CloseCompletions()
+				refreshComp()
+				m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), PasteLineCount(paste))
+				return false
+			}
+		}
+		if imgPath, perr := readClipboardImage(eng.Cfg.DataDir); perr != nil {
 			m.StatusNote = perr.Error()
 		} else {
 			m.PendingImages = append(m.PendingImages, imgPath)
@@ -1138,7 +1207,11 @@ func handleKeyEvent(
 				return false
 			}
 			if firstCmd == "/paste" {
-				if imgPath, perr := PasteClipboardImage(eng.Cfg.DataDir); perr != nil {
+				if txt, terr := readClipboardText(); terr == nil && NormalizePasteText(txt) != "" {
+					paste := NormalizePasteText(txt)
+					m.Input.InsertString(paste)
+					m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), PasteLineCount(paste))
+				} else if imgPath, perr := readClipboardImage(eng.Cfg.DataDir); perr != nil {
 					m.StatusNote = perr.Error()
 					m.AppendEntry(RoleError, "", perr.Error())
 				} else {
@@ -1211,7 +1284,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 剪贴板贴图 · Ctrl+X 外部编辑器 · Alt+M 切换鼠标选区 · Ctrl+T 思考 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""
@@ -1223,7 +1296,9 @@ func handleKeyEvent(
 		m.CloseCompletions()
 	case KeyPaste:
 		m.StatusNote = ""
-		m.Input.InsertString(k.Text)
+		if paste := NormalizePasteText(k.Text); paste != "" {
+			m.Input.InsertString(paste)
+		}
 		refreshComp()
 	case KeyBackspace:
 		m.Input.Backspace()
@@ -1236,12 +1311,12 @@ func handleKeyEvent(
 	case KeyRight:
 		m.Input.MoveRight()
 	case KeyHome, KeyCtrlA:
-		m.Input.MoveHome()
+		m.Input.MoveLineHome()
 	case KeyEnd, KeyCtrlE:
 		if m.ScrollOffset > 0 {
 			m.ScrollOffset = 0
 		} else {
-			m.Input.MoveEnd()
+			m.Input.MoveLineEnd()
 		}
 	case KeyCtrlK:
 		m.Input.KillToEnd()

@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"fmt"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"strings"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -26,6 +28,12 @@ type Entry struct {
 	Role  EntryRole
 	Title string
 	Body  string
+	// Live marks a tool entry that is still receiving streamed output; the
+	// streaming preview is replaced by the final tool result.
+	Live bool
+	// Incomplete marks a tool entry whose turn ended without a result, e.g. a
+	// tool error or a user abort. The streamed preview is kept for review.
+	Incomplete bool
 }
 
 type HeaderMeta struct {
@@ -84,7 +92,10 @@ type Model struct {
 	Streaming     bool
 	SpinnerIdx    int
 	ShowThoughts  bool
-	ScrollOffset  int // lines scrolled up from bottom; 0 follows latest output
+	// ShowToolOutput expands every long tool output in the transcript; false
+	// keeps them folded to a summary plus head/tail lines.
+	ShowToolOutput bool
+	ScrollOffset   int // lines scrolled up from bottom; 0 follows latest output
 
 	IntroFrame  int
 	IntroActive bool
@@ -148,6 +159,96 @@ func (m *Model) ToggleThoughts() {
 	} else {
 		m.StatusNote = i18n.T("已收起思考过程（Ctrl+T 展开）")
 	}
+}
+
+// ToggleToolOutput expands or folds every long tool output in the transcript.
+func (m *Model) ToggleToolOutput() {
+	m.ShowToolOutput = !m.ShowToolOutput
+	foldable := m.FoldableToolOutputs()
+	if m.ShowToolOutput {
+		if foldable > 0 {
+			m.StatusNote = fmt.Sprintf(i18n.T("已展开 %d 条工具输出（Ctrl+O 收起）"), foldable)
+		} else {
+			m.StatusNote = i18n.T("当前没有可折叠的工具输出（Ctrl+O 收起）")
+		}
+	} else {
+		m.StatusNote = i18n.T("已折叠工具输出（Ctrl+O 展开）")
+	}
+}
+
+// AppendToolCall opens a live tool entry that streamed output can attach to.
+// Any still-live entry from an earlier call never produced a result, so it is
+// closed as incomplete first.
+func (m *Model) AppendToolCall(name string) {
+	m.FinalizeLiveTools()
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = i18n.T("工具")
+	}
+	m.AppendEntry(RoleTool, name, "")
+	m.Entries[len(m.Entries)-1].Live = true
+}
+
+// AppendToolLine appends one streamed output line to the live tool entry.
+func (m *Model) AppendToolLine(line string) {
+	if len(m.Entries) == 0 {
+		return
+	}
+	e := &m.Entries[len(m.Entries)-1]
+	if e.Role != RoleTool || !e.Live {
+		return
+	}
+	if e.Body != "" {
+		e.Body += "\n"
+	}
+	e.Body += line
+	if lines := strings.Split(e.Body, "\n"); len(lines) > toolLiveMaxLines {
+		e.Body = strings.Join(lines[len(lines)-toolLiveMaxLines:], "\n")
+	}
+}
+
+// AppendToolResult finalizes the latest tool entry with its result body,
+// replacing any live streaming preview of the same output. An empty result
+// keeps the streamed preview instead of erasing already-visible output.
+func (m *Model) AppendToolResult(result string) {
+	body := ClampToolBody(strings.TrimRight(result, "\r\n"))
+	if n := len(m.Entries); n > 0 && m.Entries[n-1].Role == RoleTool {
+		e := &m.Entries[n-1]
+		if body != "" {
+			e.Body = body
+		}
+		e.Live = false
+		e.Incomplete = false
+		return
+	}
+	if body == "" {
+		return
+	}
+	m.AppendEntry(RoleTool, i18n.T("工具输出"), body)
+}
+
+// FinalizeLiveTools closes every tool entry that is still marked as streaming.
+// A turn can end without a result event (tool error, user abort), and leaving
+// Live set would keep advertising "live output" after the turn is over.
+func (m *Model) FinalizeLiveTools() {
+	for i := range m.Entries {
+		e := &m.Entries[i]
+		if e.Role == RoleTool && e.Live {
+			e.Live = false
+			e.Incomplete = true
+		}
+	}
+}
+
+// FoldableToolOutputs counts tool entries long enough to fold.
+func (m *Model) FoldableToolOutputs() int {
+	count := 0
+	for _, e := range m.Entries {
+		if e.Role == RoleTool && len(splitOutputLines(e.Body)) > toolFoldThreshold {
+			count++
+		}
+	}
+	return count
 }
 
 func (m *Model) ScrollBy(delta int) {
