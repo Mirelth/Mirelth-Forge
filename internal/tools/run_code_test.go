@@ -465,6 +465,7 @@ func TestRunCodeJavaScriptDescriptionStatesPTCBoundary(t *testing.T) {
 		"默认 language=javascript",
 		"JS PTC 隔离边界",
 		"tools.read_file",
+		"tools.write_file",
 		"tools.parallel",
 		"同步批量编排",
 		"CPU 时间片配额",
@@ -574,6 +575,151 @@ func TestRunCodeJavaScriptBashApproval(t *testing.T) {
 	res = executeRunCodeLang(t, jsPTCTestTool(&cfg, allowed), "javascript", `tools.bash({command: "echo bridge-ok"})`, 0)
 	if res.IsError || !strings.Contains(res.Content, "bridge-ok") {
 		t.Fatalf("approved bash failed: %+v", res)
+	}
+}
+
+// guardedRunCode is exactly how RegisterAll exposes run_code to the model: a
+// guardedTool that holds Guard.rwBarrier for the whole call. PTC re-enters
+// guardedTool from inside that call, so the regression only reproduces through
+// this wrapper with a real Guard (Locks non-nil).
+func guardedRunCode(t *testing.T, cfg *config.Config, guard *Guard) synth.Tool {
+	t.Helper()
+	if guard.Locks == nil {
+		t.Fatal("regression requires a Guard with a non-nil Locks manager")
+	}
+	return &guardedTool{inner: jsPTCTestTool(cfg, guard), guard: guard}
+}
+
+// executeToolWithin fails instead of hanging when a nested call self-deadlocks.
+func executeToolWithin(t *testing.T, tool synth.Tool, raw []byte, limit time.Duration) *synth.ToolResult {
+	t.Helper()
+	type outcome struct {
+		res *synth.ToolResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := tool.Execute(context.Background(), raw)
+		done <- outcome{res: res, err: err}
+	}()
+	select {
+	case o := <-done:
+		if o.err != nil || o.res == nil {
+			t.Fatalf("err=%v res=%v", o.err, o.res)
+		}
+		return o.res
+	case <-time.After(limit):
+		t.Fatalf("run_code did not return within %s: nested PTC tool call self-deadlocked on Guard.rwBarrier", limit)
+		return nil
+	}
+}
+
+func TestRunCodeJavaScriptNestedBashDoesNotRelockGlobalBarrier(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	// A redirect makes the command non-read-only, so the nested bash call
+	// takes the global write barrier (the path that used to self-deadlock).
+	raw, _ := json.Marshal(map[string]any{
+		"language": "javascript",
+		"code":     `tools.bash({command: "echo nested-lock-ok > nested-lock.txt"})`,
+	})
+
+	res := executeToolWithin(t, guardedRunCode(t, &cfg, guard), raw, 10*time.Second)
+	if res.IsError {
+		t.Fatalf("nested bash through a locked run_code failed: %+v", res)
+	}
+	if got, _ := os.ReadFile(filepath.Join(cfg.Cwd, "nested-lock.txt")); strings.TrimSpace(string(got)) != "nested-lock-ok" {
+		t.Fatalf("nested bash did not run: %q", got)
+	}
+}
+
+func TestRunCodeJavaScriptNestedWriteTakesPathLockOnly(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	target := filepath.Join(cfg.Cwd, "nested.txt")
+	if err := os.WriteFile(target, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var nestedPrompts int
+	guard := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
+		if req.ToolName != "run_code" {
+			nestedPrompts++
+		}
+		return ChoiceYes
+	})
+	raw, _ := json.Marshal(map[string]any{
+		"language": "javascript",
+		"code": `[
+  tools.write_file({path: "nested.txt", content: "written-by-ptc"}),
+  tools.edit_file({path: "nested.txt", old_str: "written-by-ptc", new_str: "edited-by-ptc"}),
+].join("|")`,
+	})
+
+	res := executeToolWithin(t, guardedRunCode(t, &cfg, guard), raw, 10*time.Second)
+	if res.IsError {
+		t.Fatalf("nested write/edit through a locked run_code failed: %+v", res)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "edited-by-ptc" {
+		t.Fatalf("nested writes did not apply: %q", got)
+	}
+	// Skipping the barrier must not skip approvals.
+	if nestedPrompts != 2 {
+		t.Fatalf("nested writes must still ask once per call, got %d prompt(s)", nestedPrompts)
+	}
+
+	denied := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
+		if req.ToolName == "run_code" {
+			return ChoiceYes // let the script start; deny only the nested write
+		}
+		return ChoiceNo
+	})
+	rawDenied, _ := json.Marshal(map[string]any{
+		"language": "javascript",
+		"code":     `tools.write_file({path: "denied.txt", content: "nope"})`,
+	})
+	res = executeToolWithin(t, guardedRunCode(t, &cfg, denied), rawDenied, 10*time.Second)
+	if !res.IsError || !strings.Contains(res.Content, "用户拒绝") {
+		t.Fatalf("denied nested write must surface the refusal: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Cwd, "denied.txt")); !os.IsNotExist(err) {
+		t.Fatal("denied nested write still created the file")
+	}
+}
+
+func TestRunCodeJavaScriptNestedParallelReadsDoNotRelockBarrier(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	if err := os.WriteFile(filepath.Join(cfg.Cwd, "a.txt"), []byte("AAA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("read-only parallel batch inside PTC must not prompt in approval=never")
+		return ChoiceNo
+	})
+	raw, _ := json.Marshal(map[string]any{
+		"language": "javascript",
+		"code":     `tools.parallel([{tool: "read_file", args: {path: "a.txt"}}]).join("")`,
+	})
+
+	res := executeToolWithin(t, guardedRunCode(t, &cfg, guard), raw, 10*time.Second)
+	if res.IsError || !strings.Contains(res.Content, "AAA") {
+		t.Fatalf("nested parallel read through a locked run_code failed: %+v", res)
+	}
+}
+
+func TestNestedGuardLockMarkerIsScopedToGuard(t *testing.T) {
+	guard := &Guard{}
+	other := &Guard{}
+	ctx := withNestedGuardLock(context.Background(), guard)
+	if !nestedGuardLockHeld(ctx, guard) {
+		t.Fatal("marker must be visible for the guard that set it")
+	}
+	if nestedGuardLockHeld(ctx, other) {
+		t.Fatal("marker must not unlock a different Guard")
+	}
+	if nestedGuardLockHeld(context.Background(), guard) {
+		t.Fatal("marker must not apply without being set")
+	}
+	if nestedGuardLockHeld(withNestedGuardLock(context.Background(), nil), guard) {
+		t.Fatal("nil guard must not produce a marker")
 	}
 }
 
