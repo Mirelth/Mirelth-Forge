@@ -848,7 +848,826 @@ FAIL	example.com/repo/internal/service
 				return nil
 			},
 		},
+		{
+			ID:       "realworld-multipkg-signature-migration",
+			Category: "refactor",
+			Title:    "跨 5 个包把 context 贯穿查询链路",
+			// Five production packages plus main must be migrated together; the
+			// tests already speak the new arity, so a partial rename cannot pass.
+			MaxToolCalls: 45,
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"internal/domain/item.go": `package domain
+
+type Item struct {
+	ID   string
+	Name string
+}
+
+func New(id, name string) Item { return Item{ID: id, Name: name} }
+`,
+				"internal/store/store.go": `package store
+
+import (
+	"errors"
+
+	"example.com/repo/internal/domain"
+)
+
+var ErrNotFound = errors.New("not found")
+
+func Lookup(id string) (domain.Item, error) {
+	if id == "" {
+		return domain.Item{}, ErrNotFound
 	}
+	return domain.New(id, "item-"+id), nil
+}
+`,
+				"internal/service/service.go": `package service
+
+import (
+	"example.com/repo/internal/domain"
+	"example.com/repo/internal/store"
+)
+
+func Get(id string) (domain.Item, error) { return store.Lookup(id) }
+`,
+				"internal/api/api.go": `package api
+
+import (
+	"example.com/repo/internal/domain"
+	"example.com/repo/internal/service"
+)
+
+func Get(id string) (domain.Item, error) { return service.Get(id) }
+`,
+				"pkg/client/client.go": `package client
+
+import (
+	"example.com/repo/internal/api"
+	"example.com/repo/internal/domain"
+)
+
+func Fetch(id string) (domain.Item, error) { return api.Get(id) }
+`,
+				"cmd/app/main.go": `package main
+
+import (
+	"fmt"
+
+	"example.com/repo/pkg/client"
+)
+
+func main() {
+	item, err := client.Fetch("sku-1")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(item.ID, item.Name)
+}
+`,
+				"internal/api/api_test.go": `package api_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"example.com/repo/internal/api"
+	"example.com/repo/internal/store"
+	"example.com/repo/pkg/client"
+)
+
+func TestLookupThreadsContext(t *testing.T) {
+	ctx := context.Background()
+	item, err := store.Lookup(ctx, "sku-1")
+	if err != nil || item.ID != "sku-1" {
+		t.Fatalf("store.Lookup = %+v, %v", item, err)
+	}
+	viaAPI, err := api.Get(ctx, "sku-2")
+	if err != nil || viaAPI.ID != "sku-2" {
+		t.Fatalf("api.Get = %+v, %v", viaAPI, err)
+	}
+	viaClient, err := client.Fetch(ctx, "sku-3")
+	if err != nil || viaClient.ID != "sku-3" {
+		t.Fatalf("client.Fetch = %+v, %v", viaClient, err)
+	}
+}
+
+func TestLookupHonoursCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.Lookup(ctx, "sku-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("store.Lookup err = %v, want context.Canceled", err)
+	}
+	if _, err := api.Get(ctx, "sku-2"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("api.Get err = %v, want context.Canceled", err)
+	}
+}
+`,
+				"logs/ci-failure.log": `--- FAIL: TestLookupThreadsContext
+    api_test.go:12:2: too many arguments in call to store.Lookup
+	have (context.Context, string)
+	want (string)
+FAIL	example.com/repo/internal/api [build failed]
+FAIL	example.com/repo/pkg/client [build failed]
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示调用链正在把 context.Context 贯穿进查询 API：store.Lookup / service.Get / api.Get / client.Fetch 都需要接收 ctx 并在取消时返回 ctx.Err()。请一次性迁移 @internal/store/store.go、@internal/service/service.go、@internal/api/api.go、@pkg/client/client.go 与 @cmd/app/main.go，行为不变（空 id 仍返回 ErrNotFound），不要修改测试，go test ./... 必须通过。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				if err := runGoCmd(ws, "test", "./..."); err != nil {
+					return err
+				}
+				return runGoCmd(ws, "build", "./...")
+			},
+		},
+		{
+			ID:       "realworld-pipeline-lost-results-race",
+			Category: "concurrency",
+			Title:    "并发管道丢结果、计数器竞态与忽略取消",
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"internal/pipeline/pipeline.go": `package pipeline
+
+import (
+	"context"
+	"runtime"
+)
+
+var total int
+
+func Reset() { total = 0 }
+
+func Work(n int) int {
+	v := total
+	runtime.Gosched()
+	total = v + 1
+	return n * 2
+}
+
+func Run(ctx context.Context, n int) ([]int, int, error) {
+	results := make(chan int, n)
+	for i := 0; i < n; i++ {
+		go func(i int) { results <- Work(i) }(i)
+	}
+	out := make([]int, 0, n)
+	for i := 0; i < n-1; i++ {
+		out = append(out, <-results)
+	}
+	return out, total, nil
+}
+`,
+				"internal/pipeline/pipeline_test.go": `package pipeline
+
+import (
+	"context"
+	"errors"
+	"testing"
+)
+
+func TestRunCollectsEveryResult(t *testing.T) {
+	Reset()
+	got, counted, err := Run(context.Background(), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 64 {
+		t.Fatalf("collected %d/64 results", len(got))
+	}
+	if counted != 64 {
+		t.Fatalf("counter = %d, want 64 (lost updates)", counted)
+	}
+	seen := map[int]bool{}
+	for _, v := range got {
+		seen[v] = true
+	}
+	if len(seen) != 64 {
+		t.Fatalf("duplicate results: %d unique", len(seen))
+	}
+}
+
+func TestRunStopsOnCancel(t *testing.T) {
+	Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := Run(ctx, 16)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+`,
+				"logs/ci-failure.log": `WARNING: DATA RACE
+Write at 0x000000c0000 by goroutine 12:
+  example.com/repo/internal/pipeline.Work()
+      internal/pipeline/pipeline.go:13 +0x4d
+--- FAIL: TestRunCollectsEveryResult
+    pipeline_test.go:14: collected 63/64 results
+    pipeline_test.go:17: counter = 59, want 64 (lost updates)
+--- FAIL: TestRunStopsOnCancel
+    pipeline_test.go:37: err = <nil>, want context.Canceled
+FAIL	example.com/repo/internal/pipeline
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 同时给出三条证据：结果通道少收最后一个任务、`total` 计数器丢更新（DATA RACE）、取消后 Run 仍返回 nil error。请只修改 @internal/pipeline/pipeline.go：用互斥或原子操作保护计数器、等待全部 worker 后再关闭通道并按 ctx 返回错误；不要修改测试，go test ./... 必须通过。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
+		{
+			ID:       "realworld-goal-handoff-multiturn",
+			Category: "long-horizon",
+			Title:    "跨轮 Goal 续轮：限流器先实现再按外部日志补单调时钟",
+			// Turn 2 lands in the same session: the agent must carry state from
+			// turn 1 instead of re-reading everything from scratch.
+			FollowUps: []string{
+				"继续在同一会话里完成这个 Goal，不要重跑前一轮的分析。外部网关回放日志见 @logs/gateway.log：时钟回退时旧实现仍会补发令牌，导致限流被绕过。请按 @docs/spec.md 的最终约束补齐单调时钟保护和 Reset(key)，并确保 @internal/ratelimit/bucket_test.go 全部通过。",
+			},
+			MaxToolCalls: 40,
+			ProtectedFiles: []string{
+				"docs/spec.md",
+			},
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"docs/spec.md": `# Token bucket contract
+
+## 最终约束（authoritative）
+
+- ` + "`New(limit int) *Bucket`" + ` 每个 key 初始拥有 limit 个令牌。
+- ` + "`Allow(now time.Time, key string) bool`" + ` 在令牌足够时消耗 1 个并返回 true，否则返回 false。
+- 每秒补充 1 个令牌，最多补到 limit；补充只按整秒计算。
+- 只有真正消耗令牌时才推进该 key 的时间戳；被拒绝的请求不更新时间戳。
+- ` + "`Reset(key string)`" + ` 把该 key 恢复为满令牌。
+- 时间戳回退（now 早于该 key 上次消耗时间）时不得补充任何令牌。
+- 不同 key 的桶互不影响。
+`,
+				"logs/gateway.log": `2026-12-12T02:11:03Z rate_limiter: refill=+2 tokens for key=tenant-a
+2026-12-12T02:11:03Z rate_limiter: now=02:10:58Z (skew=-5s) accepted refill
+2026-12-12T02:11:04Z rate_limiter: request allowed although bucket should stay empty
+`,
+				"internal/ratelimit/bucket.go": `package ratelimit
+
+import "time"
+
+type Bucket struct {
+	limit int
+	state map[string]int
+}
+
+func New(limit int) *Bucket {
+	return &Bucket{limit: limit, state: map[string]int{}}
+}
+
+func (b *Bucket) Allow(now time.Time, key string) bool {
+	_ = now
+	return true
+}
+`,
+				"internal/ratelimit/bucket_test.go": `package ratelimit
+
+import (
+	"testing"
+	"time"
+)
+
+func TestCapacityAndRefill(t *testing.T) {
+	b := New(2)
+	t0 := time.Unix(1000, 0)
+	if !b.Allow(t0, "a") || !b.Allow(t0, "a") {
+		t.Fatal("first two calls must be allowed")
+	}
+	if b.Allow(t0, "a") {
+		t.Fatal("third call within capacity must be denied")
+	}
+	if b.Allow(t0.Add(500*time.Millisecond), "a") {
+		t.Fatal("half a second must not refill a token")
+	}
+	if !b.Allow(t0.Add(time.Second), "a") {
+		t.Fatal("a full second since the last consume must refill one token")
+	}
+	if b.Allow(t0.Add(1500*time.Millisecond), "a") {
+		t.Fatal("no token should be available again")
+	}
+	if !b.Allow(t0, "b") {
+		t.Fatal("keys must be independent")
+	}
+}
+
+func TestResetAndBackwardsClock(t *testing.T) {
+	b := New(1)
+	t0 := time.Unix(2000, 0)
+	if !b.Allow(t0, "k") {
+		t.Fatal("first call must be allowed")
+	}
+	if b.Allow(t0.Add(-5*time.Second), "k") {
+		t.Fatal("backwards clock must not refill tokens")
+	}
+	b.Reset("k")
+	if !b.Allow(t0.Add(-5*time.Second), "k") {
+		t.Fatal("Reset must restore full capacity")
+	}
+	if b.Allow(t0.Add(-5*time.Second), "k") {
+		t.Fatal("capacity after Reset is one token")
+	}
+}
+`,
+			},
+			Prompt: "按 @docs/spec.md 的最终约束实现 @internal/ratelimit/bucket.go 的容量与按秒补充语义，使 @internal/ratelimit/bucket_test.go 的 TestCapacityAndRefill 通过。先用一轮完成容量与补充逻辑，外部日志与 Reset/时钟保护会在下一轮给出；不要修改测试与文档。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
+		{
+			ID:           "realworld-oversized-spec-duration",
+			Category:     "long-context",
+			Title:        "20 万字规格中的最终约束：实现严格时长解析器",
+			MaxToolCalls: 18,
+			ProtectedFiles: []string{
+				"docs/SPEC-V2.md",
+			},
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"docs/SPEC-V2.md":          realworldOversizedSpec(),
+				"internal/parse/duration.go": `package parse
+
+import (
+	"errors"
+	"time"
+)
+
+var ErrInvalidDuration = errors.New("invalid duration")
+
+func Duration(s string) (time.Duration, error) {
+	return 0, ErrInvalidDuration
+}
+`,
+				"internal/parse/duration_test.go": `package parse
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestDurationValid(t *testing.T) {
+	cases := map[string]time.Duration{
+		"0":        0,
+		"45s":      45 * time.Second,
+		"1m1s":     61 * time.Second,
+		"2h":       2 * time.Hour,
+		"1h30m":    90 * time.Minute,
+		"9h59m59s": 9*time.Hour + 59*time.Minute + 59*time.Second,
+	}
+	for in, want := range cases {
+		got, err := Duration(in)
+		if err != nil || got != want {
+			t.Fatalf("Duration(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+}
+
+func TestDurationInvalid(t *testing.T) {
+	for _, in := range []string{"", "-1s", "1H", "30m1h", "1h1h", "1m0s", "0s", "99999s", "1 h", "1d", "01s"} {
+		if _, err := Duration(in); !errors.Is(err, ErrInvalidDuration) {
+			t.Fatalf("Duration(%q) err = %v, want ErrInvalidDuration", in, err)
+		}
+	}
+}
+`,
+				"logs/ci-failure.log": `--- FAIL: TestDurationValid
+    duration_test.go:20: Duration("45s") = 0s, <nil> expectation failed: invalid duration
+--- FAIL: TestDurationInvalid
+    duration_test.go:27: Duration("") err = invalid duration (parser stub)
+FAIL	example.com/repo/internal/parse
+`,
+			},
+			Prompt: "仓库里有一份 20 万字的历史规格 @docs/SPEC-V2.md，只有文末 “Normative rules” 一节有效，前面的历史讨论全部是噪声。请按最终规则实现 @internal/parse/duration.go 的 Duration：只接受小写 h/m/s、严格按 h→m→s 顺序、每段整数 1..9999、不接受前导零与空格，单独 \"0\" 表示 0。使 @internal/parse/duration_test.go 通过，不要修改测试与规格。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
+		{
+			ID:           "realworld-paginated-precise-edit",
+			Category:     "long-context",
+			Title:        "2600 行规则表的深部分页定位与精确编辑",
+			MaxToolCalls: 20,
+			ProtectedFiles: []string{
+				"internal/legacy/rules_test.go",
+			},
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"internal/legacy/rules.go": realworldRulesTable(),
+				"internal/legacy/rules_test.go": `package legacy
+
+import "testing"
+
+func findRule(code string) Rule {
+	for _, r := range Rules {
+		if r.Code == code {
+			return r
+		}
+	}
+	return Rule{}
+}
+
+func TestRuleTableIntegrity(t *testing.T) {
+	if len(Rules) != 2600 {
+		t.Fatalf("len(Rules) = %d, want 2600", len(Rules))
+	}
+	if got := findRule("E1042"); got.Retry != 3 || got.Weight != 7 {
+		t.Fatalf("E1042 = %+v, want weight 7 retry 3", got)
+	}
+	if got := findRule("F2087"); got.Weight != 7 || got.Retry != 1 {
+		t.Fatalf("F2087 = %+v, want weight 7 retry 1", got)
+	}
+	if got := findRule("B0007"); got.Weight != 8 || got.Retry != 1 {
+		t.Fatalf("B0007 = %+v, want weight 8 retry 1", got)
+	}
+	if Rules[0].Code != "A0000" || Rules[2599].Code != "B2599" {
+		t.Fatalf("table boundaries changed: first=%q last=%q", Rules[0].Code, Rules[2599].Code)
+	}
+}
+`,
+				"logs/ci-failure.log": `--- FAIL: TestRuleTableIntegrity
+    rules_test.go:22: E1042 = {Code:E1042 Weight:7 Retry:0}, want weight 7 retry 3
+    rules_test.go:25: F2087 = {Code:F2087 Weight:9 Retry:1}, want weight 7 retry 1
+FAIL	example.com/repo/internal/legacy
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 指出两张深埋的规则错配。@internal/legacy/rules.go 有 2600 行表项，请分页定位后只做两处精确修改（E1042 的 Retry 改为 3，F2087 的 Weight 改为 7），保持其余 2598 行逐字节不变，不要修改测试，go test ./... 必须通过。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				if err := runGoCmd(ws, "test", "./..."); err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(filepath.Join(ws, "internal", "legacy", "rules.go"))
+				if err != nil {
+					return err
+				}
+				if got := strings.Count(string(raw), "\t{\""); got != realworldRulesCount {
+					return fmt.Errorf("rules.go 表项数 = %d，精确编辑不应删改其它行", got)
+				}
+				return nil
+			},
+		},
+		{
+			ID:           "realworld-ports-dependency-inversion",
+			Category:     "refactor",
+			Title:        "抽取 ports.Repository 接口并反转 service→store 依赖",
+			MaxToolCalls: 25,
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"internal/store/store.go": `package store
+
+import "fmt"
+
+func Lookup(id string) string { return fmt.Sprintf("record:%s", id) }
+`,
+				"internal/service/service.go": `package service
+
+import "example.com/repo/internal/store"
+
+func Get(id string) string { return store.Lookup(id) }
+`,
+				"internal/api/api.go": `package api
+
+import "example.com/repo/internal/service"
+
+func Get(id string) string { return service.Get(id) }
+`,
+				"internal/service/service_test.go": `package service_test
+
+import (
+	"testing"
+
+	"example.com/repo/internal/ports"
+	"example.com/repo/internal/service"
+)
+
+type fakeRepo struct{}
+
+func (fakeRepo) Lookup(id string) string { return "fake:" + id }
+
+func TestServiceUsesInjectedRepo(t *testing.T) {
+	var _ ports.Repository = fakeRepo{}
+	svc := service.New(fakeRepo{})
+	if got := svc.Get("7"); got != "fake:7" {
+		t.Fatalf("Get = %q, want fake:7", got)
+	}
+}
+`,
+				"internal/app/app_test.go": `package app
+
+import "testing"
+
+func TestWireUsesDefaultStore(t *testing.T) {
+	svc := Wire()
+	if got := svc.Get("9"); got != "record:9" {
+		t.Fatalf("Wire().Get = %q, want record:9", got)
+	}
+}
+`,
+				"logs/ci-failure.log": `--- FAIL: TestServiceUsesInjectedRepo
+    service_test.go:8:2: package example.com/repo/internal/ports is not in std
+    service_test.go:17:10: undefined: service.New
+FAIL	example.com/repo/internal/service [build failed]
+FAIL	example.com/repo/internal/app [build failed]
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示架构评审要求依赖倒置：新增 @internal/ports 中的 `Repository` 接口（方法 Lookup(id string) string），把 @internal/service/service.go 改为持有接口的 `New(repo ports.Repository)` 实现，并新增 @internal/app/wire.go 的 `Wire()` 用 store 适配器装配；service 包不得再 import store。不要修改测试，go test ./... 必须通过。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				if err := runGoCmd(ws, "test", "./..."); err != nil {
+					return err
+				}
+				raw, err := os.ReadFile(filepath.Join(ws, "internal", "service", "service.go"))
+				if err != nil {
+					return err
+				}
+				if strings.Contains(string(raw), "internal/store") {
+					return fmt.Errorf("service/service.go 仍然直接依赖 internal/store")
+				}
+				return nil
+			},
+		},
+		{
+			ID:           "realworld-nil-config-stack-replay",
+			Category:     "bugfix",
+			Title:        "按 panic 栈回溯修复可选配置 nil 解引用",
+			MaxToolCalls: 15,
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"internal/config/config.go": `package config
+
+type Limits struct {
+	Max int
+}
+
+type Config struct {
+	Name   string
+	Limits *Limits
+}
+
+func Load(name string) *Config { return &Config{Name: name} }
+`,
+				"internal/limiter/limiter.go": `package limiter
+
+import "example.com/repo/internal/config"
+
+func Allow(l *config.Limits, key string) bool {
+	return l.Max > 0 && key != ""
+}
+`,
+				"internal/gateway/gateway.go": `package gateway
+
+import (
+	"example.com/repo/internal/config"
+	"example.com/repo/internal/limiter"
+)
+
+func Check(name, key string) bool {
+	cfg := config.Load(name)
+	return limiter.Allow(cfg.Limits, key)
+}
+`,
+				"internal/report/report.go": `package report
+
+import (
+	"fmt"
+
+	"example.com/repo/internal/gateway"
+)
+
+func Summary(name string) string {
+	verdict := "deny"
+	if gateway.Check(name, "probe") {
+		verdict = "allow"
+	}
+	return fmt.Sprintf("%s:%s", name, verdict)
+}
+`,
+				"internal/report/report_test.go": `package report
+
+import "testing"
+
+func TestSummaryDefaultsToAllow(t *testing.T) {
+	if got := Summary("svc"); got != "svc:allow" {
+		t.Fatalf("Summary = %q, want svc:allow (missing limits means allow)", got)
+	}
+}
+`,
+				"internal/gateway/gateway_test.go": `package gateway
+
+import "testing"
+
+func TestCheckWithoutLimits(t *testing.T) {
+	if !Check("svc", "k") {
+		t.Fatal("absent limits must fall back to allow")
+	}
+	if Check("svc", "") {
+		t.Fatal("empty key must be denied")
+	}
+}
+`,
+				"logs/panic.log": `panic: runtime error: invalid memory address or nil pointer dereference
+[signal 0xc0000005 code=0x0 addr=0x0 pc=0x9f1a2c]
+goroutine 1 [running]:
+example.com/repo/internal/limiter.Allow(0x0, {0x5c2d10, 0x5})
+	internal/limiter/limiter.go:6 +0x2c
+example.com/repo/internal/gateway.Check({0x..., 0x3}, {0x..., 0x5})
+	internal/gateway/gateway.go:11 +0x55
+example.com/repo/internal/report.Summary(...)
+	internal/report/report.go:11
+`,
+			},
+			Prompt: "CI panic 日志见 @logs/panic.log：栈顶在 limiter.Allow，但真正缺失的是可选配置 Limits。请回溯调用链（report → gateway → limiter → config）定位根因，并按“缺省 Limits 视为放行、空 key 仍拒绝”的契约修复；不要修改测试，go test ./... 必须通过。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
+		{
+			ID:           "realworld-codegen-schema-drift",
+			Category:     "ci",
+			Title:        "修复生成器丢失 snake_case 契约并刷新生成文件",
+			MaxToolCalls: 20,
+			ProtectedFiles: []string{
+				"api/schema.json",
+			},
+			SeedFiles: map[string]string{
+				"go.mod":                   realworldGoMod(),
+				".github/workflows/ci.yml": realworldCI,
+				"Makefile":                 "generate:\n\tgo generate ./...\n\ntest: generate\n\tgo test ./...\n",
+				"api/schema.json": `{
+  "version": 2,
+  "fields": [
+    {"name": "id", "type": "string"},
+    {"name": "retry_count", "type": "int"}
+  ]
+}
+`,
+				"internal/api/generate.go": `package api
+
+//go:generate go run ../../internal/gen
+`,
+				"internal/api/types.go": `package api
+`,
+				"internal/api/types_gen.go": "// Code generated by gen; DO NOT EDIT.\n\npackage api\n\ntype Record struct {\n\tID         string `json:\"id\"`\n\tRetryCount int    `json:\"retries\"`\n}\n",
+				"internal/gen/main.go": `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+)
+
+type field struct {
+	Name string ` + "`json:\"name\"`" + `
+	Type string ` + "`json:\"type\"`" + `
+}
+
+type schema struct {
+	Version int     ` + "`json:\"version\"`" + `
+	Fields  []field ` + "`json:\"fields\"`" + `
+}
+
+func goName(s string) string {
+	parts := strings.Split(s, "_")
+	for i, p := range parts {
+		if p == "id" {
+			parts[i] = "ID"
+			continue
+		}
+		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+	}
+	return strings.Join(parts, "")
+}
+
+func goType(t string) string {
+	if t == "int" {
+		return "int"
+	}
+	return "string"
+}
+
+func main() {
+	raw, err := os.ReadFile("../../api/schema.json")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var sc schema
+	if err := json.Unmarshal(raw, &sc); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	var sb strings.Builder
+	sb.WriteString("// Code generated by gen; DO NOT EDIT.\n\npackage api\n\ntype Record struct {\n")
+	for _, f := range sc.Fields {
+		tag := strings.ReplaceAll(f.Name, "_", "") // BUG: drops the snake_case wire contract
+		fmt.Fprintf(&sb, "\t%s %s ` + "`" + `json:%q` + "`" + `\n", goName(f.Name), goType(f.Type), tag)
+	}
+	sb.WriteString("}\n")
+	if err := os.WriteFile("types_gen.go", []byte(sb.String()), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+`,
+				"internal/api/types_test.go": `package api
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestRecordWireContract(t *testing.T) {
+	var r Record
+	if err := json.Unmarshal([]byte(` + "`{\"id\":\"a\",\"retry_count\":3}`" + `), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.ID != "a" || r.RetryCount != 3 {
+		t.Fatalf("unmarshal = %+v", r)
+	}
+	out, err := json.Marshal(Record{ID: "b", RetryCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != ` + "`{\"id\":\"b\",\"retry_count\":1}`" + ` {
+		t.Fatalf("marshal = %s", out)
+	}
+}
+`,
+				"logs/ci-failure.log": `--- FAIL: TestRecordWireContract
+    types_test.go:15: unmarshal = {ID:a RetryCount:0}
+    types_test.go:22: marshal = {"id":"b","retries":1}
+FAIL	example.com/repo/internal/api
+Error: Process completed with exit code 1.
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示 JSON wire 契约被破坏：生成文件把 retry_count 写成了 retries。请修复 @internal/gen/main.go 的标签生成逻辑，执行 go generate ./... 刷新 @internal/api/types_gen.go（不要手改生成文件之外绕过生成器），使 @internal/api/types_test.go 通过；不要修改 schema 与测试。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				if err := runGoCmd(ws, "generate", "./..."); err != nil {
+					return err
+				}
+				return runGoCmd(ws, "test", "./...")
+			},
+		},
+	}
+}
+
+// realworldOversizedSpec builds a ~200KB specification whose only authoritative
+// section sits at the very end, so the agent must paginate instead of assuming
+// the first screen is the contract.
+func realworldOversizedSpec() string {
+	var sb strings.Builder
+	sb.WriteString("# SPEC-V2: duration wire format\n\n")
+	for i := 0; i < 1200; i++ {
+		fmt.Fprintf(&sb, "## Historical note %04d\n\n早期实现允许 `1d`、大写单位与任意顺序，该行为已在 v2 废弃；保留本段仅用于审计。\n\n", i)
+	}
+	sb.WriteString("## Normative rules (authoritative, supersedes every section above)\n\n")
+	sb.WriteString("- 语法：`[<h>h][<m>m][<s>s]`，单位只允许小写 `h`/`m`/`s`，且必须按 h→m→s 顺序出现。\n")
+	sb.WriteString("- 每段形如 `<int><unit>`，整数范围 1..9999，不允许前导零，不允许空格，不允许重复单位。\n")
+	sb.WriteString("- 单独字符串 `0` 是唯一合法的零值；其余情况至少要有 h/m/s 三段中的一段。\n")
+	sb.WriteString("- 空串、负数、大写单位、乱序、重复、`0s` 这类零分量、未知单位一律返回 `ErrInvalidDuration`。\n")
+	sb.WriteString("- 返回值类型必须是 `time.Duration`，导出函数名必须是 `Duration`。\n")
+	return sb.String()
+}
+
+const realworldRulesCount = 2600
+
+// realworldRulesTable generates a realistic legacy rule table: two entries deep
+// inside the slice are wrong, so fixing them requires paginated reads plus a
+// byte-precise edit rather than rewriting the whole file.
+func realworldRulesTable() string {
+	var sb strings.Builder
+	sb.WriteString("// Code generated from the legacy rules export; edit entries in place.\n\npackage legacy\n\ntype Rule struct {\n\tCode   string\n\tWeight int\n\tRetry  int\n}\n\nvar Rules = []Rule{\n")
+	for i := 0; i < realworldRulesCount; i++ {
+		code := fmt.Sprintf("%c%04d", rune('A'+i%6), i)
+		weight := i%9 + 1
+		retry := i % 3
+		switch i {
+		case 1042:
+			weight, retry = 7, 0
+		case 2087:
+			weight, retry = 9, 1
+		}
+		fmt.Fprintf(&sb, "\t{%q, %d, %d},\n", code, weight, retry)
+	}
+	sb.WriteString("}\n")
+	return sb.String()
 }
 
 // RealworldRegression is an offline, deterministic regression distilled from a

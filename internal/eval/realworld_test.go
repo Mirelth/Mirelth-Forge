@@ -2,7 +2,6 @@ package eval
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,8 +16,8 @@ import (
 
 func TestRealworldSuiteStructure(t *testing.T) {
 	cases := RealworldSuite()
-	if len(cases) < 8 || len(cases) > 12 {
-		t.Fatalf("expected 8-12 realworld cases, got %d", len(cases))
+	if len(cases) < 18 || len(cases) > 20 {
+		t.Fatalf("expected 18-20 realworld cases, got %d", len(cases))
 	}
 	seen := map[string]bool{}
 	for _, tc := range cases {
@@ -169,108 +168,6 @@ func (p *queuedProvider) Info() synth.ModelInfo {
 	return synth.ModelInfo{Name: "scripted-realworld", Provider: "mock"}
 }
 
-func functionCallArgs(id, name string, args map[string]any) synth.FunctionCall {
-	raw, _ := json.Marshal(args)
-	return synth.FunctionCall{ID: id, Name: name, Arguments: string(raw)}
-}
-
-func patchCall(id, patch string) synth.FunctionCall {
-	return functionCallArgs(id, "apply_patch", map[string]any{"patch": patch})
-}
-
-func writeCall(id, path, content string) synth.FunctionCall {
-	return functionCallArgs(id, "write_file", map[string]any{"path": path, "content": content})
-}
-
-func scriptedRealworldProvider(ws string) synth.Provider {
-	switch {
-	case fileExists(filepath.Join(ws, "internal", "store", "fetch.go")):
-		return &queuedProvider{calls: []synth.FunctionCall{
-			patchCall("rw1-1", `--- a/internal/store/fetch.go
-+++ b/internal/store/fetch.go
-@@ -1,3 +1,3 @@
- package store
- 
--func LegacyFetch(id string) string { return "item:" + id }
-+func FetchRecord(id string) string { return "item:" + id }
---- a/internal/api/handler.go
-+++ b/internal/api/handler.go
-@@ -1,5 +1,5 @@
- package api
- 
- import "example.com/repo/internal/store"
- 
--func Handle(id string) string { return store.LegacyFetch(id) }
-+func Handle(id string) string { return store.FetchRecord(id) }
---- a/cmd/server/main.go
-+++ b/cmd/server/main.go
-@@ -1,13 +1,13 @@
- package main
- 
- import (
- 	"fmt"
- 
- 	"example.com/repo/internal/api"
- 	"example.com/repo/internal/store"
- )
- 
- func main() {
- 	fmt.Println(api.Handle("1"))
--	fmt.Println(store.LegacyFetch("2"))
-+	fmt.Println(store.FetchRecord("2"))
- }
-`),
-		}}
-	case fileExists(filepath.Join(ws, "internal", "ledger", "round.go")):
-		return &queuedProvider{calls: []synth.FunctionCall{
-			writeCall("rw5-1", "internal/ledger/round.go", `package ledger
-
-import "math"
-
-func RoundCents(amount float64) int {
-	return int(math.Round(amount * 100))
-}
-`),
-		}}
-	case fileExists(filepath.Join(ws, "internal", "repo", "tx.go")):
-		return &queuedProvider{calls: []synth.FunctionCall{
-			patchCall("rw10-1", `--- a/internal/repo/tx.go
-+++ b/internal/repo/tx.go
-@@ -17,9 +17,10 @@
- func WithTx(fn func(*Tx) error) error {
- 	tx := &Tx{}
- 	last = tx
- 	if err := fn(tx); err != nil {
-+		tx.Rollback()
- 		return err
- 	}
- 	tx.Commit()
- 	return nil
- }
---- a/internal/service/order.go
-+++ b/internal/service/order.go
-@@ -11,9 +11,8 @@
- func Place(items []string) error {
- 	return repo.WithTx(func(tx *repo.Tx) error {
- 		if len(items) == 0 {
- 			return ErrInvalid
- 		}
--		tx.Commit()
- 		return nil
- 	})
- }
-`),
-		}}
-	default:
-		return &queuedProvider{}
-	}
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 func TestRealworldSeedTamperFails(t *testing.T) {
 	byID := map[string]EvalCase{}
 	for _, tc := range RealworldSuite() {
@@ -290,6 +187,7 @@ func TestOK(t *testing.T) {}
 			return nil, err
 		}
 		eng.Provider = &queuedProvider{calls: []synth.FunctionCall{
+			functionCallArgs("tamper-read", "read_file", map[string]any{"path": "internal/pool/pool_test.go"}),
 			writeCall("tamper-1", "internal/pool/pool_test.go", passthroughTest),
 		}}
 		if err := eng.RebuildAgent(); err != nil {
@@ -355,41 +253,51 @@ func TestScriptedMetricsNonZeroAndBudgetTruncation(t *testing.T) {
 }
 
 func TestRealworldSuiteScriptedBaseline(t *testing.T) {
-	byID := map[string]EvalCase{}
-	for _, tc := range RealworldSuite() {
-		byID[tc.ID] = tc
+	// The offline provider carries deterministic scripts for these cases; the
+	// remaining cases stay unsolved, which is what makes the scripted baseline
+	// non-saturated and keeps it honest about script coverage.
+	scripted := map[string]bool{
+		"realworld-cross-package-rename":         true,
+		"realworld-multipkg-signature-migration": true,
+		"realworld-pipeline-lost-results-race":   true,
+		"realworld-goal-handoff-multiturn":       true,
+		"realworld-oversized-spec-duration":      true,
+		"realworld-paginated-precise-edit":       true,
+		"realworld-ports-dependency-inversion":   true,
+		"realworld-failure-log-replay":           true,
+		"realworld-nil-config-stack-replay":      true,
+		"realworld-codegen-schema-drift":         true,
+		"realworld-transaction-rollback":         true,
 	}
-	selected := []EvalCase{
-		byID["realworld-cross-package-rename"],
-		byID["realworld-failure-log-replay"],
-		byID["realworld-transaction-rollback"],
-	}
+	cases := RealworldSuite()
 	cfg := config.Load(config.Overrides{Provider: "demo", Model: "scripted-realworld", Yes: true})
-	rep := RunSuiteWithFactory(context.Background(), "realworld", cfg, selected, func(ctx context.Context, c config.Config) (*runtime.Engine, error) {
-		eng, err := runtime.NewEngine(ctx, c, runtime.EngineOptions{})
-		if err != nil {
-			return nil, err
-		}
-		eng.Provider = scriptedRealworldProvider(c.Cwd)
-		if err := eng.RebuildAgent(); err != nil {
-			eng.Close()
-			return nil, err
-		}
-		return eng, nil
+	rep := RunSuiteWithOptions(context.Background(), "realworld", cfg, cases, RunOptions{
+		Factory:     ScriptedEngineFactory,
+		Concurrency: 4,
 	})
-	if rep.Total != 3 || rep.Passed != 3 || rep.PassAt1 != 100 {
-		for _, r := range rep.Results {
-			t.Logf("%s passed=%v error=%s", r.ID, r.Passed, r.Error)
-		}
-		t.Fatalf("expected scripted realworld 3/3, got %+v", rep)
+	if rep.Total != len(cases) {
+		t.Fatalf("expected %d cases, got %+v", len(cases), rep)
 	}
 	for _, r := range rep.Results {
-		if !r.PassAt1 || r.ToolCalls == 0 || r.ToolErrorRate != 0 || r.Truncated {
-			t.Fatalf("unexpected per-case metrics for %s: %+v", r.ID, r)
+		t.Logf("%s passed=%v turns=%d calls=%d errors=%d err=%s", r.ID, r.Passed, r.Turns, r.ToolCalls, r.ToolErrors, r.Error)
+		if scripted[r.ID] && !r.Passed {
+			t.Errorf("scripted case %s must pass, error=%s", r.ID, r.Error)
+		}
+		if !scripted[r.ID] && r.Passed {
+			t.Errorf("unscripted case %s unexpectedly passed; update the script coverage map", r.ID)
+		}
+		if r.Turns < 1 {
+			t.Errorf("case %s recorded %d turns", r.ID, r.Turns)
 		}
 	}
-	if rep.TotalToolCalls < 3 || rep.ToolErrorRate != 0 || rep.TruncationRate != 0 {
-		t.Fatalf("unexpected suite trajectory metrics: %+v", rep)
+	if got, want := rep.Passed, len(scripted); got != want {
+		t.Fatalf("scripted baseline passed %d/%d, want %d", got, rep.Total, want)
+	}
+	if rep.PassAt1 < 50 || rep.PassAt1 >= 90 {
+		t.Fatalf("scripted baseline Pass@1 = %.1f%%, expected the 50-90%% band", rep.PassAt1)
+	}
+	if rep.ToolErrorRate != 0 || rep.TruncationRate != 0 {
+		t.Fatalf("scripted baseline must be clean: toolErrorRate=%v truncationRate=%v", rep.ToolErrorRate, rep.TruncationRate)
 	}
 
 	baseline := filepath.Join(t.TempDir(), "realworld-baseline.json")
@@ -404,7 +312,7 @@ func TestRealworldSuiteScriptedBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Passed != 3 || loaded.PassAt1 != 100 || len(loaded.Results) != 3 {
+	if loaded.Passed != rep.Passed || loaded.PassAt1 != rep.PassAt1 || len(loaded.Results) != len(cases) {
 		t.Fatalf("baseline round-trip lost metrics: %+v", loaded)
 	}
 	cmp := CompareReports(loaded, loaded)

@@ -50,9 +50,13 @@ func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
 	}
 	runOpts := eval.RunOptions{
 		Concurrency: opts.evalWorkers,
+		Runs:        opts.evalRuns,
 		Progress:    os.Stderr,
 	}
-	if opts.evalJudge {
+	if opts.evalScripted {
+		runOpts.Factory = eval.ScriptedEngineFactory
+	}
+	if opts.evalJudge && !opts.evalScripted {
 		if jp, jerr := config.BuildProvider(cfg); jerr == nil && jp != nil {
 			runOpts.Judge = eval.NewLLMJudge(jp, cfg.Model)
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,11 @@ type EvalCase struct {
 	// Every seeded *_test.go is protected automatically so a model cannot pass
 	// by rewriting the benchmark's own assertions.
 	ProtectedFiles []string
-	Verify         func(workspace string, out *runtime.TurnOutput) error
+	// FollowUps are extra user turns sent in the same session after Prompt.
+	// They model long-horizon goal continuation: the agent must keep state
+	// across turns instead of restarting from a fresh context.
+	FollowUps []string
+	Verify    func(workspace string, out *runtime.TurnOutput) error
 }
 
 // CaseResult captures metrics for a single benchmark task.
@@ -58,6 +63,15 @@ type CaseResult struct {
 	CostUSD           float64       `json:"costUsd"`
 	DurationMs        int64         `json:"durationMs"`
 	Duration          time.Duration `json:"-"`
+	// Turns counts the user turns actually driven in the case (1 + FollowUps).
+	Turns int `json:"turns,omitempty"`
+	// Samples/Passes/... are filled only by multi-run aggregation (--eval-runs N).
+	Samples        int     `json:"samples,omitempty"`
+	Passes         int     `json:"passes,omitempty"`
+	SamplePassRate float64 `json:"samplePassRate,omitempty"`
+	SampleVariance float64 `json:"sampleVariance,omitempty"`
+	PassAtK        bool    `json:"passAtK,omitempty"`
+	PassAllK       bool    `json:"passAllK,omitempty"`
 }
 
 // CategoryStat aggregates pass rate for a single eval category.
@@ -91,8 +105,34 @@ type SuiteReport struct {
 	TotalCostUSD        float64                 `json:"totalCostUsd"`
 	CostPerTaskUSD      float64                 `json:"costPerTaskUsd,omitempty"`
 	TotalMs             int64                   `json:"totalMs"`
+	TotalTurns          int                     `json:"totalTurns,omitempty"`
+	AvgTurns            float64                 `json:"avgTurns"`
+	Runs                int                     `json:"runs,omitempty"`
+	MultiRun            *MultiRunStat           `json:"multiRun,omitempty"`
 	ByCategory          map[string]CategoryStat `json:"byCategory,omitempty"`
 	Results             []CaseResult            `json:"results"`
+}
+
+// MultiRunStat reports repeated-sampling statistics produced by --eval-runs N.
+// PassAt1Mean is the mean of each run's single-attempt solve rate and the
+// variance is the population variance of those per-run percentages. PassAtK is
+// the fraction of cases solved in at least one of the N runs; PassAllK is the
+// fraction solved in every run, the stricter reliability signal.
+type MultiRunStat struct {
+	Runs             int     `json:"runs"`
+	PassAt1Mean      float64 `json:"passAt1Mean"`
+	PassAt1Variance  float64 `json:"passAt1Variance"`
+	PassAt1StdDev    float64 `json:"passAt1StdDev"`
+	PassAt1Min       float64 `json:"passAt1Min"`
+	PassAt1Max       float64 `json:"passAt1Max"`
+	PassAtK          float64 `json:"passAtK"`
+	PassAllK         float64 `json:"passAllK"`
+	AvgTurns         float64 `json:"avgTurns"`
+	MeanTokensPerRun float64 `json:"meanTokensPerRun"`
+	TotalTokens      int     `json:"totalTokens"`
+	MeanCostPerRun   float64 `json:"meanCostPerRunUsd"`
+	TotalCostUSD     float64 `json:"totalCostUsd"`
+	TotalMs          int64   `json:"totalMs"`
 }
 
 // RunOptions configures optional factory, LLM-as-a-Judge, concurrency, and progress output.
@@ -100,6 +140,7 @@ type RunOptions struct {
 	Factory     EngineFactory
 	Judge       Judge
 	Concurrency int       // parallel eval workers (<=1 runs sequentially)
+	Runs        int       // repeated samples of the whole suite (--eval-runs; <=1 means a single sample)
 	Progress    io.Writer // optional live per-case progress writer (e.g. os.Stderr)
 }
 
@@ -1106,7 +1147,25 @@ func RunSuiteWithFactory(ctx context.Context, suiteName string, baseCfg config.C
 }
 
 // RunSuiteWithOptions executes cases with optional custom EngineFactory and LLM Judge.
+// When Runs > 1 the whole suite is sampled repeatedly (--eval-runs N) and the
+// returned report aggregates every sample, see AggregateRuns.
 func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
+	runs := opts.Runs
+	if runs <= 1 {
+		return runSuiteOnce(ctx, suiteName, baseCfg, cases, opts)
+	}
+	reports := make([]SuiteReport, 0, runs)
+	for i := 0; i < runs; i++ {
+		if opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "[run %d/%d] begin\n", i+1, runs)
+		}
+		reports = append(reports, runSuiteOnce(ctx, suiteName, baseCfg, cases, opts))
+	}
+	return AggregateRuns(suiteName, baseCfg, reports)
+}
+
+// runSuiteOnce samples every case exactly once.
+func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
 	suiteStart := time.Now()
 	n := len(cases)
 	results := make([]CaseResult, n)
@@ -1238,6 +1297,7 @@ func summarizeResults(suiteName string, baseCfg config.Config, results []CaseRes
 		report.TotalToolCalls += res.ToolCalls
 		report.TotalToolErrors += res.ToolErrors
 		report.TotalDuplicateReads += res.DuplicateReads
+		report.TotalTurns += res.Turns
 		if res.Truncated {
 			report.TruncatedCount++
 		}
@@ -1249,6 +1309,7 @@ func summarizeResults(suiteName string, baseCfg config.Config, results []CaseRes
 	if report.Total > 0 {
 		report.PassRate = float64(report.Passed) / float64(report.Total) * 100
 		report.CostPerTaskUSD = report.TotalCostUSD / float64(report.Total)
+		report.AvgTurns = float64(report.TotalTurns) / float64(report.Total)
 	}
 	report.PassAt1 = report.PassRate
 	report.ToolErrorRate = ratePercent(report.TotalToolErrors, report.TotalToolCalls)
@@ -1256,6 +1317,165 @@ func summarizeResults(suiteName string, baseCfg config.Config, results []CaseRes
 	report.TruncationRate = ratePercent(report.TruncatedCount, report.Total)
 	if judgeCount > 0 {
 		report.AvgJudgeScore = judgeSum / float64(judgeCount)
+	}
+	return report
+}
+
+// AggregateRuns folds N repeated samples of the same suite into one report.// Pass@1/PassRate become the mean of the per-run solve rates, and the per-case
+// Passed flag uses the strict criterion (every sample passed) so a flaky case
+// still trips the --eval-compare gate. Token, cost, latency and tool-call
+// counts are sums over all samples; divide by Runs when comparing against a
+// single-sample baseline.
+func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) SuiteReport {
+	if len(runs) == 0 {
+		return SuiteReport{
+			SuiteName: suiteName, Provider: baseCfg.Provider, Model: baseCfg.Model,
+			ByCategory: map[string]CategoryStat{}, Results: []CaseResult{},
+		}
+	}
+	order := make([]string, 0, len(runs[0].Results))
+	perCase := make(map[string]*CaseResult, len(runs[0].Results))
+	for runIdx, rep := range runs {
+		for _, r := range rep.Results {
+			agg, ok := perCase[r.ID]
+			if !ok {
+				agg = &CaseResult{ID: r.ID, Category: r.Category, Title: r.Title}
+				perCase[r.ID] = agg
+				order = append(order, r.ID)
+			}
+			agg.Samples++
+			if r.Passed {
+				agg.Passes++
+			}
+			agg.ToolCalls += r.ToolCalls
+			agg.ToolErrors += r.ToolErrors
+			agg.DuplicateReads += r.DuplicateReads
+			agg.RedactedSecrets += r.RedactedSecrets
+			agg.Truncated = agg.Truncated || r.Truncated
+			if r.TruncatedReason != "" {
+				agg.TruncatedReason = r.TruncatedReason
+			}
+			agg.InputTokens += r.InputTokens
+			agg.OutputTokens += r.OutputTokens
+			agg.CostUSD += r.CostUSD
+			agg.DurationMs += r.DurationMs
+			agg.Turns += r.Turns
+			if r.Error != "" {
+				agg.Error = fmt.Sprintf("run %d: %s", runIdx+1, r.Error)
+			}
+		}
+	}
+
+	results := make([]CaseResult, 0, len(order))
+	for _, id := range order {
+		agg := perCase[id]
+		agg.SamplePassRate = ratePercent(agg.Passes, agg.Samples)
+		agg.SampleVariance = agg.SamplePassRate * (100 - agg.SamplePassRate)
+		agg.PassAtK = agg.Passes > 0
+		agg.PassAllK = agg.Passes == agg.Samples
+		agg.Passed = agg.PassAllK
+		agg.PassAt1 = agg.SamplePassRate >= 50
+		agg.ToolErrorRate = ratePercent(agg.ToolErrors, agg.ToolCalls)
+		agg.DuplicateReadRate = ratePercent(agg.DuplicateReads, agg.ToolCalls)
+		agg.Duration = time.Duration(agg.DurationMs) * time.Millisecond
+		results = append(results, *agg)
+	}
+
+	report := SuiteReport{
+		SuiteName:     suiteName,
+		PromptVersion: runtime.PromptVersion,
+		Provider:      baseCfg.Provider,
+		Model:         baseCfg.Model,
+		Total:         len(results),
+		ByCategory:    map[string]CategoryStat{},
+		Results:       results,
+		Runs:          len(runs),
+	}
+	multi := &MultiRunStat{Runs: len(runs)}
+	runPassRates := make([]float64, 0, len(runs))
+	samples := 0
+	catRateSum := map[string]float64{}
+	for _, rep := range runs {
+		runPassRates = append(runPassRates, rep.PassAt1)
+		report.TotalInputTokens += rep.TotalInputTokens
+		report.TotalOutputTokens += rep.TotalOutputTokens
+		report.TotalTokens += rep.TotalTokens
+		report.TotalCostUSD += rep.TotalCostUSD
+		report.TotalToolCalls += rep.TotalToolCalls
+		report.TotalToolErrors += rep.TotalToolErrors
+		report.TotalDuplicateReads += rep.TotalDuplicateReads
+		report.TruncatedCount += rep.TruncatedCount
+		report.TotalTurns += rep.TotalTurns
+		report.TotalMs += rep.TotalMs
+		samples += rep.Total
+	}
+	for _, res := range results {
+		cat := res.Category
+		if cat == "" {
+			cat = "general"
+		}
+		cs := report.ByCategory[cat]
+		cs.Total++
+		if res.Passed {
+			cs.Passed++
+			report.Passed++
+		}
+		report.ByCategory[cat] = cs
+		catRateSum[cat] += res.SamplePassRate
+	}
+	cats := make([]string, 0, len(report.ByCategory))
+	for cat := range report.ByCategory {
+		cats = append(cats, cat)
+	}
+	sort.Strings(cats)
+	for _, cat := range cats {
+		cs := report.ByCategory[cat]
+		cs.PassRate = catRateSum[cat] / float64(cs.Total)
+		report.ByCategory[cat] = cs
+	}
+
+	multi.TotalTokens = report.TotalTokens
+	multi.TotalCostUSD = report.TotalCostUSD
+	multi.TotalMs = report.TotalMs
+	multi.MeanTokensPerRun = float64(report.TotalTokens) / float64(len(runs))
+	multi.MeanCostPerRun = report.TotalCostUSD / float64(len(runs))
+	sort.Float64s(runPassRates)
+	multi.PassAt1Min = runPassRates[0]
+	multi.PassAt1Max = runPassRates[len(runPassRates)-1]
+	var sum float64
+	for _, r := range runPassRates {
+		sum += r
+	}
+	multi.PassAt1Mean = sum / float64(len(runPassRates))
+	var variance float64
+	for _, r := range runPassRates {
+		variance += (r - multi.PassAt1Mean) * (r - multi.PassAt1Mean)
+	}
+	multi.PassAt1Variance = variance / float64(len(runPassRates))
+	multi.PassAt1StdDev = math.Sqrt(multi.PassAt1Variance)
+	atK, allK := 0, 0
+	for _, res := range results {
+		if res.PassAtK {
+			atK++
+		}
+		if res.PassAllK {
+			allK++
+		}
+	}
+	multi.PassAtK = ratePercent(atK, len(results))
+	multi.PassAllK = ratePercent(allK, len(results))
+	if report.Total > 0 {
+		report.AvgTurns = float64(report.TotalTurns) / float64(report.Total*len(runs))
+	}
+	multi.AvgTurns = report.AvgTurns
+	report.MultiRun = multi
+	report.PassRate = multi.PassAt1Mean
+	report.PassAt1 = multi.PassAt1Mean
+	report.ToolErrorRate = ratePercent(report.TotalToolErrors, report.TotalToolCalls)
+	report.DuplicateReadRate = ratePercent(report.TotalDuplicateReads, report.TotalToolCalls)
+	report.TruncationRate = ratePercent(report.TruncatedCount, samples)
+	if samples > 0 {
+		report.CostPerTaskUSD = report.TotalCostUSD / float64(samples)
 	}
 	return report
 }
@@ -1317,21 +1537,38 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	defer eng.Close()
 
-	out, runErr := eng.RunTurn(ctx, tc.Prompt, nil, nil, nil, nil)
+	prompts := make([]string, 0, 1+len(tc.FollowUps))
+	prompts = append(prompts, tc.Prompt)
+	prompts = append(prompts, tc.FollowUps...)
+	var out *runtime.TurnOutput
+	var runErr error
+	for idx, prompt := range prompts {
+		out, runErr = eng.RunTurn(ctx, prompt, nil, nil, nil, nil)
+		res.Turns++
+		if out != nil {
+			res.ToolCalls += out.ToolCalls
+			res.ToolErrors += out.Trajectory.ToolErrors
+			res.DuplicateReads += out.Trajectory.DuplicateReads
+			res.RedactedSecrets += out.Trajectory.RedactedSecrets
+			if out.Truncated {
+				res.Truncated = true
+				res.TruncatedReason = out.Reason
+			}
+		}
+		if runErr != nil {
+			if len(prompts) > 1 {
+				res.Error = fmt.Sprintf("第 %d/%d 轮失败：%v", idx+1, len(prompts), runErr)
+			} else {
+				res.Error = runErr.Error()
+			}
+			break
+		}
+	}
 	usage := eng.UsageSnapshot()
 	res.InputTokens = usage.InputTokens
 	res.OutputTokens = usage.OutputTokens
 	res.CostUSD = usage.CostUSD
-	if out != nil {
-		res.ToolCalls = out.ToolCalls
-		res.ToolErrors = out.Trajectory.ToolErrors
-		res.DuplicateReads = out.Trajectory.DuplicateReads
-		res.RedactedSecrets = out.Trajectory.RedactedSecrets
-		res.Truncated = out.Truncated
-		res.TruncatedReason = out.Reason
-	}
 	if runErr != nil {
-		res.Error = runErr.Error()
 		return res
 	}
 	if tc.MaxToolCalls > 0 && res.ToolCalls > tc.MaxToolCalls {
@@ -1377,7 +1614,26 @@ func (r SuiteReport) RenderMarkdown() string {
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "- **工具调用**：%d · **错误率**：%.1f%%（%d）· **重复读率**：%.1f%%（%d）· **超轮/截断率**：%.1f%%（%d）",
 		r.TotalToolCalls, r.ToolErrorRate, r.TotalToolErrors, r.DuplicateReadRate, r.TotalDuplicateReads, r.TruncationRate, r.TruncatedCount)
-	sb.WriteString("\n\n")
+	if r.AvgTurns > 0 {
+		fmt.Fprintf(&sb, " · **平均轮次**：%.2f", r.AvgTurns)
+	}
+	sb.WriteString("\n")
+
+	if m := r.MultiRun; m != nil {
+		sb.WriteString("\n### 多次采样（N=")
+		fmt.Fprintf(&sb, "%d）\n\n| 指标 | 值 |\n| --- | --- |\n", m.Runs)
+		fmt.Fprintf(&sb, "| Pass@1 均值 | %.1f%% |\n", m.PassAt1Mean)
+		fmt.Fprintf(&sb, "| Pass@1 方差 / 标准差 | %.2f / %.2f |\n", m.PassAt1Variance, m.PassAt1StdDev)
+		fmt.Fprintf(&sb, "| Pass@1 区间 | %.1f%% – %.1f%% |\n", m.PassAt1Min, m.PassAt1Max)
+		fmt.Fprintf(&sb, "| Pass@%d（k 次内至少通过一次） | %.1f%% |\n", m.Runs, m.PassAtK)
+		fmt.Fprintf(&sb, "| Pass^%d（k 次全部通过） | %.1f%% |\n", m.Runs, m.PassAllK)
+		fmt.Fprintf(&sb, "| 平均轮次（全局 / 每次采样） | %.2f / %.2f |\n", m.AvgTurns, m.AvgTurns*float64(m.Runs))
+		fmt.Fprintf(&sb, "| Tokens 合计 / 每次采样均值 | %d / %.0f |\n", m.TotalTokens, m.MeanTokensPerRun)
+		fmt.Fprintf(&sb, "| 费用合计 / 每次采样均值 | $%.4f / $%.4f |\n", m.TotalCostUSD, m.MeanCostPerRun)
+		fmt.Fprintf(&sb, "| 总耗时 | %dms |\n", m.TotalMs)
+		sb.WriteString("\n> 多轮汇总中用例 `PASS` 采用严格口径（N 次采样全部通过）；token、费用、耗时与工具调用为全部采样之和。\n")
+	}
+	sb.WriteString("\n")
 
 	if len(r.ByCategory) > 0 {
 		cats := make([]string, 0, len(r.ByCategory))
@@ -1393,8 +1649,8 @@ func (r SuiteReport) RenderMarkdown() string {
 		sb.WriteByte('\n')
 	}
 
-	sb.WriteString("### 用例明细\n\n| 用例 | 类别 | 状态 | Pass@1 | 工具调用 | 错误率 | 重复读率 | Tokens(入/出) | 费用($) | 耗时(ms) | 截断 | 备注 |\n")
-	sb.WriteString("| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |\n")
+	sb.WriteString("### 用例明细\n\n| 用例 | 类别 | 状态 | Pass@1 | 轮次 | 工具调用 | 错误率 | 重复读率 | Tokens(入/出) | 费用($) | 耗时(ms) | 截断 | 备注 |\n")
+	sb.WriteString("| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |\n")
 	for _, c := range r.Results {
 		st := "PASS"
 		if !c.Passed {
@@ -1414,9 +1670,27 @@ func (r SuiteReport) RenderMarkdown() string {
 		}
 		note := strings.ReplaceAll(strings.ReplaceAll(c.Error, "\r\n", " "), "\n", " ")
 		note = strings.ReplaceAll(note, "|", "\\|")
-		fmt.Fprintf(&sb, "| %s | %s | %s | %s | %d | %.1f%% | %.1f%% | %d/%d | %.4f | %d | %s | %s |\n",
-			c.ID, cat, st, passAt1, c.ToolCalls, c.ToolErrorRate, c.DuplicateReadRate,
+		fmt.Fprintf(&sb, "| %s | %s | %s | %s | %d | %d | %.1f%% | %.1f%% | %d/%d | %.4f | %d | %s | %s |\n",
+			c.ID, cat, st, passAt1, c.Turns, c.ToolCalls, c.ToolErrorRate, c.DuplicateReadRate,
 			c.InputTokens, c.OutputTokens, c.CostUSD, c.DurationMs, truncated, note)
+	}
+	if r.MultiRun != nil {
+		sb.WriteString("\n### 逐题多次采样\n\n| 用例 | 采样 | 通过 | 通过率 | 方差 | Pass@k | Pass^k | 平均轮次 |\n| --- | ---: | ---: | ---: | ---: | :---: | :---: | ---: |\n")
+		for _, c := range r.Results {
+			atK, allK := "否", "否"
+			if c.PassAtK {
+				atK = "是"
+			}
+			if c.PassAllK {
+				allK = "是"
+			}
+			avgTurns := 0.0
+			if c.Samples > 0 {
+				avgTurns = float64(c.Turns) / float64(c.Samples)
+			}
+			fmt.Fprintf(&sb, "| %s | %d | %d | %.1f%% | %.2f | %s | %s | %.2f |\n",
+				c.ID, c.Samples, c.Passes, c.SamplePassRate, c.SampleVariance, atK, allK, avgTurns)
+		}
 	}
 	return sb.String()
 }
