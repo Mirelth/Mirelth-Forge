@@ -96,18 +96,18 @@ func switchActiveWorktree(eng *runtime.Engine, path string) error {
 	}
 	st, err := os.Stat(abs)
 	if err != nil || !st.IsDir() {
-		return fmt.Errorf("worktree 目录不存在：%s", path)
+		return fmt.Errorf(i18n.T("worktree 目录不存在：%s"), path)
 	}
 	old := eng.Cfg.Cwd
 	if err := os.Chdir(abs); err != nil {
-		return fmt.Errorf("进入 worktree 失败：%w", err)
+		return fmt.Errorf(i18n.T("进入 worktree 失败：%w"), err)
 	}
 	eng.Cfg.Cwd = abs
 	if err := eng.RebuildAgent(); err != nil {
 		_ = os.Chdir(old)
 		eng.Cfg.Cwd = old
 		_ = eng.RebuildAgent()
-		return fmt.Errorf("切换 worktree 后重建工具注册失败：%w", err)
+		return fmt.Errorf(i18n.T("切换 worktree 后重建工具注册失败：%w"), err)
 	}
 	return nil
 }
