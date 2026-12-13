@@ -223,7 +223,8 @@
   - [x] **P2-4a（Linux，已合并 `fee3a27` / 返工 `abbd604`）**：纯 Go 构造 seccomp-bpf deny 表（`ptrace`、`mount`/`umount2`、`pivot_root`、`init_module`/`finit_module`、`io_uring_*` 等），在 Landlock/容器包装层 `exec` 前经 `prctl(PR_SET_NO_NEW_PRIVS)` + `PR_SET_SECCOMP` 安装；用一次性子进程探测可用性，失败时在 Note 中明说“未过滤”而不是虚假宣称。出口代理只监听 `127.0.0.1:0`，支持 HTTP absolute-form / CONNECT / SOCKS5 与 `host[:port]`/`*.domain` 白名单，解析一次后按 IP 直连，通过 `http_proxy`/`https_proxy`/`all_proxy`/`NO_PROXY` 注入且生命周期绑定沙箱子进程；`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW` 配置。状态栏与 `PlanSandbox` 显示 `seccomp` / `egress` 附加层，执行期失败 fail-closed（命令不运行，exit 126）。
   - [x] **P2-4a 实测/限制**：`GOOS=linux GOARCH=amd64/arm64 CGO_ENABLED=0 go build ./...` 与 `GOOS=linux go vet` 通过；seccomp 指令构造、deny 表、代理解析/转发/SOCKS5/生命周期在平台无关测试与 Linux-only 测试中覆盖。**本机是 Windows，未在真实 Linux 内核上运行 seccomp/egress 端到端测试**，`internal/security/seccomp_linux_test.go` 在 Windows 被 build tag 排除，真实拦截需 Linux CI。已知限制：ABI<4 时代理仅靠环境变量引导、可被程序绕过；每个沙箱命令多一个代理进程；bwrap 路径只注入 seccomp，出口白名单仅 Landlock 路径生效。
   - [x] **P2-4b（Windows AppContainer，已合并 `2b89f63` / 加固 `649f3c5`，merge `9a8fb53`）**
-    - **实测（Windows 10/11 本机，`internal/security/sandbox_windows_appcontainer_test.go`）**：native 直接 argv 与 `run_code` 在 AppContainer 下实际运行；工作区 + `ExtraWritable` + 每次调用私有 temp 可写，工作区外写入被拒；`%USERPROFILE%` 及 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据文件读取被拒；未授予 `internetClient` 时默认断网（TCP/UDP 均不可用）；MSYS/Git Bash 与 Node.js 因运行时无法在容器内初始化而降级 `jobobject-only`；AppContainer profile/ACL/探测失败回退 `restricted-token` 并写明原因；TUI 状态标签为 **`appcontainer (shell: jobobject-only)`**，如实区分 native 直执行与 shell 层。
+    - **本机实测**：Windows 10/11 上 native 直接 argv 与 `run_code` 在 AppContainer 下实际执行；工作区 + `ExtraWritable` + 每次调用私有 temp 可写，cwd 外临时目录的读取与写入均被拒；未授予 `internetClient` 时 loopback TCP 连接被拒。依据 `internal/security/sandbox_windows_appcontainer_test.go` 与 `internal/tools/run_code_test.go` 的 `TestRunCodeRealPlanPythonWindows`。MSYS/Git Bash 与 Node.js 的 `jobobject-only` 降级、profile/ACL/探测失败回退 `restricted-token` 也有本机测试覆盖；TUI 标签为 **`appcontainer (shell: jobobject-only)`**。
+    - **由 token/ACL 保证（非上述单测探针）**：AppContainer token 不含用户 SID，因此 `%USERPROFILE%` 及 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据文件默认不可读（M32 人工探测确认）；未授予 `internetClient` 时 UDP 也不可用，这是能力约束推断，**没有专门的 UDP 探针单测**。引用这些边界时不应把它说成自动化测试已覆盖。
     - **限制**：AppContainer 下的 egress 白名单是 **advisory**——持有 `internetClient` 的程序忽略 `http_proxy`/`all_proxy` 仍可直连；只有 `Network=true` 且配置 allowlist 时才注入代理。容器回环默认被阻断，经代理的出站请求需要管理员执行 `CheckNetIsolation LoopbackExempt`，未配置时请求失败。MSYS/Git Bash 与 Node.js 仍只能 `jobobject-only`；不满足 AppContainer 条件的宿主回退 `restricted-token`（仅写入隔离）。
 
 - [x] **P2-6（追加）：补齐 v0.9 新增界面的中英文覆盖**
@@ -234,7 +235,7 @@
 - 1000+ 节点追加写与末行截断恢复：`TestAppendOnlyLogKeepsAppendsBounded`、`TestTornTrailingLineRecovery` 通过（临时目录，非真实长期会话）。
 - 携带 Skill + MCP 的插件包与信任等级展示：清单加载、三级信任、篡改降级与 `/plugins` 状态有测试；`cmd/forge` 无 manifest 子命令，安装走 TUI。
 - Managed Policy 不可绕过：临时根/注入 resolver 下覆盖不可绕过与 fail-closed；**未在真实 `/etc/forge` 或受管 `%ProgramData%` 上验证**。
-- Linux seccomp / Windows AppContainer 平台 CI：Windows AppContainer 已在 Windows 本机测试通过（读/写隔离、默认断网、降级路径），但**未在 CI 运行**；Linux seccomp 仍只有交叉编译与平台无关测试，**未在真实 Linux 内核运行**。此项 DoD 部分达成。
+- Linux seccomp / Windows AppContainer 平台 CI：Windows AppContainer 已在 Windows 本机测试通过（cwd 外读写拦截、无 `internetClient` 时 loopback TCP 被拒、降级路径），但**未在 CI 运行**；Linux seccomp 仍只有交叉编译与平台无关测试，**未在真实 Linux 内核运行**。此项 DoD 部分达成。
 
 ---
 
@@ -260,7 +261,7 @@
 
 ### 合并与验证基线
 
-本核对基于 `main` 的 `9a8fb53`（M32 Windows AppContainer 合并后）。截至该提交，仓库共有 **33 个已合并 mission**；下表列出 v0.9 直接相关的 16 个代码/收尾 mission，另附本次文档同步提交。
+本核对基于 `main` 的 `9a8fb53`（M32 Windows AppContainer 合并后）。截至该提交，仓库共有 **34 个已合并 mission**（M1–M32 + M34 + M35；M33 为当前文档 mission，未计入）。下表先列 v0.9 直接相关的 16 个代码/收尾 mission，随后补充 M1–M18，16 + 18 = 34，且与 `git log --merges 9a8fb53` 的 34 条合并提交一一对应。
 
 | 顺序 | 合并提交 | Mission | 状态 |
 | --- | --- | --- | --- |
@@ -281,6 +282,29 @@
 | 15 | `3d8252f` | P2-6 i18n 覆盖 | 已合并 |
 | 16 | `9a8fb53` | P2-4b Windows AppContainer（`2b89f63` + `649f3c5`） | 已合并 |
 | — | 本提交 | M33 最终文档同步 | 已提交，待 tower 合并 |
+
+补充：其余 **18 个**已合并 mission 是 v0.8 收尾的 M1–M18。下表与 `git log --merges 9a8fb53` 的 34 条一一对应（16 + 18 = 34；M33 为当前文档 mission，未计入）：
+
+| ID | Mission | 合并 SHA |
+| --- | --- | --- |
+| M1 | P0-1 run-code 安全沙箱与诚实描述 | `99889fe` |
+| M2 | P0-2 流式空闲看门狗稳定性 | `0e8b346` |
+| M3 | P0-3 tool_search 同回合 schema | `172c93f` |
+| M4 | P0-4 web_search 多后端与卫生 | `c9ece54` |
+| M5 | P1-1 realworld 评测套件 | `6fe5996` |
+| M6 | P1-2 纯 Go PTC 沙箱 | `9a334ab` |
+| M7 | P1-3 Memory v2 | `aace48a` |
+| M8 | P2-1 跨平台沙箱落地 | `2bdefe7` |
+| M9 | P1-4 Goal 证据审计与 ask_user | `eb4b116` |
+| M10 | P2-2 浏览器 observe/ref/program | `d565d58` |
+| M11 | P2-3a 拆分 runtime engine | `f943c05` |
+| M12 | P2-3b 拆分 tool registry | `b9ac769` |
+| M13 | P2-3c 拆分 CLI/main | `a314ab7` |
+| M14 | P2-3d TUI 日常打磨 | `f960490` |
+| M15 | P2-3e roadmap/docs/bootstrap/eval | `9f27f60` |
+| M16 | P0-5 ACP 测试背压抖动修复 | `6631ab6` |
+| M17 | P1-6 PTC 嵌套工具锁重入修复 | `ee68e5c` |
+| M18 | P1-7 归档真实模型基线 | `2cd2518` |
 
 ### 本次实测命令与结果
 
@@ -305,7 +329,7 @@ CGO_ENABLED=0 go test ./... -count=1
 | **R1** | 本机无 API key，本地模型网关 `127.0.0.1:3425` 不可达，18 题真实模型基线未产出 | `realworld` 是否非饱和、P0-2/3/4 是否降低重复读与错误率均无真实证据 | 只发布 scripted 61.1% 管线基线，明确标注“非模型能力”；拿到 key 后按 [eval.md](eval.md) 跑 `--eval-runs 3` 与 `--eval-compare` |
 | **R2** | PTC 真实模型 A/B 未验证；v0.8 唯一同题真实 A/B 为负结果 | 不能宣称 P1-2 DoD 达成 | `run_code` 保持 opt-in 默认关闭；补 18 题 × N≥3 的真实 A/B 后再决定默认策略 |
 | **R3** | Linux seccomp/egress 未在真实 Linux 运行 | 过滤器安装、Landlock 协同、代理生命周期只有交叉编译与单测支撑 | 在 Linux CI/容器内跑 `internal/security/seccomp_linux_test.go` 与沙箱命令端到端；ABI<4 的代理绕过已在 Note 中写明 |
-| **R4** | Windows AppContainer 已实现并本机验证，但受宿主权限与 `LoopbackExempt` 限制；MSYS/Git Bash、Node.js 仍降级 `jobobject-only`；egress 白名单在 AppContainer 下是 advisory | native/`run_code` 获得读/写/默认断网隔离；shell 与 Node 仍无隔离；代理无法阻止忽略代理变量的程序直连 | 文档如实区分 `appcontainer (shell: jobobject-only)` 与 advisory 代理；强制出站控制需 bwrap/网络策略；企业环境由管理员配置 `CheckNetIsolation LoopbackExempt` |
+| **R4** | Windows AppContainer 已实现并本机验证，但受宿主权限与 `LoopbackExempt` 限制；MSYS/Git Bash、Node.js 仍降级 `jobobject-only`；egress 白名单在 AppContainer 下是 advisory | native/`run_code` 获得 cwd 外读写拦截与 loopback TCP 断网（UDP 为能力推断）；shell 与 Node 仍无隔离；代理无法阻止忽略代理变量的程序直连 | 文档拆分“本机实测”与“token/ACL 保证”；强制出站控制需 bwrap/网络策略；企业环境由管理员配置 `CheckNetIsolation LoopbackExempt` |
 | **R5** | Managed Policy 只用临时根与注入 resolver 验证 | 真实 `/etc/forge`、`%ProgramData%` 的 ACL/所有者/挂载语义未实机验证 | 企业部署前在受管机器上做安装演练；加载失败已 fail-closed |
 | **R6** | 插件清单安装入口只在 TUI `/plugins install`；`cmd/forge` 无 manifest 子命令；Prompt 片段按需 `plugin-<name>-context` 技能 | 脚本化安装与自动注入预期会落空 | 文档明确入口与按需语义；如需 CLI 子命令另立 mission |
 | **R7** | 会话 1000+ 节点性能只在包内临时目录验证 | 真实长期会话与多进程并发延迟未知 | 保留 commit-boundary 与 stale-write 保护；后续用真实大会话压测 |

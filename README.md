@@ -247,7 +247,7 @@ Plan 模式只读探索后调用 `exit_plan_mode` 提交方案；摘要与完整
 状态栏与工具描述显示实际级别与附加层：`bwrap+net-off` / `seatbelt` / `landlock` / `landlock+seccomp+egress` / `appcontainer` / `restricted-token` / `jobobject-only`。
 
 - **Linux**：无 bwrap 的 Landlock 路径在 `exec` 前安装纯 Go seccomp-bpf 过滤（`ptrace`、`mount`、module、io_uring 等），并可启用本地 HTTP/CONNECT/SOCKS5 出口白名单代理（`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`）。seccomp 探测失败会如实降级并写明原因；ABI<4 时代理只靠环境变量引导，可被程序绕过；Landlock 本身不限制 UDP。
-- **Windows**：宿主支持时，native 直接执行与 `run_code` 使用 **AppContainer**：工作区 + `ExtraWritable` + 私有 temp 可写，工作区外写入与 `%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据读取被拒；默认不授予 `internetClient`，TCP/UDP 关闭。状态栏显示 `appcontainer (shell: jobobject-only)`，因为 `bash`/后台 shell、MSYS/Git Bash 与 Node.js 仍降级 `jobobject-only`；AppContainer 不可用时回退 `restricted-token`（仅写隔离）。AppContainer 下的出口白名单是 **advisory**：持有 `internetClient` 的程序可忽略代理直连，容器回环经代理还需管理员 `CheckNetIsolation LoopbackExempt`。
+- **Windows**：宿主支持时，native 直接执行与 `run_code` 使用 **AppContainer**。**本机实测**：工作区 + `ExtraWritable` + 私有 temp 可写，cwd 外临时目录读写被拒，未授予 `internetClient` 时 loopback TCP 被拒（`sandbox_windows_appcontainer_test.go`、`TestRunCodeRealPlanPythonWindows`）。**由 token/ACL 保证**：AppContainer 不含用户 SID，`%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据默认不可读（M32 人工探测）；未授予 `internetClient` 时 UDP 也不可用（能力推断，无专用 UDP 探针）。状态栏显示 `appcontainer (shell: jobobject-only)`，因为 `bash`/后台 shell、MSYS/Git Bash 与 Node.js 仍降级 `jobobject-only`；AppContainer 不可用时回退 `restricted-token`（仅写隔离）。AppContainer 下的出口白名单是 **advisory**：持有 `internetClient` 的程序可忽略代理直连，容器回环经代理还需管理员 `CheckNetIsolation LoopbackExempt`。
 - **企业治理**：系统级 `policy.json`/`managed.json` 可强制审批下限、禁用工具、强制沙箱并前置企业 Rules/Hooks；加载失败按 fail-closed 处理。详见 [docs/security.md](docs/security.md) 与 [docs/sandbox.md](docs/sandbox.md)。
 
 ---
@@ -406,7 +406,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
 - **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json`、`.forge/wasm/*.wasm` 与 `.forge/plugins` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust`、`/plugins` 或显式授权校验后才允许生效；统一清单插件还会在加载时复验签名与内容哈希，篡改降级为 `local`。
 - **企业 Managed Policy**：Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 下的只读 `policy.json`/`managed.json` 可强制审批下限、禁用工具/模型/MCP/插件、强制沙箱并前置企业 Rules/Hooks；加载失败或权限不安全时 fail-closed。用户配置与命令行不能绕过。
-- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`；Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，并在 `exec` 前安装纯 Go seccomp-bpf 过滤与可选出口白名单代理；Windows 对 native 直接执行使用 AppContainer（读/写/默认断网），不可用时回退写入受限令牌。敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
+- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`；Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，并在 `exec` 前安装纯 Go seccomp-bpf 过滤与可选出口白名单代理；Windows 对 native 直接执行使用 AppContainer（cwd 外读写拦截、无 `internetClient` 时 loopback TCP 被拒；敏感目录读与 UDP 关闭由 token/能力保证），不可用时回退写入受限令牌。敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
 - **Computer Use 显式 opt-in 与污点追踪**：桌面工具默认不注册，需 `--computer-use` 启用；首次使用触发一次性会话授权，截屏内容按不可信数据源处理并标记会话污点，输入型工具在 Plan 模式下一律拦截。
 
 ---

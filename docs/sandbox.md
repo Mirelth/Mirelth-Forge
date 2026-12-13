@@ -9,7 +9,7 @@ Forge 不假设“标了沙箱就等于隔离”。每个平台只声明实际�
 | `seatbelt` | macOS | 全盘可读，`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker`、`credentials.json`、`.netrc` 等敏感路径拒绝 | 工作目录 + 临时目录（+ 调用方 `ExtraWritable`） | 默认拒绝，`network=true` 才放行 | 是（真实隔离） |
 | `bwrap+net-off` | Linux（已安装 bubblewrap） | 只读根文件系统，敏感路径以 tmpfs/`/dev/null` 遮挡 | 工作目录 + 私有 `/tmp`（+ `ExtraWritable`） | 默认独立 net namespace（断网） | 是（真实隔离） |
 | `landlock` | Linux（无 bwrap，内核 ABI ≥ 1） | 允许列表 = 根目录减去敏感路径 | 工作目录 + 临时目录 | 仅 TCP bind/connect；**UDP 与 raw socket 不受限**；可叠加 seccomp 与出口白名单代理 | 仅当调用方显式允许网络（此时只承诺文件隔离）；断网请求仍需人工审批 |
-| `appcontainer` | Windows（native 直接 argv，宿主支持时） | 仅工作目录、`ExtraWritable` 与解释器目录；`%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据文件不可读 | 工作目录 + `ExtraWritable` + 每次调用私有临时目录；越界写入拒绝 | 默认无 `internetClient`（TCP/UDP 关闭）；`network=true` 才放行，allowlist 代理为 advisory | 是（读/写/默认断网由 token + ACL 强制） |
+| `appcontainer` | Windows（native 直接 argv，宿主支持时） | 仅工作目录、`ExtraWritable` 与解释器目录；`%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据由无用户 SID token 保证不可读（M32 人工探测；自动测试覆盖 cwd 外临时目录） | 工作目录 + `ExtraWritable` + 每次调用私有临时目录；越界写入拒绝（本机测试） | 默认无 `internetClient`；loopback TCP 实测被拒，UDP 由能力约束推断关闭（无专用探针）；`network=true` 才放行，allowlist 代理为 advisory | 是（读/写/默认断网由 token + ACL 强制） |
 | `restricted-token` | Windows（AppContainer 不可用时的回退） | **不隔离** | 写入受限令牌 + 能力 SID ACL：工作目录、`ExtraWritable`、每次调用私有临时目录可写；`Everyone` 可写目录仍可写，其余写入拒绝 | **不隔离** | 否（只隔离写入） |
 | `jobobject-only` | Windows shell / 降级 | 不隔离 | 不隔离 | 不隔离 | 否 |
 | `unsupported` | 其它 | 不隔离 | 不隔离 | 不隔离 | 否 |
@@ -56,9 +56,9 @@ Forge 不假设“标了沙箱就等于隔离”。每个平台只声明实际�
 
 宿主支持 AppContainer 时，`run_code` 的 native 直接 argv 以 AppContainer token 启动（无用户 SID），在读/写/网络三个方向都施加真实限制：
 
-- **读取**：只允许工作目录、`ExtraWritable` 与解释器/系统运行所需目录；`%USERPROFILE%` 下的 `.ssh`、`.aws`、`.gnupg`、`.kube`、`.docker` 与凭据文件不可读。
-- **写入**：工作目录、`ExtraWritable`、每次调用的私有临时目录通过 ACL 授权；工作区外写入被拒绝。
-- **网络**：默认不授予 `internetClient`，TCP/UDP 均不可用；只有 `network=true` 才放行。
+- **读取**：工作目录、`ExtraWritable` 与解释器/系统运行目录按 ACL 放行；**本机实测**只覆盖 cwd 外临时目录读取被拒。`%USERPROFILE%` 下的 `.ssh`、`.aws`、`.gnupg`、`.kube`、`.docker` 与凭据文件不可读，是由“AppContainer token 不含用户 SID”这一机制保证的（M32 人工探测），不是自动测试逐路径扫描的结果。
+- **写入**：工作目录、`ExtraWritable`、每次调用的私有临时目录通过 ACL 授权；cwd 外临时目录写入被拒（本机测试）。
+- **网络**：默认不授予 `internetClient`；**本机实测** loopback TCP 连接被拒。UDP 同样应因能力未授予而不可用，但这是能力约束推断，**没有专用 UDP 探针**。只有 `network=true` 才放行。
 - **标签**：TUI 状态栏显示 `appcontainer (shell: jobobject-only)`——native/`run_code` 是 AppContainer，而 `bash`/后台 shell 仍是 `jobobject-only`，不会把 shell 层说成完整隔离。
 - **失败回退**：AppContainer profile、ACL、目录遍历链或探测失败时回退 `restricted-token`（仅写隔离）并在 Note 中说明原因；MSYS/Git Bash 与 Node.js 无法在容器内初始化，降级 `jobobject-only`。
 
@@ -109,7 +109,8 @@ TUI 状态栏在 Windows 上显示 `appcontainer (shell: jobobject-only)`（或 
 ## 已知限制
 
 - **本机验证边界**：当前开发机是 Windows，seccomp/出口代理只有交叉编译与平台无关/模拟测试；**未在真实 Linux 内核上跑过端到端拦截**，需要 Linux CI 或实机确认。
-- Windows 的 AppContainer 覆盖 native/`run_code` 的读/写/默认断网；`bash`、后台 shell、MSYS/Git Bash 与 Node.js 仍只能 `jobobject-only`。AppContainer 不可用时回退 `restricted-token`（仅写隔离）。
+- Windows 的 AppContainer 覆盖 native/`run_code` 的读/写与默认网络限制；`bash`、后台 shell、MSYS/Git Bash 与 Node.js 仍只能 `jobobject-only`。AppContainer 不可用时回退 `restricted-token`（仅写隔离）。
+- **证据边界**：自动化测试覆盖 cwd 外临时目录读写与 loopback TCP；`%USERPROFILE%`/凭据路径来自 M32 人工探测 + token 无用户 SID，UDP 关闭来自能力约束推断。引用时不要把三类证据混为“单测已覆盖”。
 - **AppContainer 的 egress 白名单是 advisory**：持有 `internetClient` 的程序可忽略代理变量直连；容器回环默认阻断，经代理的出站需要管理员 `CheckNetIsolation LoopbackExempt`。不要把它当作强制出站防火墙。
 - Landlock 无 UDP 限制；依赖断网的场景应使用 bwrap，或接受“需人工审批”的降级；seccomp 可额外拒绝 `AF_INET`/`AF_INET6` 的 `SOCK_DGRAM`，但不替代完整网络隔离。
 - 出口代理在 Landlock ABI < 4 时只能靠环境变量引导，程序可主动绕过；它也不是防火墙。
