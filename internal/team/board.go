@@ -25,6 +25,12 @@ type WorkerState struct {
 	Thinking     string        `json:"thinking,omitempty"`
 	ReadOnly     bool          `json:"readOnly"`
 	WorktreePath string        `json:"worktreePath,omitempty"`
+	Branch       string        `json:"branch,omitempty"`
+	MissionID    string        `json:"missionId,omitempty"`
+	MissionState string        `json:"missionState,omitempty"`
+	ReviewStatus string        `json:"reviewStatus,omitempty"`
+	MergeStatus  string        `json:"mergeStatus,omitempty"`
+	MergeError   string        `json:"mergeError,omitempty"`
 	ChangedFiles []string      `json:"changedFiles,omitempty"`
 	PatchText    string        `json:"patchText,omitempty"`
 	PatchApplied bool          `json:"patchApplied,omitempty"`
@@ -90,12 +96,14 @@ type Board struct {
 	workers    []*WorkerState
 	workerIdx  map[string]int
 	messages   []BoardMessage
+	steering   map[string][]string
 	onUpdate   func(BoardSnapshot)
 }
 
 func NewBoard() *Board {
 	return &Board{
 		workerIdx: map[string]int{},
+		steering:  map[string][]string{},
 	}
 }
 
@@ -116,6 +124,7 @@ func (b *Board) StartRun(teamID, kind, goal string) {
 	b.workers = nil
 	b.workerIdx = map[string]int{}
 	b.messages = nil
+	b.steering = map[string][]string{}
 	cb := b.onUpdate
 	snap := b.snapshotLocked()
 	b.mu.Unlock()
@@ -196,12 +205,87 @@ func (b *Board) Clear() {
 	b.workers = nil
 	b.workerIdx = map[string]int{}
 	b.messages = nil
+	b.steering = map[string][]string{}
 	cb := b.onUpdate
 	snap := b.snapshotLocked()
 	b.mu.Unlock()
 	if cb != nil {
 		cb(snap)
 	}
+}
+
+// Steer injects a live correction for a running worker through the shared
+// message board. The instruction is surfaced in that worker's next tool result
+// (see steeringTool in gate_flow.go), so it takes effect without restarting the
+// task. Returns false when the member is unknown.
+func (b *Board) Steer(to, content string) bool {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return false
+	}
+	b.mu.Lock()
+	idx, ok := b.lookupLocked(to)
+	if !ok {
+		b.mu.Unlock()
+		return false
+	}
+	worker := b.workers[idx]
+	// Corrections can only reach a worker that is queued (will start with tools
+	// installed) or running. Terminal members cannot consume them.
+	if worker.Status != StatusRunning && worker.Status != StatusQueued {
+		b.mu.Unlock()
+		return false
+	}
+	id := worker.ID
+	if b.steering == nil {
+		b.steering = map[string][]string{}
+	}
+	b.steering[id] = append(b.steering[id], content)
+	b.messages = append(b.messages, BoardMessage{
+		Timestamp: time.Now(),
+		From:      "user",
+		To:        b.workers[idx].Name,
+		Kind:      "steer",
+		Content:   content,
+	})
+	if len(b.messages) > 200 {
+		b.messages = b.messages[len(b.messages)-200:]
+	}
+	cb := b.onUpdate
+	snap := b.snapshotLocked()
+	b.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	return true
+}
+
+// DrainSteering consumes pending steering instructions for one worker.
+func (b *Board) DrainSteering(id string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.steering == nil {
+		return nil
+	}
+	msgs := b.steering[id]
+	if len(msgs) == 0 {
+		return nil
+	}
+	delete(b.steering, id)
+	return append([]string(nil), msgs...)
+}
+
+func (b *Board) lookupLocked(query string) (int, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if idx, ok := b.workerIdx[query]; ok {
+		return idx, true
+	}
+	for i, w := range b.workers {
+		if strings.ToLower(w.ID) == q || strings.ToLower(w.Name) == q {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 func (b *Board) Snapshot() BoardSnapshot {
@@ -213,13 +297,11 @@ func (b *Board) Snapshot() BoardSnapshot {
 func (b *Board) WorkerByNameOrID(query string) (WorkerState, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	q := strings.ToLower(strings.TrimSpace(query))
-	for _, w := range b.workers {
-		if strings.ToLower(w.ID) == q || strings.ToLower(w.Name) == q {
-			return *w, true
-		}
+	idx, ok := b.lookupLocked(query)
+	if !ok {
+		return WorkerState{}, false
 	}
-	return WorkerState{}, false
+	return *b.workers[idx], true
 }
 
 func (b *Board) snapshotLocked() BoardSnapshot {
@@ -287,6 +369,15 @@ func RenderBoard(snap BoardSnapshot) string {
 				dur = fmt.Sprintf(" (%.1fs…)", time.Since(w.StartedAt).Seconds())
 			}
 			line := fmt.Sprintf("  %s %-14s [%-9s|%s] %s%s", icon, w.Name, w.Role, modeTag, w.Model, dur)
+			if w.Branch != "" {
+				line += " · " + w.Branch
+			}
+			if w.ReviewStatus != "" {
+				line += " · review:" + w.ReviewStatus
+			}
+			if w.MergeStatus != "" {
+				line += " · merge:" + w.MergeStatus
+			}
 			if len(w.ChangedFiles) > 0 {
 				applied := "待合并: /team apply " + w.Name
 				if w.PatchApplied {
@@ -299,6 +390,9 @@ func RenderBoard(snap BoardSnapshot) string {
 				sb.WriteString("      " + w.Summary + "\n")
 			} else if w.Error != "" {
 				sb.WriteString("      error: " + w.Error + "\n")
+			}
+			if w.MergeError != "" {
+				sb.WriteString("      merge gate: " + w.MergeError + "\n")
 			}
 		}
 	}

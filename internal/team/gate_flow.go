@@ -1,0 +1,370 @@
+package team
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// steeringTool decorates a subagent tool so any user steering posted to the
+// shared board is surfaced in that worker's next tool result. The agent sees
+// the correction in-loop and can adapt without restarting the task.
+type steeringTool struct {
+	inner    synth.Tool
+	board    *Board
+	workerID string
+}
+
+func wrapSteeringTools(tools []synth.Tool, board *Board, workerID string) []synth.Tool {
+	if board == nil || len(tools) == 0 {
+		return tools
+	}
+	out := make([]synth.Tool, len(tools))
+	for i, tl := range tools {
+		out[i] = steeringTool{inner: tl, board: board, workerID: workerID}
+	}
+	return out
+}
+
+func (t steeringTool) Name() string                { return t.inner.Name() }
+func (t steeringTool) Description() string         { return t.inner.Description() }
+func (t steeringTool) Parameters() json.RawMessage { return t.inner.Parameters() }
+func (t steeringTool) Execute(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
+	res, err := t.inner.Execute(ctx, args)
+	msgs := t.board.DrainSteering(t.workerID)
+	if len(msgs) == 0 {
+		return res, err
+	}
+	instruction := "\n\n<user-steering-instruction>\n" +
+		strings.Join(msgs, "\n---\n") +
+		"\n</user-steering-instruction>\n请立即根据用户最新纠偏指令调整后续步骤。"
+	if res == nil {
+		if err != nil {
+			return nil, err
+		}
+		return &synth.ToolResult{Content: instruction}, nil
+	}
+	res.Content += instruction
+	return res, err
+}
+
+func missionID(teamID, workerID string) string {
+	return sanitizeWorktreeID(teamID + "-" + workerID)
+}
+
+func missionIDIf(rec *MissionRecord) string {
+	if rec == nil {
+		return ""
+	}
+	return rec.ID
+}
+
+func branchOf(h *WorktreeHandle) string {
+	if h == nil {
+		return ""
+	}
+	return h.Branch
+}
+
+func worktreePathOf(h *WorktreeHandle) string {
+	if h == nil {
+		return ""
+	}
+	return h.Path
+}
+
+func (c *Coordinator) missionStore() *MissionStore {
+	c.missionOnce.Do(func() {
+		if c.Missions == nil {
+			c.Missions = NewMissionStore(c.Cfg.DataDir)
+		}
+	})
+	return c.Missions
+}
+
+func (c *Coordinator) beginMission(teamID, goal, workerID, workerName, role string, wt *WorktreeHandle) *MissionRecord {
+	if wt == nil {
+		return nil
+	}
+	rec := &MissionRecord{
+		ID:           missionID(teamID, workerID),
+		TeamID:       teamID,
+		Worker:       workerName,
+		WorkerID:     workerID,
+		Role:         role,
+		Goal:         goal,
+		Branch:       wt.Branch,
+		WorktreePath: wt.Path,
+		BaseRef:      wt.BaseRef,
+		Status:       MissionRunning,
+		ReviewStatus: ReviewPending,
+	}
+	_ = c.missionStore().Save(rec)
+	return rec
+}
+
+func (c *Coordinator) saveMission(rec *MissionRecord, mutate func(*MissionRecord)) {
+	if rec == nil {
+		return
+	}
+	if mutate != nil {
+		mutate(rec)
+	}
+	_ = c.missionStore().Save(rec)
+}
+
+func (c *Coordinator) finishMission(rec *MissionRecord, status, errMsg string) {
+	if rec == nil {
+		return
+	}
+	c.saveMission(rec, func(r *MissionRecord) {
+		r.Status = status
+		if errMsg != "" {
+			r.Error = errMsg
+		}
+	})
+}
+
+// runReviewGate processes writable worker results in dependency order: verify,
+// review, then merge gate. Results are mutated in place so callers and the DAG
+// scheduler observe gate failures as worker errors.
+func (c *Coordinator) runReviewGate(ctx context.Context, teamID, goal string, results []SubagentResult) {
+	for i := range results {
+		r := &results[i]
+		if r.worktree == nil {
+			continue
+		}
+		if err := c.processGateResult(ctx, teamID, goal, r); err != nil {
+			r.Err = err
+		}
+	}
+}
+
+func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string, r *SubagentResult) error {
+	wt := r.worktree
+	if wt == nil {
+		return nil
+	}
+	rec := c.loadOrCreateMission(teamID, goal, r, wt)
+
+	if len(r.ChangedFiles) == 0 {
+		c.saveMission(rec, func(m *MissionRecord) { m.Status = MissionNoChanges })
+		if c.Board != nil {
+			c.Board.UpdateWorker(r.ID, func(w *WorkerState) { w.MissionState = MissionNoChanges })
+			c.Board.Post("coordinator", r.Name, "system", fmt.Sprintf("分支 %s 没有代码改动，跳过审查与合并。", wt.Branch))
+		}
+		_ = wt.CleanupWorktree(false)
+		r.MergeStatus = MissionNoChanges
+		return nil
+	}
+
+	if ctx.Err() != nil {
+		msg := "任务被取消，未进入审查/合并：" + ctx.Err().Error()
+		c.saveMission(rec, func(m *MissionRecord) {
+			m.Status = MissionFailed
+			m.Error = msg
+		})
+		if c.Board != nil {
+			c.Board.UpdateWorker(r.ID, func(w *WorkerState) { w.MissionState = MissionFailed })
+		}
+		return ctx.Err()
+	}
+
+	// Self-test results are part of the reviewer's evidence and the merge gate
+	// repeats the same commands after rebase. Verification config always comes
+	// from the primary checkout root, never from the worker's branch.
+	gateOpts := c.Gate
+	gateOpts.VerifyCommands = ResolveVerifyCommands(wt.RepoRoot, c.Gate.VerifyCommands)
+	testOut, testErr := RunVerification(ctx, wt.Path, gateOpts)
+	if testOut == "" && testErr != nil {
+		testOut = testErr.Error()
+	}
+	c.saveMission(rec, func(m *MissionRecord) {
+		m.TestOutput = testOut
+		m.ChangedFiles = append([]string(nil), r.ChangedFiles...)
+	})
+
+	reviewOut, reviewErr := c.callReviewer(ctx, goal, r, testOut, testErr)
+	verdict := ParseReviewVerdict(reviewOut)
+	if reviewErr != nil {
+		verdict = ReviewFailed
+		if reviewOut == "" {
+			reviewOut = reviewErr.Error()
+		}
+	}
+	r.ReviewStatus = verdict
+	r.ReviewOutput = reviewOut
+	c.saveMission(rec, func(m *MissionRecord) {
+		m.ReviewStatus = verdict
+		m.ReviewOutput = reviewOut
+		m.Status = MissionReviewed
+		if verdict != ReviewPassed {
+			m.Status = MissionReviewFailed
+		}
+	})
+	if c.Board != nil {
+		c.Board.UpdateWorker(r.ID, func(w *WorkerState) {
+			w.ReviewStatus = verdict
+			w.MissionState = MissionReviewed
+			if verdict != ReviewPassed {
+				w.MissionState = MissionReviewFailed
+			}
+		})
+		if preview := summarizeText(reviewOut, 140); preview != "" {
+			c.Board.Post("reviewer", r.Name, "review", preview)
+		}
+	}
+	if verdict != ReviewPassed {
+		msg := fmt.Sprintf("独立审查未通过（%s），分支 %s 已保留待修复", verdict, wt.Branch)
+		if reviewErr != nil {
+			msg = fmt.Sprintf("独立审查执行失败：%v，分支 %s 已保留", reviewErr, wt.Branch)
+		}
+		c.saveMission(rec, func(m *MissionRecord) { m.Error = msg })
+		return fmt.Errorf("%s", msg)
+	}
+
+	if testErr != nil {
+		msg := fmt.Sprintf("合并门禁自测失败：%v；分支 %s 已保留", testErr, wt.Branch)
+		c.saveMission(rec, func(m *MissionRecord) {
+			m.Status = MissionMergeBlocked
+			m.MergeError = msg
+		})
+		r.MergeStatus = MissionMergeBlocked
+		r.MergeError = msg
+		return fmt.Errorf("%s", msg)
+	}
+
+	c.mergeMu.Lock()
+	mergeErr := MergeGate(ctx, wt, gateOpts)
+	c.mergeMu.Unlock()
+	if mergeErr != nil {
+		msg := fmt.Sprintf("合并门禁未通过：%v；分支 %s 与 worktree %s 已保留", mergeErr, wt.Branch, wt.Path)
+		c.saveMission(rec, func(m *MissionRecord) {
+			m.Status = MissionMergeBlocked
+			m.MergeError = msg
+		})
+		r.MergeStatus = MissionMergeBlocked
+		r.MergeError = msg
+		if c.Board != nil {
+			c.Board.UpdateWorker(r.ID, func(w *WorkerState) {
+				w.MissionState = MissionMergeBlocked
+				w.MergeStatus = MissionMergeBlocked
+				w.MergeError = msg
+			})
+			c.Board.Post("coordinator", r.Name, "system", msg)
+		}
+		return fmt.Errorf("%s", msg)
+	}
+
+	c.saveMission(rec, func(m *MissionRecord) {
+		m.Status = MissionMerged
+		m.ReviewStatus = ReviewPassed
+		m.MergeError = ""
+	})
+	r.MergeStatus = MissionMerged
+	r.PatchApplied = true
+	_ = wt.CleanupWorktree(false)
+	r.worktree = nil
+	if c.Board != nil {
+		c.Board.UpdateWorker(r.ID, func(w *WorkerState) {
+			w.MissionState = MissionMerged
+			w.MergeStatus = MissionMerged
+			w.PatchApplied = true
+		})
+		c.Board.Post("coordinator", r.Name, "system", fmt.Sprintf("审查通过，%s 已通过 merge gate 合入主分支（分支 %s 保留）。", r.Name, wt.Branch))
+	}
+	return nil
+}
+
+func (c *Coordinator) loadOrCreateMission(teamID, goal string, r *SubagentResult, wt *WorktreeHandle) *MissionRecord {
+	store := c.missionStore()
+	id := r.MissionID
+	if id == "" {
+		id = missionID(teamID, r.ID)
+	}
+	if rec, err := store.Load(id); err == nil && rec != nil {
+		return rec
+	}
+	return &MissionRecord{
+		ID:           id,
+		TeamID:       teamID,
+		Worker:       r.Name,
+		WorkerID:     r.ID,
+		Role:         r.Role,
+		Goal:         goal,
+		Branch:       wt.Branch,
+		WorktreePath: wt.Path,
+		BaseRef:      wt.BaseRef,
+		Status:       MissionReviewing,
+		ReviewStatus: ReviewPending,
+	}
+}
+
+func (c *Coordinator) callReviewer(ctx context.Context, goal string, r *SubagentResult, testOut string, testErr error) (string, error) {
+	prompt := buildReviewPrompt(goal, r, testOut, testErr)
+	if c.Reviewer != nil {
+		return c.Reviewer(ctx, prompt)
+	}
+	// Reviewer dispatch is strictly read-only and never gated, even if the
+	// project overrides the built-in reviewer role with writable settings.
+	rc := &Coordinator{
+		Cfg:           c.Cfg,
+		Provider:      c.Provider,
+		Board:         c.Board,
+		BuildTools:    c.BuildTools,
+		BaseSysPrompt: c.BaseSysPrompt,
+		forceReadOnly: true,
+	}
+	res, err := rc.DispatchSubagents(ctx, "独立审查 "+r.Branch, []SubagentTask{{
+		Name: "review-" + sanitizeWorktreeID(r.Name),
+		Role: "reviewer",
+		Task: prompt,
+	}}, true)
+	if err != nil {
+		return "", err
+	}
+	if len(res) == 0 {
+		return "", fmt.Errorf("reviewer 未返回结果")
+	}
+	if res[0].Err != nil {
+		return res[0].Output, res[0].Err
+	}
+	return res[0].Output, nil
+}
+
+func buildReviewPrompt(goal string, r *SubagentResult, testOut string, testErr error) string {
+	testStatus := "通过"
+	if testErr != nil {
+		testStatus = "失败：" + testErr.Error()
+	}
+	diff := r.PatchText
+	if trunc, ok := textutil.TruncateRunes(diff, 12000); ok {
+		diff = trunc + "\n…(diff truncated)"
+	}
+	if strings.TrimSpace(diff) == "" {
+		diff = "(no diff captured)"
+	}
+	tests := testOut
+	if trunc, ok := textutil.TruncateRunes(tests, 4000); ok {
+		tests = trunc + "\n…(output truncated)"
+	}
+	if strings.TrimSpace(tests) == "" {
+		tests = "(no verification output)"
+	}
+	var sb strings.Builder
+	sb.WriteString("你是只读 Reviewer，请基于分支 diff 与自测结果独立审查本次改动。\n")
+	sb.WriteString("你只做审查，禁止修改任何文件。\n\n")
+	fmt.Fprintf(&sb, "团队目标：%s\n", goal)
+	fmt.Fprintf(&sb, "成员：%s（角色 %s）\n", r.Name, r.Role)
+	fmt.Fprintf(&sb, "分支：%s\n", r.Branch)
+	fmt.Fprintf(&sb, "改动文件：%s\n", strings.Join(r.ChangedFiles, ", "))
+	fmt.Fprintf(&sb, "自测结果：%s\n\n", testStatus)
+	sb.WriteString("验证输出：\n```\n" + tests + "\n```\n\n")
+	sb.WriteString("分支 diff：\n```diff\n" + diff + "\n```\n\n")
+	sb.WriteString("请按 P0/P1/P2 报告问题；最后一行必须且只能是 `VERDICT: PASS` 或 `VERDICT: FAIL`。")
+	return sb.String()
+}

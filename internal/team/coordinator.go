@@ -39,6 +39,23 @@ type Coordinator struct {
 	Board         *Board
 	BuildTools    ToolBuilder
 	BaseSysPrompt string
+
+	// AutoGate enables the review + merge gate for writable workers. RunTeam
+	// turns it on; direct spawn_agent dispatches keep it off.
+	AutoGate bool
+	// Gate configures verification commands for the merge gate.
+	Gate GateOptions
+	// Reviewer overrides the LLM reviewer dispatch (used by tests and embedders).
+	// When nil, a read-only reviewer subagent reviews the branch diff.
+	Reviewer func(ctx context.Context, prompt string) (string, error)
+	// Missions overrides the persistent mission store (defaults to Cfg.DataDir).
+	Missions *MissionStore
+
+	mergeMu     sync.Mutex
+	missionOnce sync.Once
+	// forceReadOnly is set on the short-lived coordinator used for reviewer
+	// dispatches so a user role override cannot turn review into a write task.
+	forceReadOnly bool
 }
 
 // SubagentResult holds the outcome of a single dispatched subagent.
@@ -50,7 +67,18 @@ type SubagentResult struct {
 	Output       string
 	ChangedFiles []string
 	PatchText    string
+	Branch       string
+	WorktreePath string
+	MissionID    string
+	ReviewStatus string
+	ReviewOutput string
+	TestOutput   string
+	MergeStatus  string
+	MergeError   string
+	PatchApplied bool
 	Err          error
+
+	worktree *WorktreeHandle
 }
 
 // DispatchSubagents runs up to 6 specialized subagents with bounded concurrency (max 4),
@@ -123,7 +151,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 		id := fmt.Sprintf("w-%d-%s", i+1, name)
 
 		// Plan mode always forces subagents to read-only.
-		readOnly := spec.ReadOnly || c.Cfg.Mode == config.ModePlan
+		readOnly := spec.ReadOnly || c.Cfg.Mode == config.ModePlan || c.forceReadOnly
 		useWT := !readOnly && spec.Worktree
 		if t.Worktree != nil {
 			useWT = !readOnly && *t.Worktree
@@ -214,11 +242,20 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			targetCwd := c.Cfg.Cwd
 			var wt *WorktreeHandle
 			if item.useWT {
-				if h, err := CreateWorktree(c.Cfg.Cwd, c.Cfg.DataDir, item.id); err == nil && h != nil {
+				h, werr := CreateWorktreeWithOptions(c.Cfg.Cwd, c.Cfg.DataDir, item.id, WorktreeOptions{})
+				if werr != nil {
+					c.finishWorkerError(item.id, item.name, item.spec.Name, item.cfg.Model, start, fmt.Errorf("创建隔离 worktree 失败：%w", werr), &results[item.idx])
+					return
+				}
+				if h != nil {
 					wt = h
 					targetCwd = h.Path
-					defer wt.Cleanup()
 				}
+			}
+
+			var mission *MissionRecord
+			if wt != nil && c.AutoGate {
+				mission = c.beginMission(teamID, goal, item.id, item.name, item.spec.Name, wt)
 			}
 
 			c.Board.UpdateWorker(item.id, func(w *WorkerState) {
@@ -226,12 +263,20 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				w.StartedAt = start
 				if wt != nil {
 					w.WorktreePath = wt.Path
+					w.Branch = wt.Branch
+				}
+				if mission != nil {
+					w.MissionID = mission.ID
+					w.MissionState = MissionRunning
 				}
 			})
 
 			var subTools []synth.Tool
 			if c.BuildTools != nil {
 				subTools = c.BuildTools(targetCwd, item.readOnly)
+			}
+			if c.Board != nil {
+				subTools = wrapSteeringTools(subTools, c.Board, item.id)
 			}
 			reg := synth.NewToolRegistry()
 			for _, tl := range subTools {
@@ -264,6 +309,10 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
 			)
 			if err != nil {
+				if wt != nil {
+					_ = wt.CleanupWorktree(false)
+					c.finishMission(mission, MissionFailed, err.Error())
+				}
 				c.finishWorkerError(item.id, item.name, item.spec.Name, item.cfg.Model, start, err, &results[item.idx])
 				return
 			}
@@ -301,6 +350,10 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			}
 
 			if runErr != nil {
+				if wt != nil {
+					_ = wt.CleanupWorktree(false)
+					c.finishMission(mission, MissionFailed, runErr.Error())
+				}
 				c.finishWorkerError(item.id, item.name, item.spec.Name, item.cfg.Model, start, runErr, &results[item.idx])
 				return
 			}
@@ -308,6 +361,12 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			finalOut := strings.TrimSpace(ans.String())
 			summary := summarizeText(finalOut, 110)
 			dur := time.Since(start)
+			if mission != nil {
+				mission.ChangedFiles = changedFiles
+				mission.Status = MissionReviewing
+				mission.ReviewStatus = ReviewPending
+				_ = c.missionStore().Save(mission)
+			}
 			c.Board.UpdateWorker(item.id, func(w *WorkerState) {
 				w.Status = StatusCompleted
 				w.FinishedAt = time.Now()
@@ -316,10 +375,26 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				w.FullOutput = finalOut
 				w.ChangedFiles = changedFiles
 				w.PatchText = patchText
+				if mission != nil {
+					w.MissionState = mission.Status
+					w.ReviewStatus = ReviewPending
+				}
 			})
 			reportMsg := finalOut
 			if len(changedFiles) > 0 {
 				reportMsg += fmt.Sprintf("\n[改动文件: %s]", strings.Join(changedFiles, ", "))
+			}
+			if wt != nil {
+				reportMsg += fmt.Sprintf("\n[分支: %s · worktree: %s]", wt.Branch, wt.Path)
+				if !c.AutoGate {
+					// Direct dispatch (spawn_agent) keeps the old behavior: capture
+					// the patch, then release the temporary worktree. The named
+					// branch survives for inspection/apply.
+					_ = wt.CleanupWorktree(false)
+					c.Board.UpdateWorker(item.id, func(w *WorkerState) {
+						w.WorktreePath = ""
+					})
+				}
 			}
 			c.Board.Post(item.name, "coordinator", "report", reportMsg)
 
@@ -331,11 +406,20 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				Output:       finalOut,
 				ChangedFiles: changedFiles,
 				PatchText:    patchText,
+				Branch:       branchOf(wt),
+				WorktreePath: worktreePathOf(wt),
+				MissionID:    missionIDIf(mission),
+				ReviewStatus: ReviewPending,
+				worktree:     wt,
 			}
 		}(p)
 	}
 
 	wg.Wait()
+
+	if c.AutoGate {
+		c.runReviewGate(ctx, teamID, goal, results)
+	}
 
 	if !reuseBoard {
 		finalStatus := StatusCompleted
@@ -369,13 +453,15 @@ func (c *Coordinator) finishWorkerError(id, name, role, model string, start time
 // RunTeam executes an end-to-end multi-role agent team workflow:
 // 1. Coordinator plans parallel role assignments
 // 2. Specialized workers execute concurrently (with worktree isolation for writers)
-// 3. Reviewer cross-checks outputs & diffs on the shared board
+// 3. Each writer's named branch gets a read-only reviewer + merge gate
 // 4. Coordinator synthesizes the final deliverable
 func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) {
 	goal = strings.TrimSpace(goal)
 	if goal == "" {
 		return "", fmt.Errorf("缺少团队任务目标")
 	}
+	// RunTeam is the team workflow: writer branches are reviewed and gated.
+	c.AutoGate = true
 	teamID := fmt.Sprintf("team-%d", time.Now().UnixMilli()%1000000)
 	c.Board.StartRun(teamID, "team", goal)
 	c.Board.Post("coordinator", "all", "system", "开始规划子代理团队分工："+goal)

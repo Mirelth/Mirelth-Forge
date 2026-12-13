@@ -14,8 +14,9 @@ type CompletionItem struct {
 }
 
 var SlashCatalog = []CompletionItem{
-	{Insert: "/team", Label: "/team <目标|board|apply>", Detail: "启动多角色子代理团队或查看实时团队看板"},
+	{Insert: "/team", Label: "/team <目标|board|apply|steer>", Detail: "启动多角色子代理团队、查看看板、合回改动或注入纠偏"},
 	{Insert: "/swarm", Label: "/swarm <目标|board>", Detail: "同 /team（启动多代理团队 / 查看消息板）"},
+	{Insert: "/worktree", Label: "/worktree [list|create|switch|cleanup]", Detail: "Worktree 管理面板：列表、创建、切换、清理（退出时询问保留或删除）"},
 	{Insert: "/agents", Label: "/agents", Detail: "列出内置与 .forge/agents/*.md 自定义子代理角色"},
 	{Insert: "/debate", Label: "/debate <议题>", Detail: "启动 Synth v8.0 多代理正反辩论架构方案"},
 	{Insert: "/setup", Label: "/setup", Detail: "打开环境引导向导（API Key / 地址 / 上下文长度 / 思考强度）"},

@@ -157,6 +157,64 @@ func resolveAskUser(m *Model, pending *pendingAskUser, resp tools.AskUserRespons
 // interactive surface, before they reach the runtime slash dispatcher.
 func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *runtime.Engine) bool {
 	switch firstCmd {
+	case "/worktree":
+		sub := ""
+		if len(fields) > 1 {
+			sub = strings.ToLower(fields[1])
+		}
+		switch sub {
+		case "", "panel":
+			m.Picker = buildWorktreePicker(eng)
+		case "list":
+			m.AppendEntry(RoleNotice, "", renderWorktreeList(eng))
+		case "create", "new":
+			name := strings.TrimSpace(strings.Join(fields[2:], " "))
+			handleWorktreeSelection(context.Background(), eng, m, "__new__", name)
+		case "switch", "use":
+			if len(fields) < 3 {
+				m.AppendEntry(RoleNotice, "", i18n.T("用法：/worktree switch <路径|分支名>"))
+				return true
+			}
+			query := strings.Join(fields[2:], " ")
+			root, list, _ := repoWorktrees(eng)
+			matched := ""
+			if root != "" && (samePath(root, query) || strings.EqualFold(query, "main") || strings.EqualFold(query, "root")) {
+				matched = root
+			}
+			if matched == "" {
+				for _, wt := range list {
+					if wt.Branch == query || samePath(wt.Path, query) || strings.HasSuffix(strings.ToLower(wt.Path), strings.ToLower(query)) {
+						matched = wt.Path
+						break
+					}
+				}
+			}
+			if matched == "" {
+				m.AppendEntry(RoleError, "", i18n.T("未找到 worktree：")+query)
+				return true
+			}
+			handleWorktreeSelection(context.Background(), eng, m, matched, "")
+		case "cleanup", "remove":
+			handleWorktreeSelection(context.Background(), eng, m, "__cleanup__", "")
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/worktree [list|create <名称>|switch <路径>|cleanup]"))
+		}
+		return true
+	case "/team", "/swarm":
+		if len(fields) >= 3 && strings.EqualFold(fields[1], "steer") {
+			member := fields[2]
+			msg := strings.TrimSpace(strings.Join(fields[3:], " "))
+			if msg == "" {
+				m.AppendEntry(RoleNotice, "", i18n.T("用法：/team steer <成员> <纠偏指令>"))
+				return true
+			}
+			if eng.TeamBoard == nil || !eng.TeamBoard.Steer(member, msg) {
+				m.AppendEntry(RoleError, "", i18n.T("未找到运行中的团队成员：")+member)
+				return true
+			}
+			m.AppendEntry(RoleNotice, "", i18n.T("已向 ")+member+i18n.T(" 注入纠偏指令：")+msg)
+			return true
+		}
 	case "/queue":
 		text := strings.TrimSpace(strings.TrimPrefix(line, firstCmd))
 		if text == "" {
@@ -1009,8 +1067,19 @@ func handleKeyEvent(
 			if len(m.Picker.Items) > 0 {
 				sel := m.Picker.Items[m.Picker.Idx]
 				kind := m.Picker.Kind
+				filter := m.Picker.Filter
 				m.Picker = nil
 				switch kind {
+				case "worktree":
+					if handleWorktreeSelection(ctx, eng, m, sel.ID, filter) {
+						return true
+					}
+				case "exit_worktree":
+					if handleWorktreeSelection(ctx, eng, m, sel.ID, "") {
+						return true
+					} else {
+						return false
+					}
 				case "tree":
 					if err := eng.Tree.Checkout(sel.ID); err != nil {
 						m.AppendEntry(RoleError, "", i18n.T("切换节点失败：")+err.Error())
@@ -1052,6 +1121,10 @@ func handleKeyEvent(
 				m.Picker.Filter = string(rs[:len(rs)-1])
 				filterModelPicker(m.Picker)
 			}
+			if m.Picker.Kind == "worktree" && len(m.Picker.Filter) > 0 {
+				rs := []rune(m.Picker.Filter)
+				m.Picker.Filter = string(rs[:len(rs)-1])
+			}
 		case KeyPaste:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil {
@@ -1074,6 +1147,10 @@ func handleKeyEvent(
 			if m.Picker.Kind == "model" {
 				m.Picker.Filter += string(k.Rune)
 				filterModelPicker(m.Picker)
+				return false
+			}
+			if m.Picker.Kind == "worktree" {
+				m.Picker.Filter += string(k.Rune)
 				return false
 			}
 			if m.Picker.Kind == "tree" && (k.Rune == 'f' || k.Rune == 'F') && len(m.Picker.Items) > 0 {
@@ -1109,16 +1186,14 @@ func handleKeyEvent(
 			return false
 		}
 		if time.Since(m.LastCtrlC) < 1500*time.Millisecond {
-			_ = eng.Tree.Save(eng.Cfg.DataDir)
-			return true
+			return requestQuit(eng, m)
 		}
 		m.LastCtrlC = time.Now()
 		m.StatusNote = i18n.T("再按一次 Ctrl+C 退出")
 		return false
 	case KeyCtrlD:
 		if m.Input.Len() == 0 && !m.Streaming {
-			_ = eng.Tree.Save(eng.Cfg.DataDir)
-			return true
+			return requestQuit(eng, m)
 		}
 		return false
 	case KeyCtrlG:
@@ -1317,7 +1392,7 @@ func handleKeyEvent(
 				}
 			}
 			if firstCmd == "/team" || firstCmd == "/swarm" {
-				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") {
+				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") {
 					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("team", goal)
 					return false
@@ -1341,7 +1416,7 @@ func handleKeyEvent(
 			}
 			out, quit := runtime.ExecuteSlash(ctx, eng, line, &m.PendingImages)
 			if quit {
-				return true
+				return requestQuit(eng, m)
 			}
 			syncModeFromEngine(m, eng)
 			if (firstCmd == "/resume" || firstCmd == "/checkout" || firstCmd == "/fork") && len(fields) >= 2 {

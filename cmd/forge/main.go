@@ -121,5 +121,12 @@ func run(args []string) int {
 		return code
 	}
 
+	if opts.worktree {
+		if _, werr := applyCLIWorktree(&cfg, opts); werr != nil {
+			fmt.Fprintf(os.Stderr, "worktree 启动失败：%v\n", werr)
+			return 1
+		}
+	}
+
 	return runPrompt(ctx, cfg, opts)
 }
