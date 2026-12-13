@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,122 @@ func newAnalyzeImageTool(guard *Guard) *simpleTool {
 	}
 }
 
+func newMCPAddServerTool(cfg *config.Config) *simpleTool {
+	return &simpleTool{
+		name: "mcp_add_server",
+		desc: "在对话中写入 MCP 服务器配置：校验命令/URL/OAuth 后更新 ~/.forge/mcp.json（global）或 .forge/mcp.json（project）。项目配置需 /mcp-trust 后才会加载；HTTP OAuth 服务器随后用 /mcp login <服务器> 授权。",
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"name":{"type":"string","description":"服务器名称（字母/数字开头，允许 - _）"},
+				"scope":{"type":"string","enum":["global","project"],"description":"global 写入 ~/.forge/mcp.json；project 写入 .forge/mcp.json（需信任）"},
+				"command":{"type":"string","description":"stdio 传输：可执行文件"},
+				"args":{"type":"array","items":{"type":"string"}},
+				"env":{"type":"object","additionalProperties":{"type":"string"}},
+				"url":{"type":"string","description":"远程 HTTP/HTTPS MCP 端点"},
+				"headers":{"type":"object","additionalProperties":{"type":"string"}},
+				"trust":{"type":"string","enum":["read","all"],"description":"read 时工具在 Plan/只读场景可用"},
+				"oauth":{"type":"object","properties":{
+					"clientId":{"type":"string"},
+					"clientSecret":{"type":"string"},
+					"authorizationUrl":{"type":"string"},
+					"tokenUrl":{"type":"string"},
+					"scopes":{"type":"array","items":{"type":"string"}},
+					"redirectUrl":{"type":"string"},
+					"resource":{"type":"string"}
+				}}
+			},
+			"required":["name"]
+		}`),
+		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+			name, _ := strArg(args, "name")
+			if strings.TrimSpace(name) == "" {
+				return synth.NewToolErrorResult("缺少 name 参数"), nil
+			}
+			scope, _ := strArg(args, "scope")
+			if strings.TrimSpace(scope) == "" {
+				scope = "global"
+			}
+			command, _ := strArg(args, "command")
+			rawURL, _ := strArg(args, "url")
+			trust, _ := strArg(args, "trust")
+			sc := mcpext.ServerConfig{
+				Command: strings.TrimSpace(command),
+				URL:     strings.TrimSpace(rawURL),
+				Trust:   strings.TrimSpace(trust),
+				Args:    stringListArg(args["args"]),
+				Env:     stringMapArg(args["env"]),
+				Headers: stringMapArg(args["headers"]),
+			}
+			if oauth, ok := args["oauth"].(map[string]any); ok && len(oauth) > 0 {
+				clientID, _ := oauth["clientId"].(string)
+				clientSecret, _ := oauth["clientSecret"].(string)
+				authURL, _ := oauth["authorizationUrl"].(string)
+				tokenURL, _ := oauth["tokenUrl"].(string)
+				redirect, _ := oauth["redirectUrl"].(string)
+				resource, _ := oauth["resource"].(string)
+				sc.OAuth = &mcpext.OAuthSettings{
+					ClientID:         strings.TrimSpace(clientID),
+					ClientSecret:     strings.TrimSpace(clientSecret),
+					AuthorizationURL: strings.TrimSpace(authURL),
+					TokenURL:         strings.TrimSpace(tokenURL),
+					Scopes:           stringListArg(oauth["scopes"]),
+					RedirectURL:      strings.TrimSpace(redirect),
+					Resource:         strings.TrimSpace(resource),
+				}
+			}
+			path, err := mcpext.UpsertServer(*cfg, scope, name, sc)
+			if err != nil {
+				return synth.NewToolErrorResult("写入 MCP 配置失败：" + err.Error()), nil
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "✓ 已写入 MCP 服务器 %q 到 %s（scope=%s）", name, path, strings.ToLower(strings.TrimSpace(scope)))
+			if strings.EqualFold(strings.TrimSpace(scope), "project") {
+				sb.WriteString("\n⚠ 项目 mcp.json 已变更：当前内容尚未信任，先运行 /mcp-trust 预览，再运行 /mcp-trust confirm 后才会加载。")
+			} else {
+				sb.WriteString("\n运行 /mcp reload 使新配置生效。")
+			}
+			if sc.URL != "" && sc.OAuth != nil {
+				fmt.Fprintf(&sb, "\n下一步：运行 /mcp login %s 完成 OAuth PKCE 授权。", name)
+			} else if sc.URL != "" {
+				sb.WriteString("\n若该远程服务器要求 OAuth，请补充 oauth 参数后重新写入，再运行 /mcp login。")
+			}
+			return synth.NewToolResult(sb.String()), nil
+		},
+	}
+}
+
+func stringListArg(raw any) []string {
+	items, ok := raw.([]any)
+	if !ok {
+		if list, ok := raw.([]string); ok {
+			return list
+		}
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func stringMapArg(raw any) map[string]string {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
 // RegisterAll registers all built-in coding tools, MCP tools/resources/prompts, and signed WASM tools.
 func RegisterAll(
 	cfg *config.Config,
@@ -171,6 +288,9 @@ func RegisterAll(
 		newLSPHoverTool(cfg.Cwd),
 		newLSPSymbolsTool(cfg.Cwd),
 		newBashTool(cfg, guard),
+	}
+	if cfg != nil {
+		builtins = append(builtins, newMCPAddServerTool(cfg))
 	}
 	if cfg != nil && guard != nil && runCodeEnabled(cfg) {
 		builtins = append(builtins, newRunCodeTool(cfg, guard))

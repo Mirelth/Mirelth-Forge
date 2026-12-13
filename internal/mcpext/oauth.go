@@ -277,8 +277,11 @@ func RunOAuthFlow(ctx context.Context, cfg config.Config, server string, out io.
 	if !ok {
 		return fmt.Errorf("未找到 MCP 服务器 %q（检查 mcp.json 并确认项目文件已信任）", server)
 	}
-	if sc.URL == "" || sc.OAuth == nil {
-		return fmt.Errorf("MCP 服务器 %q 未配置 url/oauth", server)
+	if sc.URL == "" {
+		return fmt.Errorf("MCP 服务器 %q 是 stdio 服务器（缺少 url），无需 OAuth 登录", server)
+	}
+	if sc.OAuth == nil {
+		return fmt.Errorf("MCP 服务器 %q 没有 oauth 配置：请在 mcp.json 补充 oauth.authorizationUrl / tokenUrl / clientId（也可用 mcp_add_server 的 oauth 参数写入）", server)
 	}
 	settings := *sc.OAuth
 	redirect := strings.TrimSpace(settings.RedirectURL)

@@ -289,6 +289,79 @@ type WebSearchOptions struct {
 	BingAPIKey          string
 }
 
+// SkillSettings is the resolved Agent Skills add-on configuration.
+type SkillSettings struct {
+	// ExtraDirs are absolute skill roots from extra_skill_dirs plus
+	// FORGE_EXTRA_SKILL_DIRS, in declaration order.
+	ExtraDirs []string
+	// Disabled are lower-case skill names hidden after all roots merge.
+	Disabled []string
+}
+
+// ResolveSkillSettings reads extra_skill_dirs / disabled_skills from config.json
+// and the environment. Relative extra directories resolve against cwd.
+func ResolveSkillSettings(cwd, dataDir string) SkillSettings {
+	fc := readFileConfig(dataDir)
+	extra := append([]string{}, fc.ExtraSkillDirs...)
+	if env := strings.TrimSpace(os.Getenv("FORGE_EXTRA_SKILL_DIRS")); env != "" {
+		extra = append(extra, filepath.SplitList(env)...)
+	}
+	disabled := append([]string{}, fc.DisabledSkills...)
+	if env := strings.TrimSpace(os.Getenv("FORGE_DISABLED_SKILLS")); env != "" {
+		disabled = append(disabled, strings.FieldsFunc(env, func(r rune) bool {
+			return r == ',' || r == ';'
+		})...)
+	}
+	return SkillSettings{
+		ExtraDirs: ExpandSkillDirs(cwd, extra),
+		Disabled:  normalizeSkillNames(disabled),
+	}
+}
+
+// ExpandSkillDirs expands "~" and environment variables, resolves relative
+// paths against cwd, and removes duplicates while preserving order.
+func ExpandSkillDirs(cwd string, raw []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		p := strings.TrimSpace(os.ExpandEnv(entry))
+		if p == "" {
+			continue
+		}
+		if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				rel := strings.TrimLeft(strings.TrimPrefix(p, "~"), `/\`)
+				p = filepath.Join(home, rel)
+			}
+		}
+		if !filepath.IsAbs(p) && cwd != "" {
+			p = filepath.Join(cwd, p)
+		}
+		p = filepath.Clean(p)
+		key := strings.ToLower(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func normalizeSkillNames(raw []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, name := range raw {
+		n := strings.ToLower(strings.TrimSpace(name))
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out
+}
+
 // WebSearchOptionsFromConfig extracts the already-resolved web_search settings
 // from a loaded Config, so tools do not re-read config.json at call time.
 func WebSearchOptionsFromConfig(cfg Config) WebSearchOptions {
@@ -402,7 +475,15 @@ type Config struct {
 	// StatuslineCompact hides cost and thinking detail in the status bar.
 	StatuslineCompact bool   `json:"statuslineCompact,omitempty"`
 	SystemPromptExtra string `json:"systemPrompt,omitempty"`
-	ResumeSession     string `json:"-"`
+	// ExtraSkillDirs adds Agent Skill roots on top of ~/.agents/skills, the
+	// git-root .agents/skills chain, and the project .forge/skills library.
+	ExtraSkillDirs []string `json:"extra_skill_dirs,omitempty"`
+	// DisabledSkills hides skills by name after every root is merged.
+	DisabledSkills []string `json:"disabled_skills,omitempty"`
+	// MCPLazySchemas advertises compact MCP tool schemas and exposes the full
+	// input schema on demand (default true).
+	MCPLazySchemas bool   `json:"mcpLazySchemas,omitempty"`
+	ResumeSession  string `json:"-"`
 	// PromptSurface selects the surface prompt pack: tui (default), acp, agui.
 	PromptSurface string `json:"-"`
 	// PromptAgent selects the agent prompt pack: default, explore, worker, verifier.
@@ -435,6 +516,8 @@ type Overrides struct {
 	GoalContinuations  int
 	Theme              string
 	StatuslineCompact  bool
+	ExtraSkillDirs     []string
+	DisabledSkills     []string
 }
 
 type fileConfig struct {
@@ -473,6 +556,9 @@ type fileConfig struct {
 	StatuslineCompact   bool            `json:"statuslineCompact,omitempty"`
 	Agent               string          `json:"agent,omitempty"`
 	SystemPrompt        string          `json:"systemPrompt"`
+	ExtraSkillDirs      []string        `json:"extra_skill_dirs,omitempty"`
+	DisabledSkills      []string        `json:"disabled_skills,omitempty"`
+	MCPLazySchemas      *bool           `json:"mcpLazySchemas,omitempty"`
 }
 
 type credentialsFile struct {
@@ -673,6 +759,13 @@ func Load(ov Overrides) Config {
 
 	fc := readFileConfig(dataDir)
 	webSearch := webSearchOptionsFrom(fc)
+	skillSettings := ResolveSkillSettings(cwd, dataDir)
+	if len(ov.ExtraSkillDirs) > 0 {
+		skillSettings.ExtraDirs = ExpandSkillDirs(cwd, ov.ExtraSkillDirs)
+	}
+	if len(ov.DisabledSkills) > 0 {
+		skillSettings.Disabled = normalizeSkillNames(ov.DisabledSkills)
+	}
 
 	provider := strings.ToLower(firstNonEmpty(ov.Provider, os.Getenv("FORGE_PROVIDER"), fc.Provider, "openai"))
 	preset, ok := Presets[provider]
@@ -901,6 +994,16 @@ func Load(ov Overrides) Config {
 	if ov.RunCode {
 		runCode = true
 	}
+	mcpLazySchemas := true
+	if fc.MCPLazySchemas != nil {
+		mcpLazySchemas = *fc.MCPLazySchemas
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_MCP_LAZY"))) {
+	case "0", "off", "false", "no":
+		mcpLazySchemas = false
+	case "1", "on", "true", "yes":
+		mcpLazySchemas = true
+	}
 	goalContinuations := fc.GoalContinuations
 	if ov.GoalContinuations > 0 {
 		goalContinuations = ov.GoalContinuations
@@ -1008,6 +1111,9 @@ func Load(ov Overrides) Config {
 		Theme:               fc.Theme,
 		StatuslineCompact:   fc.StatuslineCompact,
 		SystemPromptExtra:   fc.SystemPrompt,
+		ExtraSkillDirs:      skillSettings.ExtraDirs,
+		DisabledSkills:      skillSettings.Disabled,
+		MCPLazySchemas:      mcpLazySchemas,
 		PromptAgent:         agent,
 		ResumeSession:       ov.ResumeSession,
 	}
@@ -1107,6 +1213,9 @@ func SaveNonSensitive(cfg Config) error {
 		GoalContinuations:   cfg.GoalContinuations,
 		Agent:               cfg.PromptAgent,
 		SystemPrompt:        cfg.SystemPromptExtra,
+		ExtraSkillDirs:      cfg.ExtraSkillDirs,
+		DisabledSkills:      cfg.DisabledSkills,
+		MCPLazySchemas:      &cfg.MCPLazySchemas,
 	}
 	raw, err := json.MarshalIndent(fc, "", "  ")
 	if err != nil {

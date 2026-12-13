@@ -2,10 +2,12 @@ package runtime
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 )
 
 func slashConfigCommands(sc *slashContext) (bool, bool) {
@@ -119,6 +121,103 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 			fmt.Fprintf(&sc.out, i18n.T("切换失败：%v"), err)
 		} else {
 			fmt.Fprintf(&sc.out, i18n.T("已切换模型：%s"), sc.argStr)
+		}
+	case "plugins", "plugin":
+		if len(sc.args) > 0 && (strings.EqualFold(sc.args[0], "install") || strings.EqualFold(sc.args[0], "add")) {
+			project, force := false, false
+			var src string
+			var keys []string
+			rest := sc.args[1:]
+			for i := 0; i < len(rest); i++ {
+				switch rest[i] {
+				case "--project":
+					project = true
+				case "--force":
+					force = true
+				case "--key":
+					if i+1 < len(rest) {
+						keys = append(keys, rest[i+1])
+						i++
+					}
+				default:
+					if !strings.HasPrefix(rest[i], "-") && src == "" {
+						src = rest[i]
+					}
+				}
+			}
+			if strings.TrimSpace(src) == "" {
+				sc.out.WriteString(i18n.T("用法：/plugins install <目录或 forge.plugin.json> [--project] [--force] [--key <市场公钥>]"))
+				return true, false
+			}
+			if !filepath.IsAbs(src) {
+				src = filepath.Join(sc.eng.Cfg.Cwd, src)
+			}
+			customKeys, err := plugins.TrustedKeysFromB64(keys)
+			if err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("市场公钥无效：%v"), err)
+				return true, false
+			}
+			scope := "global"
+			if project {
+				scope = "project"
+			}
+			dest := plugins.PluginDirs(sc.eng.Cfg.DataDir, sc.eng.Cfg.Cwd)[scope]
+			res, err := plugins.InstallManifest(plugins.ManifestInstallOptions{
+				SourceDir:    src,
+				DestDir:      dest,
+				Scope:        scope,
+				DataDir:      sc.eng.Cfg.DataDir,
+				OfficialKeys: plugins.DefaultOfficialKeys(),
+				CustomKeys:   customKeys,
+				Force:        force,
+			})
+			if err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("安装插件失败：%v"), err)
+				return true, false
+			}
+			fmt.Fprintf(&sc.out, i18n.T("✓ 已安装插件 %s v%s（%s）到 %s\n  skills=%d commands=%d mcp=%d prompt=%d chars"),
+				res.Name, res.Version, res.Trust.Label(), res.Path,
+				len(res.Skills), len(res.Commands), len(res.MCPServers), res.PromptChars)
+			if res.Warning != "" {
+				fmt.Fprintf(&sc.out, "\n⚠ %s", res.Warning)
+			}
+			if project {
+				sc.out.WriteString(i18n.T("\n项目插件若包含 MCP 服务器，需运行 /mcp-trust 后才会加载。"))
+			}
+			return true, false
+		}
+		dirs := plugins.PluginDirs(sc.eng.Cfg.DataDir, sc.eng.Cfg.Cwd)
+		loadOpts := plugins.RecordLoadOptions{
+			CustomKeys:     plugins.LoadTrustedManifestKeys(sc.eng.Cfg.DataDir),
+			ProjectTrusted: plugins.ProjectPluginsTrusted(sc.eng.Cfg.DataDir, dirs["project"]),
+		}
+		installed := plugins.ListInstalledWithOptions(dirs, loadOpts)
+		if len(installed) == 0 {
+			sc.out.WriteString(i18n.T("未安装插件。使用 forge plugin install 安装 WASM 插件，或在任意目录放入 forge.plugin.json 后安装统一清单包。"))
+			return true, false
+		}
+		records := map[string]plugins.ManifestRecord{}
+		for _, r := range plugins.LoadManifestRecordsWithOptions(dirs, loadOpts) {
+			records[r.Name] = r
+		}
+		sc.out.WriteString(i18n.T("已安装插件（信任等级：official / custom / local）："))
+		for _, p := range installed {
+			kind := p.Kind
+			if kind == "" {
+				kind = "wasm"
+			}
+			trust := i18n.T("WASM 钉扎索引")
+			if lvl := plugins.ParseTrustLevel(p.Trust); lvl != "" {
+				trust = lvl.Label()
+			}
+			fmt.Fprintf(&sc.out, "\n  %-18s [%s | %s] %s · %s", p.Name, p.Scope, kind, p.Version, trust)
+			if rec, ok := records[p.Name]; ok {
+				fmt.Fprintf(&sc.out, "\n    skills=%d commands=%d mcp=%d prompt=%d chars",
+					len(rec.Skills), len(rec.SlashCmds), len(rec.MCPServers), len([]rune(rec.Prompt)))
+			}
+			if p.Warning != "" {
+				fmt.Fprintf(&sc.out, "\n    ⚠ %s", p.Warning)
+			}
 		}
 	case "models":
 		sc.out.WriteString(config.FormatModelCatalog(sc.argStr))

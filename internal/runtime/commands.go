@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 )
 
 // CustomCommand represents a user-defined slash command loaded from
@@ -19,11 +21,31 @@ type CustomCommand struct {
 }
 
 // LoadCustomCommands discovers custom Markdown slash commands from global and
-// project `.forge/commands` directories (project overrides global).
+// project `.forge/commands` directories (project overrides global). Unified
+// plugin manifests can bundle additional commands under `slashCommands`.
 func LoadCustomCommands(cwd, dataDir string) map[string]CustomCommand {
 	cmds := map[string]CustomCommand{}
 	if dataDir != "" {
 		loadCommandsFromDir(filepath.Join(dataDir, "commands"), "global", cmds)
+	}
+	dirs := plugins.PluginDirs(dataDir, cwd)
+	records := plugins.LoadManifestRecordsWithOptions(dirs, plugins.RecordLoadOptions{
+		CustomKeys:     plugins.LoadTrustedManifestKeys(dataDir),
+		ProjectTrusted: plugins.ProjectPluginsTrusted(dataDir, dirs["project"]),
+	})
+	for _, rec := range records {
+		source := "plugin:" + rec.Name
+		for _, p := range rec.SlashCmds {
+			info, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			if info.IsDir() {
+				loadCommandsFromDir(p, source, cmds)
+			} else if strings.HasSuffix(strings.ToLower(p), ".md") {
+				loadCommandFile(p, source, cmds)
+			}
+		}
 	}
 	if cwd != "" {
 		loadCommandsFromDir(filepath.Join(cwd, ".forge", "commands"), "project", cmds)
@@ -51,30 +73,33 @@ func loadCommandsFromDir(dir, source string, dst map[string]CustomCommand) {
 		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
 			continue
 		}
-		fullPath := filepath.Join(dir, e.Name())
-		raw, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		name := strings.ToLower(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())))
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		desc, body := parseCommandMarkdown(string(raw))
-		if body == "" {
-			continue
-		}
-		if desc == "" {
-			desc = fmt.Sprintf("自定义命令（%s）", source)
-		}
-		dst[name] = CustomCommand{
-			Name:        name,
-			Description: desc,
-			Template:    body,
-			Source:      source,
-			Path:        fullPath,
-		}
+		loadCommandFile(filepath.Join(dir, e.Name()), source, dst)
+	}
+}
+
+func loadCommandFile(fullPath, source string, dst map[string]CustomCommand) {
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		return
+	}
+	base := strings.TrimSuffix(filepath.Base(fullPath), filepath.Ext(fullPath))
+	name := strings.ToLower(strings.TrimSpace(base))
+	if name == "" {
+		return
+	}
+	desc, body := parseCommandMarkdown(string(raw))
+	if body == "" {
+		return
+	}
+	if desc == "" {
+		desc = fmt.Sprintf("自定义命令（%s）", source)
+	}
+	dst[name] = CustomCommand{
+		Name:        name,
+		Description: desc,
+		Template:    body,
+		Source:      source,
+		Path:        fullPath,
 	}
 }
 

@@ -28,9 +28,18 @@ func TestBuiltinSkillsLibrary(t *testing.T) {
 		}
 		seen[s.Name] = true
 	}
-	for _, want := range []string{"code-review", "test-generation", "security-audit", "git-hygiene"} {
+	for _, want := range []string{"code-review", "test-generation", "security-audit", "git-hygiene", "mcp-config"} {
 		if !seen[want] {
 			t.Errorf("missing bundled skill %q", want)
+		}
+	}
+	for _, s := range skills {
+		if s.Name == "mcp-config" {
+			for _, needle := range []string{"/mcp login", "mcp_add_server", "mcp.json", "PKCE"} {
+				if !strings.Contains(s.Body, needle) {
+					t.Errorf("mcp-config skill is missing %q", needle)
+				}
+			}
 		}
 	}
 }
