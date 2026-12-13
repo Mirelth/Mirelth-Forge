@@ -182,34 +182,123 @@ func landlockAllowlist(root string, denyDirs, denyFiles []string, readDir func(s
 	return dirs, files
 }
 
+// landlockNetPortAttr mirrors struct landlock_net_port_attr: the TCP port a
+// ruleset lets a command connect to (ABI 4+).
+type landlockNetPortAttr struct {
+	AllowedAccess uint64
+	Port          uint64
+}
+
+// landlockRuleNetPort is LANDLOCK_RULE_NET_PORT for landlock_add_rule.
+const landlockRuleNetPort = 2
+
+// landlockLayers is the extra enforcement decided for one command.
+type landlockLayers struct {
+	allow    []string
+	policy   EgressPolicy
+	invalid  []string
+	proxy    bool
+	seccomp  bool
+	blockUDP bool
+}
+
+// landlockLayersFor decides the seccomp and egress-proxy layers for a command.
+// The decisions come from the same cached host probe the plan note reports, so
+// the note can never promise a layer the wrapper will not apply.
+func landlockLayersFor(opts SandboxOptions) landlockLayers {
+	entries := egressEntriesFor(opts)
+	policy, invalid := ParseEgressPolicy(entries)
+	seccomp := seccompFilterAvailable()
+	proxy := egressProxyActive(opts.Network, policy)
+	return landlockLayers{
+		allow:    entries,
+		policy:   policy,
+		invalid:  invalid,
+		proxy:    proxy,
+		seccomp:  seccomp,
+		blockUDP: seccomp && proxy,
+	}
+}
+
+// landlockNetHandledMask decides which TCP access rights the ruleset mediates.
+// Bind is only handled when the command may not use the network at all; with
+// network allowed, the egress proxy restricts outbound connects while local
+// listening sockets keep working.
+func landlockNetHandledMask(spec sandboxExecSpec, abi int) uint64 {
+	full := landlockNetMask(abi)
+	if full == 0 {
+		return 0
+	}
+	switch {
+	case spec.EgressProxy && spec.Network:
+		return landlockAccessNetConnectTCP
+	case spec.EgressProxy, !spec.Network:
+		return full
+	}
+	return 0
+}
+
 // landlockSpec builds the wrapper execution spec used by sandbox_linux.go.
 // Writable paths are always granted in full; read/execute is granted for every
 // path outside the sensitive deny lists; network is denied unless requested.
 func landlockSpec(command string, opts SandboxOptions, abi int) sandboxExecSpec {
 	denyDirs, denyFiles := SensitiveReadDenyPaths(opts.Cwd, opts.DataDir)
+	layers := landlockLayersFor(opts)
 	return sandboxExecSpec{
-		Kind:      string(SandboxLandlock),
-		Argv:      []string{"/bin/sh", "-c", command},
-		Writable:  sandboxWritablePaths(opts, false, true),
-		DenyDirs:  denyDirs,
-		DenyFiles: denyFiles,
-		Network:   opts.Network,
+		Kind:            string(SandboxLandlock),
+		Argv:            []string{"/bin/sh", "-c", command},
+		Writable:        sandboxWritablePaths(opts, false, true),
+		DenyDirs:        denyDirs,
+		DenyFiles:       denyFiles,
+		Network:         opts.Network,
+		Seccomp:         layers.seccomp,
+		SeccompBlockUDP: layers.blockUDP,
+		EgressProxy:     layers.proxy,
+		EgressAllow:     layers.allow,
 	}
 }
 
 // landlockPlanNote states what the Landlock plan enforces, including the
 // network caveat: Landlock only mediates TCP bind/connect, so UDP (DNS, QUIC)
-// and other protocols stay open even on ABI 4+.
+// and other protocols stay open unless seccomp closes the datagram sockets.
 func landlockPlanNote(opts SandboxOptions, abi int) string {
+	layers := landlockLayersFor(opts)
 	net := "允许"
-	if !opts.Network {
-		if landlockNetMask(abi) == 0 {
-			net = fmt.Sprintf("无法隔离（需要 ABI v4，当前 v%d）", abi)
-		} else {
-			net = "禁止 TCP（UDP 等协议未隔离）"
-		}
+	switch {
+	case !opts.Network && landlockNetMask(abi) == 0:
+		net = fmt.Sprintf("无法隔离（需要 ABI v4，当前 v%d）", abi)
+	case !opts.Network && layers.proxy && layers.seccomp:
+		net = "禁止 TCP（仅允许连接出口代理端口；UDP 由 seccomp 拒绝）"
+	case !opts.Network && layers.proxy:
+		net = "禁止 TCP（仅允许连接出口代理端口；UDP 未被过滤）"
+	case !opts.Network:
+		net = "禁止 TCP（UDP 等协议未隔离）"
+	case layers.proxy:
+		net = "按出口白名单经代理放行（TCP 仅允许连接代理端口）"
 	}
-	return fmt.Sprintf("OS 沙箱：Linux Landlock ABI v%d（整盘只读+可执行，可写=工作目录+临时目录+ExtraWritable，敏感目录读=禁止，网络=%s）", abi, net)
+	parts := []string{fmt.Sprintf("OS 沙箱：Linux Landlock ABI v%d（整盘只读+可执行，可写=工作目录+临时目录+ExtraWritable，敏感目录读=禁止，网络=%s）", abi, net)}
+	if layers.seccomp {
+		parts = append(parts, seccompNoteText(layers.blockUDP))
+	} else {
+		parts = append(parts, "seccomp-bpf 不可用（内核未启用 seccomp filter 或被容器策略阻止）：高危系统调用未过滤")
+	}
+	if layers.proxy {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "出口代理：仅回环监听，按域名白名单放行（%s），已注入 http_proxy/https_proxy/all_proxy", layers.policy.String())
+		if landlockNetMask(abi) != 0 {
+			sb.WriteString("；Landlock 只放行到代理端口的 TCP 连接")
+		} else {
+			sb.WriteString("；内核 ABI <4 没有 TCP 端口规则，代理仅靠环境变量引导（可被程序绕过）")
+		}
+		if !layers.seccomp {
+			sb.WriteString("；seccomp 不可用，UDP 直连未被阻断")
+		}
+		parts = append(parts, sb.String())
+	}
+	if len(layers.invalid) > 0 {
+		parts = append(parts, fmt.Sprintf("忽略 %d 项无效出口白名单：%s", len(layers.invalid), strings.Join(layers.invalid, ", ")))
+	}
+	return strings.Join(parts, "；")
 }
 
 // landlockApprovalFree reports whether a Landlock plan can replace human

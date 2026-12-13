@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +44,14 @@ type SandboxPlan struct {
 	Args []string
 	// Network records whether the plan permits network access.
 	Network bool
-	Note    string
+	// Seccomp records that a seccomp-bpf filter is installed before the target
+	// command starts. It is only set when the host probe proved the filter can
+	// be installed, so the plan never advertises a level that will not exist.
+	Seccomp bool
+	// EgressProxy records that the loopback HTTP/SOCKS egress proxy filters the
+	// command's traffic and its address is injected through proxy variables.
+	EgressProxy bool
+	Note        string
 }
 
 type SandboxOptions struct {
@@ -49,6 +59,10 @@ type SandboxOptions struct {
 	DataDir       string
 	Network       bool
 	ExtraWritable []string
+	// EgressAllow overrides the process-wide egress allowlist for this command.
+	// Entries are host[:port] values; empty falls back to
+	// FORGE_SANDBOX_EGRESS_ALLOW / SetEgressAllowlist.
+	EgressAllow []string
 }
 
 // HasRealIsolation reports whether the plan can stand in for "no approval
@@ -77,10 +91,29 @@ func (p SandboxPlan) WriteIsolated() bool {
 	return false
 }
 
-// Label renders the effective isolation level for status displays.
+// Label renders the effective isolation level for status displays: the
+// mechanism plus every extra layer the plan really applies (seccomp filter,
+// egress proxy), so a downgrade is visible instead of implied.
 func (p SandboxPlan) Label() string {
-	if p.Kind == SandboxBubblewrap && !p.Network {
-		return "bwrap+net-off"
+	switch p.Kind {
+	case SandboxBubblewrap:
+		parts := []string{"bwrap"}
+		if !p.Network {
+			parts = append(parts, "net-off")
+		}
+		if p.Seccomp {
+			parts = append(parts, "seccomp")
+		}
+		return strings.Join(parts, "+")
+	case SandboxLandlock:
+		parts := []string{"landlock"}
+		if p.Seccomp {
+			parts = append(parts, "seccomp")
+		}
+		if p.EgressProxy {
+			parts = append(parts, "egress")
+		}
+		return strings.Join(parts, "+")
 	}
 	return string(p.Kind)
 }
@@ -182,8 +215,15 @@ func SandboxStatusLabel() string {
 		return "bwrap+net-off"
 	case SandboxLandlock:
 		// Landlock mediates TCP only; UDP stays open on every ABI, so the status
-		// must not claim a network-off level.
-		return "landlock"
+		// must not claim a network-off level. seccomp and the egress proxy are
+		// the layers that close the remaining gaps, and both are listed so the
+		// badge reflects what actually runs.
+		parts := []string{"landlock"}
+		if seccompFilterAvailable() {
+			parts = append(parts, "seccomp")
+		}
+		parts = append(parts, "egress")
+		return strings.Join(parts, "+")
 	default:
 		return string(kind)
 	}
@@ -278,17 +318,45 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		if !opts.Network {
 			args = append(args, "--unshare-net")
 		}
-		args = append(args, "--", "/bin/sh", "-c", command)
+		// bwrap confines the filesystem and namespaces; the syscall deny list is
+		// added by wrapping the inner command with the forge sandbox wrapper.
+		// seccomp is only advertised when the host probe succeeded.
+		innerArgv := []string{"/bin/sh", "-c", command}
+		seccomp := seccompFilterAvailable()
+		if seccomp {
+			spec := sandboxExecSpec{Kind: sandboxSpecSeccompOnly, Argv: innerArgv, Seccomp: true}
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				if encoded, encErr := encodeSandboxExecSpec(spec); encErr == nil {
+					innerArgv = []string{exe, sandboxWrapperArg, encoded}
+				} else {
+					seccomp = false
+				}
+			} else {
+				seccomp = false
+			}
+		}
+		args = append(args, "--")
+		args = append(args, innerArgv...)
 		netLabel := "禁止"
 		if opts.Network {
 			netLabel = "允许"
+		}
+		note := fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel)
+		if seccomp {
+			note += "；" + seccompNoteText(false)
+		} else {
+			note += "；seccomp-bpf 不可用（探测失败）：高危系统调用未过滤"
+		}
+		if opts.Network && len(egressEntriesFor(opts)) > 0 {
+			note += "；出口白名单只在 Landlock 路径启用，bwrap 路径未注入代理"
 		}
 		return SandboxPlan{
 			Kind:    kind,
 			File:    "bwrap",
 			Args:    args,
 			Network: opts.Network,
-			Note:    fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel),
+			Seccomp: seccomp,
+			Note:    note,
 		}
 	case SandboxLandlock:
 		return planLandlockSandbox(command, opts)
@@ -746,4 +814,186 @@ func appendSLEB(dst []byte, v int32) []byte {
 			return dst
 		}
 	}
+}
+
+// ---- seccomp-bpf filter construction (platform independent) ----
+//
+// The program is pure data, so construction lives here instead of the
+// linux-only files: tests can walk and simulate every instruction on any host,
+// while the Linux-only install path (prctl) is seccomp_linux.go. Constants
+// mirror linux/seccomp.h and linux/bpf_common.h.
+
+const (
+	seccompRetKillProcess = 0x80000000
+	seccompRetAllow       = 0x7fff0000
+	seccompRetErrno       = 0x00050000
+	seccompErrnoEPERM     = 1
+
+	seccompAuditArchX86_64  = 0xc000003e
+	seccompAuditArchAarch64 = 0xc00000b7
+
+	// struct seccomp_data offsets.
+	seccompDataNrOffset   = 0
+	seccompDataArchOffset = 4
+	seccompDataArg0Offset = 16
+	seccompDataArg1Offset = 24
+
+	bpfLDWAbs = 0x20 // BPF_LD | BPF_W | BPF_ABS
+	bpfJEQ    = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
+	bpfJGE    = 0x35 // BPF_JMP | BPF_JGE | BPF_K
+	bpfAND    = 0x54 // BPF_ALU | BPF_AND | BPF_K
+	bpfRET    = 0x06 // BPF_RET | BPF_K
+
+	sockTypeMask  = 0x0f
+	sockDgram     = 2
+	afINET        = 2
+	afINET6       = 10
+	x32SyscallBit = 0x40000000
+
+	// seccompMaxProgram is the kernel's BPF_MAXINSNS limit.
+	seccompMaxProgram = 4096
+)
+
+// seccompInstruction is ABI-identical to struct sock_filter (u16/u8/u8/u32).
+type seccompInstruction struct {
+	Code uint16
+	Jt   uint8
+	Jf   uint8
+	K    uint32
+}
+
+// seccompFilterSpec is everything needed to build one filter program.
+type seccompFilterSpec struct {
+	Arch           uint32
+	DeniedSyscalls []uint32
+	// BlockDatagramSockets denies socket(AF_INET|AF_INET6, SOCK_DGRAM), which is
+	// what makes an enforced egress proxy cover UDP (Landlock cannot).
+	BlockDatagramSockets bool
+	SocketSyscall        uint32
+}
+
+type seccompJump struct {
+	index  int
+	onTrue bool
+}
+
+// buildSeccompFilter assembles a deny-list filter: architecture mismatch kills
+// the process, every denied syscall returns EPERM (programs can fall back
+// instead of crashing), and everything else is allowed.
+func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
+	if spec.Arch != seccompAuditArchX86_64 && spec.Arch != seccompAuditArchAarch64 {
+		return nil, fmt.Errorf("不支持的 seccomp 审计架构 0x%x", spec.Arch)
+	}
+	if spec.BlockDatagramSockets && spec.SocketSyscall == 0 {
+		return nil, fmt.Errorf("拒绝数据报套接字需要 socket 系统调用号")
+	}
+	program := make([]seccompInstruction, 0, 16+2*len(spec.DeniedSyscalls))
+	var denied []seccompJump
+
+	program = append(program,
+		seccompInstruction{Code: bpfLDWAbs, K: seccompDataArchOffset},
+		seccompInstruction{Code: bpfJEQ, K: spec.Arch, Jt: 1},
+		seccompInstruction{Code: bpfRET, K: seccompRetKillProcess},
+		seccompInstruction{Code: bpfLDWAbs, K: seccompDataNrOffset},
+	)
+	if spec.Arch == seccompAuditArchX86_64 {
+		// x32 shares AUDIT_ARCH_X86_64 but sets bit 30 in the syscall number;
+		// without this guard an x32 call would miss every deny entry.
+		denied = append(denied, seccompJump{index: len(program), onTrue: true})
+		program = append(program, seccompInstruction{Code: bpfJGE, K: x32SyscallBit})
+	}
+	for _, nr := range spec.DeniedSyscalls {
+		denied = append(denied, seccompJump{index: len(program), onTrue: true})
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: nr})
+	}
+	if spec.BlockDatagramSockets {
+		socketCheck := len(program)
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: spec.SocketSyscall})
+		program = append(program,
+			seccompInstruction{Code: bpfLDWAbs, K: seccompDataArg1Offset},
+			seccompInstruction{Code: bpfAND, K: sockTypeMask},
+		)
+		typeCheck := len(program)
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: sockDgram})
+		program = append(program, seccompInstruction{Code: bpfLDWAbs, K: seccompDataArg0Offset})
+		denied = append(denied,
+			seccompJump{index: len(program), onTrue: true},
+		)
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: afINET})
+		denied = append(denied,
+			seccompJump{index: len(program), onTrue: true},
+		)
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: afINET6})
+		after := len(program)
+		// Not socket()/not SOCK_DGRAM: skip the datagram check.
+		program[socketCheck].Jf = uint8(after - (socketCheck + 1))
+		program[typeCheck].Jf = uint8(after - (typeCheck + 1))
+	}
+	program = append(program,
+		seccompInstruction{Code: bpfRET, K: seccompRetAllow},
+		seccompInstruction{Code: bpfRET, K: seccompRetErrno | seccompErrnoEPERM},
+	)
+	denyIndex := len(program) - 1
+	for _, jump := range denied {
+		offset := denyIndex - (jump.index + 1)
+		if offset < 0 || offset > 255 {
+			return nil, fmt.Errorf("seccomp 跳转偏移越界（%d）", offset)
+		}
+		if jump.onTrue {
+			program[jump.index].Jt = uint8(offset)
+		} else {
+			program[jump.index].Jf = uint8(offset)
+		}
+	}
+	if len(program) > seccompMaxProgram {
+		return nil, fmt.Errorf("seccomp 过滤器指令数 %d 超过内核上限 %d", len(program), seccompMaxProgram)
+	}
+	return program, nil
+}
+
+// seccompNoteText is the human-readable summary used by plan notes.
+func seccompNoteText(blockDatagram bool) string {
+	if blockDatagram {
+		return "seccomp-bpf：拒绝 ptrace/mount/io_uring/bpf 等高危系统调用，并拒绝 AF_INET/AF_INET6 数据报套接字（UDP）"
+	}
+	return "seccomp-bpf：拒绝 ptrace/mount/io_uring/bpf 等高危系统调用"
+}
+
+// sandboxProbeArg runs the isolation probe in a throwaway child. Installing a
+// filter is the only reliable capability check: the kernel config and the
+// container's own seccomp policy both decide it.
+const sandboxProbeArg = "__forge-sandbox-probe"
+
+// errSeccompUnsupported marks hosts that cannot install a seccomp filter.
+var errSeccompUnsupported = errors.New("当前平台不支持 seccomp-bpf")
+
+// probeSandboxSeccomp is replaced by the Linux build at init time and reports
+// whether this host accepts the real filter. The default keeps non-Linux hosts
+// honest: they never claim the level.
+var probeSandboxSeccomp = func() error { return errSeccompUnsupported }
+
+var (
+	seccompProbeOnce sync.Once
+	seccompProbeOK   bool
+)
+
+// seccompFilterAvailable reports whether the wrapper can install the seccomp
+// filter here. The probe runs once per process, in a child process, so a
+// failure cannot restrict forge itself.
+func seccompFilterAvailable() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	seccompProbeOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, exe, sandboxProbeArg).Run(); err == nil {
+			seccompProbeOK = true
+		}
+	})
+	return seccompProbeOK
 }

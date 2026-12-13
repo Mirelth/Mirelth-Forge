@@ -58,6 +58,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --mode <模式>        build（默认）| plan（只读规划）
   --agent <预设>       default（默认）| explore（只读）| worker | verifier
   --approval <模式>    all | writes（默认）| never
+  --sandbox-egress-allow <主机>  沙箱出口白名单（逗号分隔的 host[:port]，支持 *.example.com；空=全部拒绝；亦可 FORGE_SANDBOX_EGRESS_ALLOW）
   --computer-use       启用桌面控制工具（截屏 / 鼠标 / 键盘；首次使用需本会话授权）
   --browser            启用无头浏览器工具（公网 http/https，内网地址自动拦截）
   --computer-use-scope <范围>      capture（仅截屏/枚举）| control（+鼠标）| full（默认，+键盘）
@@ -136,6 +137,7 @@ type cliOptions struct {
 	worktree      bool
 	worktreeName  string
 	worktreeBase  string
+	sandboxEgress string
 	importSource  string
 	importSince   string
 	importRoots   []string
@@ -474,6 +476,13 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.Approval, i = config.ApprovalMode(v), ni
+		case "--sandbox-egress-allow":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.sandboxEgress, i = v, ni
 		case "--computer-use":
 			opts.ov.ComputerUse = true
 		case "--browser":
