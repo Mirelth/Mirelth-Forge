@@ -85,7 +85,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 	}
 
 	pendingImages := append([]string(nil), initialImages...)
-	runInput := func(text string) {
+	runInput := func(text string) bool {
 		out, err := eng.RunTurn(ctx, text, pendingImages,
 			func(tok string) { fmt.Print(tok) },
 			func(th string) { fmt.Fprintf(os.Stderr, "\x1b[90m[thought] %s\x1b[0m", th) },
@@ -107,16 +107,39 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\x1b[31m[error] %v\x1b[0m\n", err)
+			return false
 		}
+		return true
+	}
+
+	lastTurnOK := true
+	// runIdle consumes finished background tasks and due cron prompts at a
+	// prompt boundary. It only runs on a terminal: piped runs keep the
+	// notifications queued and RunTurn injects them into the next turn.
+	runIdle := func() {
+		if !InteractiveStdin() || !CanRunIdleTurn(eng, lastTurnOK, len(pendingImages)) {
+			return
+		}
+		RunIdleTurns(eng, func(prompt string) bool {
+			lastTurnOK = runInput(prompt)
+			return lastTurnOK
+		}, func(text string) {
+			if text != "" {
+				fmt.Fprintf(os.Stderr, "\x1b[90m%s\x1b[0m\n", text)
+			}
+		})
 	}
 
 	if strings.TrimSpace(initialPrompt) != "" {
-		runInput(initialPrompt)
+		lastTurnOK = runInput(initialPrompt)
 	}
 
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for {
+		// The REPL is synchronous here, so the idle check never preempts a
+		// user who is still typing.
+		runIdle()
 		fmt.Printf("\n\x1b[36mforge[%s|%s]>\x1b[0m ", eng.Cfg.Mode, eng.Tree.CurrentBranch)
 		if !sc.Scan() {
 			break
@@ -135,7 +158,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		if strings.HasPrefix(line, "/") {
 			if cmdSpec, expanded, ok := ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
 				fmt.Printf("\x1b[90m[command /%s (%s)]\x1b[0m\n", cmdSpec.Name, cmdSpec.Source)
-				runInput(expanded)
+				lastTurnOK = runInput(expanded)
 				continue
 			}
 			out, quit := ExecuteSlash(ctx, eng, line, &pendingImages)
@@ -147,7 +170,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 			}
 			continue
 		}
-		runInput(line)
+		lastTurnOK = runInput(line)
 	}
 	return 0
 }

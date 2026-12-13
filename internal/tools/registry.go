@@ -57,6 +57,7 @@ type Guard struct {
 	OnSnapshot          func(snap *snapshot.Snapshot)
 	OnShellOutput       func(line string)
 	Tasks               *TaskManager
+	Cron                *CronManager
 	Todos               *TodoStore
 	Outputs             *OutputStore
 	Files               *FileReadTracker
@@ -224,6 +225,30 @@ func (g *Guard) LastSnapshotID() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.LastSnapshot
+}
+
+// EnsureCron lazily initializes the session scheduler from the active config so
+// cron_* tools work even when no scheduler was pre-created.
+func (g *Guard) EnsureCron() *CronManager {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.Cron == nil {
+		maxTasks := CronMaxTasksPerSession
+		ttl := CronDefaultTTL
+		if g.Cfg != nil {
+			if g.Cfg.CronMaxTasks > 0 {
+				maxTasks = g.Cfg.CronMaxTasks
+			}
+			if g.Cfg.CronTTLDays > 0 {
+				ttl = time.Duration(g.Cfg.CronTTLDays) * 24 * time.Hour
+			}
+		}
+		g.Cron = NewCronManager(maxTasks, ttl)
+	}
+	return g.Cron
 }
 
 // PushSteer enqueues a live mid-turn user steering instruction.

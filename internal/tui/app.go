@@ -441,6 +441,25 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 	}()
 
+	// Idle wake-up ticker: while nothing is streaming, poll the engine for
+	// finished background tasks and due cron prompts so the model can act on
+	// them without waiting for the user's next message.
+	go func() {
+		t := time.NewTicker(idleCheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-t.C:
+				select {
+				case msgCh <- idleTickMsg{}:
+				default:
+				}
+			}
+		}
+	}()
+
 	var turnCancel context.CancelFunc
 	var approvalQueue []approvalReqMsg
 	dequeueApproval := func() {
@@ -470,10 +489,12 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}()
 	}
 
-	startTurn := func(prompt string) {
+	startTurnWithDisplay := func(prompt string, displayUser bool) {
 		streamEpoch = stream.NewEpoch()
-		m.Input.PushHistory(prompt)
-		m.AppendEntry(RoleUser, "", prompt)
+		if displayUser {
+			m.Input.PushHistory(prompt)
+			m.AppendEntry(RoleUser, "", prompt)
+		}
 		m.Streaming = true
 		m.StreamAnswer = ""
 		m.StreamThought = ""
@@ -492,6 +513,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			)
 			msgCh <- turnDoneMsg{out: out, err: terr}
 		}()
+	}
+	startTurn := func(prompt string) {
+		startTurnWithDisplay(prompt, true)
 	}
 
 	frames := &frameCache{}
@@ -613,6 +637,18 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				needRender = false
 			} else {
 				m.SpinnerIdx++
+			}
+		case idleTickMsg:
+			needRender = false
+			planMode := eng.Cfg.Mode == config.ModePlan
+			if !CanWakeIdle(m, planMode) {
+				break
+			}
+			if decision := DecideIdleTurn(m, planMode, eng.TakeIdleNotifications()); decision.Start {
+				m.AppendEntry(RoleNotice, decision.Title, decision.Summary)
+				startTurnWithDisplay(decision.Block, false)
+				immediateRender = true
+				needRender = true
 			}
 		case resizeMsg:
 			immediateRender = true

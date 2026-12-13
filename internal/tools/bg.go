@@ -8,9 +8,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -18,7 +22,27 @@ import (
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
-const maxBGOutputBytes = 64 * 1024
+const (
+	// maxBGOutputBytes caps the in-memory fallback kept when a task has no log
+	// file (DataDir unset or the log could not be created).
+	maxBGOutputBytes = 64 * 1024
+	// bgLogDirName is the per-data-dir directory holding complete task logs.
+	bgLogDirName = "bg-tasks"
+	// bgLogTailBytes bounds how much of a log file is read for one status query.
+	bgLogTailBytes = 512 * 1024
+	// bgLogForegroundMaxBytes bounds how much a completed foreground command
+	// returns inline (the full log stays on disk either way).
+	bgLogForegroundMaxBytes = 8 << 20
+	// bgLogKeep is how many task logs are retained per data directory.
+	bgLogKeep = 200
+	// bgLogMaxBytes caps a single task log; once reached, further output is
+	// dropped after a marker line so long-running tasks cannot grow unbounded.
+	bgLogMaxBytes int64 = 64 << 20
+	// bgLogTruncatedMarker is written once when a task log hits its cap.
+	bgLogTruncatedMarker = "\n[forge] 输出超过单任务日志上限，后续输出已丢弃\n"
+	// bgCompletionLimit bounds the pending completion-event queue.
+	bgCompletionLimit = 32
+)
 
 type BGTaskStatus string
 
@@ -35,31 +59,151 @@ type BGTaskInfo struct {
 	ExitCode   int          `json:"exitCode"`
 	StartedAt  time.Time    `json:"startedAt"`
 	FinishedAt time.Time    `json:"finishedAt,omitempty"`
+	// LogPath is the complete output log written under <dataDir>/bg-tasks/.
+	LogPath string `json:"logPath,omitempty"`
+	// Note carries sandbox annotations (e.g. network isolation) for the caller.
+	Note string `json:"note,omitempty"`
+}
+
+// BGCompletion is one finished-task notification waiting to be delivered to the
+// model. The engine drains these at the next turn boundary (or idle wake) and
+// injects them as <background-task-completed> context.
+type BGCompletion struct {
+	ID         string       `json:"id"`
+	Command    string       `json:"command"`
+	Status     BGTaskStatus `json:"status"`
+	ExitCode   int          `json:"exitCode"`
+	StartedAt  time.Time    `json:"startedAt"`
+	FinishedAt time.Time    `json:"finishedAt"`
+	LogPath    string       `json:"logPath,omitempty"`
+	Tail       string       `json:"tail,omitempty"`
 }
 
 type bgTask struct {
-	mu     sync.Mutex
-	info   BGTaskInfo
-	cancel context.CancelFunc
-	buf    []byte
-	done   chan struct{}
+	mu      sync.Mutex
+	info    BGTaskInfo
+	cancel  context.CancelFunc
+	logPath string
+	logFile *os.File
+	logMax  int64
+	logSize int64
+	logFull bool
+	buf     []byte
+	notify  bool
+	done    chan struct{}
 }
 
 func (t *bgTask) appendOutput(chunk []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.logFile != nil {
+		if t.logFull {
+			return
+		}
+		limit := t.logMax
+		if limit <= 0 {
+			limit = bgLogMaxBytes
+		}
+		remaining := limit - t.logSize
+		if remaining <= 0 {
+			t.logFull = true
+			_, _ = t.logFile.WriteString(bgLogTruncatedMarker)
+			return
+		}
+		if int64(len(chunk)) > remaining {
+			cut := int(remaining)
+			for cut > 0 && !utf8.RuneStart(chunk[cut]) {
+				cut--
+			}
+			chunk = chunk[:cut]
+			t.logFull = true
+		}
+		n, _ := t.logFile.Write(chunk)
+		t.logSize += int64(n)
+		if t.logFull {
+			_, _ = t.logFile.WriteString(bgLogTruncatedMarker)
+		}
+		return
+	}
 	t.buf = append(t.buf, chunk...)
 	if len(t.buf) > maxBGOutputBytes {
 		t.buf = append([]byte(nil), t.buf[len(t.buf)-maxBGOutputBytes:]...)
 	}
 }
 
-// TaskManager supervises background shell commands started via `bash(background=true)`.
+// snapshot returns the task metadata plus everything currently captured.
+func (t *bgTask) snapshot() (BGTaskInfo, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.info, t.readOutputLocked()
+}
+
+// snapshotFull returns the metadata plus as much output as is safe to inline.
+// A foreground command that already finished keeps its entire output.
+func (t *bgTask) snapshotFull() (BGTaskInfo, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.info, t.readAllLocked()
+}
+
+func (t *bgTask) readOutputLocked() string {
+	if t.logPath == "" {
+		return string(t.buf)
+	}
+	return readFileTail(t.logPath, bgLogTailBytes)
+}
+
+func (t *bgTask) readAllLocked() string {
+	if t.logPath == "" {
+		return string(t.buf)
+	}
+	f, err := os.Open(t.logPath)
+	if err != nil {
+		return t.readOutputLocked()
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return t.readOutputLocked()
+	}
+	if st.Size() > bgLogForegroundMaxBytes {
+		return readFileTail(t.logPath, bgLogForegroundMaxBytes)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return t.readOutputLocked()
+	}
+	return string(raw)
+}
+
+func (t *bgTask) closeLogLocked() {
+	if t.logFile != nil {
+		_ = t.logFile.Sync()
+		_ = t.logFile.Close()
+		t.logFile = nil
+	}
+}
+
+// ForegroundResult reports how a foreground command finished. Handoff marks the
+// timeout case where the still-running process was transferred to the
+// background instead of being killed.
+type ForegroundResult struct {
+	Info     BGTaskInfo
+	Output   string
+	Handoff  bool
+	Canceled bool
+}
+
+// TaskManager supervises background shell commands started via
+// `bash(background=true)` and foreground commands that outlived their timeout.
 type TaskManager struct {
-	mu    sync.Mutex
-	seq   int
-	tasks map[string]*bgTask
-	order []string
+	mu          sync.Mutex
+	seq         int
+	tasks       map[string]*bgTask
+	order       []string
+	completions []BGCompletion
+	// logMaxBytes overrides the per-task log cap; zero uses bgLogMaxBytes.
+	logMaxBytes int64
 }
 
 func NewTaskManager() *TaskManager {
@@ -67,14 +211,84 @@ func NewTaskManager() *TaskManager {
 }
 
 func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool, onLine func(string)) (BGTaskInfo, error) {
+	_, info, err := m.startTask(cfg, command, netAllowed, onLine, true)
+	if err != nil {
+		return BGTaskInfo{}, err
+	}
+	return info, nil
+}
+
+// RunForeground runs command in the foreground and waits up to timeout. When the
+// deadline passes while the process is still running the task is handed off to
+// the background (keeping every byte produced so far) rather than killed; only
+// an explicit caller cancellation tears the process tree down.
+func (m *TaskManager) RunForeground(
+	ctx context.Context,
+	cfg *config.Config,
+	command string,
+	netAllowed bool,
+	timeout time.Duration,
+	onLine func(string),
+) (ForegroundResult, error) {
+	task, info, err := m.startTask(cfg, command, netAllowed, onLine, false)
+	if err != nil {
+		return ForegroundResult{}, err
+	}
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-task.done:
+		doneInfo, out := task.snapshotFull()
+		return ForegroundResult{Info: doneInfo, Output: out}, nil
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	if ctx.Err() != nil {
+		_ = m.Kill(info.ID)
+		killInfo, out := task.snapshot()
+		return ForegroundResult{Info: killInfo, Output: out, Canceled: true}, nil
+	}
+
+	task.mu.Lock()
+	stillRunning := task.info.Status == BGStatusRunning
+	if stillRunning {
+		task.notify = true
+	}
+	info = task.info
+	task.mu.Unlock()
+	if !stillRunning {
+		doneInfo, out := task.snapshotFull()
+		return ForegroundResult{Info: doneInfo, Output: out}, nil
+	}
+	_, out := task.snapshot()
+	return ForegroundResult{Info: info, Output: out, Handoff: true}, nil
+}
+
+func (m *TaskManager) startTask(
+	cfg *config.Config,
+	command string,
+	netAllowed bool,
+	onLine func(string),
+	notify bool,
+) (*bgTask, BGTaskInfo, error) {
 	if m == nil {
-		return BGTaskInfo{}, fmt.Errorf("未启用后台任务管理器")
+		return nil, BGTaskInfo{}, fmt.Errorf("未启用后台任务管理器")
+	}
+	if cfg == nil {
+		return nil, BGTaskInfo{}, fmt.Errorf("缺少运行配置")
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 
 	var cmd *exec.Cmd
+	var note string
 	if cfg.Sandbox {
 		plan := security.PlanSandbox(command, security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: netAllowed})
+		note = plan.Note
 		if plan.File != "" {
 			cmd = exec.CommandContext(runCtx, plan.File, plan.Args...)
 		}
@@ -89,25 +303,13 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		return BGTaskInfo{}, err
+		return nil, BGTaskInfo{}, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
-		return BGTaskInfo{}, err
+		return nil, BGTaskInfo{}, err
 	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return BGTaskInfo{}, err
-	}
-	cleanupJob := func() {}
-	if cmd.Process != nil {
-		cleanupJob = AssignProcessToKillJob(cmd.Process.Pid)
-	}
-	go func() {
-		<-runCtx.Done()
-		cleanupJob()
-	}()
 
 	m.mu.Lock()
 	m.seq++
@@ -118,14 +320,37 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 			Command:   command,
 			Status:    BGStatusRunning,
 			StartedAt: time.Now(),
+			Note:      note,
 		},
 		cancel: cancel,
+		notify: notify,
 		done:   make(chan struct{}),
+		logMax: m.logMaxBytes,
 	}
+	task.logPath, task.logFile = openBGLog(cfg.DataDir, id)
+	task.info.LogPath = task.logPath
 	m.tasks[id] = task
 	m.order = append(m.order, id)
-	info := task.info
 	m.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		task.mu.Lock()
+		task.closeLogLocked()
+		task.mu.Unlock()
+		m.forget(id)
+		return nil, BGTaskInfo{}, err
+	}
+	cleanupJob := func() {}
+	if cmd.Process != nil {
+		cleanupJob = AssignProcessToKillJob(cmd.Process.Pid)
+	}
+	go func() {
+		<-runCtx.Done()
+		cleanupJob()
+	}()
+
+	info := task.info
 
 	var readWG sync.WaitGroup
 	pipeReader := func(r io.Reader, prefix string) {
@@ -137,7 +362,11 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 			}
 			task.appendOutput([]byte(line + "\n"))
 			if onLine != nil {
-				onLine(fmt.Sprintf("[%s] %s", id, line))
+				if notify {
+					onLine(fmt.Sprintf("[%s] %s", id, line))
+				} else {
+					onLine(line)
+				}
 			}
 		}
 		br := bufio.NewReaderSize(r, 256*1024)
@@ -181,12 +410,90 @@ func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool,
 		}
 		task.info.ExitCode = code
 		task.info.FinishedAt = time.Now()
+		pending := task.notify
+		tail := task.readOutputLocked()
+		doneInfo := task.info
+		task.closeLogLocked()
+		// Queue the completion before the task becomes observable as finished:
+		// List/Output need task.mu, so an idle drain that sees the exit can no
+		// longer race ahead of the notification. Lock order is task.mu ->
+		// TaskManager.mu; no manager method holds its lock while waiting for a
+		// task lock.
+		// A kill is requested by the model itself (kill_task) and already
+		// acknowledged there, so it does not need a completion notification.
+		if pending && doneInfo.Status != BGStatusKilled {
+			m.recordCompletion(BGCompletion{
+				ID:         doneInfo.ID,
+				Command:    doneInfo.Command,
+				Status:     doneInfo.Status,
+				ExitCode:   doneInfo.ExitCode,
+				StartedAt:  doneInfo.StartedAt,
+				FinishedAt: doneInfo.FinishedAt,
+				LogPath:    doneInfo.LogPath,
+				Tail:       tail,
+			})
+		}
 		task.mu.Unlock()
 		cancel()
+		if doneInfo.LogPath != "" {
+			pruneBGLogs(filepath.Dir(doneInfo.LogPath))
+		}
 		close(task.done)
 	}()
 
-	return info, nil
+	return task, info, nil
+}
+
+// forget drops a task whose process never started.
+func (m *TaskManager) forget(id string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.tasks, id)
+	kept := m.order[:0]
+	for _, existing := range m.order {
+		if existing != id {
+			kept = append(kept, existing)
+		}
+	}
+	m.order = kept
+	m.mu.Unlock()
+}
+
+func (m *TaskManager) recordCompletion(c BGCompletion) {
+	if m == nil {
+		return
+	}
+	tail := strings.TrimRight(c.Tail, "\n")
+	if lines := strings.Split(tail, "\n"); len(lines) > 30 {
+		tail = strings.Join(lines[len(lines)-30:], "\n")
+	}
+	if trunc, ok := textutil.TruncateBytes(tail, 4000); ok {
+		tail = trunc + "\n…(输出已截断)"
+	}
+	c.Tail = tail
+	m.mu.Lock()
+	m.completions = append(m.completions, c)
+	if len(m.completions) > bgCompletionLimit {
+		m.completions = append([]BGCompletion(nil), m.completions[len(m.completions)-bgCompletionLimit:]...)
+	}
+	m.mu.Unlock()
+}
+
+// DrainCompletions consumes the finished-task event queue.
+func (m *TaskManager) DrainCompletions() []BGCompletion {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.completions) == 0 {
+		return nil
+	}
+	out := append([]BGCompletion(nil), m.completions...)
+	m.completions = nil
+	return out
 }
 
 func (m *TaskManager) List() []BGTaskInfo {
@@ -222,10 +529,7 @@ func (m *TaskManager) Output(id string, tailLines int) (BGTaskInfo, string, erro
 	if t == nil {
 		return BGTaskInfo{}, "", fmt.Errorf("未找到后台任务：%s", id)
 	}
-	t.mu.Lock()
-	info := t.info
-	raw := string(t.buf)
-	t.mu.Unlock()
+	info, raw := t.snapshot()
 
 	if tailLines > 0 {
 		lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
@@ -293,10 +597,99 @@ func (m *TaskManager) RenderSummary() string {
 	return sb.String()
 }
 
+// openBGLog creates <dataDir>/bg-tasks/<id>-<nanos>.log for a task. When no
+// data directory is available the task falls back to an in-memory tail.
+func openBGLog(dataDir, id string) (string, *os.File) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", nil
+	}
+	dir := filepath.Join(dataDir, bgLogDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", nil
+	}
+	path := filepath.Join(dir, id+"-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", nil
+	}
+	return path, f
+}
+
+// pruneBGLogs keeps the newest bgLogKeep task logs in dir so long sessions do
+// not accumulate unbounded output files.
+func pruneBGLogs(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= bgLogKeep {
+		return
+	}
+	type logEntry struct {
+		path string
+		mod  time.Time
+	}
+	files := make([]logEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		files = append(files, logEntry{filepath.Join(dir, e.Name()), info.ModTime()})
+	}
+	if len(files) <= bgLogKeep {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	for i := 0; i < len(files)-bgLogKeep; i++ {
+		_ = os.Remove(files[i].path)
+	}
+}
+
+// readFileTail returns at most maxBytes from the end of path, dropping the first
+// partial line when the file was cut.
+func readFileTail(path string, maxBytes int) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	size := st.Size()
+	start := int64(0)
+	truncated := false
+	if size > int64(maxBytes) {
+		start = size - int64(maxBytes)
+		truncated = true
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, size-start))
+	if err != nil {
+		return ""
+	}
+	text := string(raw)
+	if truncated {
+		if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+			text = text[idx+1:]
+		} else {
+			text = ""
+		}
+	}
+	return text
+}
+
 func newTaskOutputTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "task_output",
-		desc:     "查看后台 shell 任务（bash background=true）的状态与最近日志输出；不传 id 则列出所有后台任务。",
+		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"后台任务 ID（如 bg-1）"},"tail":{"type":"integer","description":"返回末尾行数（默认 80）"}}}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -315,7 +708,11 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 			if strings.TrimSpace(body) == "" {
 				body = "(暂无输出)"
 			}
-			return synth.NewToolResult(fmt.Sprintf("[%s | %s | exit=%d] %s\n%s", info.ID, info.Status, info.ExitCode, info.Command, body)), nil
+			logLine := ""
+			if info.LogPath != "" {
+				logLine = "\n[完整日志] " + info.LogPath
+			}
+			return synth.NewToolResult(fmt.Sprintf("[%s | %s | exit=%d] %s\n%s%s", info.ID, info.Status, info.ExitCode, info.Command, body, logLine)), nil
 		},
 	}
 }

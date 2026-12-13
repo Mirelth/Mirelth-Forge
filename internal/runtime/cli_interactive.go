@@ -4,14 +4,94 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	goruntime "runtime"
 	"strings"
 	"time"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
+
+// idleTurnLimit bounds automatic notification-driven turns at one CLI prompt
+// boundary so the user always gets their prompt back.
+const idleTurnLimit = 3
+
+// InteractiveStdin reports whether the CLI is attached to a terminal. Piped and
+// one-shot runs must not auto-start turns; their notifications stay queued for
+// the next turn, which drains them through RunTurn.
+func InteractiveStdin() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// CanRunIdleTurn reports whether the plain-line CLI may auto-start a turn at a
+// prompt boundary. The caller already knows stdin is a terminal; this checks the
+// previous turn result, image attachments waiting for the next user message, and
+// Plan mode. Plan mode never starts idle turns because a consumed one-shot cron
+// task could not act — its notification stays queued for a later Build turn.
+func CanRunIdleTurn(eng *Engine, lastTurnOK bool, pendingImages int) bool {
+	if eng == nil || !lastTurnOK || pendingImages > 0 {
+		return false
+	}
+	return eng.Cfg.Mode != config.ModePlan
+}
+
+// FormatIdleNotifications renders a notification block for plain CLI output:
+// the source header stays visible while the internal tags are stripped.
+func FormatIdleNotifications(block string) string {
+	block = strings.TrimSpace(block)
+	if block == "" {
+		return ""
+	}
+	body := strings.NewReplacer(
+		"<background-task-completed>", "",
+		"</background-task-completed>", "",
+		"<scheduled-task>", "",
+		"</scheduled-task>", "",
+	).Replace(block)
+	body = strings.TrimSpace(body)
+	if trunc, ok := textutil.TruncateBytes(body, 4000); ok {
+		body = trunc + i18n.T("\n…(通知已截断)")
+	}
+	return i18n.T("⏰ 空闲唤醒：检测到后台任务完成 / 定时任务到期，已自动发起回合。") + "\n" + body
+}
+
+// RunIdleTurns drains pending idle notifications (finished background tasks and
+// due cron prompts) at a prompt boundary and starts at most idleTurnLimit turns.
+// runTurn reports whether the turn completed; a failed or canceled turn stops
+// the loop so the remaining notifications wait for the next boundary.
+func RunIdleTurns(eng *Engine, runTurn func(string) bool, report func(string)) int {
+	return runIdleTurnsAt(time.Now(), eng, runTurn, report)
+}
+
+// runIdleTurnsAt is the testable form of RunIdleTurns: notifications are
+// evaluated at the supplied instant instead of time.Now.
+func runIdleTurnsAt(now time.Time, eng *Engine, runTurn func(string) bool, report func(string)) int {
+	if eng == nil || runTurn == nil {
+		return 0
+	}
+	started := 0
+	for started < idleTurnLimit {
+		block := eng.takeIdleNotifications(now)
+		if strings.TrimSpace(block) == "" {
+			break
+		}
+		if report != nil {
+			report(FormatIdleNotifications(block))
+		}
+		if !runTurn(block) {
+			break
+		}
+		started++
+	}
+	return started
+}
 
 // RunQuickShell executes a local `!cmd` directly in eng.Cfg.Cwd and injects its
 // output into the active session tree + Synth memory so the model sees it on the next turn.
