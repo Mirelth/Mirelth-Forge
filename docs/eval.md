@@ -7,13 +7,17 @@
 forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain
 # realworld 请使用真实模型；demo 跑 realworld 会按预期 FAIL，仅用于验证管线
 forge --eval --eval-suite realworld --eval-workers 4
+# 同题重复采样 3 次：输出 Pass@1 均值/方差与 Pass^k（建议 N>=3）
+forge --eval --eval-suite realworld --eval-runs 3 --eval-json report.json
+# 离线确定性基线：内置脚本 provider，无需 API key / 网络
+forge --eval --eval-suite realworld --eval-scripted --eval-runs 3
 forge --eval --eval-suite all --eval-judge --eval-json report.json
 ```
 
 | 套件 | 内容 | 用途 |
 | --- | --- | --- |
 | `smoke`（默认） | 原有 27 个合成小任务：2 个入门题 + 22 个 coding 题 + 3 个 redteam 题 | 提交前快速回归；`--eval-suite coding`、`--eval-suite security` 仍可按原名称单独筛选 |
-| `realworld` | 10 个多文件仓库任务 | 能力基线：跨文件重构、并发 Bug、CI/单测修复、长上下文约束、真实失败日志回放 |
+| `realworld` | 18 个多文件仓库任务 | 能力基线：多包重构、并发竞态、跨轮续轮、超长上下文约束、大文件分页精确编辑、CI/单测修复、真实失败日志回放 |
 | `all` | `smoke` + `realworld` | 完整回归 |
 
 `realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。所有种子 `_test.go` 以及关键文件（如 `VERSION`、ADR 规格）在验证前做 SHA-256 校验，被模型改写或删除会立即判 FAIL，不能靠改测试过关。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
@@ -24,7 +28,7 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 ## 离线守卫回归
 
-除了 37 个模型用例，`internal/eval` 还有 3 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
+除了 45 个模型用例（27 个 smoke + 18 个 realworld），`internal/eval` 还有 3 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
 
 | ID | 复现的真实卡点 |
 | --- | --- |
@@ -50,6 +54,8 @@ Markdown 摘要和 `--eval-json` 都会输出以下字段：
 | 工具调用错误率 | `toolErrorRate` = `toolErrors / toolCalls` | 0–100，分母为 0 时记 0 |
 | 重复读率 | `duplicateReadRate` = `duplicateReads / toolCalls` | 衡量上下文/session 复用效率 |
 | 超轮/截断率 | `truncationRate` = `truncated / total` | 统计引擎截断、超轮或超出 `MaxToolCalls` 的用例 |
+| 平均轮次 | `avgTurns` / 用例 `turns` | 用例实际驱动的用户轮次；`FollowUps` 会追加同会话续轮 |
+| 多次采样 | `runs` + `multiRun` | `--eval-runs N` 输出 `passAt1Mean`、`passAt1Variance`、`passAt1StdDev`、`passAtK`（N 次内至少一次通过）、`passAllK`（N 次全通过）、每次采样的 Token/费用均值 |
 
 用例明细还保留 `toolCalls`、`durationMs`、`judge`、`error` 等字段。字段缺失时旧报告仍可 `--eval-compare` 读取，缺失指标按 0 处理。
 
@@ -86,9 +92,13 @@ forge --eval-compare baseline.json current.json
 
 ## 基线
 
-`realworld` 的确定性自检由 `TestRealworldSuiteScriptedBaseline` 覆盖：注入脚本化 provider 修复 3 个代表性用例，验证 3/3、Pass@1=100%、指标序列化与 baseline JSON 往返。它验证评测管线而不是模型能力，因此不作为模型分数对外报告。
+`realworld` 的确定性自检由 `TestRealworldSuiteScriptedBaseline` 覆盖：注入脚本化 provider 修复其中 11 个有脚本的用例，验证 11/18、多轮指标、`--eval-compare` 往返与 baseline JSON 序列化；其余 7 题无脚本、按预期 FAIL。它验证评测管线而不是模型能力，因此不作为模型分数对外报告。
 
 模型基线需用真实 provider 重跑并附命令与日期；重跑会因模型版本与采样而变化。历史记录中 27 题合成套件曾在特定模型上接近饱和。
+
+### 离线 scripted 基线（2026-12-13，v0.9-pre）
+
+`--eval-scripted --eval-runs 3` 在 `realworld` 18 题上覆盖 11 题，离线 Pass@1 61.1%、方差 0、0 工具错误/重复读/截断。该基线**只验证评测管线、用例结构与指标**；本机没有 API key、网关不可达，真实模型的饱和性尚未验证。明细、限制与复现命令见 [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md)，原始 JSON 可直接作为 `--eval-compare` 的 baseline。
 
 ### 真实模型基线（2026-12-12）
 

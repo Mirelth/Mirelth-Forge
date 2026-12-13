@@ -71,6 +71,8 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --eval-suite <套件>      选择评测套件：smoke（默认）| coding | security | realworld | all
   --eval-case <用例ID>     只运行指定评测用例（可多次使用最后一个生效）
   --eval-workers <数量>    Eval 并发工作数（默认 4）
+  --eval-runs <数量>       同一套件重复采样 N 次（1..16，建议 N≥3）并输出 Pass@1 均值/方差与 Pass^k
+  --eval-scripted          用内置确定性脚本 provider 离线运行（无需 API key，仅验证评测管线与用例结构）
   --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
   --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
   --eval-compare <A> <B>   对比两份 Eval JSON 报告并输出回归 Diff（有回归时退出码非 0）
@@ -101,6 +103,8 @@ type cliOptions struct {
 	evalMode      bool
 	evalSuite     string
 	evalWorkers   int
+	evalRuns      int
+	evalScripted  bool
 	evalJudge     bool
 	evalJSON      string
 	evalCase      string
@@ -126,6 +130,7 @@ type cliOptions struct {
 // immediately (help, version, or a usage error).
 func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 	opts.evalWorkers = 4
+	opts.evalRuns = 1
 	opts.modelsLimit = 50
 
 	take := func(i int, flag string) (string, int, error) {
@@ -213,6 +218,23 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.evalWorkers, i = n, ni
+		case "--eval-runs":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			var n int
+			if _, serr := fmt.Sscanf(v, "%d", &n); serr != nil || n < 1 || n > 16 {
+				fmt.Fprintf(os.Stderr, "无效的 --eval-runs: %s（支持 1..16；方差与 Pass^k 建议 N≥3）\n", v)
+				return opts, 1, true
+			}
+			if n > 1 && n < 3 {
+				fmt.Fprintln(os.Stderr, "提示：--eval-runs <3 时方差与 Pass^k 的统计意义有限")
+			}
+			opts.evalRuns, i = n, ni
+		case "--eval-scripted":
+			opts.evalScripted = true
 		case "--eval-suite":
 			v, ni, err := take(i, arg)
 			if err != nil {
