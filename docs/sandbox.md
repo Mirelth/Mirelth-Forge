@@ -60,7 +60,7 @@ Forge 不假设“标了沙箱就等于隔离”。每个平台只声明实际�
 - **写入**：工作目录、`ExtraWritable`、每次调用的私有临时目录通过 ACL 授权；cwd 外临时目录写入被拒（本机测试）。
 - **网络**：默认不授予 `internetClient`；**本机实测** loopback TCP 连接被拒。UDP 同样应因能力未授予而不可用，但这是能力约束推断，**没有专用 UDP 探针**。只有 `network=true` 才放行。
 - **标签**：TUI 状态栏显示 `appcontainer (shell: jobobject-only)`——native/`run_code` 是 AppContainer，而 `bash`/后台 shell 仍是 `jobobject-only`，不会把 shell 层说成完整隔离。
-- **失败回退**：AppContainer profile、ACL、目录遍历链或探测失败时回退 `restricted-token`（仅写隔离）并在 Note 中说明原因；MSYS/Git Bash 与 Node.js 无法在容器内初始化，降级 `jobobject-only`。
+- **失败回退**：AppContainer profile、ACL、目录遍历链或探测失败时回退 `restricted-token`（仅写隔离）并在 Note 中说明原因。`restricted-token` 计划本身由 `sandbox_windows_test.go` 覆盖，但这次回退的触发路径尚未做故障注入测试。MSYS/Git Bash 与 Node.js 无法在容器内初始化，降级 `jobobject-only`；其中 MSYS/Git Bash 的降级有本机测试，Node.js 的判定未单独注入测试。
 
 **AppContainer 下的出口代理是 advisory**：`network=true` 且配置 `--sandbox-egress-allow` 时会注入 `http_proxy`/`https_proxy`/`all_proxy`，但 AppContainer 已持有 `internetClient`，忽略代理变量的程序仍可直连。容器回环默认被阻断，经代理的出站请求需要管理员执行 `CheckNetIsolation LoopbackExempt`；未配置时代理连接会失败。它不是防火墙，不能替代 bwrap/网络策略。
 
