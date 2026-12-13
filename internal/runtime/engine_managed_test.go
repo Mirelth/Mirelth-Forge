@@ -6,7 +6,47 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
+
+func TestApplyConfigAppliesLiveManagedPolicy(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{
+		Provider: "demo",
+		Model:    "synth-demo",
+		Cwd:      tmp,
+		DataDir:  tmp,
+		Yes:      true,
+	})
+	eng, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	live := &config.ManagedPolicy{
+		Present:       true,
+		ApprovalFloor: config.ApprovalAll,
+		Rules:         []config.ManagedRule{{Tool: "bash", Pattern: "rm *", Effect: "deny"}},
+	}
+	next := eng.Cfg
+	next.Managed = live
+	next.Approval = config.ApprovalNever
+	next.Sandbox = false
+	if err := eng.ApplyConfig(next, false, false); err != nil {
+		t.Fatalf("ApplyConfig with live managed policy failed: %v", err)
+	}
+	if eng.Policy.Mode() != config.ApprovalAll {
+		t.Fatalf("live policy floor not applied to Policy: %q", eng.Policy.Mode())
+	}
+	if dec, _ := eng.Policy.Evaluate("bash", map[string]any{"command": "rm -rf build"}, false); dec != security.DecisionDeny {
+		t.Fatalf("live managed rule not applied to Policy: %v", dec)
+	}
+	if eng.Cfg.Managed != live || eng.Guard.Cfg.Managed != live {
+		t.Fatal("live managed policy not propagated to config/guard")
+	}
+}
 
 func TestApplyConfigRevalidatesManagedPolicy(t *testing.T) {
 	ctx := context.Background()

@@ -476,6 +476,11 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 		if managed.FailClosed {
 			next.Approval = config.ApprovalAll
 		}
+		// A policy installed (or tightened) while the session is running must
+		// affect the live approval Policy immediately, not only cfg.Approval.
+		if e.Policy != nil {
+			e.Policy.ApplyManaged(managed)
+		}
 	}
 	next.Managed = managed
 

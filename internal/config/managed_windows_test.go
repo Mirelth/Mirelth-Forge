@@ -153,6 +153,28 @@ func TestManagedRootSupportsNonSystemDrive(t *testing.T) {
 	}
 }
 
+func TestManagedOwnerTrust(t *testing.T) {
+	for _, sid := range []string{
+		managedSIDSystem,
+		managedSIDAdministrators,
+		managedSIDTrustedInstaller,
+	} {
+		if !trustedManagedPrincipal(sid) {
+			t.Fatalf("trusted owner %s rejected", sid)
+		}
+	}
+	for _, sid := range []string{
+		"",
+		"S-1-5-21-1000-1000-1000-1001", // ordinary user
+		"S-1-5-32-545",                 // Builtin Users
+		"S-1-1-0",                      // Everyone
+	} {
+		if trustedManagedPrincipal(sid) {
+			t.Fatalf("untrusted owner %s accepted", sid)
+		}
+	}
+}
+
 func TestWindowsManagedACLValidation(t *testing.T) {
 	dir := t.TempDir()
 	info, err := os.Stat(dir)
@@ -163,14 +185,19 @@ func TestWindowsManagedACLValidation(t *testing.T) {
 		t.Fatal("user-writable temp directory must fail the managed ACL check")
 	}
 
+	// A standard user can pre-create the policy directory and harden its DACL.
+	// Ownership stays with that user, who retains implicit WRITE_DAC, so the
+	// hardened DACL alone must not be accepted.
 	setTrustedOnlyDACL(t, dir)
 	t.Cleanup(func() { restoreManagedTestDACL(t, dir) })
 	info, err = os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := platformManagedRootSecure(dir, info); err != nil {
-		t.Fatalf("SYSTEM/Administrators-only DACL should pass: %v", err)
+	if err := platformManagedRootSecure(dir, info); err == nil {
+		t.Fatal("user-owned directory with a hardened DACL must fail closed")
+	} else if !strings.Contains(err.Error(), "owner") {
+		t.Fatalf("expected owner rejection, got %v", err)
 	}
 
 	fileDir := t.TempDir()
@@ -187,7 +214,32 @@ func TestWindowsManagedACLValidation(t *testing.T) {
 	}
 	setTrustedOnlyDACL(t, file)
 	t.Cleanup(func() { restoreManagedTestDACL(t, file) })
-	if err := platformManagedFileSecure(file, finfo); err != nil {
-		t.Fatalf("SYSTEM/Administrators-only file DACL should pass: %v", err)
+	if err := platformManagedFileSecure(file, finfo); err == nil {
+		t.Fatal("user-owned policy file with a hardened DACL must fail closed")
+	} else if !strings.Contains(err.Error(), "owner") {
+		t.Fatalf("expected owner rejection for file, got %v", err)
+	}
+}
+
+func TestWindowsManagedACLTrustedOwnerAccepted(t *testing.T) {
+	dir := t.TempDir()
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Re-owning a file requires SeRestorePrivilege; when the test process
+	// cannot do it, skip instead of weakening the assertion.
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION, admins, nil, nil, nil); err != nil {
+		t.Skipf("cannot set owner to Administrators (needs SeRestorePrivilege): %v", err)
+	}
+	t.Cleanup(func() { restoreManagedTestDACL(t, dir) })
+	setTrustedOnlyDACL(t, dir)
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := platformManagedRootSecure(dir, info); err != nil {
+		t.Fatalf("trusted owner with SYSTEM/Administrators-only DACL should pass: %v", err)
 	}
 }

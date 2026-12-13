@@ -35,17 +35,23 @@ const managedACLWriteMask = windows.GENERIC_ALL |
 	windows.FILE_WRITE_EA |
 	windows.FILE_WRITE_ATTRIBUTES
 
-func trustedManagedWriter(sid, owner string) bool {
+func trustedManagedPrincipal(sid string) bool {
 	switch sid {
 	case managedSIDSystem, managedSIDAdministrators, managedSIDTrustedInstaller:
 		return true
+	}
+	return false
+}
+
+func trustedManagedWriter(sid, owner string) bool {
+	if trustedManagedPrincipal(sid) {
+		return true
+	}
 	// CREATOR OWNER / CREATOR GROUP / OWNER RIGHTS resolve to the object
 	// owner, so they inherit the owner's trust.
+	switch sid {
 	case "S-1-3-0", "S-1-3-1", "S-1-3-4":
-		switch owner {
-		case managedSIDSystem, managedSIDAdministrators, managedSIDTrustedInstaller:
-			return true
-		}
+		return trustedManagedPrincipal(owner)
 	}
 	return false
 }
@@ -71,8 +77,17 @@ func checkManagedWriteACL(path string) error {
 		return fmt.Errorf("managed policy 路径没有安全描述符（fail-closed）：%s", path)
 	}
 	owner := ""
-	if ownerSID, _, oerr := sd.Owner(); oerr == nil && ownerSID != nil {
+	if ownerSID, _, oerr := sd.Owner(); oerr != nil {
+		return fmt.Errorf("无法读取 managed policy owner（fail-closed）：%s：%w", path, oerr)
+	} else if ownerSID == nil {
+		return fmt.Errorf("managed policy 路径缺少 owner（fail-closed）：%s", path)
+	} else {
 		owner = ownerSID.String()
+	}
+	// The owner has implicit READ_CONTROL and WRITE_DAC regardless of the
+	// DACL, so an untrusted owner can always re-open a hardened policy path.
+	if !trustedManagedPrincipal(owner) {
+		return fmt.Errorf("managed policy 路径 owner 不是 SYSTEM/Administrators/TrustedInstaller：%s（SID %s）", path, owner)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
