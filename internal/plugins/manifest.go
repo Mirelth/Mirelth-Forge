@@ -415,6 +415,10 @@ func collectBundleFiles(realRoot, path string, files map[string]string, depth in
 	if depth > 32 {
 		return fmt.Errorf("插件资源目录层级过深：%s", path)
 	}
+	// Validate that every component still resolves inside root, but keep the
+	// lexical path for the canonical name. In-root links therefore hash as
+	// alias/... in the source tree and as alias/... in the installed tree,
+	// where the link has been expanded to a real file/directory.
 	resolved, err := resolvePathLinks(path)
 	if err != nil {
 		return err
@@ -422,24 +426,27 @@ func collectBundleFiles(realRoot, path string, files map[string]string, depth in
 	if !withinRoot(realRoot, resolved) {
 		return fmt.Errorf("插件引用路径经由 symlink 逃逸：%s", path)
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 	if !info.IsDir() {
-		rel, err := filepath.Rel(realRoot, resolved)
+		rel, err := filepath.Rel(realRoot, path)
 		if err != nil {
 			return err
 		}
-		files[filepath.ToSlash(rel)] = resolved
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("插件引用路径越界：%s", path)
+		}
+		files[filepath.ToSlash(rel)] = path
 		return nil
 	}
-	entries, err := os.ReadDir(resolved)
+	entries, err := os.ReadDir(path)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if err := collectBundleFiles(realRoot, filepath.Join(resolved, e.Name()), files, depth+1); err != nil {
+		if err := collectBundleFiles(realRoot, filepath.Join(path, e.Name()), files, depth+1); err != nil {
 			return err
 		}
 	}

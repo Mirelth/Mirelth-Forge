@@ -265,6 +265,83 @@ func TestInstallManifestRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestSignedManifestInRootLinkStaysOfficial(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newTestManifest("acme")
+	src := t.TempDir()
+	prepareManifestTree(t, src)
+	realDir := filepath.Join(src, "skills", "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "SKILL.md"), []byte("---\nname: real\ndescription: real skill\n---\nbody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	makeDirLink(t, filepath.Join(src, "skills", "alias"), realDir)
+
+	hash, err := ComputeManifestBundleHash(&m, src)
+	if err != nil {
+		t.Fatalf("ComputeManifestBundleHash: %v", err)
+	}
+	m.BundleSHA256 = hash
+	if err := SignManifest(&m, priv); err != nil {
+		t.Fatal(err)
+	}
+	writeManifestFile(t, src, &m)
+
+	dest := filepath.Join(t.TempDir(), "plugins")
+	res, err := InstallManifest(ManifestInstallOptions{
+		SourceDir:    src,
+		DestDir:      dest,
+		Scope:        "global",
+		DataDir:      t.TempDir(),
+		OfficialKeys: [][]byte{pub},
+	})
+	if err != nil {
+		t.Fatalf("InstallManifest: %v", err)
+	}
+	if res.Trust != TrustOfficial || !res.ContentVerified {
+		t.Fatalf("signed in-root link install = %+v", res)
+	}
+
+	opts := RecordLoadOptions{OfficialKeys: [][]byte{pub}, ProjectTrusted: true}
+	records := LoadManifestRecordsWithOptions(map[string]string{"global": dest}, opts)
+	if len(records) != 1 {
+		t.Fatalf("records = %+v", records)
+	}
+	rec := records[0]
+	if rec.Trust != TrustOfficial || !rec.ContentVerified {
+		t.Fatalf("signed in-root link was downgraded at load: %+v", rec)
+	}
+	if rec.Warning != "" {
+		t.Fatalf("signed in-root link should not warn: %q", rec.Warning)
+	}
+	// Installed content is link-expanded; the recorded hash must match it.
+	installedHash, err := ComputeBundleHash(filepath.Join(dest, "acme"), []string{"skills", "commands"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(installedHash, hash) {
+		t.Fatalf("source/installed bundle hashes differ: source=%s installed=%s", hash, installedHash)
+	}
+
+	// Fail-safe: post-install tampering must still downgrade to local.
+	tampered := filepath.Join(dest, "acme", "skills", "alias", "SKILL.md")
+	if err := os.WriteFile(tampered, []byte("---\nname: alias\ndescription: tampered\n---\nevil"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	records = LoadManifestRecordsWithOptions(map[string]string{"global": dest}, opts)
+	if len(records) != 1 {
+		t.Fatalf("records = %+v", records)
+	}
+	if records[0].Trust != TrustLocal || !strings.Contains(records[0].Warning, "篡改") {
+		t.Fatalf("tampered signed link must downgrade to local: %+v", records[0])
+	}
+}
+
 func TestInstallManifestInRootSymlinkIsCopiedNotLinked(t *testing.T) {
 	m := newTestManifest("acme")
 	src := t.TempDir()
