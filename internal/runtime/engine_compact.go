@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -183,9 +184,375 @@ func (e *Engine) UsageSnapshot() UsageStats {
 	return st
 }
 
+// Compaction behavior. The summarization request itself can overflow the model
+// context; those retries shrink the transcript by compactionShrinkRatios and
+// never exceed compactionMaxAttempts requests.
+var compactionShrinkRatios = []float64{0.7, 0.5, 0.35}
+
+const compactionMaxAttempts = 5
+
+// compactionHandoffPrompt fixes the structured handoff template that replaces
+// free-form summaries.
+const compactionHandoffPrompt = "请将以下编程对话历史压缩为结构化技术交接摘要。严格使用以下 Markdown 模板，保留精确的文件路径、符号名、命令、数字与错误信息，去掉寒暄、重复输出与无关细节：\n\n" +
+	"## 当前目标\n- （一句话说明正在推进的目标）\n\n" +
+	"## 已修改文件与关键符号\n- path/to/file.go — 关键函数/类型\n\n" +
+	"## 架构决策\n- 决策与理由\n\n" +
+	"## 已验证测试结果\n- 命令与结果（通过/失败/未验证）\n\n" +
+	"## 未完成 TODO 与阻塞项\n- 待办、阻塞原因、下一步"
+
+const compactionSystemPrompt = "You are a concise technical session compactor. Always answer with the five-section handoff template: current goal, files and key symbols, architecture decisions, verified test results, open TODOs and blockers. Preserve exact file paths, symbol names, commands, decisions, and open tasks."
+
+var (
+	compactionFilePathRe = regexp.MustCompile(`[A-Za-z0-9_.@/\\-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|kt|rb|php|cc|cpp|hpp|h|cs|swift|md|json|ya?ml|toml|sh|ps1|sql|html|css|scss)\b`)
+	compactionSymbolRe   = regexp.MustCompile("`([^`\\n]{1,80})`")
+)
+
+func (e *Engine) compactionOptions() config.CompactionOptions {
+	return config.NormalizeCompactionOptions(e.Cfg.Compaction)
+}
+
+// compactionKeepBudget caps the verbatim tail by the configured token budget
+// while leaving reserved response headroom inside the context window.
+func (e *Engine) compactionKeepBudget(opts config.CompactionOptions) int {
+	budget := opts.KeepRecentTokens
+	if e.Cfg.ContextLength > 0 {
+		available := e.Cfg.ContextLength - opts.EffectiveReservedTokens(e.Cfg.ContextLength)
+		if available > 0 && available < budget {
+			budget = available
+		}
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	return budget
+}
+
+// keepRecentNodeCount returns how many trailing nodes fit in budgetTokens.
+// At least one node is always kept, and at least one node is always left for
+// summarization (the caller only compacts paths of length >= 2).
+func keepRecentNodeCount(nodes []*session.Node, budgetTokens int) int {
+	if budgetTokens <= 0 {
+		budgetTokens = config.DefaultCompactionKeepRecentTokens
+	}
+	used, count := 0, 0
+	for i := len(nodes) - 1; i >= 0; i-- {
+		cost := session.EstimateTokens(nodes[i].Content) + 8
+		if count > 0 && used+cost > budgetTokens {
+			break
+		}
+		used += cost
+		count++
+	}
+	if count > len(nodes)-1 {
+		count = len(nodes) - 1
+	}
+	if count < 0 {
+		count = 0
+	}
+	return count
+}
+
+// buildCompactionTranscript renders the newest suffix of nodes that fits
+// maxTokens (0 means unbounded) and reports how many older nodes were omitted.
+// There is no fixed per-message rune cap: the budget is token-based.
+func buildCompactionTranscript(nodes []*session.Node, maxTokens int) (string, int) {
+	start := 0
+	if maxTokens > 0 {
+		used := 0
+		start = len(nodes)
+		for i := len(nodes) - 1; i >= 0; i-- {
+			cost := session.EstimateTokens(nodes[i].Content) + 16
+			if start < len(nodes) && used+cost > maxTokens {
+				break
+			}
+			used += cost
+			start = i
+		}
+		if start == len(nodes) && len(nodes) > 0 {
+			start = len(nodes) - 1
+		}
+	}
+	var b strings.Builder
+	if start > 0 {
+		fmt.Fprintf(&b, "[系统] 为控制压缩请求大小，已省略更早的 %d 条消息（完整记录保留在会话树）。\n", start)
+	}
+	for _, n := range nodes[start:] {
+		fmt.Fprintf(&b, "[%s] %s\n", n.Role, n.Content)
+	}
+	return b.String(), start
+}
+
+func (e *Engine) compactionProviderAvailable() bool {
+	if e.Provider == nil || e.Cfg.Provider == "demo" || e.Cfg.Provider == "mock" {
+		return false
+	}
+	_, unconfigured := e.Provider.(*unconfiguredProvider)
+	return !unconfigured
+}
+
+func (e *Engine) compactionCompletion(ctx context.Context, model, transcript, focus string) (string, error) {
+	prompt := compactionHandoffPrompt
+	if strings.TrimSpace(focus) != "" {
+		prompt += "\n\n本轮压缩重点：" + strings.TrimSpace(focus)
+	}
+	prompt += "\n\n" + transcript
+	cCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	resp, err := e.Provider.Complete(cCtx, &synth.CompletionRequest{
+		Model: model,
+		Messages: []synth.ChatMessage{
+			{Role: "system", Content: compactionSystemPrompt},
+			{Role: "user", Content: prompt},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp == nil {
+		return "", errors.New("压缩返回为空")
+	}
+	return strings.TrimSpace(resp.Content), nil
+}
+
+// summarizeWithProgressiveShrink requests a structured handoff summary and, when
+// the request itself overflows, retries with a progressively smaller transcript.
+// Any non-overflow failure (or exhausted retries) falls back to a deterministic
+// local summary so compaction still succeeds offline.
+func (e *Engine) summarizeWithProgressiveShrink(ctx context.Context, nodes []*session.Node, focus string, opts config.CompactionOptions) string {
+	if !e.compactionProviderAvailable() {
+		return offlineHandoffSummary(nodes, focus, 0)
+	}
+	model := strings.TrimSpace(opts.Model)
+	if model == "" {
+		model = e.Cfg.Model
+	}
+	transcript, omitted := buildCompactionTranscript(nodes, 0)
+	baseTokens := session.EstimateTokens(transcript)
+	for attempt := 1; attempt <= compactionMaxAttempts; attempt++ {
+		if attempt > 1 {
+			idx := attempt - 2
+			if idx >= len(compactionShrinkRatios) {
+				break
+			}
+			ratio := compactionShrinkRatios[idx]
+			budget := int(float64(baseTokens) * ratio)
+			if budget < 1 {
+				budget = 1
+			}
+			transcript, omitted = buildCompactionTranscript(nodes, budget)
+		}
+		summary, err := e.compactionCompletion(ctx, model, transcript, focus)
+		if err == nil && summary != "" {
+			return summary
+		}
+		if err == nil || !isContextOverflowError(err) {
+			break
+		}
+		if attempt-1 >= len(compactionShrinkRatios) {
+			break
+		}
+	}
+	return offlineHandoffSummary(nodes, focus, omitted)
+}
+
+// isContextOverflowError recognizes provider context-window overflow errors,
+// including 413 responses, OpenAI context_length_exceeded, and the common
+// Anthropic/Gemini "prompt too long" wording. Stream errors from Synth arrive
+// as text, so matching the message is required in addition to typed APIError.
+func isContextOverflowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *synth.APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		blob := strings.ToLower(apiErr.Code + " " + apiErr.Type + " " + apiErr.Message)
+		if containsContextOverflowMarker(blob) {
+			return true
+		}
+	}
+	return containsContextOverflowMarker(strings.ToLower(err.Error()))
+}
+
+func containsContextOverflowMarker(s string) bool {
+	for _, marker := range []string{
+		"http 413",
+		"status 413",
+		"context_length_exceeded",
+		"context length exceeded",
+		"context window exceeded",
+		"maximum context length",
+		"maximum context window",
+		"prompt is too long",
+		"request is too long",
+		"input is too long",
+		"too many tokens",
+		"token count exceeds",
+		"exceeds the maximum number of tokens",
+		"exceeds the maximum context",
+		"request too large",
+		"request entity too large",
+		"payload too large",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func oneLine(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if trunc, ok := textutil.TruncateRunes(s, maxRunes); ok {
+		return trunc + "…"
+	}
+	return s
+}
+
+func handoffGoal(nodes []*session.Node, focus string) string {
+	if g := strings.TrimSpace(focus); g != "" {
+		return g
+	}
+	for i := len(nodes) - 1; i >= 0; i-- {
+		if nodes[i].Role == "user" {
+			if g := strings.TrimSpace(nodes[i].Content); g != "" {
+				return g
+			}
+		}
+	}
+	return ""
+}
+
+func handoffFileSymbols(nodes []*session.Node) (files, symbols []string) {
+	start := 0
+	if len(nodes) > 200 {
+		start = len(nodes) - 200
+	}
+	seenFiles := map[string]bool{}
+	seenSymbols := map[string]bool{}
+	for _, n := range nodes[start:] {
+		content := n.Content
+		if trunc, ok := textutil.TruncateRunes(content, 8000); ok {
+			content = trunc
+		}
+		for _, m := range compactionFilePathRe.FindAllString(content, -1) {
+			if len(m) > 120 || seenFiles[m] {
+				continue
+			}
+			seenFiles[m] = true
+			files = append(files, "`"+m+"`")
+			if len(files) >= 12 {
+				break
+			}
+		}
+		for _, m := range compactionSymbolRe.FindAllStringSubmatch(content, -1) {
+			s := strings.TrimSpace(m[1])
+			if len(s) < 2 || len(s) > 60 || seenSymbols[s] {
+				continue
+			}
+			seenSymbols[s] = true
+			symbols = append(symbols, "`"+s+"`")
+			if len(symbols) >= 12 {
+				break
+			}
+		}
+	}
+	return files, symbols
+}
+
+func writeKeywordBullets(b *strings.Builder, nodes []*session.Node, keywords []string, limit int, empty string) {
+	added := 0
+	seen := map[string]bool{}
+	for i := len(nodes) - 1; i >= 0 && added < limit; i-- {
+		for _, line := range strings.Split(nodes[i].Content, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			lower := strings.ToLower(line)
+			matched := false
+			for _, kw := range keywords {
+				if strings.Contains(lower, strings.ToLower(kw)) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			line = oneLine(line, 200)
+			if seen[line] {
+				continue
+			}
+			seen[line] = true
+			fmt.Fprintf(b, "- %s\n", line)
+			added++
+			if added >= limit {
+				break
+			}
+		}
+	}
+	if added == 0 {
+		b.WriteString("- " + empty + "\n")
+	}
+}
+
+// offlineHandoffSummary builds the same five-section handoff shape without a
+// model call. It is deterministic: demo/mock sessions, unconfigured providers,
+// non-overflow failures and exhausted shrink retries all land here.
+func offlineHandoffSummary(nodes []*session.Node, focus string, omitted int) string {
+	var b strings.Builder
+	b.WriteString(i18n.T("会话上下文压缩摘要"))
+	if strings.TrimSpace(focus) != "" {
+		b.WriteString("（重点：" + strings.TrimSpace(focus) + "）")
+	}
+	b.WriteString("\n\n## 当前目标\n- ")
+	goal := handoffGoal(nodes, focus)
+	if goal == "" {
+		goal = "继续推进当前会话任务"
+	}
+	b.WriteString(oneLine(goal, 160))
+	b.WriteString("\n")
+
+	files, symbols := handoffFileSymbols(nodes)
+	b.WriteString("\n## 已修改文件与关键符号\n")
+	if len(files) == 0 && len(symbols) == 0 {
+		b.WriteString("- （历史中未检测到明确文件或符号记录）\n")
+	} else {
+		for _, f := range files {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+		if len(symbols) > 0 {
+			fmt.Fprintf(&b, "- 关键符号：%s\n", strings.Join(symbols, ", "))
+		}
+	}
+
+	b.WriteString("\n## 架构决策\n")
+	writeKeywordBullets(&b, nodes, []string{"决策", "决定", "采用", "选择", "架构", "decided", "decision", "architecture", "chose"}, 6, "（历史中未检测到明确架构决策）")
+
+	b.WriteString("\n## 已验证测试结果\n")
+	writeKeywordBullets(&b, nodes, []string{"go test", "go vet", "通过", "失败", "passed", "failed", "test result", "验证"}, 6, "（历史中未检测到明确测试结果）")
+
+	b.WriteString("\n## 未完成 TODO 与阻塞项\n")
+	writeKeywordBullets(&b, nodes, []string{"todo", "fixme", "待办", "未完成", "阻塞", "blocked", "blocker", "下一步", "next step"}, 8, "（无显式 TODO 或阻塞项）")
+
+	b.WriteString("\n## 历史要点\n")
+	start := 0
+	const maxHistory = 8
+	if len(nodes) > maxHistory {
+		start = len(nodes) - maxHistory
+	}
+	for _, n := range nodes[start:] {
+		fmt.Fprintf(&b, "- [%s] %s\n", n.Role, oneLine(n.Content, 160))
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "- 模型摘要请求持续超限，已回退本地摘要；更早的 %d 条消息仅保留在归档分支\n", omitted)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // Compact semantically summarizes older turns on the active branch, archives the
-// pre-compaction head to `pre-compact-*`, retains the most recent turns verbatim,
-// and re-syncs Synth Memory.
+// pre-compaction head to `pre-compact-*`, retains the most recent turns verbatim
+// within the configured token budget, and re-syncs Synth Memory.
 func (e *Engine) Compact(ctx context.Context, focus string) (summary string, compactedNodes int, savedTokens int, err error) {
 	if e.Tree == nil {
 		return "", 0, 0, fmt.Errorf("%s", i18n.T("当前没有活跃会话"))
@@ -195,58 +562,13 @@ func (e *Engine) Compact(ctx context.Context, focus string) (summary string, com
 		return "", 0, 0, fmt.Errorf(i18n.T("当前上下文较短（%d 条消息），暂无需压缩"), len(active))
 	}
 	beforeToks := e.Tree.EstimatedContextTokens()
-	keepRecent := 2
-	if len(active) <= 3 {
-		keepRecent = 1
-	}
+	opts := e.compactionOptions()
+	keepRecent := keepRecentNodeCount(active, e.compactionKeepBudget(opts))
 	toSummarize := active[:len(active)-keepRecent]
-
-	var transcript strings.Builder
-	for _, n := range toSummarize {
-		c := n.Content
-		if trunc, ok := textutil.TruncateRunes(c, 1600); ok {
-			c = trunc + "…"
-		}
-		fmt.Fprintf(&transcript, "[%s] %s\n", n.Role, c)
+	if len(toSummarize) == 0 {
+		return "", 0, 0, fmt.Errorf(i18n.T("当前上下文较短（%d 条消息），暂无需压缩"), len(active))
 	}
-
-	if e.Provider != nil && e.Cfg.Provider != "demo" && e.Cfg.Provider != "mock" {
-		prompt := "请将以下编程对话历史压缩为高密度技术交接摘要（保留：当前任务目标、已修改/涉及的文件路径、关键架构决策、已验证结论、待办或阻塞项；去掉寒暄与冗余输出）。"
-		if strings.TrimSpace(focus) != "" {
-			prompt += "\n重点保留：" + strings.TrimSpace(focus)
-		}
-		prompt += "\n\n" + transcript.String()
-		cCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		defer cancel()
-		resp, cerr := e.Provider.Complete(cCtx, &synth.CompletionRequest{
-			Model: e.Cfg.Model,
-			Messages: []synth.ChatMessage{
-				{Role: "system", Content: "You are a concise technical session compactor. Preserve exact file paths, symbol names, decisions, and open tasks."},
-				{Role: "user", Content: prompt},
-			},
-		})
-		if cerr == nil && resp != nil && strings.TrimSpace(resp.Content) != "" {
-			summary = strings.TrimSpace(resp.Content)
-		}
-	}
-
-	if summary == "" {
-		// Deterministic offline fallback summary (used by demo provider or when LLM call fails)
-		var fb strings.Builder
-		fb.WriteString(i18n.T("会话上下文压缩摘要"))
-		if strings.TrimSpace(focus) != "" {
-			fb.WriteString("（重点：" + strings.TrimSpace(focus) + "）")
-		}
-		fb.WriteString("：\n")
-		for _, n := range toSummarize {
-			line := strings.Join(strings.Fields(n.Content), " ")
-			if trunc, ok := textutil.TruncateRunes(line, 120); ok {
-				line = trunc + "…"
-			}
-			fmt.Fprintf(&fb, "- [%s] %s\n", n.Role, line)
-		}
-		summary = strings.TrimSpace(fb.String())
-	}
+	summary = e.summarizeWithProgressiveShrink(ctx, toSummarize, focus, opts)
 
 	_, compactedNodes = e.Tree.Compact(summary, keepRecent)
 	_ = e.SyncMemoryFromTree(ctx)

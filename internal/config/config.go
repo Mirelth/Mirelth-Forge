@@ -144,6 +144,70 @@ func FormatContextLength(n int) string {
 	return strconv.Itoa(n)
 }
 
+// Compaction defaults. TriggerRatio is the fraction of the context window at
+// which a turn proactively compacts; KeepRecentTokens is the verbatim tail
+// budget that replaces the old fixed "keep the last 2 messages" rule.
+const (
+	DefaultCompactionTriggerRatio     = 0.85
+	DefaultCompactionKeepRecentTokens = 20000
+)
+
+// CompactionOptions tunes automatic context compaction.
+type CompactionOptions struct {
+	// TriggerRatio compacts once estimated context usage reaches this fraction
+	// of the configured window (0.5-0.99, default 0.85).
+	TriggerRatio float64
+	// ReservedTokens keeps headroom free for the next model response. Zero
+	// derives a 2% window margin (at least 2048 tokens).
+	ReservedTokens int
+	// KeepRecentTokens is the estimated-token budget of the verbatim tail kept
+	// after compaction (default 20,000).
+	KeepRecentTokens int
+	// Model optionally routes the handoff summary to a separate model. Empty
+	// keeps the active session model.
+	Model string
+}
+
+// NormalizeCompactionOptions applies defaults and clamps out-of-range values.
+func NormalizeCompactionOptions(in CompactionOptions) CompactionOptions {
+	if in.TriggerRatio <= 0 {
+		in.TriggerRatio = DefaultCompactionTriggerRatio
+	}
+	if in.TriggerRatio < 0.5 {
+		in.TriggerRatio = 0.5
+	}
+	if in.TriggerRatio > 0.99 {
+		in.TriggerRatio = 0.99
+	}
+	if in.KeepRecentTokens <= 0 {
+		in.KeepRecentTokens = DefaultCompactionKeepRecentTokens
+	}
+	if in.KeepRecentTokens > 2000000 {
+		in.KeepRecentTokens = 2000000
+	}
+	if in.ReservedTokens < 0 {
+		in.ReservedTokens = 0
+	}
+	in.Model = strings.TrimSpace(in.Model)
+	return in
+}
+
+// EffectiveReservedTokens returns the configured response headroom, or a 2%
+// window margin (at least 2048 tokens) when the option is unset.
+func (o CompactionOptions) EffectiveReservedTokens(contextLength int) int {
+	if o.ReservedTokens > 0 {
+		return o.ReservedTokens
+	}
+	if contextLength <= 0 {
+		contextLength = 128000
+	}
+	reserved := contextLength / 50
+	if reserved < 2048 {
+		reserved = 2048
+	}
+	return reserved
+}
+
 // Web search backends supported by the web_search tool. Auto keeps the
 // zero-config behavior: only DuckDuckGo, plus any backend credentials present.
 const (
@@ -270,22 +334,25 @@ var Presets = map[string]Preset{
 }
 
 type Config struct {
-	Provider       string         `json:"provider"`
-	BaseURL        string         `json:"baseURL"`
-	APIKey         string         `json:"-"`
-	Model          string         `json:"model"`
-	ContextLength  int            `json:"contextLength"`
-	ThinkingEffort ThinkingEffort `json:"thinkingEffort"`
-	MaxTurns       int            `json:"maxTurns"`
-	MaxTokens      int            `json:"maxTokens,omitempty"`
-	Temperature    float64        `json:"temperature"`
-	Mode           Mode           `json:"mode"`
-	Approval       ApprovalMode   `json:"approval"`
-	Cwd            string         `json:"-"`
-	DataDir        string         `json:"-"`
-	Sandbox        bool           `json:"sandbox"`
-	SandboxNetwork bool           `json:"sandboxNetwork"`
-	ComputerUse    bool           `json:"computerUse"`
+	Provider      string `json:"provider"`
+	BaseURL       string `json:"baseURL"`
+	APIKey        string `json:"-"`
+	Model         string `json:"model"`
+	ContextLength int    `json:"contextLength"`
+	// Compaction tunes automatic context compaction (trigger ratio, reserved
+	// response headroom, verbatim tail budget, optional summary model).
+	Compaction     CompactionOptions `json:"compaction"`
+	ThinkingEffort ThinkingEffort    `json:"thinkingEffort"`
+	MaxTurns       int               `json:"maxTurns"`
+	MaxTokens      int               `json:"maxTokens,omitempty"`
+	Temperature    float64           `json:"temperature"`
+	Mode           Mode              `json:"mode"`
+	Approval       ApprovalMode      `json:"approval"`
+	Cwd            string            `json:"-"`
+	DataDir        string            `json:"-"`
+	Sandbox        bool              `json:"sandbox"`
+	SandboxNetwork bool              `json:"sandboxNetwork"`
+	ComputerUse    bool              `json:"computerUse"`
 	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
 	BrowserUse         bool   `json:"browserUse"`
 	ComputerUseScope   string `json:"computerUseScope"`
@@ -371,44 +438,54 @@ type Overrides struct {
 }
 
 type fileConfig struct {
-	Provider            string         `json:"provider"`
-	BaseURL             string         `json:"baseURL"`
-	Model               string         `json:"model"`
-	ContextLength       int            `json:"contextLength,omitempty"`
-	ThinkingEffort      ThinkingEffort `json:"thinkingEffort,omitempty"`
-	MaxTurns            int            `json:"maxTurns"`
-	MaxTokens           int            `json:"maxTokens"`
-	Temperature         *float64       `json:"temperature"`
-	Mode                Mode           `json:"mode"`
-	Approval            ApprovalMode   `json:"approval"`
-	Sandbox             *bool          `json:"sandbox"`
-	SandboxNetwork      *bool          `json:"sandboxNetwork"`
-	ComputerUse         *bool          `json:"computerUse,omitempty"`
-	BrowserUse          *bool          `json:"browserUse,omitempty"`
-	ComputerUseScope    string         `json:"computerUseScope,omitempty"`
-	ComputerUseConfirm  string         `json:"computerUseConfirm,omitempty"`
-	MemoryPath          string         `json:"memoryPath"`
-	AutoMemory          *bool          `json:"autoMemory,omitempty"`
-	MemoryExtraction    string         `json:"memoryExtraction,omitempty"`
-	DeferTools          bool           `json:"deferTools,omitempty"`
-	RunCode             bool           `json:"runCode,omitempty"`
-	ShellTimeout        int            `json:"shellTimeout,omitempty"`
-	CronMaxTasks        int            `json:"cronMaxTasks,omitempty"`
-	CronTTLDays         int            `json:"cronTTLDays,omitempty"`
-	WebSearchBackend    string         `json:"webSearchBackend,omitempty"`
-	SearXNGURL          string         `json:"searxngURL,omitempty"`
-	SearXNGAllowPrivate bool           `json:"searxngAllowPrivate,omitempty"`
-	SearXNGAPIKey       string         `json:"searxngAPIKey,omitempty"`
-	TavilyAPIKey        string         `json:"tavilyAPIKey,omitempty"`
-	GoalContinuations   int            `json:"goalContinuations,omitempty"`
-	Theme               string         `json:"theme,omitempty"`
-	StatuslineCompact   bool           `json:"statuslineCompact,omitempty"`
-	Agent               string         `json:"agent,omitempty"`
-	SystemPrompt        string         `json:"systemPrompt"`
+	Provider            string          `json:"provider"`
+	BaseURL             string          `json:"baseURL"`
+	Model               string          `json:"model"`
+	ContextLength       int             `json:"contextLength,omitempty"`
+	Compaction          *compactionFile `json:"compaction,omitempty"`
+	ThinkingEffort      ThinkingEffort  `json:"thinkingEffort,omitempty"`
+	MaxTurns            int             `json:"maxTurns"`
+	MaxTokens           int             `json:"maxTokens"`
+	Temperature         *float64        `json:"temperature"`
+	Mode                Mode            `json:"mode"`
+	Approval            ApprovalMode    `json:"approval"`
+	Sandbox             *bool           `json:"sandbox"`
+	SandboxNetwork      *bool           `json:"sandboxNetwork"`
+	ComputerUse         *bool           `json:"computerUse,omitempty"`
+	BrowserUse          *bool           `json:"browserUse,omitempty"`
+	ComputerUseScope    string          `json:"computerUseScope,omitempty"`
+	ComputerUseConfirm  string          `json:"computerUseConfirm,omitempty"`
+	MemoryPath          string          `json:"memoryPath"`
+	AutoMemory          *bool           `json:"autoMemory,omitempty"`
+	MemoryExtraction    string          `json:"memoryExtraction,omitempty"`
+	DeferTools          bool            `json:"deferTools,omitempty"`
+	RunCode             bool            `json:"runCode,omitempty"`
+	ShellTimeout        int             `json:"shellTimeout,omitempty"`
+	CronMaxTasks        int             `json:"cronMaxTasks,omitempty"`
+	CronTTLDays         int             `json:"cronTTLDays,omitempty"`
+	WebSearchBackend    string          `json:"webSearchBackend,omitempty"`
+	SearXNGURL          string          `json:"searxngURL,omitempty"`
+	SearXNGAllowPrivate bool            `json:"searxngAllowPrivate,omitempty"`
+	SearXNGAPIKey       string          `json:"searxngAPIKey,omitempty"`
+	TavilyAPIKey        string          `json:"tavilyAPIKey,omitempty"`
+	GoalContinuations   int             `json:"goalContinuations,omitempty"`
+	Theme               string          `json:"theme,omitempty"`
+	StatuslineCompact   bool            `json:"statuslineCompact,omitempty"`
+	Agent               string          `json:"agent,omitempty"`
+	SystemPrompt        string          `json:"systemPrompt"`
 }
 
 type credentialsFile struct {
 	Keys map[string]string `json:"keys"`
+}
+
+// compactionFile is the on-disk shape of the nested `compaction` block.
+// Pointer fields keep "unset" distinguishable from explicit zero.
+type compactionFile struct {
+	TriggerRatio     *float64 `json:"triggerRatio,omitempty"`
+	ReservedTokens   int      `json:"reservedTokens,omitempty"`
+	KeepRecentTokens int      `json:"keepRecentTokens,omitempty"`
+	Model            string   `json:"model,omitempty"`
 }
 
 func LoadCredential(dataDir, provider string) string {
@@ -862,12 +939,42 @@ func Load(ov Overrides) Config {
 		}
 	}
 
+	compaction := CompactionOptions{}
+	if fc.Compaction != nil {
+		if fc.Compaction.TriggerRatio != nil {
+			compaction.TriggerRatio = *fc.Compaction.TriggerRatio
+		}
+		compaction.ReservedTokens = fc.Compaction.ReservedTokens
+		compaction.KeepRecentTokens = fc.Compaction.KeepRecentTokens
+		compaction.Model = fc.Compaction.Model
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGE_COMPACTION_TRIGGER_RATIO")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f < 1 {
+			compaction.TriggerRatio = f
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGE_COMPACTION_RESERVED_TOKENS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			compaction.ReservedTokens = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGE_COMPACTION_KEEP_RECENT_TOKENS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			compaction.KeepRecentTokens = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FORGE_COMPACTION_MODEL")); v != "" {
+		compaction.Model = v
+	}
+	compaction = NormalizeCompactionOptions(compaction)
+
 	return Config{
 		Provider:            provider,
 		BaseURL:             baseURL,
 		APIKey:              apiKey,
 		Model:               model,
 		ContextLength:       contextLength,
+		Compaction:          compaction,
 		ThinkingEffort:      thinking,
 		MaxTurns:            maxTurns,
 		MaxTokens:           maxTokens,
@@ -964,11 +1071,14 @@ func SaveNonSensitive(cfg Config) error {
 	if searchBackend == WebSearchAuto {
 		searchBackend = ""
 	}
+	compaction := NormalizeCompactionOptions(cfg.Compaction)
+	triggerRatio := compaction.TriggerRatio
 	fc := fileConfig{
 		Provider:            cfg.Provider,
 		BaseURL:             cfg.BaseURL,
 		Model:               cfg.Model,
 		ContextLength:       cfg.ContextLength,
+		Compaction:          &compactionFile{TriggerRatio: &triggerRatio, ReservedTokens: compaction.ReservedTokens, KeepRecentTokens: compaction.KeepRecentTokens, Model: compaction.Model},
 		ThinkingEffort:      cfg.ThinkingEffort,
 		MaxTurns:            cfg.MaxTurns,
 		MaxTokens:           cfg.MaxTokens,
