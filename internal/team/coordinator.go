@@ -254,7 +254,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			}
 
 			var mission *MissionRecord
-			if wt != nil {
+			if wt != nil && c.AutoGate {
 				mission = c.beginMission(teamID, goal, item.id, item.name, item.spec.Name, wt)
 			}
 
@@ -264,7 +264,9 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				if wt != nil {
 					w.WorktreePath = wt.Path
 					w.Branch = wt.Branch
-					w.MissionID = missionID(teamID, item.id)
+				}
+				if mission != nil {
+					w.MissionID = mission.ID
 					w.MissionState = MissionRunning
 				}
 			})
@@ -273,7 +275,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			if c.BuildTools != nil {
 				subTools = c.BuildTools(targetCwd, item.readOnly)
 			}
-			if c.Board != nil && wt != nil {
+			if c.Board != nil {
 				subTools = wrapSteeringTools(subTools, c.Board, item.id)
 			}
 			reg := synth.NewToolRegistry()
@@ -389,6 +391,9 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 					// the patch, then release the temporary worktree. The named
 					// branch survives for inspection/apply.
 					_ = wt.CleanupWorktree(false)
+					c.Board.UpdateWorker(item.id, func(w *WorkerState) {
+						w.WorktreePath = ""
+					})
 				}
 			}
 			c.Board.Post(item.name, "coordinator", "report", reportMsg)

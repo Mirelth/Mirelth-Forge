@@ -122,7 +122,13 @@ func buildWorktreePicker(eng *runtime.Engine) *PickerState {
 	if err != nil {
 		p.Items = append(p.Items, PickerItem{ID: "__list_error__", Label: i18n.T("无法读取 worktree 列表"), Detail: err.Error()})
 	}
-	_ = root
+	if root != "" {
+		mainLabel := i18n.T("主 checkout")
+		if samePath(root, eng.Cfg.Cwd) {
+			mainLabel += i18n.T(" · 当前")
+		}
+		p.Items = append(p.Items, PickerItem{ID: root, Label: mainLabel, Detail: root})
+	}
 	for _, wt := range list {
 		label := wt.Branch
 		if label == "" {
@@ -134,7 +140,7 @@ func buildWorktreePicker(eng *runtime.Engine) *PickerState {
 		p.Items = append(p.Items, PickerItem{ID: wt.Path, Label: label, Detail: wt.Path})
 	}
 	if len(list) == 0 {
-		p.Items = append(p.Items, PickerItem{ID: "__empty__", Label: i18n.T("(尚无 worktree)"), Detail: ""})
+		p.Items = append(p.Items, PickerItem{ID: "__empty__", Label: i18n.T("(尚无 linked worktree)"), Detail: ""})
 	}
 	p.Items = append(p.Items,
 		PickerItem{ID: "__new__", Label: i18n.T("＋ 新建 worktree"), Detail: i18n.T("在下方输入名称后 Enter（留空 = default）")},
@@ -164,7 +170,7 @@ func handleWorktreeSelection(ctx context.Context, eng *runtime.Engine, m *Model,
 		return false
 	case "__new__":
 		name := sanitizeTUIWorktreeName(filter)
-		wt, err := team.CreateWorktreeWithOptions(eng.Cfg.Cwd, eng.Cfg.DataDir, "tui-"+name, team.WorktreeOptions{
+		wt, err := team.CreateWorktreeWithOptions(eng.Cfg.Cwd, eng.Cfg.DataDir, name, team.WorktreeOptions{
 			BaseDir: worktreeBaseDir(eng),
 			Branch:  "forge/" + name,
 		})
@@ -253,9 +259,14 @@ func renderWorktreeList(eng *runtime.Engine) string {
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, i18n.T("Git worktree（仓库 %s）\n"), root)
+	if samePath(root, eng.Cfg.Cwd) {
+		fmt.Fprintf(&sb, "▸ %-28s %s\n", i18n.T("主 checkout"), root)
+	} else {
+		fmt.Fprintf(&sb, "  %-28s %s\n", i18n.T("主 checkout"), root)
+	}
 	if len(list) == 0 {
-		sb.WriteString(i18n.T("  (尚无 worktree；使用 /worktree 面板或 forge -w 创建)"))
-		return sb.String()
+		sb.WriteString(i18n.T("  (尚无 linked worktree；使用 /worktree 面板或 forge -w 创建)"))
+		return strings.TrimRight(sb.String(), "\n")
 	}
 	for _, wt := range list {
 		marker := "  "

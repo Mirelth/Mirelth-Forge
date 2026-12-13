@@ -163,12 +163,23 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 	}
 
 	if ctx.Err() != nil {
+		msg := "任务被取消，未进入审查/合并：" + ctx.Err().Error()
+		c.saveMission(rec, func(m *MissionRecord) {
+			m.Status = MissionFailed
+			m.Error = msg
+		})
+		if c.Board != nil {
+			c.Board.UpdateWorker(r.ID, func(w *WorkerState) { w.MissionState = MissionFailed })
+		}
 		return ctx.Err()
 	}
 
 	// Self-test results are part of the reviewer's evidence and the merge gate
-	// repeats the same commands after rebase.
-	testOut, testErr := RunVerification(ctx, wt.Path, c.Gate)
+	// repeats the same commands after rebase. Verification config always comes
+	// from the primary checkout root, never from the worker's branch.
+	gateOpts := c.Gate
+	gateOpts.VerifyCommands = ResolveVerifyCommands(wt.RepoRoot, c.Gate.VerifyCommands)
+	testOut, testErr := RunVerification(ctx, wt.Path, gateOpts)
 	if testOut == "" && testErr != nil {
 		testOut = testErr.Error()
 	}
@@ -228,7 +239,7 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 	}
 
 	c.mergeMu.Lock()
-	mergeErr := MergeGate(ctx, wt, c.Gate)
+	mergeErr := MergeGate(ctx, wt, gateOpts)
 	c.mergeMu.Unlock()
 	if mergeErr != nil {
 		msg := fmt.Sprintf("合并门禁未通过：%v；分支 %s 与 worktree %s 已保留", mergeErr, wt.Branch, wt.Path)

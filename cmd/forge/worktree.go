@@ -32,7 +32,7 @@ func normalizeWorktreeName(raw string) string {
 // named worktree on branch forge/<name>, then switches the process into it.
 func applyCLIWorktree(cfg *config.Config, opts cliOptions) (*team.WorktreeHandle, error) {
 	name := normalizeWorktreeName(opts.worktreeName)
-	wt, err := team.CreateWorktreeWithOptions(cfg.Cwd, cfg.DataDir, "cli-"+name, team.WorktreeOptions{
+	wt, err := team.CreateWorktreeWithOptions(cfg.Cwd, cfg.DataDir, name, team.WorktreeOptions{
 		BaseDir: opts.worktreeBase,
 		Branch:  "forge/" + name,
 	})

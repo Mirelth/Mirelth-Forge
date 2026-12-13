@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 func initGitRepo(t *testing.T, repo string) {
@@ -398,5 +400,264 @@ func TestBoardSteerAndDrain(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("steering message missing from board snapshot: %+v", snap.Messages)
+	}
+}
+
+func TestWorktreeDetachedReuseRejected(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	detachedPath := filepath.Join(dataDir, "worktrees", "coder-detached")
+	if err := os.MkdirAll(filepath.Dir(detachedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("git", "worktree", "add", "--detach", detachedPath, "HEAD")
+	c.Dir = repo
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add --detach failed: %v\n%s", err, string(out))
+	}
+	defer func() {
+		rm := exec.Command("git", "worktree", "remove", "--force", detachedPath)
+		rm.Dir = repo
+		_ = rm.Run()
+	}()
+
+	wt, err := CreateWorktree(repo, dataDir, "coder-detached")
+	if err == nil || wt != nil {
+		t.Fatalf("detached worktree must be rejected, got wt=%+v err=%v", wt, err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "detached") {
+		t.Fatalf("detached refusal should explain the state, got: %v", err)
+	}
+	if got := gitOutput(t, repo, "rev-parse", "--verify", "refs/heads/forge/coder-detached"); got != "" {
+		t.Fatalf("rejected detached reuse must not fabricate a branch")
+	}
+	if _, statErr := os.Stat(detachedPath); statErr != nil {
+		t.Fatalf("detached worktree was removed: %v", statErr)
+	}
+}
+
+func TestWorktreeReusesRegisteredBranchAcrossIDRules(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	// Simulate a worktree created by the old TUI entry point (id tui-demo).
+	tuiWT, err := CreateWorktreeWithOptions(repo, dataDir, "tui-demo", WorktreeOptions{Branch: "forge/demo"})
+	if err != nil || tuiWT == nil {
+		t.Fatalf("CreateWorktreeWithOptions(tui-demo): %v", err)
+	}
+	defer tuiWT.Cleanup()
+
+	// CLI now asks for the same branch under a different id (demo). It must
+	// reuse the registered worktree instead of failing "already checked out".
+	cliWT, err := CreateWorktreeWithOptions(repo, dataDir, "demo", WorktreeOptions{Branch: "forge/demo"})
+	if err != nil {
+		t.Fatalf("branch-based reuse failed: %v", err)
+	}
+	if cliWT == nil || !samePathForTest(cliWT.Path, tuiWT.Path) {
+		t.Fatalf("expected reuse of %s, got %+v", tuiWT.Path, cliWT)
+	}
+	if cliWT.Branch != "forge/demo" {
+		t.Fatalf("unexpected branch: %q", cliWT.Branch)
+	}
+}
+
+func TestMergeGateUsesRootVerifyConfig(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, ".gitignore"), ".forge/merge-verify\n")
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	// The gate config is intentionally gitignored and fails; the worktree never
+	// receives it, so only root resolution can make the gate fail.
+	writeFile(t, filepath.Join(repo, ".forge", "merge-verify"), "git rev-parse --verify refs/heads/gate-must-fail\n")
+	commitAll(t, repo, "init")
+
+	wt, err := CreateWorktree(repo, dataDir, "coder-rootcfg")
+	if err != nil || wt == nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	defer wt.Cleanup()
+	writeFile(t, filepath.Join(wt.Path, "hello.txt"), "branch change\n")
+
+	err = MergeGate(context.Background(), wt, GateOptions{})
+	if err == nil {
+		t.Fatalf("expected root merge-verify config to block the merge")
+	}
+	if !strings.Contains(err.Error(), "验证") {
+		t.Fatalf("expected a verification failure, got: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if strings.TrimSpace(string(raw)) != "hello" {
+		t.Fatalf("blocked gate mutated main: %q", string(raw))
+	}
+}
+
+func TestMergeGateRejectsBranchGateConfigOverride(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	writeFile(t, filepath.Join(repo, ".forge", "merge-verify"), "git rev-parse --verify refs/heads/root-gate-only\n")
+	commitAll(t, repo, "init")
+
+	wt, err := CreateWorktree(repo, dataDir, "coder-gate-override")
+	if err != nil || wt == nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	defer wt.Cleanup()
+	// A worker branch that weakens the gate config must never be merged.
+	writeFile(t, filepath.Join(wt.Path, "hello.txt"), "branch change\n")
+	writeFile(t, filepath.Join(wt.Path, ".forge", "merge-verify"), "true\n")
+
+	err = MergeGate(context.Background(), wt, GateOptions{})
+	if err == nil {
+		t.Fatalf("expected a branch-modified gate config to be rejected")
+	}
+	if !strings.Contains(err.Error(), "merge-verify") {
+		t.Fatalf("expected rejection mentioning merge-verify, got: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if strings.TrimSpace(string(raw)) != "hello" {
+		t.Fatalf("rejected branch mutated main: %q", string(raw))
+	}
+}
+
+func TestAutoGateOffLeavesNoMission(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: repo, DataDir: dataDir, Mode: config.ModeBuild, Yes: true})
+	coord := &Coordinator{Cfg: cfg, Provider: synth.NewDemoProvider(), Board: NewBoard()}
+	res, err := coord.DispatchSubagents(context.Background(), "", []SubagentTask{{
+		Name: "coder-nogate",
+		Role: "coder",
+		Task: "实现一个小改动",
+	}}, false)
+	if err != nil || len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("DispatchSubagents failed: res=%+v err=%v", res, err)
+	}
+	if res[0].Branch == "" {
+		t.Fatalf("expected a named branch even without AutoGate")
+	}
+	list, lerr := NewMissionStore(dataDir).List()
+	if lerr != nil {
+		t.Fatalf("List missions: %v", lerr)
+	}
+	if len(list) != 0 {
+		t.Fatalf("AutoGate=off must not leave mission records, got %+v", list)
+	}
+	w, ok := coord.Board.WorkerByNameOrID("coder-nogate")
+	if !ok {
+		t.Fatalf("worker missing from board")
+	}
+	if w.WorktreePath != "" {
+		t.Fatalf("released worktree path should be cleared from the board, got %q", w.WorktreePath)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dataDir, "worktrees"))
+	for _, e := range entries {
+		if e.IsDir() {
+			t.Fatalf("AutoGate=off left a stale worktree: %s", e.Name())
+		}
+	}
+}
+
+type fakeSteeringTool struct{ content string }
+
+func (f fakeSteeringTool) Name() string                { return "fake" }
+func (f fakeSteeringTool) Description() string         { return "fake tool" }
+func (f fakeSteeringTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (f fakeSteeringTool) Execute(context.Context, json.RawMessage) (*synth.ToolResult, error) {
+	return &synth.ToolResult{Content: f.content}, nil
+}
+
+func TestGateCancellationFinalizesMission(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: repo, DataDir: dataDir, Mode: config.ModeBuild, Yes: true})
+	coord := &Coordinator{Cfg: cfg, Board: NewBoard(), AutoGate: true}
+	wt, err := CreateWorktree(repo, dataDir, "coder-cancelled")
+	if err != nil || wt == nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	defer wt.Cleanup()
+	writeFile(t, filepath.Join(wt.Path, "hello.txt"), "cancelled change\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := SubagentResult{
+		ID:        "w-cancelled",
+		Name:      "coder-cancelled",
+		Role:      "coder",
+		Branch:    wt.Branch,
+		MissionID: missionID("team-cancel", "w-cancelled"),
+		worktree:  wt,
+	}
+	res.ChangedFiles, res.PatchText = wt.CaptureChanges()
+	results := []SubagentResult{res}
+	coord.runReviewGate(ctx, "team-cancel", "cancel test", results)
+	if results[0].Err == nil {
+		t.Fatalf("expected cancellation to surface as a gate error")
+	}
+	rec, lerr := coord.missionStore().Load(res.MissionID)
+	if lerr != nil || rec == nil {
+		t.Fatalf("mission not persisted: %v", lerr)
+	}
+	if rec.Status != MissionFailed {
+		t.Fatalf("cancelled gate left mission status %q, want %q", rec.Status, MissionFailed)
+	}
+	if rec.Status == MissionReviewing {
+		t.Fatalf("mission must not stay in reviewing state")
+	}
+}
+
+func TestSteeringToolDeliversToReadOnlyWorker(t *testing.T) {
+	board := NewBoard()
+	board.StartRun("t", "team", "goal")
+	board.AddWorker(WorkerState{ID: "w-ro", Name: "explorer-1", Role: "explorer", ReadOnly: true, Status: StatusRunning})
+	tools := wrapSteeringTools([]synth.Tool{fakeSteeringTool{content: "read result"}}, board, "w-ro")
+	if len(tools) != 1 {
+		t.Fatalf("expected wrapped tool")
+	}
+	if !board.Steer("explorer-1", "也检查 auth.go 的权限校验") {
+		t.Fatalf("Steer should reach a running read-only worker")
+	}
+	res, err := tools[0].Execute(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !strings.Contains(res.Content, "read result") || !strings.Contains(res.Content, "<user-steering-instruction>") || !strings.Contains(res.Content, "auth.go") {
+		t.Fatalf("steering not injected into read-only tool result: %q", res.Content)
+	}
+}
+
+func TestBoardSteerRejectsTerminalWorker(t *testing.T) {
+	board := NewBoard()
+	board.StartRun("t", "team", "goal")
+	board.AddWorker(WorkerState{ID: "w-done", Name: "coder-done", Role: "coder", Status: StatusCompleted})
+	if board.Steer("coder-done", "late correction") {
+		t.Fatalf("Steer must fail for a completed worker")
+	}
+	if msgs := board.DrainSteering("w-done"); len(msgs) != 0 {
+		t.Fatalf("no steering should be queued for terminal workers, got %v", msgs)
 	}
 }

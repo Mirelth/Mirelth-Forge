@@ -164,6 +164,14 @@ func CreateWorktreeWithOptions(cwd, dataDir, id string, opts WorktreeOptions) (*
 	}
 	wtPath := filepath.Join(wtBase, safeID)
 
+	// The branch is the durable identity. If a worktree already has this branch
+	// checked out (for example created earlier through another entry point with a
+	// different id rule), reuse that path instead of failing with
+	// "already checked out".
+	if existing, lerr := registeredWorktreeByBranch(repoRoot, branch); lerr == nil && existing != "" && normalizePathForCompare(existing) != normalizePathForCompare(wtPath) {
+		wtPath = existing
+	}
+
 	headRef, err := runGit(repoRoot, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("读取 HEAD 失败：%w", err)
@@ -179,12 +187,15 @@ func CreateWorktreeWithOptions(cwd, dataDir, id string, opts WorktreeOptions) (*
 			return nil, fmt.Errorf("worktree 路径 %s 已存在但不是本仓库注册的 worktree；为避免覆盖本地文件已拒绝自动清理，请手动移走该目录", wtPath)
 		}
 		currentBranch := worktreeBranch(wtPath)
-		if currentBranch != "" && currentBranch != branch {
-			return nil, fmt.Errorf("worktree %s 当前位于分支 %s，与期望的 %s 不一致；为避免破坏已有工作已拒绝复用", wtPath, currentBranch, branch)
-		}
 		dirty := dirtyWorktreeFiles(wtPath)
 		if len(dirty) > 0 && !opts.ReuseDirty {
 			return nil, fmt.Errorf("worktree %s 存在未提交改动（%s），已拒绝自动清理；请先提交、撤销改动，或使用 /worktree 面板手动清理", wtPath, summarizeFileList(dirty, 6))
+		}
+		if currentBranch == "" {
+			return nil, fmt.Errorf("worktree %s 处于 detached HEAD，无法确认它属于分支 %s；已拒绝复用以免提交游离，请手动清理或先切换到命名分支", wtPath, branch)
+		}
+		if currentBranch != branch {
+			return nil, fmt.Errorf("worktree %s 当前位于分支 %s，与期望的 %s 不一致；为避免破坏已有工作已拒绝复用", wtPath, currentBranch, branch)
 		}
 		if mb, mbErr := runGit(repoRoot, "merge-base", "HEAD", branch); mbErr == nil {
 			if s := strings.TrimSpace(mb); s != "" {
@@ -318,6 +329,21 @@ func isRegisteredWorktree(repoRoot, path string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// registeredWorktreeByBranch returns the path of a registered, non-detached
+// worktree that has branch checked out.
+func registeredWorktreeByBranch(repoRoot, branch string) (string, error) {
+	list, err := ListWorktrees(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	for _, wt := range list {
+		if !wt.Detached && wt.Branch == branch {
+			return wt.Path, nil
+		}
+	}
+	return "", nil
 }
 
 // ListWorktrees parses `git worktree list --porcelain` for repoRoot.

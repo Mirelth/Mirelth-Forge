@@ -176,12 +176,17 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 				return true
 			}
 			query := strings.Join(fields[2:], " ")
-			_, list, _ := repoWorktrees(eng)
+			root, list, _ := repoWorktrees(eng)
 			matched := ""
-			for _, wt := range list {
-				if wt.Branch == query || samePath(wt.Path, query) || strings.HasSuffix(strings.ToLower(wt.Path), strings.ToLower(query)) {
-					matched = wt.Path
-					break
+			if root != "" && (samePath(root, query) || strings.EqualFold(query, "main") || strings.EqualFold(query, "root")) {
+				matched = root
+			}
+			if matched == "" {
+				for _, wt := range list {
+					if wt.Branch == query || samePath(wt.Path, query) || strings.HasSuffix(strings.ToLower(wt.Path), strings.ToLower(query)) {
+						matched = wt.Path
+						break
+					}
 				}
 			}
 			if matched == "" {

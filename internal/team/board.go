@@ -229,7 +229,14 @@ func (b *Board) Steer(to, content string) bool {
 		b.mu.Unlock()
 		return false
 	}
-	id := b.workers[idx].ID
+	worker := b.workers[idx]
+	// Corrections can only reach a worker that is queued (will start with tools
+	// installed) or running. Terminal members cannot consume them.
+	if worker.Status != StatusRunning && worker.Status != StatusQueued {
+		b.mu.Unlock()
+		return false
+	}
+	id := worker.ID
 	if b.steering == nil {
 		b.steering = map[string][]string{}
 	}

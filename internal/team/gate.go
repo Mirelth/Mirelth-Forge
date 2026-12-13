@@ -22,7 +22,21 @@ type GateOptions struct {
 
 const gateOutputLimit = 6000
 
-// DefaultVerifyCommands returns the verification commands for repoRoot:
+// ProtectedGateConfig is the repository-level verification config. It is always
+// resolved from the primary checkout; a worker branch may not modify it.
+const ProtectedGateConfig = ".forge/merge-verify"
+
+// ResolveVerifyCommands returns override commands when provided, otherwise the
+// safe defaults resolved from the primary checkout root.
+func ResolveVerifyCommands(repoRoot string, override []string) []string {
+	if len(override) > 0 {
+		return append([]string(nil), override...)
+	}
+	return DefaultVerifyCommands(repoRoot)
+}
+
+// DefaultVerifyCommands returns the verification commands for the primary
+// checkout root:
 //  1. FORGE_MERGE_VERIFY (newline or ";;" separated), else
 //  2. <repoRoot>/.forge/merge-verify (one command per line, # comments), else
 //  3. `go build ./...` when go.mod exists, else `git diff --check`.
@@ -129,6 +143,26 @@ func ParseReviewVerdict(output string) string {
 	return ReviewUnknown
 }
 
+// branchTouchesProtectedConfig reports whether the committed branch changes the
+// repository-level gate config relative to target.
+func branchTouchesProtectedConfig(h *WorktreeHandle, target string) bool {
+	out, err := runGit(h.Path, "diff", "--name-only", target+"...HEAD")
+	if err != nil {
+		return false
+	}
+	for _, name := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		name = filepath.ToSlash(strings.TrimSpace(name))
+		if name == ProtectedGateConfig {
+			return true
+		}
+		// Windows paths are case-insensitive; a same-file alias must not slip by.
+		if goruntime.GOOS == "windows" && strings.EqualFold(name, ProtectedGateConfig) {
+			return true
+		}
+	}
+	return false
+}
+
 func currentBranch(repoRoot string) (string, error) {
 	out, err := runGit(repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
@@ -162,13 +196,19 @@ func MergeGate(ctx context.Context, h *WorktreeHandle, opts GateOptions) error {
 	if err := h.CommitAll("forge: " + h.ID + " worktree changes"); err != nil {
 		return fmt.Errorf("提交 worktree 改动失败：%w", err)
 	}
+	if branchTouchesProtectedConfig(h, target) {
+		return fmt.Errorf("分支 %s 修改了受保护的 %s；门禁验证配置只能来自主仓库根，已拒绝合并", h.Branch, ProtectedGateConfig)
+	}
+
+	verify := opts
+	verify.VerifyCommands = ResolveVerifyCommands(h.RepoRoot, opts.VerifyCommands)
 
 	if _, err := runGit(h.Path, "rebase", target); err != nil {
 		_, _ = runGit(h.Path, "rebase", "--abort")
 		return fmt.Errorf("rebase 到 %s 失败：%w", target, err)
 	}
 
-	if _, err := RunVerification(ctx, h.Path, opts); err != nil {
+	if _, err := RunVerification(ctx, h.Path, verify); err != nil {
 		return fmt.Errorf("合并门禁验证未通过：%w", err)
 	}
 
@@ -177,7 +217,7 @@ func MergeGate(ctx context.Context, h *WorktreeHandle, opts GateOptions) error {
 		// A concurrent merge may have moved the target between rebase and merge:
 		// retry once with a fresh rebase, then report.
 		if _, rbErr := runGit(h.Path, "rebase", target); rbErr == nil {
-			if _, vErr := RunVerification(ctx, h.Path, opts); vErr == nil {
+			if _, vErr := RunVerification(ctx, h.Path, verify); vErr == nil {
 				if _, retryErr := runGit(h.RepoRoot, "merge", "--ff-only", h.Branch); retryErr == nil {
 					return nil
 				}

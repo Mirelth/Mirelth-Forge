@@ -2,8 +2,13 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/team"
 )
 
 func TestRunFlagsAndValidation(t *testing.T) {
@@ -75,6 +80,92 @@ func TestNormalizeWorktreeName(t *testing.T) {
 			t.Fatalf("normalizeWorktreeName(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func TestApplyCLIWorktreeReusesExistingTUIBranch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	origWD, _ := os.Getwd()
+
+	root := t.TempDir()
+	// Register after t.TempDir so restoration runs before the temp tree is
+	// removed (LIFO); Windows blocks deleting an open cwd.
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@forge.local"},
+		{"config", "user.name", "Forge Test"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-m", "init"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	// A worktree created by the old TUI id rule on branch forge/demo.
+	existing, err := team.CreateWorktreeWithOptions(repo, dataDir, "tui-demo", team.WorktreeOptions{Branch: "forge/demo"})
+	if err != nil || existing == nil {
+		t.Fatalf("CreateWorktreeWithOptions: %v", err)
+	}
+	defer func() {
+		_ = os.Chdir(repo)
+		_ = existing.CleanupWorktree(false)
+	}()
+
+	cfg := &config.Config{Cwd: repo, DataDir: dataDir}
+	wt, err := applyCLIWorktree(cfg, cliOptions{worktree: true, worktreeName: "demo"})
+	if err != nil {
+		t.Fatalf("applyCLIWorktree should reuse the registered forge/demo worktree: %v", err)
+	}
+	if !sameCleanPath(wt.Path, existing.Path) {
+		t.Fatalf("CLI worktree = %q, want reused %q", wt.Path, existing.Path)
+	}
+	if !sameCleanPath(cfg.Cwd, wt.Path) {
+		t.Fatalf("cfg.Cwd = %q, want %q", cfg.Cwd, wt.Path)
+	}
+
+	// Fresh names use the unified worktree id (no cli- prefix).
+	fresh, err := applyCLIWorktree(cfg, cliOptions{worktree: true, worktreeName: "fresh"})
+	if err != nil {
+		t.Fatalf("applyCLIWorktree(fresh): %v", err)
+	}
+	defer func() {
+		_ = os.Chdir(repo)
+		_ = fresh.CleanupWorktree(false)
+	}()
+	if filepath.Base(fresh.Path) != "fresh" {
+		t.Fatalf("unified worktree id should be the name, got path %q", fresh.Path)
+	}
+	if strings.Contains(filepath.Base(fresh.Path), "cli-") {
+		t.Fatalf("legacy cli- prefix still present: %q", fresh.Path)
+	}
+}
+
+func sameCleanPath(a, b string) bool {
+	aa, aerr := filepath.Abs(a)
+	bb, berr := filepath.Abs(b)
+	if aerr != nil || berr != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
 }
 
 func TestRunDemoPrintAndSelftest(t *testing.T) {
