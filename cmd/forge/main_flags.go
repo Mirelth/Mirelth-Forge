@@ -30,6 +30,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   forge plugin list|search|install|update|remove  签名 WASM 插件（search/update 需 --index）
   forge telemetry [status|on|off|export]  本地匿名遥测（默认关闭，绝不上传）
   forge language [zh|en|auto]     切换界面语言（立即生效并记住选择）
+  forge import-sessions          导入 Claude Code / Codex 历史会话（--source/--since/--limit/--root/--dry-run）
 
 全屏 TUI 快捷键：
   Ctrl+G / /setup  打开环境配置向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度）
@@ -91,6 +92,11 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --index <地址|文件>  配合 forge plugin：签名插件索引
   --key <base64>       配合 forge plugin：索引 Ed25519 公钥（32 字节 base64）
   --trust              配合 forge plugin install：钉扎索引公钥并允许加载
+  --source <来源>      配合 import-sessions：auto（默认）/ claude / codex / all
+  --since <窗口>       配合 import-sessions：仅导入该时间后仍有活动的会话（30d / 720h / 2026-01-01）
+  --root <目录>        配合 import-sessions：覆盖扫描目录（可重复）
+  --dry-run            配合 import-sessions：只预览不写入
+  --json               配合 import-sessions：输出 JSON 报告
   -h, --help           显示帮助
   -v, --version        显示版本`
 
@@ -130,6 +136,11 @@ type cliOptions struct {
 	worktree      bool
 	worktreeName  string
 	worktreeBase  string
+	importSource  string
+	importSince   string
+	importRoots   []string
+	importDryRun  bool
+	importJSON    bool
 	positional    []string
 }
 
@@ -184,6 +195,39 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.pluginKey, i = v, ni
 		case "--trust":
 			opts.pluginTrust = true
+		case "--source":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			if _, serr := importSources(v); serr != nil {
+				fmt.Fprintln(os.Stderr, serr)
+				return opts, 1, true
+			}
+			opts.importSource, i = v, ni
+		case "--since":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			if _, serr := parseSince(v); serr != nil {
+				fmt.Fprintln(os.Stderr, serr)
+				return opts, 1, true
+			}
+			opts.importSince, i = v, ni
+		case "--root":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.importRoots, i = append(opts.importRoots, v), ni
+		case "--dry-run":
+			opts.importDryRun = true
+		case "--json":
+			opts.importJSON = true
 		case "--out":
 			v, ni, err := take(i, arg)
 			if err != nil {
