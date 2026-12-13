@@ -12,6 +12,12 @@ Forge 读取 `~/.forge/mcp.json` 与项目 `.forge/mcp.json`，支持 stdio 与 
 
 查看连接状态：`/mcp`。外部工具输出会被包裹为 `<untrusted-data>`，并触发会话污点追踪。
 
+### 对话式配置、登录与懒加载
+
+- 内置 `mcp-config` 技能会在对话中引导收集名称、传输方式、命令/参数或 HTTPS URL 与 OAuth 参数，再通过 `mcp_add_server` 写入 `~/.forge/mcp.json`（global）或 `<cwd>/.forge/mcp.json`（project）。项目配置写入后仍需 `/mcp-trust` 预览并确认。
+- 已配置 `oauth` 的 HTTP 服务器可在会话内执行 `/mcp login <server>`，复用授权码 + PKCE（S256）流程；`/mcp reload` 重连并重新发现工具。
+- `mcpLazySchemas` 默认开启：连接时只广播精简工具 schema，模型在 `mcp_describe_tool` 或首次调用时才拉取完整 input schema，减少常驻上下文；调用前会校验必填参数，schema 拉取失败会重连一次。可在 `config.json` 设 `"mcpLazySchemas": false` 关闭。
+
 ### HTTP 服务器的 OAuth 2.1（PKCE）
 
 远程 MCP 服务器可以要求 OAuth。为该服务器加上 `oauth` 配置（`redirectUrl` 必须是回环地址，端口需与客户端注册值一致）：

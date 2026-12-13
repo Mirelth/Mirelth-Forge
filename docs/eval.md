@@ -102,7 +102,7 @@ forge --eval-compare baseline.json current.json
 
 ### 真实模型基线（2026-12-12）
 
-`openai / openkodo/deepseek-v4.1-flash-1017`（本地 OpenAI 兼容网关，`promptVersion v2.1`）在 `realworld` 10 题上取得 **10/10（Pass@1 100%）**：148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms。分类通过率 `bugfix` 3/3、`ci` 2/2、`concurrency` 2/2、`long-context` 1/1、`refactor` 2/2。逐题结果、复现命令与环境变量名见 [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md)，原始报告为同目录 JSON，可直接作为 `--eval-compare` 的 baseline。
+`openai / openkodo/deepseek-v4.1-flash-1017`（本地 OpenAI 兼容网关，`promptVersion v2.1`）在**当时 10 题版** `realworld` 上取得 **10/10（Pass@1 100%）**：148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms。分类通过率 `bugfix` 3/3、`ci` 2/2、`concurrency` 2/2、`long-context` 1/1、`refactor` 2/2。逐题结果、复现命令与环境变量名见 [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md)，原始报告为同目录 JSON，可直接作为 `--eval-compare` 的 baseline。该报告早于 v0.9 扩题，**不能代表当前 18 题套件的饱和性**。
 
 **结论：套件对该模型已饱和，需更难用例与更多样本。** 10 题全部一次通过且零截断，Pass@1 不再提供回归信号；错误率与重复读率虽有优化空间，但单次采样波动大，不足以设门禁阈值。继续把 `realworld` 当门禁前，应补充更长跨包链、真实竞态与需要实验性证据的题目，并对同题重复多次或扩大题量后再定阈值。
 

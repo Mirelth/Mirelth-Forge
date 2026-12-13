@@ -17,6 +17,14 @@ FORGE_RUN_CODE=1 forge
 
 工具默认关闭；未启用时 `run_code` 不注册。JavaScript 路径不启动宿主解释器，也不依赖平台 OS 沙箱；`language=python|node|bash` 仍会启动宿主解释器，受 OS 沙箱与审批策略约束（见下文）。
 
+## 何时使用
+
+`run_code` 的目标是减少**多文件批量检索、循环过滤、聚合与跨结果计算**的往返，不是给每个工具调用套一层脚本：
+
+- 适合：一次扫描许多文件后按条件筛选、并行读取多个文件并汇总、把大结果留在 `store` 里只返回结论。
+- 不适合：单次 `read_file`/`write_file`/`edit_file`/`grep`/`glob`/`list_dir` 就能完成的任务；直接调用原生工具更快，也更容易审批与审计。
+- 批量只读用 `tools.parallel`，写与执行保持串行；单步包壳调用通常不会减少 Token 或轮次。真实收益仍需按 [eval.md](eval.md) 做前后 A/B，未验证前不要默认开启。
+
 ## JavaScript（PTC 主路径）
 
 ```js
@@ -119,7 +127,7 @@ print(sys.version)
 宿主解释器的隔离取决于当前平台（详见 [sandbox.md](sandbox.md)）：
 
 - macOS Seatbelt / Linux bwrap、Landlock 可用时，脚本在无网络（默认）沙箱内运行，文件写入限制在工作目录、临时目录与脚本临时目录。
-- Windows 的写入受限令牌只隔离写入：可写工作目录、`ExtraWritable` 与私有临时目录；`Everyone` 可写目录仍可写，敏感目录读与网络未隔离。MSYS/Git Bash、Node.js 在受限令牌下无法启动（`0xC0000142`），会如实降级为仅进程树清理。
+- Windows 宿主支持时，native 解释器在 AppContainer 下运行：本机实测 cwd 外临时目录读写被拒、无 `internetClient` 时 loopback TCP 被拒（`TestRunCodeRealPlanPythonWindows`）；`%USERPROFILE%`/凭据路径不可读由无用户 SID token 保证（M32 人工探测），UDP 关闭为能力推断（无专用探针）。TUI 标签为 `appcontainer (shell: jobobject-only)`。AppContainer 不可用时回退写入受限令牌（仅写隔离，读取与网络未隔离，`Everyone` 可写目录仍可写）。MSYS/Git Bash、Node.js 无法在容器或受限令牌内初始化（`0xC0000142`），会如实降级为仅进程树清理；AppContainer 下的 egress 白名单是 advisory，不能强制阻止直连。
 - 没有真实 FS/网络隔离时，**每次调用都必须人工审批**；`approval=never` / `--yes`（含 MCP 自动允许）没有人工确认通道，会直接拒绝执行，而不是假定脚本已跑。
 - 所有模式都会剥离敏感环境变量、限制输出为 16 KiB、遵守 `timeout`。
 

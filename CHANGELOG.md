@@ -2,7 +2,52 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] — v0.8 开发中
+## [Unreleased] — v0.9 开发中
+
+### 修复与工具治理（P0）
+
+- **Windows 后台 Shell（P0-1，`2e579a8`）**：`TaskManager.Start` 不再硬编码 `cmd.exe`，复用前台 `currentShell()` 的 Git Bash / pwsh / cmd.exe 选择与路径策略，`FORGE_SHELL` 在后台任务同样生效；UTF-16 控制台输出继续解码。
+- **工具输出与读取治理（P0-2，`59a830e`）**：非豁免工具统一受 50,000 字符总量与 2,000 字符单行上限约束，超限落 `Outputs`、上下文只留头尾预览与 `read_tool_output` 指引；`read_file` 新增 `max_chars`（默认/上限 100,000）、超大文件流式分页、`Next Read` 参数与 `3/5/8/12` 阶梯重复读警示（第 12 次拦截）。
+- **写前校验与编码（P0-3，`59a830e`）**：`write_file` 拒绝覆盖本会话从未读过的已有文件；`apply_patch` 对 `update`/`delete` 目标做 `CheckNotStale` 并在落盘后 `Record`；`edit_file`/`write_file` 保留 UTF-16 LE/BE BOM、GBK 与 CRLF/LF。
+- **`grep` 原语（P0-4，`59a830e`）**：新增 `output_mode=files_with_matches|content|count`、`case_sensitive`、`context`、`multiline`、`offset`、`head_limit`；`files_with_matches` 按修改时间排序，纯 Go fallback 与 ripgrep 契约一致。
+- **超时转后台与 cron（P0-5，`4169aa3` 等）**：前台 `bash` 超时且仍在运行会移交后台并返回 `task_id`，不再直接 kill；任务输出写独立日志文件并在空闲/下一轮注入完成通知；新增 `cron_create`/`cron_list`/`cron_delete`（5 段本地时间、一次性任务、单会话 50、Prompt 8KB、默认 7 天过期）。
+- **ToolLearning 参数复用（P0-7，`ee3b5e0`）**：阻止 Synth 自动挂载的 `MemoryToolLearner` 用历史参数改写当前同名工具调用（例如 `write_file a` 后 `write_file b` 实际写回 `a`，`read_file b` 被误计重复读）；会话记忆与历史回读保留，审批/沙箱/重复读语义不变。
+
+### 评测
+
+- **`realworld` 扩到 18 题（P0-6，`691f030`/`798f14d`）**：新增多包重构、并发竞态、跨轮 Goal + 外部日志回放、超长规格、2600 行分页精确编辑、依赖倒置、panic 栈回溯、生成器契约漂移；`smoke` 27 题不变，`all` = 45 题。
+- **多次采样（`--eval-runs N`）**：输出 Pass@1 均值/方差/标准差/区间、Pass@k、Pass^k、逐题多次采样与平均轮次；种子 `_test.go` 与关键文件 SHA-256 防篡改。
+- **离线 scripted 基线（2026-12-13）**：`--eval-scripted --eval-runs 3` 覆盖 11/18，Pass@1 61.1%，方差 0、工具错误/重复读/截断 0；报告见 `docs/eval-baselines/realworld-v0.9-pre.md`。**该数值只验证管线与用例结构，不是模型能力基线。** 本机无 API key、模型网关不可达，真实模型基线尚未产出。
+
+### 运行时与协作
+
+- **上下文压缩（P1-1，`1ac9a25`/`5178504`）**：新增 `compaction` 配置（`triggerRatio` 0.85、`reservedTokens` 默认 2%、`keepRecentTokens` 20,000、可选 `model`）；压缩请求溢出按 `[0.7, 0.5, 0.35]` 递进缩容重试（最多 5 次）；识别 413 / `context_length_exceeded` 后 reactive compact 并原位重试，不重放已执行工具；结构化交接摘要。
+- **PTC 调优（P1-2，`f27b233`）**：`run_code` 描述限定为多文件批量检索/聚合/过滤，推荐 `tools.parallel` + `store`/`load`；指标区分模型发起的 `run_code` 次数与内部桥接调用。**真实模型 A/B 仍未验证**，`run_code` 保持 opt-in。
+- **Plan 模式（P1-3，`b1b2dfc`/`2df9323`）**：新增 `exit_plan_mode`，方案持久化到 `<dataDir>/plans/<session>.md`，支持 `summary`、完整计划与最多 8 个 `options[]`；批准后自动切 Build，修订/反馈留在 Plan；非交互环境给出明确错误。
+- **Worktree 与审查门禁（P1-4，`8112416` 等）**：`forge -w [名称]` / `--worktree-base`、TUI `/worktree [list|create|switch|cleanup]`、命名分支 `forge/<id>`、脏状态安全复用、`.worktreeinclude`；`team` 增加持久化 mission 记录、只读 reviewer 审查分支 diff、rebase + 验证命令 + merge gate 与消息板纠偏。
+- **工程门禁（P1-5，`9bbc4d8`）**：release 安装冒烟脚本（Linux/macOS/Windows）、`govulncheck`、增量 `golangci-lint`、ACP/RPC 黄金帧、TUI 终端状态恢复测试。工作流与脚本已提交，尚未在真实 CI/打包产物上执行。
+
+### 存储、插件、治理与沙箱（P2）
+
+- **Append-only 会话（P2-1，`d925efd` 等）**：`sessions/<id>/events.jsonl` 追加写 + 周期 `snapshot.json`，commit 边界恢复、末尾半行修复、旧 `<id>.json` 只读迁移；`ErrSessionChanged`/`ErrNodeConflict` 拒绝陈旧与冲突写入。新增 `forge import-sessions`（Claude Code/Codex，`--source`/`--since`/`--root`/`--limit`/`--dry-run`/`--json`，来源标记与脱敏）。
+- **Skills 与插件清单（P2-2，`4cca311` 等）**：Skills 支持 `~/.agents/skills`、git 根到 cwd 的 `.agents/skills`、`extra_skill_dirs`、`disabled_skills`；内置 19 个技能（18 个文件技能 + `mcp-config`）。`forge.plugin.json` 支持 Skills/Slash Commands/MCP/受限 Prompt，`official`/`custom`/`local` 三级信任，校验 symlink/junction 逃逸、`bundleSha256` 与加载时复验；项目插件 MCP 需 `/mcp-trust`。新增 `/mcp login <server>`、`mcp-config` 技能与 `mcpLazySchemas` 懒加载。
+- **Managed Policy 与 JSON Hook（P2-3，`db7453b` 等）**：从 Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 加载只读 `policy.json`/`managed.json`；Windows Known Folder + 所有者/ACL 校验，环境变量不可重定向；fail-closed、白黑名单、`approvalFloor`、`forceSandbox`、企业 Rules/Hooks 前置不可绕过。Hook stdout 支持 `decision`、`updatedInput`、`additionalContext` 与 `managed`/`global`/`project` 来源标签，兼容旧退出码/文本。
+- **Linux seccomp + 出口代理（P2-4a，`fee3a27`/`abbd604`）**：纯 Go seccomp-bpf deny 表（ptrace、mount、module、io_uring 等）在 Landlock/容器 `exec` 前安装，失败诚实降级；回环 HTTP/CONNECT/SOCKS5 出口代理按 `host[:port]`/`*.domain` 白名单直连，经 `http_proxy`/`https_proxy`/`all_proxy` 注入并随子进程退出；`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`。**本机 Windows 未在真实 Linux 内核运行端到端测试。**
+- **Windows AppContainer（P2-4b，`2b89f63` / 加固 `649f3c5`，merge `9a8fb53`）**：**本机实测** native 直接执行与 `run_code` 在 AppContainer 下运行；工作区/`ExtraWritable`/私有 temp 可写，cwd 外临时目录读写被拒，无 `internetClient` 时 loopback TCP 被拒（`sandbox_windows_appcontainer_test.go`、`TestRunCodeRealPlanPythonWindows`）。**由 token/ACL 保证**：无用户 SID 使 `%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据默认不可读（M32 人工探测）；未授予 `internetClient` 时 UDP 也不可用（能力推断，无专用 UDP 探针）。MSYS/Git Bash 与 Node.js 仍降级 `jobobject-only`，不满足条件时回退 `restricted-token`；TUI 标签为 `appcontainer (shell: jobobject-only)`。**限制**：AppContainer 下 egress 白名单是 advisory（持有 `internetClient` 可忽略代理直连），只有 `network=true` + allowlist 才注入代理；容器回环经代理需管理员 `CheckNetIsolation LoopbackExempt`。
+
+### 文档与界面
+
+- **i18n（`1fb47a8`）**：补齐 TUI worktree/Plan/idle 与新增 CLI 文案，locale 从 431 条扩到 541 条；`forge --help` 与子命令 usage 仍为中文。
+- **文档同步**：更新 `docs/roadmap-v0.9-plan.md` 的逐项勾选、实测证据与未闭环风险；同步 `docs/eval.md`、`docs/sandbox.md`、`docs/security.md`、`docs/plugins.md`、`docs/skills.md`、`docs/mcp.md`、`docs/agents.md`、`docs/i18n.md`、`docs/index.md`、`docs/README.md` 与 README 的 v0.9 能力、入口与限制。
+
+### 测试（2026-12-13，Windows + Git Bash）
+
+- `CGO_ENABLED=0 go build ./...`、`go vet ./...` 通过。
+- **全仓 `CGO_ENABLED=0 go test ./... -count=1` 通过**：24 个测试包全部 ok（cmd/forge 4.560s、eval 53.986s、runtime 20.250s、tools 19.782s、team 16.708s、security 5.234s、session 6.612s 等），`scripts/docs_site` 无测试文件，整轮 62.8s。
+- 另有 11 个目标包的定向测试通过（tools/runtime/session/plugins/mcpext/config/security/team/eval/i18n/cmd）。
+- 未执行：Linux 实机 seccomp/egress、GitHub Actions、真实打包产物 release smoke、真实模型 `realworld` 与 PTC A/B。
+
+## [0.8.0] — 2026-12-12（v0.8 收尾态，未打 tag）
 
 ### 新增：程序化工具调用（PTC）
 
