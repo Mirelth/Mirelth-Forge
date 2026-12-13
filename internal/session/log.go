@@ -202,11 +202,14 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 	j := t.journal
 	truncateTo := int64(0)
 	if j == nil || j.dir != dir {
-		base := readSnapshotSeq(snapPath)
-		if tail.hasCommit && tail.commitSeq > base {
-			base = tail.commitSeq
+		if tail.hasCommit {
+			// This handle is not backed by the session's committed log (e.g. it was
+			// loaded from legacy <id>.json while another process migrated it).
+			// Re-emitting the whole tree would overwrite the other writer's nodes.
+			return fmt.Errorf("%w（目标目录已存在提交日志，请先加载该会话）", ErrSessionChanged)
 		}
-		if !tail.hasCommit && tail.tailSeq > base {
+		base := readSnapshotSeq(snapPath)
+		if tail.tailSeq > base {
 			base = tail.tailSeq
 		}
 		j = &logJournal{
@@ -733,11 +736,14 @@ func loadLogTree(dataDir, id string) (tree *Tree, ok bool, err error) {
 	_ = dropped
 	appliedEvents, maxEventSeq := filterCommittedEvents(events, tail.commitSeq, tail.hasCommit)
 	applied := replayEvents(tree, appliedEvents)
-	// Logs written before commit records existed may end with a partial batch
-	// (node event persisted, head/branch events lost). Re-derive heads so those
-	// messages are not left orphaned.
+	// Logs written before commit records existed may end with a torn batch. The
+	// only reliable signal is a node event newer than every branch/head event;
+	// a legitimate checkout/rollback writes head/branch events after its nodes,
+	// so it must not be re-derived.
 	if !tail.hasCommit && applied > 0 {
-		deriveHeadsFromNodes(tree)
+		if lastNode, lastHead := lastNodeAndHeadSeq(appliedEvents); lastNode > lastHead {
+			deriveHeadsFromNodes(tree)
+		}
 	}
 	if !restoredFromSnapshot && applied == 0 {
 		return nil, true, fmt.Errorf("会话日志损坏：%s", id)
@@ -927,11 +933,26 @@ func filterCommittedEvents(events []sessionEvent, committedSeq int64, hasCommit 
 	return applied, lastSeq
 }
 
+// lastNodeAndHeadSeq returns the highest seq among node events and among
+// branch/head events in the applied prefix.
+func lastNodeAndHeadSeq(events []sessionEvent) (lastNode, lastHead int64) {
+	for _, ev := range events {
+		switch ev.Type {
+		case eventNode:
+			lastNode = ev.Seq
+		case eventBranch, eventHead:
+			if ev.Seq > lastHead {
+				lastHead = ev.Seq
+			}
+		}
+	}
+	return lastNode, lastHead
+}
+
 // deriveHeadsFromNodes repairs branch heads and HEAD after replaying a
-// pre-commit-record log: if the newest node on a branch descends from the
-// recorded head, the recorded head is stale and is advanced. Legitimate
-// checkouts/rollbacks to older nodes are preserved because those nodes are not
-// descendants of the new head.
+// pre-commit-record log whose last batch ended in a node event (the branch/head
+// events never reached disk). A legitimate checkout/rollback is never re-derived
+// because its head/branch events come after the node events.
 func deriveHeadsFromNodes(t *Tree) {
 	if len(t.Nodes) == 0 {
 		return

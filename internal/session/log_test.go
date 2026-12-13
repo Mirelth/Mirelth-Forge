@@ -631,3 +631,168 @@ func TestConcurrentHandlesRejectStaleSave(t *testing.T) {
 		t.Fatalf("head/branch inconsistent: head=%s branch=%s", final.HeadID, final.Branches["main"])
 	}
 }
+
+// The fixture mirrors a log produced by the pre-commit-record writer (016af28):
+// three appended nodes followed by a legitimate checkout back to n1. Load must
+// keep the rollback; deriving from the newest node would undo it.
+func TestCommitlessRollbackFixturePreservesCheckout(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "commitless-rollback", "events.jsonl"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	dataDir := t.TempDir()
+	id := "rollback-sess"
+	dir := sessionDir(dataDir, id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionEventsPath(dataDir, id), fixture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dataDir, id)
+	if err != nil {
+		t.Fatalf("Load fixture: %v", err)
+	}
+	if loaded.HeadID != "n1" {
+		t.Fatalf("rollback head = %s, want n1 (newest node n3 must not win)", loaded.HeadID)
+	}
+	if loaded.Branches["main"] != "n1" {
+		t.Fatalf("rollback branch head = %s, want n1", loaded.Branches["main"])
+	}
+	if loaded.NodeCount() != 3 {
+		t.Fatalf("nodes = %d, want 3", loaded.NodeCount())
+	}
+	if len(loaded.Order) != 3 || loaded.Order[0] != "n1" || loaded.Order[2] != "n3" {
+		t.Fatalf("order = %v, want [n1 n2 n3]", loaded.Order)
+	}
+	path := loaded.ActivePath()
+	if len(path) != 1 || path[0].Content != "root message" {
+		t.Fatalf("active path after rollback = %+v, want only the root message", path)
+	}
+
+	// Continuing from the rollback keeps history and moves the head forward.
+	loaded.Append("user", "after rollback", "", 0)
+	if err := loaded.Save(dataDir); err != nil {
+		t.Fatalf("Save after rollback: %v", err)
+	}
+	reloaded, err := Load(dataDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.HeadID != "n4" || reloaded.Branches["main"] != "n4" {
+		t.Fatalf("head after append = %s/%s, want n4", reloaded.HeadID, reloaded.Branches["main"])
+	}
+	if reloaded.Nodes["n3"] == nil || !treeContains(reloaded, "third message") {
+		t.Fatal("rolled-back history was lost")
+	}
+	if got := reloaded.ActivePath(); len(got) != 2 || got[1].Content != "after rollback" {
+		t.Fatalf("active path after append = %+v", got)
+	}
+}
+
+func writeLegacySessionFile(t *testing.T, dataDir string, tree *Tree) {
+	t.Helper()
+	raw, err := json.MarshalIndent(tree, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dataDir, "sessions", tree.ID+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A handle loaded from legacy <id>.json must not overwrite a v2 log created by
+// another process between its Load and its first Save.
+func TestLegacyHandleRejectedAfterConcurrentMigration(t *testing.T) {
+	dataDir := t.TempDir()
+	legacy := NewTree(dataDir)
+	legacy.Append("user", "legacy one", "", 0)
+	legacy.Append("assistant", "legacy two", "", 0)
+	writeLegacySessionFile(t, dataDir, legacy)
+
+	stale, err := Load(dataDir, legacy.ID)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	migrator, err := Load(dataDir, legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrator.Append("user", "from-migrator", "", 0)
+	if err := migrator.Save(dataDir); err != nil {
+		t.Fatalf("migrator Save: %v", err)
+	}
+
+	stale.Append("user", "from-stale-legacy", "", 0)
+	err = stale.Save(dataDir)
+	if !errors.Is(err, ErrSessionChanged) {
+		t.Fatalf("legacy handle Save err = %v, want ErrSessionChanged", err)
+	}
+
+	disk, err := Load(dataDir, legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !treeContains(disk, "from-migrator") {
+		t.Fatal("migrator's node was overwritten")
+	}
+	if treeContains(disk, "from-stale-legacy") {
+		t.Fatal("stale legacy handle overwrote the migrated log")
+	}
+	if disk.NodeCount() != 3 {
+		t.Fatalf("nodes after rejected migration = %d, want 3", disk.NodeCount())
+	}
+}
+
+// The node-id guard refuses to persist a node whose id is already committed.
+func TestNodeConflictRejected(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Append("user", "one", "", 0)
+	tree.Append("assistant", "two", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	evPath := sessionEventsPath(dir, tree.ID)
+	before, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupID := loaded.Order[0]
+	dup := *loaded.Nodes[dupID]
+	dup.Content = "conflicting duplicate"
+	loaded.Nodes[dupID] = &dup
+	loaded.Order = append(loaded.Order, dupID)
+
+	err = loaded.Save(dir)
+	if !errors.Is(err, ErrNodeConflict) {
+		t.Fatalf("Save err = %v, want ErrNodeConflict", err)
+	}
+	after, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("conflicting Save wrote %d bytes", after.Size()-before.Size())
+	}
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if treeContains(reloaded, "conflicting duplicate") {
+		t.Fatal("conflicting node reached the log")
+	}
+	if reloaded.NodeCount() != 2 {
+		t.Fatalf("nodes = %d, want 2", reloaded.NodeCount())
+	}
+}
