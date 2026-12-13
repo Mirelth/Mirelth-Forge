@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -220,5 +221,37 @@ func TestBashToolTimeoutHandsOffToBackground(t *testing.T) {
 	list := guard.Tasks.List()
 	if len(list) != 1 || list[0].Status != BGStatusRunning {
 		t.Fatalf("expected one running background task, got %+v", list)
+	}
+}
+
+func TestTaskLogCapsBytesAndWritesMarker(t *testing.T) {
+	cfg := &config.Config{Cwd: t.TempDir(), DataDir: t.TempDir()}
+	tm := newTestTaskManager(t)
+	tm.logMaxBytes = 256
+
+	path := filepath.Join(cfg.Cwd, "large-line.txt")
+	if err := os.WriteFile(path, []byte(strings.Repeat("输出", 700)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := tm.Start(cfg, shellReadCommand(path), false, nil)
+	if err != nil {
+		t.Fatalf("start background task: %v", err)
+	}
+	finished := waitTaskFinished(t, tm, info.ID, 20*time.Second)
+	raw, err := os.ReadFile(finished.LogPath)
+	if err != nil {
+		t.Fatalf("read task log: %v", err)
+	}
+	if !strings.Contains(string(raw), "输出超过单任务日志上限") {
+		t.Fatalf("capped log is missing the truncation marker:\n%s", raw)
+	}
+	if !utf8.Valid(raw) {
+		t.Fatal("capped log split a multi-byte rune")
+	}
+	if max := tm.logMaxBytes + int64(len(bgLogTruncatedMarker)); int64(len(raw)) > max {
+		t.Fatalf("log grew past the cap: %d bytes > %d", len(raw), max)
+	}
+	if strings.Count(string(raw), "输出超过单任务日志上限") != 1 {
+		t.Fatalf("truncation marker should be written once:\n%s", raw)
 	}
 }

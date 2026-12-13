@@ -117,7 +117,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 	// prompt boundary. It only runs on a terminal: piped runs keep the
 	// notifications queued and RunTurn injects them into the next turn.
 	runIdle := func() {
-		if !lastTurnOK || !InteractiveStdin() {
+		if !InteractiveStdin() || !CanRunIdleTurn(eng, lastTurnOK, len(pendingImages)) {
 			return
 		}
 		RunIdleTurns(eng, func(prompt string) bool {

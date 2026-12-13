@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
@@ -27,6 +28,18 @@ func InteractiveStdin() bool {
 		return false
 	}
 	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// CanRunIdleTurn reports whether the plain-line CLI may auto-start a turn at a
+// prompt boundary. The caller already knows stdin is a terminal; this checks the
+// previous turn result, image attachments waiting for the next user message, and
+// Plan mode. Plan mode never starts idle turns because a consumed one-shot cron
+// task could not act — its notification stays queued for a later Build turn.
+func CanRunIdleTurn(eng *Engine, lastTurnOK bool, pendingImages int) bool {
+	if eng == nil || !lastTurnOK || pendingImages > 0 {
+		return false
+	}
+	return eng.Cfg.Mode != config.ModePlan
 }
 
 // FormatIdleNotifications renders a notification block for plain CLI output:

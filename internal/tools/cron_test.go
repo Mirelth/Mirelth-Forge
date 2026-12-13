@@ -228,3 +228,70 @@ func TestCronToolsCreateListDelete(t *testing.T) {
 		t.Fatalf("deleting a missing task should be a tool error: %+v", again)
 	}
 }
+
+func TestParseCronNStepExpandsToFieldMax(t *testing.T) {
+	minuteBits := func(spec string) []int {
+		t.Helper()
+		expr, err := parseCronSchedule(spec)
+		if err != nil {
+			t.Fatalf("%s: %v", spec, err)
+		}
+		var out []int
+		for i := 0; i < 60; i++ {
+			if expr.minute.bits[i] {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	cases := []struct {
+		spec string
+		want []int
+	}{
+		// Standard cron: N/step runs from N to the field max.
+		{"5/10 * * * *", []int{5, 15, 25, 35, 45, 55}},
+		{"58/10 * * * *", []int{58}},
+		{"*/15 * * * *", []int{0, 15, 30, 45}},
+		{"10-30/10 * * * *", []int{10, 20, 30}},
+		// A bare number without a step stays a single value.
+		{"7 * * * *", []int{7}},
+	}
+	for _, tc := range cases {
+		got := minuteBits(tc.spec)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: bits = %v, want %v", tc.spec, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: bits = %v, want %v", tc.spec, got, tc.want)
+			}
+		}
+	}
+
+	expr, err := parseCronSchedule("5/10 * * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextFrom := func(hour, minute int) string {
+		t.Helper()
+		next, ok := expr.next(time.Date(2026, 12, 12, hour, minute, 0, 0, time.Local))
+		if !ok {
+			t.Fatalf("no next run from %02d:%02d", hour, minute)
+		}
+		return next.Format("15:04")
+	}
+	for _, tc := range []struct {
+		hour, minute int
+		want         string
+	}{
+		{9, 4, "09:05"},
+		{9, 5, "09:15"},
+		{9, 35, "09:45"},
+		{9, 50, "09:55"},
+		{9, 55, "10:05"},
+	} {
+		if got := nextFrom(tc.hour, tc.minute); got != tc.want {
+			t.Fatalf("5/10 next after %02d:%02d = %s, want %s", tc.hour, tc.minute, got, tc.want)
+		}
+	}
+}

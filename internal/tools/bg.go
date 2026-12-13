@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -34,6 +35,11 @@ const (
 	bgLogForegroundMaxBytes = 8 << 20
 	// bgLogKeep is how many task logs are retained per data directory.
 	bgLogKeep = 200
+	// bgLogMaxBytes caps a single task log; once reached, further output is
+	// dropped after a marker line so long-running tasks cannot grow unbounded.
+	bgLogMaxBytes int64 = 64 << 20
+	// bgLogTruncatedMarker is written once when a task log hits its cap.
+	bgLogTruncatedMarker = "\n[forge] 输出超过单任务日志上限，后续输出已丢弃\n"
 	// bgCompletionLimit bounds the pending completion-event queue.
 	bgCompletionLimit = 32
 )
@@ -79,6 +85,9 @@ type bgTask struct {
 	cancel  context.CancelFunc
 	logPath string
 	logFile *os.File
+	logMax  int64
+	logSize int64
+	logFull bool
 	buf     []byte
 	notify  bool
 	done    chan struct{}
@@ -88,7 +97,32 @@ func (t *bgTask) appendOutput(chunk []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.logFile != nil {
-		_, _ = t.logFile.Write(chunk)
+		if t.logFull {
+			return
+		}
+		limit := t.logMax
+		if limit <= 0 {
+			limit = bgLogMaxBytes
+		}
+		remaining := limit - t.logSize
+		if remaining <= 0 {
+			t.logFull = true
+			_, _ = t.logFile.WriteString(bgLogTruncatedMarker)
+			return
+		}
+		if int64(len(chunk)) > remaining {
+			cut := int(remaining)
+			for cut > 0 && !utf8.RuneStart(chunk[cut]) {
+				cut--
+			}
+			chunk = chunk[:cut]
+			t.logFull = true
+		}
+		n, _ := t.logFile.Write(chunk)
+		t.logSize += int64(n)
+		if t.logFull {
+			_, _ = t.logFile.WriteString(bgLogTruncatedMarker)
+		}
 		return
 	}
 	t.buf = append(t.buf, chunk...)
@@ -168,6 +202,8 @@ type TaskManager struct {
 	tasks       map[string]*bgTask
 	order       []string
 	completions []BGCompletion
+	// logMaxBytes overrides the per-task log cap; zero uses bgLogMaxBytes.
+	logMaxBytes int64
 }
 
 func NewTaskManager() *TaskManager {
@@ -289,6 +325,7 @@ func (m *TaskManager) startTask(
 		cancel: cancel,
 		notify: notify,
 		done:   make(chan struct{}),
+		logMax: m.logMaxBytes,
 	}
 	task.logPath, task.logFile = openBGLog(cfg.DataDir, id)
 	task.info.LogPath = task.logPath

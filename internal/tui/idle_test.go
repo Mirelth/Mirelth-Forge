@@ -46,8 +46,25 @@ func TestCanStartIdleTurnGuards(t *testing.T) {
 		t.Fatal("a draft the user is typing must block idle starts")
 	}
 	m.Input.Clear()
+
+	m.PendingImages = []string{"shot.png"}
+	if m.CanStartIdleTurn() {
+		t.Fatal("image attachments waiting to be sent must block idle starts")
+	}
+	m.PendingImages = nil
+
 	if !m.CanStartIdleTurn() {
-		t.Fatal("clearing the draft should re-enable idle turns")
+		t.Fatal("clearing the draft and attachments should re-enable idle turns")
+	}
+}
+
+func TestCanWakeIdleHonoursPlanMode(t *testing.T) {
+	m := NewModel(80, 24)
+	if !CanWakeIdle(m, false) {
+		t.Fatal("Build mode with a free UI should allow an idle wake")
+	}
+	if CanWakeIdle(m, true) {
+		t.Fatal("Plan mode must not auto-start idle turns")
 	}
 }
 
@@ -82,7 +99,7 @@ func TestIdleNoticeSummaryCountsSources(t *testing.T) {
 func TestDecideIdleTurn(t *testing.T) {
 	block := "<scheduled-task>\nid: cron-1\nprompt: nightly build\n</scheduled-task>"
 
-	decision := DecideIdleTurn(NewModel(80, 24), block)
+	decision := DecideIdleTurn(NewModel(80, 24), false, block)
 	if !decision.Start {
 		t.Fatal("an idle UI with notifications should start a turn")
 	}
@@ -90,23 +107,33 @@ func TestDecideIdleTurn(t *testing.T) {
 		t.Fatalf("unexpected decision: %+v", decision)
 	}
 
-	if DecideIdleTurn(NewModel(80, 24), "   ").Start {
+	if DecideIdleTurn(NewModel(80, 24), false, "   ").Start {
 		t.Fatal("an empty block must not start a turn")
 	}
 
 	busy := NewModel(80, 24)
 	busy.Streaming = true
-	if DecideIdleTurn(busy, block).Start {
+	if DecideIdleTurn(busy, false, block).Start {
 		t.Fatal("a streaming UI must not start an idle turn")
 	}
 
 	draft := NewModel(80, 24)
 	draft.Input.InsertString("typing")
-	if DecideIdleTurn(draft, block).Start {
+	if DecideIdleTurn(draft, false, block).Start {
 		t.Fatal("a draft must not be preempted by an idle turn")
 	}
 
-	untagged := DecideIdleTurn(NewModel(80, 24), "background output without tags")
+	attached := NewModel(80, 24)
+	attached.PendingImages = []string{"shot.png"}
+	if DecideIdleTurn(attached, false, block).Start {
+		t.Fatal("pending image attachments must not be consumed by an idle turn")
+	}
+
+	if DecideIdleTurn(NewModel(80, 24), true, block).Start {
+		t.Fatal("Plan mode must not start an idle turn")
+	}
+
+	untagged := DecideIdleTurn(NewModel(80, 24), false, "background output without tags")
 	if !untagged.Start || untagged.Block != "background output without tags" {
 		t.Fatalf("untagged payloads must still be delivered: %+v", untagged)
 	}

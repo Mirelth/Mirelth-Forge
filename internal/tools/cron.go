@@ -121,12 +121,14 @@ func parseCronField(expr string, min, max int) (cronField, error) {
 			return f, fmt.Errorf("存在空列表项")
 		}
 		step := 1
+		hasStep := false
 		if idx := strings.IndexByte(part, '/'); idx >= 0 {
 			n, err := strconv.Atoi(part[idx+1:])
 			if err != nil || n <= 0 {
 				return f, fmt.Errorf("步长无效：%q", part)
 			}
 			step = n
+			hasStep = true
 			part = part[:idx]
 		}
 		lo, hi := min, max
@@ -147,6 +149,10 @@ func parseCronField(expr string, min, max int) (cronField, error) {
 				return f, fmt.Errorf("数值无效：%q", part)
 			}
 			lo, hi = v, v
+			if hasStep {
+				// Standard cron: "5/10" means 5,15,25,... up to the field max.
+				hi = max
+			}
 		}
 		if lo < min || hi > max || lo > hi {
 			return f, fmt.Errorf("%q 超出范围 %d-%d", part, min, max)

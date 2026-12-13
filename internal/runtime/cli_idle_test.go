@@ -3,6 +3,8 @@ package runtime
 import (
 	"strings"
 	"testing"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 )
 
 func TestFormatIdleNotifications(t *testing.T) {
@@ -107,5 +109,49 @@ func TestRunIdleTurnsStopsAfterFailedTurn(t *testing.T) {
 	)
 	if started != 0 || reports != 1 {
 		t.Fatalf("a failed turn should stop the idle loop, started=%d reports=%d", started, reports)
+	}
+}
+
+func TestCanRunIdleTurnGuards(t *testing.T) {
+	eng := newCronEngine(t)
+	if !CanRunIdleTurn(eng, true, 0) {
+		t.Fatal("Build mode with a clean prompt should allow idle turns")
+	}
+	if CanRunIdleTurn(eng, false, 0) {
+		t.Fatal("a failed previous turn must block idle turns")
+	}
+	if CanRunIdleTurn(eng, true, 1) {
+		t.Fatal("pending image attachments must block idle turns")
+	}
+	if CanRunIdleTurn(nil, true, 0) {
+		t.Fatal("a nil engine must block idle turns")
+	}
+
+	eng.Cfg.Mode = config.ModePlan
+	if CanRunIdleTurn(eng, true, 0) {
+		t.Fatal("Plan mode must block idle turns")
+	}
+	eng.Cfg.Mode = config.ModeBuild
+	if !CanRunIdleTurn(eng, true, 0) {
+		t.Fatal("returning to Build mode should re-enable idle turns")
+	}
+}
+
+func TestPlanModeLeavesNotificationsQueued(t *testing.T) {
+	eng := newCronEngine(t)
+	info, err := eng.Tasks.Start(&eng.Cfg, "echo cli-plan-marker", false, nil)
+	if err != nil {
+		t.Fatalf("start background task: %v", err)
+	}
+	waitBackgroundExit(t, eng, info.ID)
+
+	eng.Cfg.Mode = config.ModePlan
+	if CanRunIdleTurn(eng, true, 0) {
+		t.Fatal("Plan mode must refuse idle turns")
+	}
+	// The CLI checks the gate before draining, so the notification must still be
+	// queued for a later Build-mode turn.
+	if block := eng.TakeIdleNotifications(); !strings.Contains(block, "cli-plan-marker") {
+		t.Fatalf("the Plan-mode gate consumed the notification:\n%s", block)
 	}
 }

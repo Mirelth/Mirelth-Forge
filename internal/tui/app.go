@@ -640,10 +640,11 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		case idleTickMsg:
 			needRender = false
-			if !m.CanStartIdleTurn() {
+			planMode := eng.Cfg.Mode == config.ModePlan
+			if !CanWakeIdle(m, planMode) {
 				break
 			}
-			if decision := DecideIdleTurn(m, eng.TakeIdleNotifications()); decision.Start {
+			if decision := DecideIdleTurn(m, planMode, eng.TakeIdleNotifications()); decision.Start {
 				m.AppendEntry(RoleNotice, decision.Title, decision.Summary)
 				startTurnWithDisplay(decision.Block, false)
 				immediateRender = true
