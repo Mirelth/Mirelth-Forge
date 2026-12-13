@@ -63,6 +63,23 @@ func TestPromptNameRejectsPathTraversal(t *testing.T) {
 	}
 }
 
+func TestBasePromptGuidesRunCodeToBatchOnly(t *testing.T) {
+	for _, want := range []string{
+		"run_code",
+		"multi-file batch",
+		"tools.parallel",
+		"store/load",
+		"single read/write/edit/search",
+		"native tool directly",
+		"never wrap one native call",
+		"syntax errors",
+	} {
+		if !strings.Contains(basePrompt, want) {
+			t.Fatalf("basePrompt is missing run_code guidance %q", want)
+		}
+	}
+}
+
 func TestBuildSystemPromptComposesModeAgentSurface(t *testing.T) {
 	base := config.Config{Cwd: t.TempDir(), DataDir: t.TempDir(), Mode: config.ModeBuild}
 	plan := base

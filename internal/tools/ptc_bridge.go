@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -26,6 +27,48 @@ func truncatePTCMessage(s string) string {
 	return s
 }
 
+// PTCUsageSnapshot separates the two call layers an A/B run must report:
+// model-issued run_code invocations and the tools.* calls the sandbox bridges
+// back into Forge. One program can contain many bridged calls, so counting
+// only tool calls (or only run_code calls) hides whether PTC batched anything.
+type PTCUsageSnapshot struct {
+	// RunCodeCalls counts model-initiated run_code invocations that reached PTC.
+	RunCodeCalls int
+	// BridgedCalls counts tools.* calls actually executed through the bridge.
+	BridgedCalls int
+	// FailedBridgedCalls is the subset of BridgedCalls that returned an error.
+	FailedBridgedCalls int
+	// ParallelBatches counts tools.parallel batches that were accepted and run.
+	ParallelBatches int
+}
+
+// ptcUsage is the per-run_code-instance counter behind PTCUsageSnapshot. It
+// lives with the tool instance for the session; no package-global state.
+type ptcUsage struct {
+	runCodeCalls       atomic.Int64
+	bridgedCalls       atomic.Int64
+	failedBridgedCalls atomic.Int64
+	parallelBatches    atomic.Int64
+}
+
+func (u *ptcUsage) snapshot() PTCUsageSnapshot {
+	if u == nil {
+		return PTCUsageSnapshot{}
+	}
+	return PTCUsageSnapshot{
+		RunCodeCalls:       int(u.runCodeCalls.Load()),
+		BridgedCalls:       int(u.bridgedCalls.Load()),
+		FailedBridgedCalls: int(u.failedBridgedCalls.Load()),
+		ParallelBatches:    int(u.parallelBatches.Load()),
+	}
+}
+
+func (u *ptcUsage) addParallelBatches(n int) {
+	if u != nil && n > 0 {
+		u.parallelBatches.Add(int64(n))
+	}
+}
+
 // ptcReadOnlyTools may run concurrently inside tools.parallel. Write/exec/
 // network tools stay serial so approvals and snapshots keep a deterministic
 // order.
@@ -41,6 +84,7 @@ type ptcRegistryExecutor struct {
 	reg   *synth.ToolRegistry
 	guard *Guard
 	names []string
+	usage *ptcUsage
 }
 
 // newPTCExecutor builds the guarded tool registry for one run_code tool
@@ -69,10 +113,18 @@ func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 		}
 		names = append(names, bt.name)
 	}
-	return &ptcRegistryExecutor{reg: reg, guard: guard, names: names}
+	return &ptcRegistryExecutor{reg: reg, guard: guard, names: names, usage: &ptcUsage{}}
 }
 
 func (e *ptcRegistryExecutor) Names() []string { return e.names }
+
+// UsageSnapshot reports the session counters for this run_code instance.
+func (e *ptcRegistryExecutor) UsageSnapshot() PTCUsageSnapshot {
+	if e == nil {
+		return PTCUsageSnapshot{}
+	}
+	return e.usage.snapshot()
+}
 
 // ReadOnly gates tools.parallel. In approval=all every call needs a human
 // prompt, and concurrent prompts from worker goroutines would race the
@@ -100,12 +152,18 @@ func (e *ptcRegistryExecutor) Execute(ctx context.Context, name string, args map
 	if err != nil {
 		return ptc.ToolResult{Content: "工具参数序列化失败：" + err.Error(), IsError: true}
 	}
+	e.usage.bridgedCalls.Add(1)
 	res, err := tool.Execute(ctx, raw)
 	if err != nil {
+		e.usage.failedBridgedCalls.Add(1)
 		return ptc.ToolResult{Content: err.Error(), IsError: true}
 	}
 	if res == nil {
+		e.usage.failedBridgedCalls.Add(1)
 		return ptc.ToolResult{Content: "工具 " + name + " 没有返回结果", IsError: true}
+	}
+	if res.IsError {
+		e.usage.failedBridgedCalls.Add(1)
 	}
 	return ptc.ToolResult{Content: res.Content, IsError: res.IsError}
 }
@@ -113,10 +171,24 @@ func (e *ptcRegistryExecutor) Execute(ctx context.Context, name string, args map
 // runJSPTC executes source in the in-process JS sandbox and formats the result
 // for the model. Resource limits surface as explicit markers and an error
 // result so the model never assumes a partially-run script finished.
+//
+// The result header reports both call layers: the cumulative model-issued
+// run_code sequence number and the bridge calls this program actually made.
+// Seeing "run_code 第 N 次" is a self-correction signal: repeated wrappers
+// around single tool calls are the documented anti-pattern.
 func runJSPTC(ctx context.Context, code string, timeout int, exec ptc.Executor) *synth.ToolResult {
+	usage := ptcUsageOf(exec)
+	var runCodeCall int64
+	if usage != nil {
+		runCodeCall = usage.runCodeCalls.Add(1)
+	}
 	lim := ptc.DefaultLimits()
 	lim.Timeout = time.Duration(timeout) * time.Second
 	res, err := ptc.Run(ctx, code, exec, lim)
+	prefix := "[language=javascript ptc] "
+	if runCodeCall > 0 {
+		prefix = fmt.Sprintf("[language=javascript ptc] run_code 第 %d 次；", runCodeCall)
+	}
 	if err != nil {
 		if le, ok := ptc.IsLimit(err); ok {
 			label := "已终止 VM"
@@ -136,14 +208,36 @@ func runJSPTC(ctx context.Context, code string, timeout int, exec ptc.Executor) 
 			default:
 				label = "[" + string(le.Kind) + "，已终止]"
 			}
-			return synth.NewToolErrorResult(truncatePTCMessage(fmt.Sprintf("[language=javascript ptc] %s %s\n请勿假定脚本已完整执行。", label, le.Detail)))
+			return synth.NewToolErrorResult(truncatePTCMessage(fmt.Sprintf("%s%s %s\n请勿假定脚本已完整执行。", prefix, label, le.Detail)))
 		}
-		return synth.NewToolErrorResult(truncatePTCMessage("[language=javascript ptc] [js error] " + err.Error()))
+		msg := prefix + "[js error] " + err.Error()
+		if strings.Contains(err.Error(), "SyntaxError") {
+			msg += "\n提示：这是脚本语法错误。单次读/写/编辑/搜索请直接使用原生工具；批量脚本请修正一次后重试，不要反复试错。"
+		}
+		return synth.NewToolErrorResult(truncatePTCMessage(msg))
+	}
+	if usage != nil {
+		usage.addParallelBatches(res.ParallelBatches)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[language=javascript ptc] 工具调用 %d 次，耗时 %s", res.ToolCalls, res.Duration.Round(time.Millisecond))
+	if runCodeCall > 0 {
+		fmt.Fprintf(&sb, "[language=javascript ptc] run_code 第 %d 次；本次内部桥接调用 %d 次（失败 %d，parallel %d 批），耗时 %s",
+			runCodeCall, res.ToolCalls, res.FailedToolCalls, res.ParallelBatches, res.Duration.Round(time.Millisecond))
+	} else {
+		fmt.Fprintf(&sb, "[language=javascript ptc] 本次内部桥接调用 %d 次（失败 %d，parallel %d 批），耗时 %s",
+			res.ToolCalls, res.FailedToolCalls, res.ParallelBatches, res.Duration.Round(time.Millisecond))
+	}
 	if res.Output != "" {
 		sb.WriteString("\n" + res.Output)
 	}
 	return synth.NewToolResult(sb.String())
+}
+
+// ptcUsageOf returns the counters for the registry-backed executor. Test
+// executors without counters simply omit the model-sequence label.
+func ptcUsageOf(exec ptc.Executor) *ptcUsage {
+	if e, ok := exec.(*ptcRegistryExecutor); ok {
+		return e.usage
+	}
+	return nil
 }

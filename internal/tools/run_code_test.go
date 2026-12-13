@@ -374,8 +374,11 @@ func TestRunCodeJavaScriptBridgesToolsWithoutHostInterpreter(t *testing.T) {
 	if !strings.Contains(res.Content, "[language=javascript ptc]") {
 		t.Fatalf("missing PTC marker: %s", res.Content)
 	}
-	if !strings.Contains(res.Content, "工具调用 1 次") {
-		t.Fatalf("tool call count missing: %s", res.Content)
+	if !strings.Contains(res.Content, "内部桥接调用 1 次") {
+		t.Fatalf("bridge call count missing: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "run_code 第 1 次") {
+		t.Fatalf("model run_code sequence missing: %s", res.Content)
 	}
 	if prompts != 0 {
 		t.Fatalf("read-only tools inside PTC must not require approval, got %d prompt(s)", prompts)
@@ -442,6 +445,24 @@ Promise.all([
 	}
 }
 
+func TestRunCodeJavaScriptSyntaxErrorSuggestsFallback(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	tool := jsPTCTestTool(&cfg, guard)
+
+	res := executeRunCodeLang(t, tool, "javascript", `tools.read_file({path: "a.txt"`, 0)
+	if !res.IsError || !strings.Contains(res.Content, "SyntaxError") {
+		t.Fatalf("syntax error not surfaced: %+v", res)
+	}
+	if !strings.Contains(res.Content, "单次读/写/编辑/搜索请直接使用原生工具") ||
+		!strings.Contains(res.Content, "不要反复试错") {
+		t.Fatalf("syntax error hint missing: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "run_code 第 1 次") {
+		t.Fatalf("failed program must still be counted as a model run_code call: %s", res.Content)
+	}
+}
+
 func TestRunCodeJavaScriptTimeout(t *testing.T) {
 	cfg := runCodeTestConfig(t, config.ApprovalWrites)
 	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
@@ -474,6 +495,9 @@ func TestRunCodeJavaScriptDescriptionStatesPTCBoundary(t *testing.T) {
 		"审批策略",
 		"写前快照",
 		"16KB",
+		"不适用（直接调用原生工具）",
+		"不要为了“统一入口”用 run_code 包一层",
+		"遇到语法错误时修正一次或改回原生工具",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("description missing %q: %s", want, desc)

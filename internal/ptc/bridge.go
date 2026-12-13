@@ -24,9 +24,11 @@ type bridge struct {
 	store    *valueStore
 	activity *toolActivity
 
-	calls     atomic.Int64
-	truncated atomic.Bool
-	limit     atomic.Value // *LimitError
+	calls           atomic.Int64
+	failed          atomic.Int64
+	parallelBatches atomic.Int64
+	truncated       atomic.Bool
+	limit           atomic.Value // *LimitError
 
 	mu       sync.Mutex
 	console  strings.Builder
@@ -178,6 +180,7 @@ func (b *bridge) invoke(name string, args map[string]any, opts callOpts) goja.Va
 	}
 	content := b.truncateResult(name, res.Content)
 	if res.IsError {
+		b.failed.Add(1)
 		// A failed tool must never read as success: even when the caller asked
 		// for {store}, keep the JS error semantics and only cache the full text.
 		if opts.Store != "" {
@@ -328,6 +331,7 @@ func (b *bridge) parallel(call goja.FunctionCall) goja.Value {
 		}
 		items = append(items, parallelItem{name: name, args: args})
 	}
+	b.parallelBatches.Add(1)
 
 	results := make([]parallelResult, len(items))
 	sem := make(chan struct{}, b.lim.MaxParallel)
@@ -352,6 +356,7 @@ func (b *bridge) parallel(call goja.FunctionCall) goja.Value {
 				return
 			}
 			if res.IsError {
+				b.failed.Add(1)
 				results[i] = parallelResult{err: res.Content}
 				return
 			}
