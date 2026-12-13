@@ -99,18 +99,27 @@ func TestWindowsShellPlanDegradesToJobObject(t *testing.T) {
 	}
 }
 
-func TestWindowsNativePlanIsWriteIsolated(t *testing.T) {
+func TestWindowsNativePlanUsesStrongestLevel(t *testing.T) {
 	exe := windowsCmdExe(t)
 	inside := t.TempDir()
 	plan := PlanSandbox(quotedArgv(exe, "/c", "echo hi"), SandboxOptions{Cwd: inside})
+	if windowsAppContainerAvailable() {
+		if plan.Kind != SandboxAppContainer || plan.File == "" {
+			t.Fatalf("native plan must use AppContainer when available: %+v", plan)
+		}
+		if !plan.WriteIsolated() || !plan.HasRealIsolation() {
+			t.Fatalf("AppContainer must report read/write isolation: %+v", plan)
+		}
+		if !strings.Contains(plan.Note, "网络默认关闭") {
+			t.Fatalf("note must document default network-off: %q", plan.Note)
+		}
+		return
+	}
 	if plan.Kind != SandboxRestrictedToken || plan.File == "" {
-		t.Fatalf("native plan must use the write-isolated wrapper: %+v", plan)
+		t.Fatalf("without AppContainer the write-isolated token is the fallback: %+v", plan)
 	}
-	if !plan.WriteIsolated() {
-		t.Fatal("native plan must report write isolation")
-	}
-	if plan.HasRealIsolation() {
-		t.Fatal("write-only isolation must keep the approval gate")
+	if !plan.WriteIsolated() || plan.HasRealIsolation() {
+		t.Fatalf("restricted token is write-only: %+v", plan)
 	}
 	if !strings.Contains(plan.Note, "Everyone 可写目录仍可写") {
 		t.Fatalf("note must document the Everyone-writable boundary: %q", plan.Note)
@@ -170,7 +179,7 @@ func TestWindowsSandboxRunsChildWithWriteIsolation(t *testing.T) {
 	_ = os.Remove(probe)
 
 	exe := windowsCmdExe(t)
-	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>inside.txt && echo %TEMP%>temp.txt"), SandboxOptions{Cwd: inside})
+	plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo ok>inside.txt && echo %TEMP%>temp.txt"}, SandboxOptions{Cwd: inside})
 	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable on this host: %s (%s)", plan.Kind, plan.Note)
 	}
@@ -188,7 +197,7 @@ func TestWindowsSandboxRunsChildWithWriteIsolation(t *testing.T) {
 		t.Fatalf("child TMP/TEMP must point at the private sandbox temp dir: %q err=%v", tmp, err)
 	}
 
-	outsidePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo nope>"+outsideFile), SandboxOptions{Cwd: inside})
+	outsidePlan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo nope>" + outsideFile}, SandboxOptions{Cwd: inside})
 	out, err = runSandboxPlan(t, outsidePlan, inside)
 	if err == nil {
 		t.Fatalf("write outside writable roots must fail, got success: %s", out)
@@ -224,7 +233,7 @@ func TestWindowsEveryoneWritableEscapeIsDocumented(t *testing.T) {
 
 	exe := windowsCmdExe(t)
 	target := filepath.Join(outside, "everyone.txt")
-	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo x>"+target), SandboxOptions{Cwd: inside})
+	plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo x>" + target}, SandboxOptions{Cwd: inside})
 	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
 	}
@@ -266,7 +275,7 @@ func TestWindowsSandboxHandlesOwnerOnlyDACL(t *testing.T) {
 	}
 
 	exe := windowsCmdExe(t)
-	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>inside.txt"), SandboxOptions{Cwd: dir})
+	plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo ok>inside.txt"}, SandboxOptions{Cwd: dir})
 	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
 	}
@@ -282,7 +291,7 @@ func TestWindowsSandboxHandlesOwnerOnlyDACL(t *testing.T) {
 func TestWindowsSandboxConcurrentCommands(t *testing.T) {
 	inside := t.TempDir()
 	exe := windowsCmdExe(t)
-	if plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok"), SandboxOptions{Cwd: inside}); plan.Kind != SandboxRestrictedToken {
+	if plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo ok"}, SandboxOptions{Cwd: inside}); plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
 	}
 	var wg sync.WaitGroup
@@ -291,8 +300,8 @@ func TestWindowsSandboxConcurrentCommands(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c",
-				fmt.Sprintf("echo ok>marker-%d.txt", i)), SandboxOptions{Cwd: inside})
+			plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c",
+				fmt.Sprintf("echo ok>marker-%d.txt", i)}, SandboxOptions{Cwd: inside})
 			child := exec.Command(plan.File, plan.Args...)
 			child.Dir = inside
 			out, err := child.CombinedOutput()
@@ -321,11 +330,24 @@ func TestWindowsSandboxConcurrentCommands(t *testing.T) {
 }
 
 func TestDetectSandboxWindowsIsHonest(t *testing.T) {
-	if kind := DetectSandbox(); kind != SandboxJobObject {
-		t.Fatalf("shell-level detection kind=%s, want jobobject-only", kind)
+	want := SandboxJobObject
+	if windowsAppContainerAvailable() {
+		want = SandboxAppContainer
+	} else if windowsSandboxAvailable() {
+		want = SandboxRestrictedToken
 	}
-	if label := SandboxStatusLabel(); label != "jobobject-only" {
-		t.Fatalf("status label=%q, want jobobject-only", label)
+	kind := DetectSandbox()
+	if kind != want {
+		t.Fatalf("detection kind=%s, want %s", kind, want)
+	}
+	wantLabel := string(want)
+	if want == SandboxAppContainer || want == SandboxRestrictedToken {
+		wantLabel += windowsShellDegradedSuffix
+	}
+	label := SandboxStatusLabel()
+	t.Logf("probe: detect=%s label=%q", kind, label)
+	if label != wantLabel {
+		t.Fatalf("status label=%q, want %q", label, wantLabel)
 	}
 	shellPlan := PlanSandbox("ls -la", SandboxOptions{Cwd: t.TempDir()})
 	if shellPlan.File != "" || shellPlan.HasRealIsolation() || shellPlan.WriteIsolated() {
@@ -336,7 +358,7 @@ func TestDetectSandboxWindowsIsHonest(t *testing.T) {
 func TestWindowsSandboxCommandLatency(t *testing.T) {
 	inside := t.TempDir()
 	exe := windowsCmdExe(t)
-	plan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>latency.txt"), SandboxOptions{Cwd: inside})
+	plan := planRestrictedTokenSandboxArgv([]string{exe, "/d", "/v:off", "/c", "echo ok>latency.txt"}, SandboxOptions{Cwd: inside})
 	if plan.Kind != SandboxRestrictedToken {
 		t.Skipf("restricted-token sandbox unavailable: %s", plan.Kind)
 	}
@@ -501,8 +523,8 @@ func TestWindowsBashPlanDegradesToJobObject(t *testing.T) {
 	if plan.Kind != SandboxJobObject || plan.File != "" || plan.WriteIsolated() || plan.HasRealIsolation() {
 		t.Fatalf("MSYS bash must degrade to jobobject-only: %+v", plan)
 	}
-	if !strings.Contains(plan.Note, "0xC0000142") {
-		t.Fatalf("bash plan note must explain the crash: %q", plan.Note)
+	if !strings.Contains(plan.Note, "MSYS") || !strings.Contains(plan.Note, "降级") {
+		t.Fatalf("bash plan note must explain the MSYS degradation: %q", plan.Note)
 	}
 }
 

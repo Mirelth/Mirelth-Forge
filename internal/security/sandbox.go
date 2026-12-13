@@ -32,6 +32,11 @@ const (
 	// write-restricted token plus a per-user capability SID granted on the
 	// writable roots. Writes outside cwd/temp are denied by the ACL check.
 	SandboxRestrictedToken SandboxKind = "restricted-token"
+	// SandboxAppContainer is the Windows read/write/network isolation level: a
+	// per-user AppContainer token (no user SID, so the user's sensitive
+	// directories are unreadable) with ACL grants for the workspace and, unless
+	// internetClient is granted, no network at all.
+	SandboxAppContainer SandboxKind = "appcontainer"
 	// SandboxJobObject only cleans up the process tree; it isolates nothing.
 	SandboxJobObject   SandboxKind = "jobobject-only"
 	SandboxUnsupported SandboxKind = "unsupported"
@@ -76,6 +81,11 @@ func (p SandboxPlan) HasRealIsolation() bool {
 		return p.File != ""
 	case SandboxLandlock:
 		return p.File != "" && landlockApprovalFree(landlockABI(), p.Network)
+	case SandboxAppContainer:
+		// Reads, writes and (without internetClient) the network are enforced by
+		// the token. A caller that explicitly allowed the network removed the
+		// network part on purpose, exactly like the Landlock network=true path.
+		return p.File != ""
 	}
 	return false
 }
@@ -84,7 +94,7 @@ func (p SandboxPlan) HasRealIsolation() bool {
 // a real OS mechanism (seatbelt/bwrap/landlock rules, or the Windows token ACL).
 func (p SandboxPlan) WriteIsolated() bool {
 	switch p.Kind {
-	case SandboxSeatbelt, SandboxBubblewrap, SandboxLandlock, SandboxRestrictedToken:
+	case SandboxSeatbelt, SandboxBubblewrap, SandboxLandlock, SandboxRestrictedToken, SandboxAppContainer:
 		return p.File != ""
 	}
 	return false
@@ -111,6 +121,15 @@ func (p SandboxPlan) Label() string {
 		}
 		if p.EgressProxy {
 			parts = append(parts, "egress")
+		}
+		return strings.Join(parts, "+")
+	case SandboxAppContainer:
+		parts := []string{"appcontainer"}
+		if !p.Network {
+			parts = append(parts, "net-off")
+		}
+		if p.EgressProxy {
+			parts = append(parts, "proxy")
 		}
 		return strings.Join(parts, "+")
 	}
@@ -204,14 +223,19 @@ var (
 	detectedSandbox SandboxKind
 )
 
-// SandboxStatusLabel renders the level shown in the TUI: the mechanism plus the
-// default network policy (commands request network explicitly; the default is
-// denied) and every layer that really applies. Levels that cannot mediate the
-// whole network say so by omitting the suffix: Landlock only restricts TCP, so
-// it never renders as net-off.
+// SandboxStatusLabel renders the level shown in the TUI. It names both the
+// strongest level the host can apply and the level shell commands actually get:
+// on Windows the bash/bg tools pass raw command strings, so they always degrade
+// to jobobject-only while native direct-argv execution (run_code) gets the host
+// maximum. Claiming only "appcontainer" would overstate the badge.
 func SandboxStatusLabel() string {
 	return sandboxStatusLabelFor(DetectSandbox(), seccompFilterAvailable())
 }
+
+// windowsShellDegradedSuffix is the per-shell truth on Windows: raw shell
+// commands (bash/bg) are not wrapped in either container because the security
+// layer receives only the command string, not the interpreter path.
+const windowsShellDegradedSuffix = " (shell: jobobject-only)"
 
 // sandboxStatusLabelFor builds the badge for one detected kind. seccomp is a
 // parameter so the label logic stays testable without a probe.
@@ -234,6 +258,8 @@ func sandboxStatusLabelFor(kind SandboxKind, seccomp bool) string {
 		}
 		parts = append(parts, "egress")
 		return strings.Join(parts, "+")
+	case SandboxAppContainer, SandboxRestrictedToken:
+		return string(kind) + windowsShellDegradedSuffix
 	default:
 		return string(kind)
 	}

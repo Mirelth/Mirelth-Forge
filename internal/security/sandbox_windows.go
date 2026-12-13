@@ -3,6 +3,7 @@
 package security
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -122,12 +124,49 @@ func decodeDACL(sd *windows.SECURITY_DESCRIPTOR) string {
 	return sd.String()
 }
 
+// windowsACLTrustee builds an ACE trustee for a SID.
+func windowsACLTrustee(s *windows.SID) windows.TRUSTEE {
+	return windows.TRUSTEE{
+		TrusteeForm:  windows.TRUSTEE_IS_SID,
+		TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+		TrusteeValue: windows.TrusteeValueFromSID(s),
+	}
+}
+
+// windowsACLContains reports whether the DACL already has an ACE for sid.
+func windowsACLContains(path string, sid *windows.SID) bool {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return false
+	}
+	return strings.Contains(decodeDACL(sd), sid.String())
+}
+
+// windowsGrantACL merges explicit ACEs into path's DACL. The grants are
+// idempotent and never rolled back: a restore would race with concurrently
+// running sandboxed commands and revoke their access.
+func windowsGrantACL(path string, entries []windows.EXPLICIT_ACCESS) error {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return fmt.Errorf("读取 DACL 失败：%w", err)
+	}
+	existing, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	merged, err := windows.ACLFromEntries(entries, existing)
+	if err != nil {
+		return fmt.Errorf("构造 ACL 失败：%w", err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, merged, nil); err != nil {
+		return fmt.Errorf("写入 DACL 失败：%w", err)
+	}
+	return nil
+}
+
 // windowsEnsureWriteACL grants the sandbox SID (write check) and the current
 // user (normal check on OWNER RIGHTS-only directories such as Python's
-// tempfile output) on path. Grants are idempotent and never rolled back: a
-// restore would race with concurrently running sandboxed commands and revoke
-// their access. The ACE stays behind, but it only grants the private capability
-// SID (plus the user's own SID) on the sandboxed roots.
+// tempfile output) on path.
 func windowsEnsureWriteACL(path string, sid *windows.SID) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -140,46 +179,184 @@ func windowsEnsureWriteACL(path string, sid *windows.SID) error {
 	if err != nil {
 		return err
 	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if windowsACLContains(path, sid) && windowsACLContains(path, userSID) {
+		return nil
+	}
+	rights := windows.ACCESS_MASK(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE | windows.DELETE)
+	return windowsGrantACL(path, []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: rights,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+			Trustee:           windowsACLTrustee(sid),
+		},
+		{
+			AccessPermissions: rights,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+			Trustee:           windowsACLTrustee(userSID),
+		},
+	})
+}
+
+// windowsEnsureReadACL grants read/execute on an interpreter install root so
+// the AppContainer can load it. It is used only for roots outside SystemRoot
+// and Program Files, which already allow ALL APPLICATION PACKAGES.
+func windowsEnsureReadACL(path string, sid *windows.SID) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s 不是目录", path)
+	}
+	if windowsACLContains(path, sid) {
+		return nil
+	}
+	rights := windows.ACCESS_MASK(windows.GENERIC_READ | windows.GENERIC_EXECUTE)
+	return windowsGrantACL(path, []windows.EXPLICIT_ACCESS{{
+		AccessPermissions: rights,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+		Trustee:           windowsACLTrustee(sid),
+	}})
+}
+
+// windowsEnsureTraverseACL grants this folder only (no inheritance) the right
+// to walk through it. Without it the AppContainer cannot reach a granted
+// workspace whose ancestors are user-private.
+//
+// The ACE is written with SetKernelObjectSecurity instead of
+// SetNamedSecurityInfo: the latter propagates every inheritable ACE to the
+// whole subtree, which takes minutes on a user profile and would needlessly
+// rewrite every child object. A non-inheriting ACE has nothing to propagate.
+func windowsEnsureTraverseACL(path string, sid *windows.SID) error {
+	if windowsACLContains(path, sid) {
+		return nil
+	}
+	rights := windows.ACCESS_MASK(windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	entry := windows.EXPLICIT_ACCESS{
+		AccessPermissions: rights,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.NO_INHERITANCE,
+		Trustee:           windowsACLTrustee(sid),
+	}
+	return windowsSetDACLNoPropagate(path, []windows.EXPLICIT_ACCESS{entry})
+}
+
+// windowsACLSize reads ACL.AclSize (BYTE, BYTE, WORD, ...).
+func windowsACLSize(acl *windows.ACL) uint16 {
+	return *(*uint16)(unsafe.Pointer(uintptr(unsafe.Pointer(acl)) + 2))
+}
+
+// windowsSetDACLNoPropagate merges entries into path's DACL through a
+// self-relative security descriptor and SetKernelObjectSecurity. The handle
+// itself advances no inheritance; existing inherited ACEs on children stay as
+// they are, which is exactly what a non-inheriting ACE needs.
+func windowsSetDACLNoPropagate(path string, entries []windows.EXPLICIT_ACCESS) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name,
+		windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil || sd == nil {
 		return fmt.Errorf("读取 DACL 失败：%w", err)
-	}
-	sddl := decodeDACL(sd)
-	if strings.Contains(sddl, sid.String()) && strings.Contains(sddl, userSID.String()) {
-		return nil
 	}
 	existing, _, err := sd.DACL()
 	if err != nil {
 		return err
 	}
-	rights := windows.ACCESS_MASK(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.GENERIC_EXECUTE | windows.DELETE)
-	trustee := func(s *windows.SID) windows.TRUSTEE {
-		return windows.TRUSTEE{
-			TrusteeForm:  windows.TRUSTEE_IS_SID,
-			TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
-			TrusteeValue: windows.TrusteeValueFromSID(s),
-		}
-	}
-	entries := []windows.EXPLICIT_ACCESS{
-		{
-			AccessPermissions: rights,
-			AccessMode:        windows.GRANT_ACCESS,
-			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-			Trustee:           trustee(sid),
-		},
-		{
-			AccessPermissions: rights,
-			AccessMode:        windows.GRANT_ACCESS,
-			Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-			Trustee:           trustee(userSID),
-		},
-	}
 	merged, err := windows.ACLFromEntries(entries, existing)
 	if err != nil {
 		return fmt.Errorf("构造 ACL 失败：%w", err)
 	}
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, merged, nil); err != nil {
+	aclBytes := unsafe.Slice((*byte)(unsafe.Pointer(merged)), int(windowsACLSize(merged)))
+	relative := make([]byte, 20+len(aclBytes))
+	relative[0] = 1                                     // SECURITY_DESCRIPTOR_RELATIVE revision
+	binary.LittleEndian.PutUint16(relative[2:], 0x8000) // SE_SELF_RELATIVE
+	binary.LittleEndian.PutUint32(relative[16:], 20)    // DACL offset
+	copy(relative[20:], aclBytes)
+	if err := windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION,
+		(*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&relative[0]))); err != nil {
 		return fmt.Errorf("写入 DACL 失败：%w", err)
+	}
+	return nil
+}
+
+// windowsACLHasBroadAccess reports whether an object already grants a SID that
+// is present in every AppContainer token, making a private traverse grant
+// unnecessary. SDDL renders well-known SIDs with aliases (WD, BU, AC), so both
+// forms are checked.
+func windowsACLHasBroadAccess(path string) bool {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return false
+	}
+	sddl := decodeDACL(sd)
+	for _, ace := range strings.Split(sddl, "(") {
+		if !strings.HasPrefix(ace, "A;") {
+			continue
+		}
+		ace, _, _ = strings.Cut(ace, ")")
+		for _, trustee := range []string{";WD", ";BU", ";AC", ";" + everyoneSID, ";S-1-5-32-545", ";" + appContainerAllPackagesSID} {
+			if strings.HasSuffix(ace, trustee) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// windowsAncestorDirs returns every parent directory of target, root first.
+func windowsAncestorDirs(target string) []string {
+	var chain []string
+	dir := filepath.Dir(filepath.Clean(target))
+	for {
+		chain = append(chain, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
+}
+
+// windowsCanTraverseChain is the non-mutating planning check: every ancestor is
+// either already reachable (container SID or a broad SID) or has an editable
+// DACL the wrapper can grant on.
+func windowsCanTraverseChain(target string, sid *windows.SID) error {
+	for _, dir := range windowsAncestorDirs(target) {
+		if windowsACLContains(dir, sid) || windowsACLHasBroadAccess(dir) {
+			continue
+		}
+		if err := windowsCanEditDACL(dir); err != nil {
+			return fmt.Errorf("无法为 %s 授予 AppContainer 遍历权限：%w", dir, err)
+		}
+	}
+	return nil
+}
+
+// windowsEnsureTraverseChain makes target reachable from the volume root.
+func windowsEnsureTraverseChain(target string, sid *windows.SID) error {
+	for _, dir := range windowsAncestorDirs(target) {
+		if windowsACLContains(dir, sid) || windowsACLHasBroadAccess(dir) {
+			continue
+		}
+		if err := windowsEnsureTraverseACL(dir, sid); err != nil {
+			return fmt.Errorf("无法为 %s 授予 AppContainer 遍历权限：%w", dir, err)
+		}
 	}
 	return nil
 }
@@ -422,26 +599,58 @@ func windowsRuntimeDegradePlan(reason string) SandboxPlan {
 	}
 }
 
-// detectSandboxKind reports the level used by shell commands. The Windows
-// write-restricted token breaks Git Bash/MSYS binaries (0xC0000142) and the
-// default shell is Git Bash, so shell commands honestly degrade to
-// jobobject-only; only native direct-argv execution (run_code) uses the token.
-func detectSandboxKind() SandboxKind { return SandboxJobObject }
-
-func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
-	if argv, ok := ParsePosixSingleQuotedArgv(command); ok && len(argv) > 0 && windowsRestrictedTokenUnsupported(argv[0]) {
-		return windowsRuntimeDegradePlan(windowsUnsupportedReason(argv[0]))
-	}
-	if argv, ok := windowsNativeArgv(command); ok {
-		return planRestrictedTokenSandboxArgv(argv, opts)
+// detectSandboxKind reports the strongest level this host can apply. Shell
+// commands still fall back to jobobject-only for MSYS/Git Bash (whose runtime
+// cannot initialize in either container), but native direct-argv execution
+// (run_code) gets the AppContainer read/write/network isolation.
+func detectSandboxKind() SandboxKind {
+	if windowsAppContainerAvailable() {
+		return SandboxAppContainer
 	}
 	if windowsSandboxAvailable() {
-		return SandboxPlan{
-			Kind: SandboxJobObject,
-			Note: "Windows shell：无文件系统与网络隔离，仅进程树清理（受限令牌会打崩 Git Bash/MSYS，故不用于 shell）；native 直执行（run_code）仍有写入隔离",
+		return SandboxRestrictedToken
+	}
+	return SandboxJobObject
+}
+
+func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
+	argv, parsed := ParsePosixSingleQuotedArgv(command)
+	if parsed && len(argv) > 0 {
+		if windowsAppContainerUnsupported(argv[0]) {
+			reason := windowsAppContainerReason(argv[0])
+			if !windowsAppContainerAvailable() {
+				reason = windowsUnsupportedReason(argv[0])
+			}
+			return windowsRuntimeDegradePlan(reason)
+		}
+		if windowsAppContainerArgv(argv) && windowsAppContainerAvailable() {
+			return planAppContainerSandboxArgv(argv, opts)
+		}
+		if windowsRestrictedTokenUnsupported(argv[0]) {
+			return windowsRuntimeDegradePlan(windowsUnsupportedReason(argv[0]))
+		}
+		if native, ok := windowsNativeArgv(command); ok {
+			return planRestrictedTokenSandboxArgv(native, opts)
 		}
 	}
+	note := "Windows shell：无文件系统与网络隔离，仅进程树清理（MSYS/Git Bash 无法在受限令牌或 AppContainer 内初始化；native 直执行（run_code）仍按可用级别隔离）"
+	if !windowsAppContainerAvailable() && windowsSandboxAvailable() {
+		note = "Windows shell：无文件系统与网络隔离，仅进程树清理（受限令牌会打崩 Git Bash/MSYS，故不用于 shell）；native 直执行（run_code）仍有写入隔离"
+	}
+	if windowsSandboxAvailable() || windowsAppContainerAvailable() {
+		return SandboxPlan{Kind: SandboxJobObject, Note: note}
+	}
 	return planSandboxForKind(SandboxJobObject, command, opts)
+}
+
+// windowsAppContainerArgv reports whether argv can be launched directly in an
+// AppContainer: an absolute existing executable that is not MSYS/Cygwin.
+func windowsAppContainerArgv(argv []string) bool {
+	if len(argv) == 0 || !filepath.IsAbs(argv[0]) || windowsAppContainerUnsupported(argv[0]) {
+		return false
+	}
+	info, err := os.Stat(argv[0])
+	return err == nil && !info.IsDir()
 }
 
 func planLandlockSandbox(string, SandboxOptions) SandboxPlan {
@@ -453,6 +662,20 @@ func planLandlockSandbox(string, SandboxOptions) SandboxPlan {
 
 func windowsTokenPlanNote() string {
 	return "Windows 写入隔离：写入受限令牌 + 能力 SID ACL（可写=工作目录+ExtraWritable+每次调用的私有临时目录；Everyone 可写目录仍可写，其余位置写入=拒绝）；网络与敏感目录读未隔离，依赖完整隔离的调用方（run_code）仍需人工批准"
+}
+
+// windowsAppContainerPlanNote states exactly what the AppContainer level
+// enforces: read confinement is a property of the token (no user SID), writes
+// are confined by ACLs, and the network default depends on the capabilities.
+func windowsAppContainerPlanNote(network, proxy bool) string {
+	note := "Windows AppContainer 隔离：读取=仅工作目录+ExtraWritable+解释器目录（用户敏感目录如 %USERPROFILE%\\.ssh、凭据文件不可读）；写入=工作目录+ExtraWritable+每次调用的私有临时目录；"
+	if !network {
+		return note + "网络默认关闭（未授予 internetClient，TCP/UDP 均不可用）"
+	}
+	if proxy {
+		return note + "网络已放行并注入出口代理白名单（AppContainer 持有 internetClient：代理是建议性限制，忽略代理变量的程序仍可直连；容器回环默认被阻断，主机未配置 LoopbackExempt（需管理员）时经代理的请求会失败）"
+	}
+	return note + "网络已放行（授予 internetClient；未配置出口白名单）"
 }
 
 func degradeWindowsPlan(reason string) SandboxPlan {
@@ -474,6 +697,63 @@ func planRestrictedTokenSandbox(command string, opts SandboxOptions) SandboxPlan
 		}
 	}
 	return planRestrictedTokenSandboxArgv(argv, opts)
+}
+
+// planAppContainerSandboxArgv builds the read/write/network isolated plan. Any
+// grant that cannot be established falls back to the older write-only token
+// instead of advertising isolation the child would not have.
+func planAppContainerSandboxArgv(argv []string, opts SandboxOptions) SandboxPlan {
+	fallback := func(reason string) SandboxPlan {
+		plan := planRestrictedTokenSandboxArgv(argv, opts)
+		plan.Note = "AppContainer 不可用（" + reason + "）：" + plan.Note
+		return plan
+	}
+	sid, err := windowsAppContainerSID()
+	if err != nil {
+		return fallback(err.Error())
+	}
+	writable := sandboxWritablePaths(opts, true, false)
+	if len(writable) == 0 {
+		return degradeWindowsPlan("没有可写目录")
+	}
+	for _, path := range writable {
+		if err := windowsCanEditDACL(path); err != nil {
+			return fallback(fmt.Sprintf("无法授予 %s 写入 ACL：%v", path, err))
+		}
+	}
+	readRoots := windowsAppContainerReadRoots(argv)
+	for _, root := range readRoots {
+		if err := windowsCanEditDACL(root); err != nil {
+			return fallback(fmt.Sprintf("无法授予 %s 读取 ACL：%v", root, err))
+		}
+		if err := windowsCanTraverseChain(root, sid); err != nil {
+			return fallback(err.Error())
+		}
+	}
+	for _, path := range writable {
+		if err := windowsCanTraverseChain(path, sid); err != nil {
+			return fallback(err.Error())
+		}
+	}
+	network := opts.Network
+	egress := egressEntriesFor(opts)
+	proxy := network && len(egress) > 0
+	spec := sandboxExecSpec{
+		Kind:        string(SandboxAppContainer),
+		Argv:        argv,
+		Writable:    writable,
+		ReadRoots:   readRoots,
+		Network:     network,
+		EgressProxy: proxy,
+		EgressAllow: egress,
+	}
+	plan, err := sandboxWrapperPlan(SandboxAppContainer, spec, windowsAppContainerPlanNote(network, proxy))
+	if err != nil {
+		return fallback(err.Error())
+	}
+	plan.Network = network
+	plan.EgressProxy = proxy
+	return plan
 }
 
 func planRestrictedTokenSandboxArgv(argv []string, opts SandboxOptions) SandboxPlan {
@@ -503,14 +783,20 @@ func planRestrictedTokenSandboxArgv(argv []string, opts SandboxOptions) SandboxP
 	return plan
 }
 
-// applySandboxAndExec runs inside the re-exec'd wrapper: it creates the
-// write-restricted token, grants the sandbox SID on the writable roots plus a
-// private temp dir, runs the target with that token and propagates its exit
-// code. Any setup failure aborts before the command starts.
+// applySandboxAndExec runs inside the re-exec'd wrapper: it builds the token,
+// grants ACLs, starts the egress proxy when requested, and runs the target.
+// Any setup failure aborts before the command starts.
 func applySandboxAndExec(spec *sandboxExecSpec) error {
-	if spec.Kind != string(SandboxRestrictedToken) {
-		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
+	switch spec.Kind {
+	case string(SandboxAppContainer):
+		return applyAppContainerAndExec(spec)
+	case string(SandboxRestrictedToken):
+		return applyRestrictedTokenAndExec(spec)
 	}
+	return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
+}
+
+func applyRestrictedTokenAndExec(spec *sandboxExecSpec) error {
 	sid, err := windowsSandboxSID()
 	if err != nil {
 		return err
@@ -540,6 +826,163 @@ func applySandboxAndExec(spec *sandboxExecSpec) error {
 	}
 	os.Exit(code)
 	return nil
+}
+
+// applyAppContainerAndExec is the read/write/network isolated path. The child
+// token has no user SID, so the user's profile and credential directories are
+// unreadable; only the granted roots are reachable.
+func applyAppContainerAndExec(spec *sandboxExecSpec) error {
+	sid, err := windowsAppContainerSID()
+	if err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp("", "forge-sbx-*")
+	if err != nil {
+		return fmt.Errorf("创建沙箱临时目录失败：%w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	writable := append(append([]string{}, spec.Writable...), tmpDir)
+	for _, path := range writable {
+		if err := windowsEnsureWriteACL(path, sid); err != nil {
+			return fmt.Errorf("无法授予写入 ACL %s：%w", path, err)
+		}
+	}
+	for _, root := range spec.ReadRoots {
+		if err := windowsEnsureReadACL(root, sid); err != nil {
+			return fmt.Errorf("无法授予读取 ACL %s：%w", root, err)
+		}
+	}
+	for _, path := range append(append([]string{}, writable...), spec.ReadRoots...) {
+		if err := windowsEnsureTraverseChain(path, sid); err != nil {
+			return fmt.Errorf("无法授予 AppContainer 遍历权限：%w", err)
+		}
+	}
+
+	capabilities, err := windowsAppContainerCapabilities(spec.Network, spec.EgressProxy)
+	if err != nil {
+		return err
+	}
+	env := windowsSandboxEnv(tmpDir)
+	var proxy *windowsEgressProxy
+	if spec.EgressProxy {
+		proxy, err = startEgressProxyWindows(spec)
+		if err != nil {
+			return err
+		}
+		env = mergeEnvOverrides(env, egressProxyEnv(proxy.addr))
+	}
+
+	cwd, cwdErr := os.Getwd()
+	if cwdErr != nil {
+		cwd = ""
+	}
+	code, runErr := windowsLaunchAppContainer(spec.Argv, cwd, sid, capabilities, env)
+	// os.Exit skips defers, so tear the proxy and temp dir down explicitly.
+	if proxy != nil {
+		proxy.close()
+	}
+	os.RemoveAll(tmpDir)
+	if runErr != nil {
+		return runErr
+	}
+	os.Exit(code)
+	return nil
+}
+
+// windowsEgressProxy tracks the helper process started for one command. The
+// write end of its stdin pipe is inherited by the sandboxed child so the proxy
+// outlives the wrapper and exits only when the child is gone.
+type windowsEgressProxy struct {
+	cmd   *exec.Cmd
+	addr  string
+	close func()
+}
+
+var egressProxyKeepAliveWindows *os.File
+
+func startEgressProxyWindows(spec *sandboxExecSpec) (*windowsEgressProxy, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("无法定位出口代理可执行文件：%w", err)
+	}
+	encoded, err := encodeEgressProxyConfig(egressProxyConfig{Allow: spec.EgressAllow})
+	if err != nil {
+		return nil, err
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("创建出口代理生命周期管道失败：%w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		return nil, fmt.Errorf("创建出口代理地址管道失败：%w", err)
+	}
+	cmd := exec.Command(exe, egressProxyArg, encoded)
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		stdoutR.Close()
+		stdoutW.Close()
+		return nil, fmt.Errorf("无法启动出口代理：%w", err)
+	}
+	stdinR.Close()
+	stdoutW.Close()
+	// Inherit the write end into the AppContainer child, which keeps the proxy
+	// alive until the sandboxed process (and every descendant) exits.
+	if err := windows.SetHandleInformation(windows.Handle(stdinW.Fd()), windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		stdoutR.Close()
+		return nil, fmt.Errorf("出口代理生命周期句柄设置失败：%w", err)
+	}
+	addr, err := readEgressProxyAddrWindows(stdoutR)
+	stdoutR.Close()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		return nil, err
+	}
+	egressProxyKeepAliveWindows = stdinW
+	return &windowsEgressProxy{
+		cmd:  cmd,
+		addr: addr,
+		close: func() {
+			egressProxyKeepAliveWindows = nil
+			_ = stdinW.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		},
+	}, nil
+}
+
+func readEgressProxyAddrWindows(f *os.File) (string, error) {
+	type result struct {
+		addr string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(f).ReadString('\n')
+		ch <- result{addr: strings.TrimSpace(line), err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return "", fmt.Errorf("出口代理未就绪：%w", r.err)
+		}
+		if r.addr == "" {
+			return "", fmt.Errorf("出口代理未返回监听地址")
+		}
+		return r.addr, nil
+	case <-time.After(5 * time.Second):
+		return "", fmt.Errorf("出口代理未在 5 秒内就绪")
+	}
 }
 
 func runSandboxedChild(argv []string, tmpDir string, token windows.Token) (int, error) {
