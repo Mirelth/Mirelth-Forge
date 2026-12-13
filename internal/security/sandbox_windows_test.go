@@ -336,11 +336,18 @@ func TestDetectSandboxWindowsIsHonest(t *testing.T) {
 	} else if windowsSandboxAvailable() {
 		want = SandboxRestrictedToken
 	}
-	if kind := DetectSandbox(); kind != want {
+	kind := DetectSandbox()
+	if kind != want {
 		t.Fatalf("detection kind=%s, want %s", kind, want)
 	}
-	if label := SandboxStatusLabel(); label != string(want) {
-		t.Fatalf("status label=%q, want %q", label, want)
+	wantLabel := string(want)
+	if want == SandboxAppContainer || want == SandboxRestrictedToken {
+		wantLabel += windowsShellDegradedSuffix
+	}
+	label := SandboxStatusLabel()
+	t.Logf("probe: detect=%s label=%q", kind, label)
+	if label != wantLabel {
+		t.Fatalf("status label=%q, want %q", label, wantLabel)
 	}
 	shellPlan := PlanSandbox("ls -la", SandboxOptions{Cwd: t.TempDir()})
 	if shellPlan.File != "" || shellPlan.HasRealIsolation() || shellPlan.WriteIsolated() {

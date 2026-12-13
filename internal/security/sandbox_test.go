@@ -185,6 +185,13 @@ func TestSandboxStatusLabelMatchesDetection(t *testing.T) {
 		if seccompFilterAvailable() && !strings.Contains(label, "seccomp") {
 			t.Fatalf("label=%q must list seccomp when the filter is available", label)
 		}
+	case SandboxAppContainer, SandboxRestrictedToken:
+		// Windows levels must pair the host maximum with the shell degradation:
+		// bash/bg commands are jobobject-only while run_code gets this level.
+		want := string(DetectSandbox()) + windowsShellDegradedSuffix
+		if label != want {
+			t.Fatalf("label=%q, want %q", label, want)
+		}
 	default:
 		if label != string(DetectSandbox()) {
 			t.Fatalf("label=%q, want %q", label, DetectSandbox())
@@ -450,7 +457,8 @@ func TestSandboxStatusLabelForLayers(t *testing.T) {
 		{SandboxLandlock, false, "landlock+egress"},
 		{SandboxLandlock, true, "landlock+seccomp+egress"},
 		{SandboxSeatbelt, false, "seatbelt"},
-		{SandboxRestrictedToken, true, "restricted-token"},
+		{SandboxAppContainer, false, "appcontainer (shell: jobobject-only)"},
+		{SandboxRestrictedToken, true, "restricted-token (shell: jobobject-only)"},
 		{SandboxUnsupported, false, "unsupported"},
 	}
 	for _, tc := range cases {

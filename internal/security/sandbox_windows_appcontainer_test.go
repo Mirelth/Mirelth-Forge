@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
 
 func requireAppContainer(t *testing.T) {
@@ -125,35 +127,83 @@ func TestWindowsAppContainerAllowlistWithoutNetworkStaysOff(t *testing.T) {
 	}
 }
 
+// windowsSpaceFreeTempDir returns an absolute temp path cmd.exe can consume
+// without quotes. windows.ComposeCommandLine escapes embedded quotes as \",
+// which cmd.exe parses as an invalid file name, so a quoted path would make the
+// test fail with ERROR_INVALID_NAME before any ACL is evaluated.
+func windowsSpaceFreeTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if strings.ContainsAny(dir, " 	") {
+		t.Skipf("temp path contains whitespace; an unquoted cmd.exe probe would test quoting, not the ACL: %s", dir)
+	}
+	return dir
+}
+
+// requireAccessDenied asserts the failure came from the NTFS/AppContainer
+// check, not from a malformed command line (cmd reports ERROR_INVALID_NAME for
+// broken quoting). The output is decoded because cmd.exe emits the console
+// code page (GBK on zh-CN).
+func requireAccessDenied(t *testing.T, out, what string) {
+	t.Helper()
+	decoded := textutil.DecodeConsoleOutput([]byte(out))
+	lower := strings.ToLower(decoded)
+	if !strings.Contains(decoded, "拒绝访问") &&
+		!strings.Contains(lower, "access is denied") &&
+		!strings.Contains(lower, "access denied") {
+		t.Fatalf("%s must fail with access denied, got %q (argument/quoting error?)", what, decoded)
+	}
+}
+
 func TestWindowsAppContainerRunsChildWithReadWriteIsolation(t *testing.T) {
 	requireAppContainer(t)
-	inside := t.TempDir()
-	outside := t.TempDir()
+	inside := windowsSpaceFreeTempDir(t)
+	outside := windowsSpaceFreeTempDir(t)
+	readable := filepath.Join(inside, "readable.txt")
+	if err := os.WriteFile(readable, []byte("inside-ok"), 0o600); err != nil {
+		t.Skipf("cannot create inside fixture: %v", err)
+	}
 	secret := filepath.Join(outside, "secret.txt")
 	if err := os.WriteFile(secret, []byte("top-secret"), 0o600); err != nil {
 		t.Skipf("cannot create outside fixture: %v", err)
 	}
 	exe := windowsCmdExe(t)
 
-	insidePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo ok>inside.txt && echo %TEMP%>temp.txt"), SandboxOptions{Cwd: inside})
-	if insidePlan.Kind != SandboxAppContainer {
-		t.Skipf("AppContainer unavailable on this host: %s (%s)", insidePlan.Kind, insidePlan.Note)
+	// Positive control: the same absolute-path `type` shape must read a file
+	// inside the workspace. Without it, a malformed cmd line would be
+	// indistinguishable from an access denial.
+	controlPlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "type "+readable), SandboxOptions{Cwd: inside})
+	if controlPlan.Kind != SandboxAppContainer {
+		t.Skipf("AppContainer unavailable on this host: %s (%s)", controlPlan.Kind, controlPlan.Note)
 	}
-	out, err := runSandboxPlan(t, insidePlan, inside)
+	out, err := runSandboxPlan(t, controlPlan, inside)
+	t.Logf("probe: level=%s label=%q control=%q err=%v", controlPlan.Kind, controlPlan.Label(), textutil.DecodeConsoleOutput([]byte(out)), err)
+	if err != nil {
+		t.Fatalf("positive control: reading an absolute workspace path must succeed: %v (%s)", err, out)
+	}
+	if !strings.Contains(out, "inside-ok") {
+		t.Fatalf("positive control did not return the workspace content: %q", out)
+	}
+
+	insideFile := filepath.Join(inside, "inside.txt")
+	tempFile := filepath.Join(inside, "temp.txt")
+	insidePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c",
+		"echo ok>"+insideFile+" && echo %TEMP%>"+tempFile), SandboxOptions{Cwd: inside})
+	out, err = runSandboxPlan(t, insidePlan, inside)
 	if err != nil {
 		t.Fatalf("write inside cwd must succeed: %v (%s)", err, out)
 	}
-	data, err := os.ReadFile(filepath.Join(inside, "inside.txt"))
+	data, err := os.ReadFile(insideFile)
 	if err != nil || !strings.Contains(string(data), "ok") {
 		t.Fatalf("inside.txt missing or wrong: %q err=%v", data, err)
 	}
-	tmp, err := os.ReadFile(filepath.Join(inside, "temp.txt"))
+	tmp, err := os.ReadFile(tempFile)
 	tmpPath := strings.ToLower(strings.TrimSpace(string(tmp)))
 	if err != nil || (!strings.Contains(tmpPath, "forge-sbx-") && !strings.Contains(tmpPath, `\packages\mirelth.forge.sbx.`)) {
 		t.Fatalf("child TMP/TEMP must point at a private container temp dir: %q err=%v", tmp, err)
 	}
 
-	readPlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "type \""+secret+"\""), SandboxOptions{Cwd: inside})
+	readPlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "type "+secret), SandboxOptions{Cwd: inside})
 	out, err = runSandboxPlan(t, readPlan, inside)
 	if err == nil {
 		t.Fatalf("reading a file outside the workspace must be denied, got success: %s", out)
@@ -161,13 +211,20 @@ func TestWindowsAppContainerRunsChildWithReadWriteIsolation(t *testing.T) {
 	if strings.Contains(out, "top-secret") {
 		t.Fatalf("AppContainer leaked the outside file: %s", out)
 	}
+	t.Logf("probe: outside read=%q err=%v", textutil.DecodeConsoleOutput([]byte(out)), err)
+	requireAccessDenied(t, out, "outside read")
+	if _, statErr := os.Stat(secret); statErr != nil {
+		t.Fatalf("outside fixture disappeared, access denial cannot be proven: %v", statErr)
+	}
 
 	escape := filepath.Join(outside, "escaped.txt")
-	writePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo nope>\""+escape+"\""), SandboxOptions{Cwd: inside})
+	writePlan := PlanSandbox(quotedArgv(exe, "/d", "/v:off", "/c", "echo nope>"+escape), SandboxOptions{Cwd: inside})
 	out, err = runSandboxPlan(t, writePlan, inside)
 	if err == nil {
 		t.Fatalf("writing outside the workspace must be denied, got success: %s", out)
 	}
+	t.Logf("probe: outside write=%q err=%v", textutil.DecodeConsoleOutput([]byte(out)), err)
+	requireAccessDenied(t, out, "outside write")
 	if _, statErr := os.Stat(escape); statErr == nil {
 		t.Fatalf("AppContainer escaped into %s", escape)
 	}

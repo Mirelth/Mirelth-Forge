@@ -223,14 +223,19 @@ var (
 	detectedSandbox SandboxKind
 )
 
-// SandboxStatusLabel renders the level shown in the TUI: the mechanism plus the
-// default network policy (commands request network explicitly; the default is
-// denied) and every layer that really applies. Levels that cannot mediate the
-// whole network say so by omitting the suffix: Landlock only restricts TCP, so
-// it never renders as net-off.
+// SandboxStatusLabel renders the level shown in the TUI. It names both the
+// strongest level the host can apply and the level shell commands actually get:
+// on Windows the bash/bg tools pass raw command strings, so they always degrade
+// to jobobject-only while native direct-argv execution (run_code) gets the host
+// maximum. Claiming only "appcontainer" would overstate the badge.
 func SandboxStatusLabel() string {
 	return sandboxStatusLabelFor(DetectSandbox(), seccompFilterAvailable())
 }
+
+// windowsShellDegradedSuffix is the per-shell truth on Windows: raw shell
+// commands (bash/bg) are not wrapped in either container because the security
+// layer receives only the command string, not the interpreter path.
+const windowsShellDegradedSuffix = " (shell: jobobject-only)"
 
 // sandboxStatusLabelFor builds the badge for one detected kind. seccomp is a
 // parameter so the label logic stays testable without a probe.
@@ -253,6 +258,8 @@ func sandboxStatusLabelFor(kind SandboxKind, seccomp bool) string {
 		}
 		parts = append(parts, "egress")
 		return strings.Join(parts, "+")
+	case SandboxAppContainer, SandboxRestrictedToken:
+		return string(kind) + windowsShellDegradedSuffix
 	default:
 		return string(kind)
 	}
