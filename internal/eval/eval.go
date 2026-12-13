@@ -1627,7 +1627,7 @@ func (r SuiteReport) RenderMarkdown() string {
 		fmt.Fprintf(&sb, "| Pass@1 区间 | %.1f%% – %.1f%% |\n", m.PassAt1Min, m.PassAt1Max)
 		fmt.Fprintf(&sb, "| Pass@%d（k 次内至少通过一次） | %.1f%% |\n", m.Runs, m.PassAtK)
 		fmt.Fprintf(&sb, "| Pass^%d（k 次全部通过） | %.1f%% |\n", m.Runs, m.PassAllK)
-		fmt.Fprintf(&sb, "| 平均轮次（全局 / 每次采样） | %.2f / %.2f |\n", m.AvgTurns, m.AvgTurns*float64(m.Runs))
+		fmt.Fprintf(&sb, "| 平均轮次（每次采样 / 全局） | %.2f / %.2f |\n", m.AvgTurns, m.AvgTurns*float64(m.Runs))
 		fmt.Fprintf(&sb, "| Tokens 合计 / 每次采样均值 | %d / %.0f |\n", m.TotalTokens, m.MeanTokensPerRun)
 		fmt.Fprintf(&sb, "| 费用合计 / 每次采样均值 | $%.4f / $%.4f |\n", m.TotalCostUSD, m.MeanCostPerRun)
 		fmt.Fprintf(&sb, "| 总耗时 | %dms |\n", m.TotalMs)

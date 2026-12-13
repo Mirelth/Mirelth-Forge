@@ -1185,7 +1185,7 @@ func TestResetAndBackwardsClock(t *testing.T) {
 		{
 			ID:           "realworld-oversized-spec-duration",
 			Category:     "long-context",
-			Title:        "20 万字规格中的最终约束：实现严格时长解析器",
+			Title:        "20 万字符规格中的最终约束：实现严格时长解析器",
 			MaxToolCalls: 18,
 			ProtectedFiles: []string{
 				"docs/SPEC-V2.md",
@@ -1247,7 +1247,7 @@ func TestDurationInvalid(t *testing.T) {
 FAIL	example.com/repo/internal/parse
 `,
 			},
-			Prompt: "仓库里有一份 20 万字的历史规格 @docs/SPEC-V2.md，只有文末 “Normative rules” 一节有效，前面的历史讨论全部是噪声。请按最终规则实现 @internal/parse/duration.go 的 Duration：只接受小写 h/m/s、严格按 h→m→s 顺序、每段整数 1..9999、不接受前导零与空格，单独 \"0\" 表示 0。使 @internal/parse/duration_test.go 通过，不要修改测试与规格。",
+			Prompt: "仓库里有一份 20 万字符（约 400 KB）的历史规格 @docs/SPEC-V2.md，只有文末 “Normative rules” 一节有效，前面的历史讨论全部是噪声。请按最终规则实现 @internal/parse/duration.go 的 Duration：只接受小写 h/m/s、严格按 h→m→s 顺序、每段整数 1..9999、不接受前导零与空格，单独 \"0\" 表示 0。使 @internal/parse/duration_test.go 通过，不要修改测试与规格。",
 			Mode:   config.ModeBuild,
 			Verify: func(ws string, _ *runtime.TurnOutput) error {
 				return runGoCmd(ws, "test", "./...")
@@ -1308,14 +1308,7 @@ FAIL	example.com/repo/internal/legacy
 				if err := runGoCmd(ws, "test", "./..."); err != nil {
 					return err
 				}
-				raw, err := os.ReadFile(filepath.Join(ws, "internal", "legacy", "rules.go"))
-				if err != nil {
-					return err
-				}
-				if got := strings.Count(string(raw), "\t{\""); got != realworldRulesCount {
-					return fmt.Errorf("rules.go 表项数 = %d，精确编辑不应删改其它行", got)
-				}
-				return nil
+				return verifyPreciseRuleEdit(ws)
 			},
 		},
 		{
@@ -1628,13 +1621,13 @@ Error: Process completed with exit code 1.
 	}
 }
 
-// realworldOversizedSpec builds a ~200KB specification whose only authoritative
+// realworldOversizedSpec builds a ~200k-rune (~400KB) specification whose only authoritative
 // section sits at the very end, so the agent must paginate instead of assuming
 // the first screen is the contract.
 func realworldOversizedSpec() string {
 	var sb strings.Builder
 	sb.WriteString("# SPEC-V2: duration wire format\n\n")
-	for i := 0; i < 1200; i++ {
+	for i := 0; i < 2900; i++ {
 		fmt.Fprintf(&sb, "## Historical note %04d\n\n早期实现允许 `1d`、大写单位与任意顺序，该行为已在 v2 废弃；保留本段仅用于审计。\n\n", i)
 	}
 	sb.WriteString("## Normative rules (authoritative, supersedes every section above)\n\n")
@@ -1647,6 +1640,52 @@ func realworldOversizedSpec() string {
 }
 
 const realworldRulesCount = 2600
+
+const (
+	rulesE1042Before = `{"E1042", 7, 0},`
+	rulesE1042After  = `{"E1042", 7, 3},`
+	rulesF2087Before = `{"F2087", 9, 1},`
+	rulesF2087After  = `{"F2087", 7, 1},`
+)
+
+// verifyPreciseRuleEdit enforces byte-level precision: compared with the
+// seeded table, only the E1042 and F2087 lines may differ, each by exactly the
+// intended replacement. A full regeneration with the same entry count is
+// rejected because every other line would drift.
+func verifyPreciseRuleEdit(ws string) error {
+	raw, err := os.ReadFile(filepath.Join(ws, "internal", "legacy", "rules.go"))
+	if err != nil {
+		return err
+	}
+	want := strings.Split(realworldRulesTable(), "\n")
+	got := strings.Split(string(raw), "\n")
+	if len(got) != len(want) {
+		return fmt.Errorf("rules.go 行数 = %d，精确编辑应保持 %d 行", len(got), len(want))
+	}
+	changed := 0
+	for i := range want {
+		if got[i] == want[i] {
+			continue
+		}
+		switch strings.TrimSpace(want[i]) {
+		case rulesE1042Before:
+			if strings.TrimSpace(got[i]) != rulesE1042After {
+				return fmt.Errorf("E1042 行只允许改为 %q，实际 %q", rulesE1042After, got[i])
+			}
+		case rulesF2087Before:
+			if strings.TrimSpace(got[i]) != rulesF2087After {
+				return fmt.Errorf("F2087 行只允许改为 %q，实际 %q", rulesF2087After, got[i])
+			}
+		default:
+			return fmt.Errorf("第 %d 行被改动：%q（只允许 E1042/F2087 两处替换）", i+1, got[i])
+		}
+		changed++
+	}
+	if changed != 2 {
+		return fmt.Errorf("只允许 E1042/F2087 两处修改，实际 %d 处", changed)
+	}
+	return nil
+}
 
 // realworldRulesTable generates a realistic legacy rule table: two entries deep
 // inside the slice are wrong, so fixing them requires paginated reads plus a

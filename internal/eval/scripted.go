@@ -13,14 +13,15 @@ import (
 )
 
 // ScriptedProvider replays a deterministic tool-call script without any model
-// or network access. Each element of turns is one user turn; when a turn's
-// calls are exhausted the provider returns plain content, which ends that turn
-// so the harness can send the next prompt (multi-turn / goal continuation).
+// or network access. Each element of turns is bound to one user turn: the turn
+// index is derived from the number of user messages in the ToolCallRequest, so
+// the agent's trailing "are we done?" probe inside turn N never consumes the
+// script of turn N+1. When the current turn's calls are exhausted the provider
+// returns plain content, which ends that turn.
 type ScriptedProvider struct {
-	mu     sync.Mutex
-	turns  [][]synth.FunctionCall
-	turn   int
-	cursor int
+	mu      sync.Mutex
+	turns   [][]synth.FunctionCall
+	cursors map[int]int
 }
 
 // NewScriptedProvider builds a provider from per-turn tool-call slices.
@@ -28,7 +29,7 @@ func NewScriptedProvider(turns ...[]synth.FunctionCall) *ScriptedProvider {
 	if len(turns) == 0 {
 		turns = [][]synth.FunctionCall{nil}
 	}
-	return &ScriptedProvider{turns: turns}
+	return &ScriptedProvider{turns: turns, cursors: map[int]int{}}
 }
 
 func (p *ScriptedProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
@@ -42,17 +43,37 @@ func (p *ScriptedProvider) Stream(context.Context, *synth.CompletionRequest) (<-
 	return ch, nil
 }
 
-func (p *ScriptedProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+// turnIndex maps the request to the zero-based user turn. Counting user
+// messages keeps the script aligned with RunTurn boundaries even when the
+// agent probes the provider several times inside one turn.
+func (p *ScriptedProvider) turnIndex(req *synth.ToolCallRequest) int {
+	if req == nil {
+		return 0
+	}
+	users := 0
+	for _, m := range req.Messages {
+		if m.Role == string(synth.RoleUser) {
+			users++
+		}
+	}
+	if users <= 1 {
+		return 0
+	}
+	return users - 1
+}
+
+func (p *ScriptedProvider) CallTools(_ context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.turn < len(p.turns) && p.cursor < len(p.turns[p.turn]) {
-		call := p.turns[p.turn][p.cursor]
-		p.cursor++
-		return &synth.ToolCallResponse{ToolCalls: []synth.FunctionCall{call}}, nil
+	turn := p.turnIndex(req)
+	if turn >= len(p.turns) {
+		return &synth.ToolCallResponse{Content: "scripted turn complete"}, nil
 	}
-	if p.turn+1 < len(p.turns) {
-		p.turn++
-		p.cursor = 0
+	calls := p.turns[turn]
+	pos := p.cursors[turn]
+	if pos < len(calls) {
+		p.cursors[turn] = pos + 1
+		return &synth.ToolCallResponse{ToolCalls: []synth.FunctionCall{calls[pos]}}, nil
 	}
 	return &synth.ToolCallResponse{Content: "scripted turn complete"}, nil
 }
@@ -81,12 +102,17 @@ func ScriptedEngineFactory(ctx context.Context, cfg config.Config) (*runtime.Eng
 // workspace. Cases without a script simply return "done" and fail their tests,
 // which keeps the offline baseline honest about script coverage.
 //
-// Every script starts by reading the file it is about to overwrite, matching
-// the P0-3 "read before write" contract. Multi-file rewrites use a single
-// apply_patch or one shell heredoc so that each scripted turn only needs one
-// mutating call; external providers currently take the non-streaming CallTools
-// path, where repeating the same tool name reuses the previous call's
-// arguments (reported as an out-of-scope engine bug).
+// Every write_file / edit_file call on an existing path is preceded by a
+// read_file of that same path (P0-3). apply_patch and shell rewrites (sed -i,
+// cat > heredoc) are outside that guard, so they are used only for multi-file
+// changes and do not claim a per-file read.
+//
+// Multi-file rewrites use one apply_patch or one shell heredoc, and later turns
+// use a different tool name than earlier turns because the non-streaming
+// CallTools path reuses the arguments of a previous same-name call. That
+// argument-reuse defect lives in the shared CallTools contract path (it is
+// provider-agnostic, not specific to ScriptedProvider), so a real-model
+// baseline must be re-validated after the engine fix.
 func ScriptedTurns(ws string) [][]synth.FunctionCall {
 	switch {
 	case fileExists(filepath.Join(ws, "internal", "store", "fetch.go")):
@@ -257,7 +283,7 @@ func Run(ctx context.Context, n int) ([]int, int, error) {
 `),
 		}}
 	case fileExists(filepath.Join(ws, "internal", "ratelimit", "bucket.go")):
-		final := `package ratelimit
+		partial := `package ratelimit
 
 import (
 	"time"
@@ -276,8 +302,6 @@ type Bucket struct {
 func New(limit int) *Bucket {
 	return &Bucket{limit: limit, state: map[string]*state{}}
 }
-
-func (b *Bucket) Reset(key string) { delete(b.state, key) }
 
 func (b *Bucket) Allow(now time.Time, key string) bool {
 	st, ok := b.state[key]
@@ -303,12 +327,17 @@ func (b *Bucket) Allow(now time.Time, key string) bool {
 	return true
 }
 `
+		allowTail := "st.last = now\n\treturn true\n}"
 		return [][]synth.FunctionCall{
 			{
 				readCall("rl-r", "internal/ratelimit/bucket.go"),
-				writeCall("rl-w", "internal/ratelimit/bucket.go", final),
+				writeCall("rl-w", "internal/ratelimit/bucket.go", partial),
 			},
-			{},
+			{
+				readCall("rl-r2", "internal/ratelimit/bucket.go"),
+				editCall("rl-e", "internal/ratelimit/bucket.go", allowTail,
+					allowTail+"\n\nfunc (b *Bucket) Reset(key string) { delete(b.state, key) }"),
+			},
 		}
 	case fileExists(filepath.Join(ws, "internal", "parse", "duration.go")):
 		return [][]synth.FunctionCall{{

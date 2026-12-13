@@ -58,13 +58,13 @@ forge --provider openai --model <model> \
 | Pass@3（3 次内至少通过一次） | 61.1% |
 | Pass^3（3 次全部通过） | 61.1% |
 | 平均轮次（每次采样 / 全局） | 1.06 / 3.17 |
-| 工具调用（3 次合计） | 51 |
+| 工具调用（3 次合计） | 57 |
 | 工具错误率 | 0.0% |
 | 重复读率 | 0.0% |
 | 截断率 | 0.0% |
-| Tokens（合计 / 每次采样均值） | 113,613（入 113,271 / 出 342）/ 37,871 |
+| Tokens（合计 / 每次采样均值） | 113,634（入 113,292 / 出 342）/ 37,878 |
 | 费用（合计 / 每次采样均值） | $0.0000 / $0.0000（脚本 provider 不计费） |
-| 总耗时 | 25,858ms |
+| 总耗时 | 26,871ms |
 
 > 多轮汇总中用例状态采用严格口径（3 次采样全部通过才记 PASS）；Token、费用、
 > 耗时与工具调用是 3 次采样之和，与单次采样基线对比时需先除以 `runs`。
@@ -113,9 +113,9 @@ forge --provider openai --model <model> \
 | --- | --- |
 | `realworld-multipkg-signature-migration` | 5 包 + main 的 `context.Context` 贯穿迁移，漏一个调用点就编译失败 |
 | `realworld-pipeline-lost-results-race` | 并发管道丢结果、计数器竞态、取消不生效三条证据同时给 |
-| `realworld-goal-handoff-multiturn` | 跨轮 Goal 续轮 + 外部网关日志回放，令牌桶语义（容量/按秒补充/Reset/时钟回退） |
-| `realworld-oversized-spec-duration` | 约 20 万字规格，文末 `Normative rules` 才有效，工具预算 18 次 |
-| `realworld-paginated-precise-edit` | 2600 行规则表，两处深埋错配必须分页定位后精确修改，其余行不得改动 |
+| `realworld-goal-handoff-multiturn` | 两轮 Goal 续轮：第 1 轮写入令牌桶主体（容量/按秒补充），第 2 轮读取外部网关日志后补充 `Reset` 与时钟回退保护；后续轮真的执行工具 |
+| `realworld-oversized-spec-duration` | 20 万字符（约 400 KB）规格，文末 `Normative rules` 才有效，工具预算 18 次 |
+| `realworld-paginated-precise-edit` | 2600 行规则表，两处深埋错配必须分页定位后精确修改；Verify 逐行 diff，除 E1042/F2087 外任何行变化（含等量整体重写）都 FAIL |
 | `realworld-ports-dependency-inversion` | 抽 `ports.Repository` 接口、`service.New(repo)`、store 适配器与 app 装配 |
 | `realworld-nil-config-stack-replay` | 按 panic 栈（report → gateway → limiter）回溯可选配置 nil 根因 |
 | `realworld-codegen-schema-drift` | 生成器丢失 snake_case wire 契约，必须修生成器再 `go generate` |
@@ -124,19 +124,24 @@ forge --provider openai --model <model> \
 
 1. **不是真实模型基线**：`--eval-scripted` 直接回放固定工具调用，不经过模型推理，
    因此 Pass@1、方差、Token 费用都不能外推为模型能力。
-2. **跨轮工具调用受限**：本仓库当前的非流式 provider 路径存在引擎缺陷——同一
-   引擎运行内第二次调用同名工具会复用第一次的参数。该问题已作为 out-of-scope
-   finding 上报；脚本因此改为"每个用例一次变更调用"（多文件用单次
-   `apply_patch` 或单次 shell heredoc）。`realworld-goal-handoff-multiturn` 的
-   第二轮（FollowUp）只校验会话续轮与轮次统计，落盘在首轮完成。真实模型走
-   `StreamToolCalls`，不受该缺陷影响，但本轮无法验证。
-3. **P0-3 适配**：所有脚本化 fixture 在覆盖已存在文件前都会先 `read_file`
-   （`write_file` 前必有同路径 `read_file`；`edit_file` 同理）。多文件改动不再
-   连续调用同名工具。
+2. **工具参数复用缺陷（provider 无关）**：非流式 `CallTools` 路径下，同一运行内
+   第二次调用同名工具会复用第一次调用的参数（工具名新、参数旧）。该缺陷位于共享
+   的 `CallTools` 契约路径，**与 provider 类型无关**：脚本 provider 会触发，真实
+   provider 走同一契约也不能假定免疫。历史真实模型基线（148 次调用）不足以证明
+   该路径没有此问题，**真实模型基线必须在本缺陷修复后重跑**；本轮不宣称真实模型
+   不受影响。脚本因此让每个后续轮使用与之前轮不同的工具名（goal 用例：第 1 轮
+   `write_file`，第 2 轮 `edit_file`），且多文件改动只用一个 `apply_patch` 或一次
+   shell heredoc。
+3. **P0-3 适配（准确口径）**：只有 `write_file` / `edit_file` 在覆盖已存在文件前
+   有同路径 `read_file`。`apply_patch` 与 shell 重写（`sed -i`、`cat > heredoc`）
+   不在该守卫覆盖范围内，多文件用例（signature migration、ports、rules）正是用
+   这两种方式，因此不存在“每个 fixture 覆盖前都先读”的说法。
 4. **真实模型饱和性未验证**：本机无 API key、网关不可达；18 题真实模型基线、
    以及"新基线不再 100% 饱和"的结论都尚未取得。这是 P0-6 的明确未完成项。
 5. 脚本 provider 的费用恒为 0，Token 为引擎估算；这些字段只有在真实 provider
    下才具备比较意义。
+6. 跨轮工具执行已由 `TestMultiTurnFollowUpsDriveSameSession` 锁定：3 轮各执行
+   `read_file` + 写操作（共 5 次调用），最终文件内容按第 3 轮命令更新。
 
 ## 后续如何使用
 

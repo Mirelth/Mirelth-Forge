@@ -103,6 +103,10 @@ func TestAggregateRunsStatistics(t *testing.T) {
 			t.Fatalf("multi-run markdown missing %q:\n%s", want, md)
 		}
 	}
+	// Labels must match values: per-sample average first, all-sample total second.
+	if !strings.Contains(md, "平均轮次（每次采样 / 全局） | 1.11 / 3.33 |") {
+		t.Fatalf("multi-run avg-turn label/value mismatch:\n%s", md)
+	}
 	if _, err := agg.MarshalJSONBytes(); err != nil {
 		t.Fatalf("aggregate JSON failed: %v", err)
 	}
@@ -176,16 +180,16 @@ func TestMultiTurnFollowUpsDriveSameSession(t *testing.T) {
 	tc := EvalCase{
 		ID:        "multiturn-scripted",
 		Category:  "long-horizon",
-		Title:     "三轮续轮：首轮落盘，后续轮沿用状态",
+		Title:     "三轮续轮：每轮各写一次，后续轮必须真的执行工具",
 		SeedFiles: map[string]string{"a.txt": ""},
 		Prompt:    "第一轮：把 one 写入 a.txt",
-		FollowUps: []string{"第二轮：核对 @a.txt 内容", "第三轮：确认无需再改"},
+		FollowUps: []string{"第二轮：把 a.txt 覆盖为 one-two", "第三轮：把 a.txt 覆盖为 one-two-three"},
 		Verify: func(ws string, _ *runtime.TurnOutput) error {
 			raw, err := os.ReadFile(filepath.Join(ws, "a.txt"))
 			if err != nil {
 				return err
 			}
-			if string(raw) != "one" {
+			if string(raw) != "three" {
 				return fmt.Errorf("a.txt = %q", raw)
 			}
 			return nil
@@ -200,8 +204,8 @@ func TestMultiTurnFollowUpsDriveSameSession(t *testing.T) {
 			}
 			eng.Provider = NewScriptedProvider(
 				[]synth.FunctionCall{readCall("t1-r", "a.txt"), writeCall("t1-w", "a.txt", "one")},
-				[]synth.FunctionCall{readCall("t2-r", "a.txt")},
-				[]synth.FunctionCall{},
+				[]synth.FunctionCall{readCall("t2-r", "a.txt"), editCall("t2-e", "a.txt", "one", "two")},
+				[]synth.FunctionCall{bashCall("t3-b", "printf three > a.txt")},
 			)
 			if err := eng.RebuildAgent(); err != nil {
 				eng.Close()
@@ -216,6 +220,9 @@ func TestMultiTurnFollowUpsDriveSameSession(t *testing.T) {
 	}
 	if rep.Results[0].Turns != 3 || rep.TotalTurns != 3 {
 		t.Fatalf("turns = %d (suite %d), want 3", rep.Results[0].Turns, rep.TotalTurns)
+	}
+	if got := rep.Results[0].ToolCalls; got != 5 {
+		t.Fatalf("tool calls = %d, want 5 (read+write, read+edit, bash)", got)
 	}
 	if rep.AvgTurns != 3 {
 		t.Fatalf("avg turns = %v, want 3", rep.AvgTurns)
