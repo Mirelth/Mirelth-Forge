@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -583,6 +584,54 @@ func (f fakeSteeringTool) Description() string         { return "fake tool" }
 func (f fakeSteeringTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
 func (f fakeSteeringTool) Execute(context.Context, json.RawMessage) (*synth.ToolResult, error) {
 	return &synth.ToolResult{Content: f.content}, nil
+}
+
+func TestWorktreeBranchCheckedOutAtMainRejected(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	// The primary checkout itself now owns forge/demo. It must never be handed
+	// back as an isolated worktree.
+	c := exec.Command("git", "checkout", "-b", "forge/demo")
+	c.Dir = repo
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git checkout -b: %v\n%s", err, string(out))
+	}
+
+	if got, err := registeredWorktreeByBranch(repo, "forge/demo"); err != nil || got != "" {
+		t.Fatalf("registeredWorktreeByBranch must skip the primary checkout, got %q err=%v", got, err)
+	}
+	wt, err := CreateWorktreeWithOptions(repo, dataDir, "demo", WorktreeOptions{Branch: "forge/demo"})
+	if err == nil || wt != nil {
+		t.Fatalf("main checkout branch must fail safely, got wt=%+v err=%v", wt, err)
+	}
+	if !strings.Contains(err.Error(), "主 checkout") {
+		t.Fatalf("expected an explicit primary-checkout error, got: %v", err)
+	}
+	list, lerr := ListWorktrees(repo)
+	if lerr != nil || len(list) != 1 {
+		t.Fatalf("no linked worktree should be registered: %+v err=%v", list, lerr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "worktrees", "demo")); statErr == nil {
+		t.Fatalf("failed creation left a directory behind")
+	}
+}
+
+func TestProtectedGateConfigCaseAlias(t *testing.T) {
+	if !protectedGateConfigPath(ProtectedGateConfig) {
+		t.Fatalf("exact protected config path must be protected")
+	}
+	if protectedGateConfigPath(".forge/other") {
+		t.Fatalf("unrelated config must not be protected")
+	}
+	wantAlias := goruntime.GOOS == "windows" || goruntime.GOOS == "darwin"
+	if got := protectedGateConfigPath(".FORGE/MERGE-VERIFY"); got != wantAlias {
+		t.Fatalf("case alias protected=%v on %s, want %v", got, goruntime.GOOS, wantAlias)
+	}
 }
 
 func TestGateCancellationFinalizesMission(t *testing.T) {

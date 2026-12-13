@@ -151,16 +151,25 @@ func branchTouchesProtectedConfig(h *WorktreeHandle, target string) bool {
 		return false
 	}
 	for _, name := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
-		name = filepath.ToSlash(strings.TrimSpace(name))
-		if name == ProtectedGateConfig {
-			return true
-		}
-		// Windows paths are case-insensitive; a same-file alias must not slip by.
-		if goruntime.GOOS == "windows" && strings.EqualFold(name, ProtectedGateConfig) {
+		if protectedGateConfigPath(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// caseInsensitiveFS reports platforms where the default filesystem is
+// case-insensitive (Windows and macOS).
+func caseInsensitiveFS() bool {
+	return goruntime.GOOS == "windows" || goruntime.GOOS == "darwin"
+}
+
+func protectedGateConfigPath(name string) bool {
+	name = filepath.ToSlash(strings.TrimSpace(name))
+	if name == ProtectedGateConfig {
+		return true
+	}
+	return caseInsensitiveFS() && strings.EqualFold(name, ProtectedGateConfig)
 }
 
 func currentBranch(repoRoot string) (string, error) {

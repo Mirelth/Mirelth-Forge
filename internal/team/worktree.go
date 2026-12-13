@@ -154,6 +154,12 @@ func CreateWorktreeWithOptions(cwd, dataDir, id string, opts WorktreeOptions) (*
 	if err := validateBranchName(repoRoot, branch); err != nil {
 		return nil, err
 	}
+	// The primary checkout cannot serve as an isolated worktree. If it already
+	// has the requested branch checked out, fail safely instead of returning the
+	// main workspace as if it were isolated.
+	if worktreeBranch(repoRoot) == branch {
+		return nil, fmt.Errorf("分支 %s 已在主 checkout 检出，无法创建隔离 worktree；请先把主 checkout 切换到其他分支，或使用不同的 worktree 名称", branch)
+	}
 
 	wtBase := strings.TrimSpace(opts.BaseDir)
 	if wtBase == "" {
@@ -332,14 +338,19 @@ func isRegisteredWorktree(repoRoot, path string) (bool, error) {
 }
 
 // registeredWorktreeByBranch returns the path of a registered, non-detached
-// worktree that has branch checked out.
+// linked worktree that has branch checked out. The primary checkout is skipped:
+// it is never a valid isolated worktree.
 func registeredWorktreeByBranch(repoRoot, branch string) (string, error) {
 	list, err := ListWorktrees(repoRoot)
 	if err != nil {
 		return "", err
 	}
+	root := normalizePathForCompare(repoRoot)
 	for _, wt := range list {
-		if !wt.Detached && wt.Branch == branch {
+		if wt.Detached || normalizePathForCompare(wt.Path) == root {
+			continue
+		}
+		if wt.Branch == branch {
 			return wt.Path, nil
 		}
 	}
