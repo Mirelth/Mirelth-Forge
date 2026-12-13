@@ -33,7 +33,7 @@
 - **Skills 与插件清单（P2-2，`4cca311` 等）**：Skills 支持 `~/.agents/skills`、git 根到 cwd 的 `.agents/skills`、`extra_skill_dirs`、`disabled_skills`；内置 19 个技能（18 个文件技能 + `mcp-config`）。`forge.plugin.json` 支持 Skills/Slash Commands/MCP/受限 Prompt，`official`/`custom`/`local` 三级信任，校验 symlink/junction 逃逸、`bundleSha256` 与加载时复验；项目插件 MCP 需 `/mcp-trust`。新增 `/mcp login <server>`、`mcp-config` 技能与 `mcpLazySchemas` 懒加载。
 - **Managed Policy 与 JSON Hook（P2-3，`db7453b` 等）**：从 Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 加载只读 `policy.json`/`managed.json`；Windows Known Folder + 所有者/ACL 校验，环境变量不可重定向；fail-closed、白黑名单、`approvalFloor`、`forceSandbox`、企业 Rules/Hooks 前置不可绕过。Hook stdout 支持 `decision`、`updatedInput`、`additionalContext` 与 `managed`/`global`/`project` 来源标签，兼容旧退出码/文本。
 - **Linux seccomp + 出口代理（P2-4a，`fee3a27`/`abbd604`）**：纯 Go seccomp-bpf deny 表（ptrace、mount、module、io_uring 等）在 Landlock/容器 `exec` 前安装，失败诚实降级；回环 HTTP/CONNECT/SOCKS5 出口代理按 `host[:port]`/`*.domain` 白名单直连，经 `http_proxy`/`https_proxy`/`all_proxy` 注入并随子进程退出；`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`。**本机 Windows 未在真实 Linux 内核运行端到端测试。**
-- **Windows AppContainer（P2-4b）**：独立分支 `feat/p2-4b-windows-appcontainer` 已实现 AppContainer 读写/网络隔离与降级，**尚未合并**；当前 main 仍为写入受限令牌，文档不宣称已支持。
+- **Windows AppContainer（P2-4b，`2b89f63` / 加固 `649f3c5`，merge `9a8fb53`）**：native 直接执行与 `run_code` 在 AppContainer 下运行，读隔离到工作区/`ExtraWritable`/解释器目录（`%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据不可读），写入受 ACL 限制，默认无 `internetClient`（TCP/UDP 关闭）。MSYS/Git Bash 与 Node.js 仍降级 `jobobject-only`，不满足条件时回退 `restricted-token`；TUI 标签为 `appcontainer (shell: jobobject-only)`。**限制**：AppContainer 下 egress 白名单是 advisory（持有 `internetClient` 可忽略代理直连），只有 `network=true` + allowlist 才注入代理；容器回环经代理需管理员 `CheckNetIsolation LoopbackExempt`。
 
 ### 文档与界面
 
@@ -43,8 +43,9 @@
 ### 测试（2026-12-13，Windows + Git Bash）
 
 - `CGO_ENABLED=0 go build ./...`、`go vet ./...` 通过。
-- `go test ./internal/tools ./internal/runtime ./internal/session ./internal/plugins ./internal/mcpext ./internal/config ./internal/security ./internal/team ./internal/eval ./internal/i18n ./cmd/forge -count=1` 全部通过（11 个包）。
-- 未执行：全仓 `go test ./...`、Linux 实机 seccomp/egress、GitHub Actions、真实打包产物 release smoke、真实模型 `realworld` 与 PTC A/B。
+- **全仓 `CGO_ENABLED=0 go test ./... -count=1` 通过**：24 个测试包全部 ok（cmd/forge 4.560s、eval 53.986s、runtime 20.250s、tools 19.782s、team 16.708s、security 5.234s、session 6.612s 等），`scripts/docs_site` 无测试文件，整轮 62.8s。
+- 另有 11 个目标包的定向测试通过（tools/runtime/session/plugins/mcpext/config/security/team/eval/i18n/cmd）。
+- 未执行：Linux 实机 seccomp/egress、GitHub Actions、真实打包产物 release smoke、真实模型 `realworld` 与 PTC A/B。
 
 ## [0.8.0] — 2026-12-12（v0.8 收尾态，未打 tag）
 

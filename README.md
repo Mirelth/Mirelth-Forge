@@ -28,7 +28,7 @@ flowchart TB
 | --- | --- | --- | --- | --- | --- |
 | **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
 | **模型底座与容灾** | **15 个内置适配器（含 Azure OpenAI / Bedrock Converse / Vertex AI）+ models.dev 离线目录（203 provider / 7,352 模型）+ 定价/缓存优化 + 流式重试/超时/空流检测** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
-| **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/受限令牌) + Managed Policy + 三态规则(Allow/Ask/Deny) + Ed25519 WASM/清单插件 + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
+| **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/AppContainer) + Managed Policy + 三态规则(Allow/Ask/Deny) + Ed25519 WASM/清单插件 + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
 | **会话与记忆** | **Append-only 事件日志 (`events.jsonl`+快照) + 分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照回退 + FTS5 记忆 + `/export` 脱敏导出 + Claude Code/Codex 会话导入** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
 | **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
 | **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权) + `forge mcp serve` (MCP stdio server)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
@@ -244,10 +244,10 @@ Plan 模式只读探索后调用 `exit_plan_mode` 提交方案；摘要与完整
 
 ### OS 沙箱级别与降级
 
-状态栏与工具描述显示实际级别与附加层：`bwrap+net-off` / `seatbelt` / `landlock` / `landlock+seccomp+egress` / `restricted-token` / `jobobject-only`。
+状态栏与工具描述显示实际级别与附加层：`bwrap+net-off` / `seatbelt` / `landlock` / `landlock+seccomp+egress` / `appcontainer` / `restricted-token` / `jobobject-only`。
 
 - **Linux**：无 bwrap 的 Landlock 路径在 `exec` 前安装纯 Go seccomp-bpf 过滤（`ptrace`、`mount`、module、io_uring 等），并可启用本地 HTTP/CONNECT/SOCKS5 出口白名单代理（`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`）。seccomp 探测失败会如实降级并写明原因；ABI<4 时代理只靠环境变量引导，可被程序绕过；Landlock 本身不限制 UDP。
-- **Windows**：当前 main 的 native 直接执行使用写入受限令牌，读取与网络未隔离；MSYS/Git Bash 与 Node.js 会识别并降级为 `jobobject-only`。AppContainer 读/写/网络隔离在独立分支开发中（`feat/p2-4b-windows-appcontainer`），**尚未合并**，本版本不宣称已支持。
+- **Windows**：宿主支持时，native 直接执行与 `run_code` 使用 **AppContainer**：工作区 + `ExtraWritable` + 私有 temp 可写，工作区外写入与 `%USERPROFILE%` 下 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`/凭据读取被拒；默认不授予 `internetClient`，TCP/UDP 关闭。状态栏显示 `appcontainer (shell: jobobject-only)`，因为 `bash`/后台 shell、MSYS/Git Bash 与 Node.js 仍降级 `jobobject-only`；AppContainer 不可用时回退 `restricted-token`（仅写隔离）。AppContainer 下的出口白名单是 **advisory**：持有 `internetClient` 的程序可忽略代理直连，容器回环经代理还需管理员 `CheckNetIsolation LoopbackExempt`。
 - **企业治理**：系统级 `policy.json`/`managed.json` 可强制审批下限、禁用工具、强制沙箱并前置企业 Rules/Hooks；加载失败按 fail-closed 处理。详见 [docs/security.md](docs/security.md) 与 [docs/sandbox.md](docs/sandbox.md)。
 
 ---
@@ -406,7 +406,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
 - **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json`、`.forge/wasm/*.wasm` 与 `.forge/plugins` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust`、`/plugins` 或显式授权校验后才允许生效；统一清单插件还会在加载时复验签名与内容哈希，篡改降级为 `local`。
 - **企业 Managed Policy**：Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 下的只读 `policy.json`/`managed.json` 可强制审批下限、禁用工具/模型/MCP/插件、强制沙箱并前置企业 Rules/Hooks；加载失败或权限不安全时 fail-closed。用户配置与命令行不能绕过。
-- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`；Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，并在 `exec` 前安装纯 Go seccomp-bpf 过滤与可选出口白名单代理；Windows 当前对 native 直接执行使用写入受限令牌（AppContainer 分支尚未合并）。敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
+- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`；Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，并在 `exec` 前安装纯 Go seccomp-bpf 过滤与可选出口白名单代理；Windows 对 native 直接执行使用 AppContainer（读/写/默认断网），不可用时回退写入受限令牌。敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
 - **Computer Use 显式 opt-in 与污点追踪**：桌面工具默认不注册，需 `--computer-use` 启用；首次使用触发一次性会话授权，截屏内容按不可信数据源处理并标记会话污点，输入型工具在 Plan 模式下一律拦截。
 
 ---
