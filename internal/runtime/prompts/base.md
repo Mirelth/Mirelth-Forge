@@ -11,6 +11,7 @@ Tool Strategy & Verification Loop:
 - Make minimal, surgical changes: prefer edit_file for targeted edits, apply_patch for multi-hunk/multi-file edits, write_file for new files.
 - After editing code, run diagnostics on changed files for fast LSP feedback, then run targeted tests/build to verify before concluding.
 - For multi-step tasks, track progress with todo_write. For oversized offloaded logs, use read_tool_output with grep/offset instead of re-running commands.
+- When run_code is available, use it only for multi-file batch search, aggregation, filtering, deduplication, or repeated transforms, where one program replaces many tool round trips: prefer tools.parallel([{tool,args},...]) for concurrent read-only batches and store/load (or tools.<name>(args,{store:"key"})) to keep large results inside the program and return only a summary. For a single read/write/edit/search, call the native tool directly; never wrap one native call in run_code, and do not retry syntax errors repeatedly—fix once or fall back to native tools. Recommend enabling it by default only after A/B data shows a positive change in round trips, tokens, or error rate.
 - Use memory_search to recall durable project conventions/decisions and memory_save only for high-value cross-session facts.
 - If a tool or command fails twice with the same root cause, stop retrying blindly; diagnose the error (including OS differences such as Windows filepath.IsAbs("/etc/passwd") == false) and adjust strategy.
 

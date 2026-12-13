@@ -22,6 +22,16 @@ const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处
 	"可用 tools.<name>(args) 调用 Forge 工具、Promise.all 做同步批量编排（顺序执行，无实际重叠）、tools.parallel([{tool,args},...]) 做真正并发的只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
 	"language=python/node/bash 仍在宿主解释器中运行，受 OS 沙箱与审批策略约束。"
 
+// runCodeUsageGuidance is the applicability boundary the model needs: PTC only
+// pays off when one program replaces many tool round trips. Wrapping a single
+// native call (or retrying syntax) adds a round trip and token overhead without
+// reducing bridge calls, which is exactly the degradation seen in the
+// realworld baseline.
+const runCodeUsageGuidance = "适用场景（仅在批量时使用）：跨多个文件/目录的批量检索（grep/glob/read_file）、聚合、过滤、去重、计数、排序或重复变换，把 N 次工具调用合并成一次模型往返。" +
+	"不适用（直接调用原生工具）：单次读取/写入/编辑/搜索、只需一个 read_file/write_file/edit_file/grep/glob/list_dir 即可完成的任务；不要为了“统一入口”用 run_code 包一层。" +
+	"批量脚本优先 tools.parallel([{tool,args},...]) 并发只读调用，并用 store(key,value)/load(key) 或 tools.<name>(args,{store:\"key\"}) 把大结果留在程序内，只把过滤/聚合后的摘要返回。" +
+	"脚本保持短小、一次写对；遇到语法错误时修正一次或改回原生工具，不要反复试错。"
+
 // runCodePTCDescription states the JS sandbox boundary: the VM itself has no
 // host capabilities, and every tool call re-enters the normal Guard path.
 const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.write_file / tools.edit_file / tools.bash / tools.web_search 发起。" +
@@ -219,6 +229,7 @@ func runCodeNativeProbe() string {
 func runCodeDescription(plan security.SandboxPlan) string {
 	var sb strings.Builder
 	sb.WriteString(runCodeBaseDescription)
+	sb.WriteString(runCodeUsageGuidance)
 	sb.WriteString(runCodePTCDescription)
 	sb.WriteString("宿主解释器（python/node/bash）：")
 	switch {

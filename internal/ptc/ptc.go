@@ -175,6 +175,10 @@ type Result struct {
 	Output string
 	// ToolCalls counts every bridged call, including tools.parallel items.
 	ToolCalls int
+	// FailedToolCalls is the subset of ToolCalls that returned IsError.
+	FailedToolCalls int
+	// ParallelBatches counts tools.parallel batches that were accepted and run.
+	ParallelBatches int
 	// Operations counts Program host calls (0 for plain tool scripts).
 	Operations int
 	// Truncated reports whether a tool result or the final output was cut.
@@ -283,11 +287,13 @@ func run(ctx context.Context, source string, exec Executor, prog Program, lim Li
 		truncated = true
 	}
 	return &Result{
-		Output:     strings.TrimSpace(out),
-		ToolCalls:  int(b.calls.Load()),
-		Operations: hostOps(host),
-		Truncated:  truncated,
-		Duration:   elapsed,
+		Output:          strings.TrimSpace(out),
+		ToolCalls:       int(b.calls.Load()),
+		FailedToolCalls: int(b.failed.Load()),
+		ParallelBatches: int(b.parallelBatches.Load()),
+		Operations:      hostOps(host),
+		Truncated:       truncated,
+		Duration:        elapsed,
 	}, nil
 }
 

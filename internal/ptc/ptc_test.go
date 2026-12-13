@@ -165,6 +165,24 @@ tools.parallel([
 	if res.ToolCalls != 4 {
 		t.Fatalf("expected 4 tool calls, got %d", res.ToolCalls)
 	}
+	if res.ParallelBatches != 1 {
+		t.Fatalf("expected 1 parallel batch, got %d", res.ParallelBatches)
+	}
+	if res.FailedToolCalls != 0 {
+		t.Fatalf("expected no failed calls, got %d", res.FailedToolCalls)
+	}
+}
+
+func TestResultCountsFailedBridgedCalls(t *testing.T) {
+	exec := newFakeExecutor(map[string]string{"a.txt": "A"})
+	res := runT(t, exec, `
+try { tools.read_file({path: "missing.txt"}); } catch (e) {}
+tools.read_file({path: "a.txt"})
+`, Limits{})
+	if res.Output != "A" || res.ToolCalls != 2 || res.FailedToolCalls != 1 || res.ParallelBatches != 0 {
+		t.Fatalf("unexpected result stats: output=%q calls=%d failed=%d batches=%d",
+			res.Output, res.ToolCalls, res.FailedToolCalls, res.ParallelBatches)
+	}
 }
 
 func TestParallelRejectsMutatingTools(t *testing.T) {
