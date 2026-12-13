@@ -36,14 +36,35 @@ forge --agent default
 
 自定义角色放 `.forge/agents/<name>.md` 或 `~/.forge/agents/<name>.md`，支持 frontmatter：`name`、`description`、`readonly`、`worktree`、`provider`、`model`、`thinking`、`max_turns`。
 
-## 团队与辩论
+## Worktree
+
+```bash
+forge -w                # 使用默认名称在 <dataDir>/worktrees 下创建/复用 worktree
+forge -w feature-x      # 命名分支 forge/feature-x
+forge -w feature-x --worktree-base D:/worktrees
+```
+
+- 每个 worktree 绑定命名分支 `forge/<id>`，退出后分支保留；再次进入同名 worktree 会安全复用，检测到脏状态或分支已被占用时报错，不会删除目录。
+- 仓库根的 `.worktreeinclude` 列出需要复制到新 worktree 的 gitignored 本地文件（每行一个 glob/路径，`#` 开头为注释，支持目录），复制发生在 worktree 创建后，且从不覆盖目标已存在文件。
+- 会话内使用 `/worktree [list|create|switch|cleanup]` 管理；切换会重建工具注册；退出时询问保留 worktree 与分支、仅删除目录，或连同分支删除。
+
+## 团队、审查门禁与辩论
 
 ```text
-/team <目标>         规划 → 并行执行 → 交叉审查 → 交付
-/team board          查看成员状态
-/team apply <成员>   合并 Worktree 子代理改动（经快照保护）
+/team <目标>         规划 → 并行执行 → Reviewer 审查 → 门禁合并 → 交付
+/team board          查看成员状态、mission 与审查结论
+/team apply <成员>   手动合并 Worktree 子代理改动（经快照保护）
 /debate <议题>       多代理正反论证
 ```
+
+`/team` 的写角色在各自命名分支完成后：
+
+1. 协调器持久化 `MissionRecord`（分支、worktree、状态、审查结论、合并结果）；
+2. 自动派发**只读** reviewer，基于该分支 diff、改动文件与测试结果独立审查；
+3. 审查通过后按依赖顺序 rebase，运行门禁验证命令，成功才合入主分支；失败保留分支并记录 `MergeError`；
+4. 用户可通过共享消息板向运行中的 worker 注入纠偏指令。
+
+门禁配置属于受保护配置，分支内不能覆盖根仓库的验证命令。rebase 冲突或验证失败不会自动合并，需要人工处理。
 
 ## 输出契约
 

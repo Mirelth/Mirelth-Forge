@@ -14,6 +14,8 @@
 | 把 Forge 作为 MCP server | [mcp.md](mcp.md) |
 | 跑评测与回归门禁 | [eval.md](eval.md) |
 | 真实模型评测基线 | [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md) |
+| v0.9 离线管线基线（非模型分数） | [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md) |
+| v0.9 实施计划与收尾风险 | [roadmap-v0.9-plan.md](roadmap-v0.9-plan.md) |
 | 发版与自更新 | [release.md](release.md) |
 | 常见错误 | [troubleshooting.md](troubleshooting.md) |
 | 编写 WASM 插件 | [plugin-authoring.md](plugin-authoring.md) |

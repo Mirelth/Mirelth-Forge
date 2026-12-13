@@ -13,7 +13,7 @@ Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型�
 ```mermaid
 flowchart TB
     UI["交互层：全屏终端 TUI / 行式 REPL (--no-tui) / 非交互 run (-p) / AG-UI SSE (--serve-agui)"]
-    CAP["Forge 工程能力层：Plan/Build 模式门控 · 彩色 Diff 授权弹窗 · @文件/图片上下文 · 非线性会话树 (/fork /checkout) · Git 影子快照 (/undo)"]
+    CAP["Forge 工程能力层：Plan/Build 与 exit_plan_mode 审批 · 彩色 Diff 授权弹窗 · @文件/图片上下文 · 非线性会话树 (/fork /checkout) · Git 影子快照 (/undo) · Worktree 审查合并门禁"]
     EXT["扩展与安全层：双语义命令沙箱 · Ed25519 签名 WASM 插件 · 信任门控 MCP · 常驻多语言 LSP (TS/Py/Go/Rust)"]
     SYNTH["Mirelth-Synth v8.0 运行时底座：10+ ResilientProvider · CapabilityAgent EventsSeq · FileLockManager · Pool 子代理池 · SQLite Memory · wazero"]
 
@@ -28,8 +28,8 @@ flowchart TB
 | --- | --- | --- | --- | --- | --- |
 | **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
 | **模型底座与容灾** | **15 个内置适配器（含 Azure OpenAI / Bedrock Converse / Vertex AI）+ models.dev 离线目录（203 provider / 7,352 模型）+ 定价/缓存优化 + 流式重试/超时/空流检测** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
-| **扩展与权限** | **OS 沙箱(敏感凭证读隔离) + 三态规则(Allow/Ask/Deny) + Ed25519 WASM + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
-| **会话与记忆** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照同步回退 + FTS5 记忆去重/衰减/过期 + `/export` 脱敏导出 + 跨工作区 `/resume`** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
+| **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/受限令牌) + Managed Policy + 三态规则(Allow/Ask/Deny) + Ed25519 WASM/清单插件 + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
+| **会话与记忆** | **Append-only 事件日志 (`events.jsonl`+快照) + 分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照回退 + FTS5 记忆 + `/export` 脱敏导出 + Claude Code/Codex 会话导入** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
 | **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
 | **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权) + `forge mcp serve` (MCP stdio server)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
 
@@ -95,10 +95,12 @@ forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 9. 内置 Coding Eval：smoke 27 题快速回归 / realworld 10 个多文件任务 / all 37 题
+# 9. 内置 Coding Eval：smoke 27 题快速回归 / realworld 18 个多文件任务 / all 45 题
 forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain  # 零密钥离线冒烟
 forge --provider demo --eval --eval-suite security                          # security/redteam 3 题
 forge --eval --eval-suite realworld --eval-workers 4 --eval-json report.json  # realworld 用真实模型
+forge --eval --eval-suite realworld --eval-runs 3 --eval-json report.json     # 同题重复采样，输出 Pass@1 均值/方差与 Pass^k
+forge --provider demo --eval --eval-suite realworld --eval-scripted --eval-runs 3  # 零密钥管线自检（非模型分数）
 forge --eval --eval-suite all --eval-judge --eval-json report.json
 forge --eval-compare baseline.json report.json
 
@@ -115,10 +117,16 @@ forge --computer-use
 forge --computer-use --computer-use-scope control
 forge --computer-use --computer-use-confirm always
 
-# 11. 安装 18 个内置 Agent Skills（全局或当前项目）
+# 11. 安装 19 个内置 Agent Skills（全局或当前项目；含按需 mcp-config）
 forge skills init
 forge skills init --project
 forge skills list
+
+# 11b. 在命名 Worktree 中启动（分支 forge/<名称>），或导入 Claude Code / Codex 历史会话
+forge -w feature-x
+forge -w feature-x --worktree-base D:/worktrees
+forge import-sessions --since 30d --limit 20 --dry-run
+forge import-sessions --source claude --json
 
 # 12. 把 Forge 作为 MCP stdio server 暴露给编辑器（默认只读，--yes 放开写操作）
 forge mcp serve
@@ -150,13 +158,15 @@ forge telemetry status
 forge language en
 ```
 
-> **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
+> **实测基准（v0.4.0）**：在 `openkodo/deepseek-v4.1-flash-1017` 上实跑当时全量 25 题 `all` 套件 + `--eval-judge`：`v2.0` 取得 **24/25 (96.0%)**，`v2.1` 优化后 **安全类（`security` + `redteam`）5/5 (100.0%)**、LLM 裁判均分 **4.32/5.0**、4 并发提速 **2.54x**。
 >
 > **v0.7.0 复测（当时 `all`=27 个合成用例，现归入 `smoke`）**：`all` 套件扩到 27 用例（含“预算内重构 ≤30 调用”“长文档约束提取 ≤12 调用”两个严格用例），4 并发 **27/27 (100.0%)**，208.5 s，$0.1466，工具错误 4、重复读 6。
 >
-> **v0.8 真实基线（2026-12-12，`realworld` 10 题）**：`openkodo/deepseek-v4.1-flash-1017` 取得 **10/10 (100.0%)**，148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms；套件对该模型已饱和，需更难用例与更多样本。逐题结果、复现命令与 PTC 同题负结果见 [docs/eval-baselines/realworld-2026-12-12.md](docs/eval-baselines/realworld-2026-12-12.md)。
+> **v0.8 真实基线（2026-12-12，当时 `realworld` 10 题）**：`openkodo/deepseek-v4.1-flash-1017` 取得 **10/10 (100.0%)**，148 次工具调用、错误率 10.8%、重复读率 11.5%、0 截断、1,066,675 tokens、$0.1725、453,342ms；该 10 题套件对该模型已饱和。逐题结果、复现命令与 PTC 同题负结果见 [docs/eval-baselines/realworld-2026-12-12.md](docs/eval-baselines/realworld-2026-12-12.md)。
 >
-> 当前 `all` = `smoke` 27 + `realworld` 10 = 37 题。
+> **v0.9-pre 离线基线（2026-12-13，`realworld` 18 题）**：`--eval-scripted --eval-runs 3` 覆盖 11/18，Pass@1 **61.1%**（方差 0、0 工具错误/重复读/截断）。这是**脚本 provider 的管线自检，不是模型能力分数**；本机没有 API key、模型网关不可达，**真实模型在 18 题上的非饱和基线尚未产出**。报告与限制见 [docs/eval-baselines/realworld-v0.9-pre.md](docs/eval-baselines/realworld-v0.9-pre.md)。
+>
+> 当前 `all` = `smoke` 27 + `realworld` 18 = 45 题。
 >
 > 另有 3 个不调用模型的离线守卫回归（PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏），由 `go test ./internal/eval` 执行；如何把真实卡点沉淀成回归见 [docs/self-bootstrap.md](docs/self-bootstrap.md)。
 
@@ -220,9 +230,25 @@ hits;
 
 `/goal <目标>` 设置会话目标，`--goal-continue N`（0..5）开启自动续轮。独立评估器读取 git 变更、命令退出码与测试输出，可按需做最多 4 步只读查证；目标文本可声明分钟/轮次/工具调用预算，连续 3 轮无进展会标记 `blocked`。`ask_user` 在 TUI/CLI/RPC 中挂起并等待结构化回答。详见 [docs/goal.md](docs/goal.md)。
 
+### 工具输出、分页与后台任务
+
+- 非豁免工具输出默认受 50,000 字符与 2,000 字符单行上限约束，超限内容落到 `Outputs`，上下文只保留头尾预览与 `read_tool_output` 指引。
+- `read_file` 支持 `max_chars`（默认/上限 100,000）、超大文件流式分页与 `Next Read` 参数；同一区间重复读取会按 3/5/8/12 阶梯警示，第 12 次直接拦截。
+- `write_file` 覆盖已有文件前必须先 `read_file`；`apply_patch` 会做写前陈旧校验。`edit_file`/`write_file` 保留 UTF-16/GBK 编码与 CRLF/LF。
+- `grep` 默认 `output_mode=files_with_matches`，需要行内容时显式传 `content`；支持 `case_sensitive`、`context`、`multiline`、`offset`、`head_limit`。
+- 前台 `bash` 超时但仍在运行时会自动移交后台并返回 `task_id`，不再直接杀掉；`cron_create`/`cron_list`/`cron_delete` 支持 5 段本地时间、一次性任务与默认 7 天过期。
+
+### Plan 模式与 exit_plan_mode
+
+Plan 模式只读探索后调用 `exit_plan_mode` 提交方案；摘要与完整计划持久化到 `<dataDir>/plans/<session>.md`，可用 `options[]` 让用户在多个方案中选择。批准后自动切回 Build；选择“继续修订”或输入反馈则留在 Plan。非交互环境会返回明确错误，不会假装已批准。详见 [docs/agents.md](docs/agents.md) 与 [docs/goal.md](docs/goal.md)。
+
 ### OS 沙箱级别与降级
 
-状态栏与工具描述显示实际级别：`bwrap+net-off` / `seatbelt` / `landlock` / `restricted-token` / `jobobject-only`。Windows 受限令牌只隔离写入（读取与网络未隔离，`Everyone` 可写目录仍可写）；Landlock 不限制 UDP；MSYS/Git Bash 与 Node.js 会识别并降级。完整边界见 [docs/sandbox.md](docs/sandbox.md)。
+状态栏与工具描述显示实际级别与附加层：`bwrap+net-off` / `seatbelt` / `landlock` / `landlock+seccomp+egress` / `restricted-token` / `jobobject-only`。
+
+- **Linux**：无 bwrap 的 Landlock 路径在 `exec` 前安装纯 Go seccomp-bpf 过滤（`ptrace`、`mount`、module、io_uring 等），并可启用本地 HTTP/CONNECT/SOCKS5 出口白名单代理（`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`）。seccomp 探测失败会如实降级并写明原因；ABI<4 时代理只靠环境变量引导，可被程序绕过；Landlock 本身不限制 UDP。
+- **Windows**：当前 main 的 native 直接执行使用写入受限令牌，读取与网络未隔离；MSYS/Git Bash 与 Node.js 会识别并降级为 `jobobject-only`。AppContainer 读/写/网络隔离在独立分支开发中（`feat/p2-4b-windows-appcontainer`），**尚未合并**，本版本不宣称已支持。
+- **企业治理**：系统级 `policy.json`/`managed.json` 可强制审批下限、禁用工具、强制沙箱并前置企业 Rules/Hooks；加载失败按 fail-closed 处理。详见 [docs/security.md](docs/security.md) 与 [docs/sandbox.md](docs/sandbox.md)。
 
 ---
 
@@ -296,11 +322,12 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 ## 插件、浏览器与遥测
 
-- **签名插件索引**：`forge plugin search|install|update <名称>[@版本] --index <https|文件> --key <公钥>`。索引 `schema+plugins` 与 WASM 产物均需 Ed25519 验签，产物还要匹配索引 SHA-256；未钉扎公钥的全局插件不会加载。`--project` 安装到 `.forge/wasm` 后执行 `/wasm-trust`，`--trust` 则把索引公钥钉扎到全局。详见 [docs/plugins.md](docs/plugins.md)。
+- **签名插件索引**：`forge plugin search|install|update <名称>[@版本] --index <https|文件> --key <公钥>`。索引 `schema+plugins` 与 WASM 产物均需 Ed25519 验签，产物还要匹配索引 SHA-256；未钉扎公钥的全局插件不会加载。`--project` 安装到 `.forge/wasm` 后执行 `/wasm-trust`，`--trust` 则把索引公钥钉扎到全局。
+- **统一插件清单**：`forge.plugin.json` 可打包 Skills、Slash Commands、MCP Server 与受限 Prompt 片段，按 `official`（内置公钥）/ `custom`（市场公钥）/ `local`（未签名，显式警告）分级；安装校验路径与 symlink/junction 逃逸。安装入口是 TUI `/plugins install <目录> [--project] [--key <公钥>]`，`cmd/forge` 没有 manifest 子命令。Prompt 片段作为按需 `plugin-<name>-context` 技能暴露，不会自动注入。详见 [docs/plugins.md](docs/plugins.md)。
 - **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|observe|extract|click|type|screenshot|program`。`observe` 生成稳定的 `@e1…` ref，`program` 在 goja 沙箱中一次完成多步 `page.*` 操作；基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截，密码字段始终脱敏。详见 [docs/browser.md](docs/browser.md)。
 - **MCP OAuth 2.1**：HTTP MCP 服务器配置 `oauth` 后执行 `forge mcp auth <名称>`，使用 S256 PKCE + state + 回环回调，token 以 `0600` 保存并自动 refresh。详见 [docs/mcp.md](docs/mcp.md#http-服务器的-oauth-21pkce)。
 - **本地匿名遥测**：默认关闭，只写本机 `~/.forge/telemetry/events.jsonl`，不含提示词/路径/密钥，且没有任何上传逻辑。详见 [docs/telemetry.md](docs/telemetry.md)。
-- **中英双语界面**：431 条 locale 覆盖 TUI 与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖。详见 [docs/i18n.md](docs/i18n.md)。
+- **中英双语界面**：541 条 locale 覆盖 TUI、Worktree/Plan 面板与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖；`forge --help` 与子命令 usage 仍为中文。详见 [docs/i18n.md](docs/i18n.md)。
 
 ---
 
@@ -330,7 +357,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 | 命令 | 说明 |
 | --- | --- |
-| `/plan` / `/build` | 切换到只读规划模式（拦截写工具与非只读 Bash）或可读写执行模式 |
+| `/plan` / `/build` | 切换到只读规划模式（拦截写工具与非只读 Bash）或可读写执行模式；Plan 中由 `exit_plan_mode` 提交方案并请求批准 |
 | `/setup`（或 `Ctrl+G`） | 打开交互式环境引导向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度） |
 | `/thinking <级别>` | 查看或热切换思考强度（`off` / `low` / `medium` / `high`） |
 | `/context <长度>` | 查看或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`） |
@@ -343,6 +370,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 | `/agents` | 查看内置（`explorer`/`architect`/`coder`/`reviewer`/`tester`）与 `.forge/agents/*.md` 自定义子代理角色 |
 | `/team <目标>`（别名 `/swarm`） | 启动多角色子代理团队（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 汇总交付），TUI 实时展示进度看板 |
 | `/team board` / `/team apply <成员>` | 查看子代理共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
+| `/worktree [list\|create\|switch\|cleanup]` | 管理命名分支 Worktree；退出时询问保留/删除目录与分支 |
 | `/debate <议题>` | 调用 Synth v8.0 原生 `NewDebate` 启动正反双代理结构化架构辩论 |
 | `/tree` | 打印当前会话的非线性分支拓扑树 |
 | `/fork <分支> [节点id]` | 从当前 HEAD 或历史节点分叉探索替代技术方案 |
@@ -357,10 +385,12 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 | `/at <关键词>` | 模糊检索工作区路径（遵循 `.gitignore`，对话中 `@片段` 自动注入；`read_file` 支持 `.ipynb`） |
 | `/image <路径>` / `/paste` | 挂载图片文件或直接粘贴剪贴板截图到下一条多模态消息 |
 | `/mcp` / `/mcp-trust` | 查看 MCP 工具/资源/提示词状态（支持 Stdio 与远程 Streamable HTTP/SSE），或按 SHA-256 信任项目级 `.forge/mcp.json` |
+| `/mcp login <server>` / `/mcp reload` | 对配置了 OAuth 的 HTTP MCP 服务器执行 PKCE 授权，或重连并重新发现工具（默认懒加载精简 schema） |
 | `/hooks` / `/hooks-trust` | 查看 `PreToolUse` / `PostToolUse` 钩子，或按 SHA-256 信任项目级 `.forge/hooks.json` |
 | `/instructions-trust` | 按 SHA-256 信任项目级 `AGENTS.md` / `FORGE.md` / `CLAUDE.md` 指令文件（默认隔离防间接注入） |
 | `/audit [条数]` / `/feedback <good\|bad>` | 查看安全审计日志（`audit.jsonl`），或脱敏导出人工评估反馈（`feedback.jsonl`） |
-| `/skills` | 查看 `~/.forge/skills` 与 `.forge/skills` 下已发现的 Agent Skills（按需 `use_skill` 加载） |
+| `/skills` | 查看 `~/.agents/skills`、git 根 `.agents/skills`、`extra_skill_dirs`、插件与 `.forge/skills` 中已发现的 Agent Skills（按需 `use_skill` 加载） |
+| `/plugins [install <目录>]` | 安装/查看统一清单插件（`forge.plugin.json`），显示 `official`/`custom`/`local` 信任等级与 local 警告 |
 | `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断） |
 | `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 与 `~/.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |
 | `/telemetry [on\|off]` | 本地匿名计数遥测开关（默认关闭，绝不上传） |
@@ -374,8 +404,9 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 - **工作区路径沙箱**：所有读写与符号链接解析（`EvalSymlinks`）均被严格限制在 `--cwd` 工作目录内，阻止目录穿越；只读 Shell 命令参数越界也会触发审批拦截。
 - **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
-- **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json` 与 `.forge/wasm/*.wasm` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust` 或显式授权校验后才允许生效。
-- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`，Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，Windows 对 native 直接执行使用写入受限令牌；敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
+- **项目配置与插件 SHA-256 / Ed25519 信任门控**：仓库自带的 `.forge/mcp.json`、`.forge/hooks.json`、`.forge/permissions.json`、`.forge/wasm/*.wasm` 与 `.forge/plugins` 默认隔离，必须人工通过 `/mcp-trust`、`/hooks-trust`、`/wasm-trust`、`/plugins` 或显式授权校验后才允许生效；统一清单插件还会在加载时复验签名与内容哈希，篡改降级为 `local`。
+- **企业 Managed Policy**：Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 下的只读 `policy.json`/`managed.json` 可强制审批下限、禁用工具/模型/MCP/插件、强制沙箱并前置企业 Rules/Hooks；加载失败或权限不安全时 fail-closed。用户配置与命令行不能绕过。
+- **跨平台 OS 沙箱 + 敏感凭证隔离 + SSRF 防护**：macOS 使用 `sandbox-exec`；Linux 优先 `bwrap`、无 bwrap 时落地 Landlock 文件规则，并在 `exec` 前安装纯 Go seccomp-bpf 过滤与可选出口白名单代理；Windows 当前对 native 直接执行使用写入受限令牌（AppContainer 分支尚未合并）。敏感路径（`~/.ssh`、`~/.aws`、`credentials.json` 等）读取被拒绝或降级明示。`web_fetch` 使用 `SafeDialContext` 直连已校验 IP 防止 DNS Rebinding；AG-UI 服务默认收敛到回环地址并支持 `--agui-token` 鉴权。级别与降级见 [docs/sandbox.md](docs/sandbox.md)。
 - **Computer Use 显式 opt-in 与污点追踪**：桌面工具默认不注册，需 `--computer-use` 启用；首次使用触发一次性会话授权，截屏内容按不可信数据源处理并标记会话污点，输入型工具在 Plan 模式下一律拦截。
 
 ---

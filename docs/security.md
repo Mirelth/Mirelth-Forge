@@ -1,6 +1,6 @@
 # 安全模型
 
-Forge 的安全默认值是 fail-closed。理解这五层能解释绝大多数“为什么被拒绝”。
+Forge 的安全默认值是 fail-closed。理解以下各层能解释绝大多数“为什么被拒绝”。
 
 ## 1. 路径沙箱
 
@@ -20,10 +20,12 @@ Forge 的安全默认值是 fail-closed。理解这五层能解释绝大多数�
 | --- | --- | --- |
 | `seatbelt` | macOS | 文件读（敏感目录拒绝）、写（工作目录+临时目录）、网络（默认拒绝） |
 | `bwrap+net-off` | Linux 有 bubblewrap | 只读根文件系统、工作目录可写、独立网络命名空间 |
-| `landlock` | Linux 无 bwrap | 文件读写规则；仅 TCP，UDP 不受限，因此不标 `net-off` |
+| `landlock` | Linux 无 bwrap | 文件读写规则；仅 TCP，UDP 不受限，因此不标 `net-off`；可叠加 seccomp 与出口白名单代理 |
 | `restricted-token` | Windows native 直接执行 | 仅写入隔离；读取与网络不隔离，`Everyone` 可写目录仍可写 |
 | `jobobject-only` | Windows shell / 降级 | 仅进程树清理，无文件系统与网络隔离 |
 | `unsupported` | 其它 | 无隔离 |
+
+Linux 的 seccomp-bpf 拒绝表覆盖 `ptrace`、`mount`、module、io_uring 等高危系统调用，失败时 fail-closed 并明示；出口代理只放行白名单域名/端口（`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW`），ABI < 4 时可被程序绕过。Windows AppContainer 读/写/网络隔离仍在独立分支开发，**当前 main 不宣称已支持**。
 
 工具描述、审批弹窗与 TUI 状态栏都显示实际级别；没有完整隔离时 `run_code` 的宿主解释器必须人工审批，`approval=never` / `--yes` 直接拒绝执行。完整边界、降级原因与平台差异见 [sandbox.md](sandbox.md)。
 
@@ -35,8 +37,44 @@ Forge 的安全默认值是 fail-closed。理解这五层能解释绝大多数�
 - `.forge/mcp.json`：`/mcp-trust`
 - `.forge/hooks.json`：`/hooks-trust`
 - `.forge/wasm/*`：`/wasm-trust`
+- `.forge/plugins`：`/plugins` 预览并确认（含清单、技能、命令、脚本与 MCP 定义）
 
-## 5. 污点追踪与脱敏
+## 5. Managed Policy 与结构化 Hook
+
+企业可在不可被环境变量重定向的系统级路径放置只读策略：
+
+- Linux：`/etc/forge/`
+- macOS：`/Library/Application Support/Forge/`
+- Windows：`%ProgramData%\Forge\`（通过 Known Folder API 解析并校验所有者/ACL）
+
+`policy.json` 与 `managed.json` 合并生效，支持：
+
+```json
+{
+  "approvalFloor": "all",
+  "forceSandbox": true,
+  "tools": {"deny": ["bash"]},
+  "models": {"allow": ["gpt-*"]},
+  "mcp": {"deny": ["untrusted-*"]},
+  "plugins": {"deny": ["local-*"]},
+  "rules": [{"tool": "bash", "pattern": "git push*", "effect": "deny"}],
+  "hooks": {
+    "PreToolUse": [{"command": "./enterprise-hook.sh", "timeoutMs": 5000}]
+  }
+}
+```
+
+- 审批下限只会收紧，用户配置/命令行不能放宽；`forceSandbox` 不能被关闭。
+- 企业 Rules/Hooks 前置追加，绕过项目信任流程；加载失败、目录/文件权限不安全或存在 symlink 时 **fail-closed**（最严审批 + 强制沙箱）。
+- Hook 脚本 stdout 可返回结构化 JSON：
+
+```json
+{"decision": "ask", "updatedInput": {"path": "src/app.go"}, "additionalContext": "企业规范：先跑 gofmt"}
+```
+
+`decision` 支持 `allow`/`deny`/`ask`，`updatedInput` 会写回实际工具参数并重新做路径/审批校验，`additionalContext` 标注 `managed`/`global`/`project` 来源后注入。纯文本与退出码的旧行为保持兼容。
+
+## 6. 污点追踪与脱敏
 
 读取网页或外部 MCP 数据后，会话被标记为 tainted；后续写文件、联网或非只读命令会从 Allow 升级为 Ask。工具输出与导出内容会脱敏 API Key、Token、私钥与 `.env` 密钥。
 

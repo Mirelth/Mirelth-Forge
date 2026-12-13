@@ -8,12 +8,12 @@ Forge 不假设“标了沙箱就等于隔离”。每个平台只声明实际�
 | --- | --- | --- | --- | --- | --- |
 | `seatbelt` | macOS | 全盘可读，`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker`、`credentials.json`、`.netrc` 等敏感路径拒绝 | 工作目录 + 临时目录（+ 调用方 `ExtraWritable`） | 默认拒绝，`network=true` 才放行 | 是（真实隔离） |
 | `bwrap+net-off` | Linux（已安装 bubblewrap） | 只读根文件系统，敏感路径以 tmpfs/`/dev/null` 遮挡 | 工作目录 + 私有 `/tmp`（+ `ExtraWritable`） | 默认独立 net namespace（断网） | 是（真实隔离） |
-| `landlock` | Linux（无 bwrap，内核 ABI ≥ 1） | 允许列表 = 根目录减去敏感路径 | 工作目录 + 临时目录 | 仅 TCP bind/connect；**UDP 与 raw socket 不受限** | 仅当调用方显式允许网络（此时只承诺文件隔离）；断网请求仍需人工审批 |
+| `landlock` | Linux（无 bwrap，内核 ABI ≥ 1） | 允许列表 = 根目录减去敏感路径 | 工作目录 + 临时目录 | 仅 TCP bind/connect；**UDP 与 raw socket 不受限**；可叠加 seccomp 与出口白名单代理 | 仅当调用方显式允许网络（此时只承诺文件隔离）；断网请求仍需人工审批 |
 | `restricted-token` | Windows（native 直接 argv） | **不隔离** | 写入受限令牌 + 能力 SID ACL：工作目录、`ExtraWritable`、每次调用私有临时目录可写；`Everyone` 可写目录仍可写，其余写入拒绝 | **不隔离** | 否（只隔离写入） |
 | `jobobject-only` | Windows shell / 降级 | 不隔离 | 不隔离 | 不隔离 | 否 |
 | `unsupported` | 其它 | 不隔离 | 不隔离 | 不隔离 | 否 |
 
-所有级别都会剥离敏感环境变量、限制输出大小，并在超时/取消时清理进程树。
+所有级别都会剥离敏感环境变量、限制输出大小，并在超时/取消时清理进程树。Linux 的 Landlock/容器路径还可叠加 **seccomp** 与 **出口白名单代理** 两个附加层，状态栏会追加显示（如 `landlock+seccomp+egress`），不会把附加层算作完整网络隔离。
 
 ## 各平台的真实边界
 
@@ -33,6 +33,27 @@ Forge 不假设“标了沙箱就等于隔离”。每个平台只声明实际�
 - 网络：ABI ≥ 4 起可限制 TCP `bind`/`connect`。**Landlock 在所有 ABI 上都不限制 UDP（DNS、QUIC）与 raw socket**，因此状态栏只显示 `landlock`，绝不标成 `net-off`。
 - 因为断网承诺不完整，`run_code` 在 `network=false` 时不能免审批；只有 `network=true`（仅承诺文件隔离）才被视为可免审批的真实隔离。
 - ABI 探测或规则构造失败、包装层不可用时，明确降级为无隔离并说明原因。
+
+### Linux seccomp-bpf（附加层）
+
+在无 bwrap 的 Landlock 路径与容器包装层中，Forge 会在 `exec` 目标命令前安装纯 Go 构造的 seccomp-bpf 过滤器：
+
+- deny 表覆盖 `ptrace`、`mount`/`umount2`、`pivot_root`、`init_module`/`finit_module`/`delete_module`、`kexec_*`、`io_uring_setup`/`io_uring_enter`/`io_uring_register` 等高危系统调用；
+- 安装前设置 `PR_SET_NO_NEW_PRIVS`，命中时返回 `EPERM`（不直接杀进程）；
+- 通过一次性子进程探测确认内核支持；探测或安装失败时**命令不运行**（fail-closed，exit 126），并在 Note/状态栏明说“seccomp 不可用、未过滤”，不会把未生效说成已隔离；
+- bwrap 路径也会通过包装层注入 seccomp；出口白名单代理只在 Landlock 路径生效。
+
+### Linux 出口白名单代理（附加层）
+
+- 代理只监听 `127.0.0.1:0`，支持 HTTP absolute-form、`CONNECT` 隧道与 SOCKS5（仅 no-auth + CONNECT）。
+- 白名单条目为 `host`、`host:port` 或 `*.example.com`；零配置表示拒绝全部出站。域名在代理内解析一次后按 IP 直连，避免 DNS Rebinding。
+- 通过 `http_proxy` / `https_proxy` / `all_proxy` / `NO_PROXY` 注入沙箱子进程；代理生命周期绑定子进程（stdin 管道），子进程退出即关闭。
+- 配置：`--sandbox-egress-allow <host[:port],...>` 或 `FORGE_SANDBOX_EGRESS_ALLOW`。
+- 已知限制：Landlock ABI < 4 时代理只能靠环境变量引导，程序可绕过；需要强断网时应使用 bwrap；每个沙箱命令会多一个代理进程。
+
+### Windows AppContainer（进行中，未合并）
+
+`feat/p2-4b-windows-appcontainer` 分支正在实现 AppContainer 读/写/网络隔离与 `restricted-token` / `jobobject-only` 降级；**尚未合并进 main，本文档不将其列为已支持能力**。合并前 Windows 的级别仍是本文所述的写入受限令牌 / jobobject-only。
 
 ### Windows 写入受限令牌
 
@@ -78,8 +99,10 @@ TUI 状态栏显示 `jobobject-only`，表示 shell 层可用的级别；`run_co
 
 ## 已知限制
 
-- Windows 没有只读隔离与网络隔离；敏感目录读只能依赖工具层路径沙箱，`run_code` 的宿主解释器仍需人工审批。
-- Landlock 无 UDP 限制；依赖断网的场景应使用 bwrap，或接受“需人工审批”的降级。
+- **本机验证边界**：当前开发机是 Windows，seccomp/出口代理只有交叉编译与平台无关/模拟测试；**未在真实 Linux 内核上跑过端到端拦截**，需要 Linux CI 或实机确认。
+- Windows 当前只有写入受限令牌；AppContainer 分支未合并，敏感目录读与网络隔离仍不完整。
+- Landlock 无 UDP 限制；依赖断网的场景应使用 bwrap，或接受“需人工审批”的降级；seccomp 可额外拒绝 `AF_INET`/`AF_INET6` 的 `SOCK_DGRAM`，但不替代完整网络隔离。
+- 出口代理在 Landlock ABI < 4 时只能靠环境变量引导，程序可主动绕过；它也不是防火墙。
 - 受限令牌只覆盖 native 直接执行；Git Bash/MSYS、Node.js 无法在其下启动，只能降级。
 - `Everyone` 可写目录在 Windows 写入受限令牌下仍可写，这是 ACL 语义决定的边界，不是配置遗漏。
 - JavaScript PTC 不需要 OS 沙箱：VM 本身无宿主能力，所有副作用都经 Guard 的普通工具路径（见 [run-code.md](run-code.md)）。

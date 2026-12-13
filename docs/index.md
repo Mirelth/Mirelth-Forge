@@ -19,6 +19,8 @@ title: Forge 文档
 | MCP | [mcp](mcp.md) |
 | 评测与回归门禁 | [eval](eval.md) |
 | 真实模型评测基线 | [realworld-2026-12-12](eval-baselines/realworld-2026-12-12.md) |
+| v0.9 离线管线基线（非模型分数） | [realworld-v0.9-pre](eval-baselines/realworld-v0.9-pre.md) |
+| v0.9 实施计划与收尾风险 | [roadmap-v0.9-plan](roadmap-v0.9-plan.md) |
 | 发版与自更新 | [release](release.md) |
 | 常见错误 | [troubleshooting](troubleshooting.md) |
 | 插件编写 / 安装 | [plugin-authoring](plugin-authoring.md) · [plugins](plugins.md) |
@@ -50,7 +52,7 @@ title: Forge 文档
 
 ## 模块状态
 
-- **核心**：TUI、Plan/Build、文件与 Shell 工具、LSP、MCP、快照回滚、持久记忆、子代理与团队。
+- **核心**：TUI、Plan/Build（`exit_plan_mode`）、文件与 Shell 工具、LSP、MCP、Append-only 会话、快照回滚、持久记忆、子代理与团队、Worktree 审查合并门禁、Managed Policy。
 - **可选（冻结）**：`media` 媒体模块（音乐生成/理解、以图反搜、视频生成/理解）及配套图片/音频/视频工具。保留既有实现与配置兼容，不再投入新功能；相关需求优先通过 MCP 或外部工具接入。
 
 ## 约定

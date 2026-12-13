@@ -14,7 +14,27 @@ forge skills show code-review
 
 TUI / REPL 中同样可用：`/skills init --project`、`/skills`、`/skills show code-review`。
 
-内置 18 个技能，覆盖代码审查、测试生成、缺陷定位、重构、迁移、API 设计、发布说明、文档、安全审计、性能分析、Git 规范、Go 并发、TypeScript、Python 打包、SQL 迁移、依赖升级与事故复盘。
+内置 19 个技能，覆盖代码审查、测试生成、缺陷定位、重构、迁移、API 设计、发布说明、文档、安全审计、性能分析、Git 规范、Go 并发、TypeScript、Python 打包、SQL 迁移、依赖升级、事故复盘，以及对话式 MCP 配置（`mcp-config`）。
+
+## 查找顺序与配置
+
+技能按以下顺序合并，同名技能后者覆盖前者：
+
+1. `<dataDir>/skills`（默认 `~/.forge/skills`）
+2. `~/.agents/skills`（可用 `FORGE_AGENTS_HOME` 覆盖用户级根）
+3. `extra_skill_dirs`（`config.json`，支持绝对路径与相对 cwd 的路径）
+4. 已加载的统一清单插件技能
+5. 从 git 根目录向下到 cwd 的每一级 `.agents/skills`（越靠近 cwd 越优先）
+6. `<cwd>/.forge/skills`
+
+`disabled_skills` 在全部合并后按名称隐藏技能。模型面向的插件 `systemPrompt` 片段以 `plugin-<name>-context` 技能形式按需加载，不会自动注入。
+
+```json
+{
+  "extra_skill_dirs": ["D:/shared/skills"],
+  "disabled_skills": ["release-notes"]
+}
+```
 
 ## 自定义技能
 

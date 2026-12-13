@@ -50,14 +50,16 @@
 
 **阶段目标**：修复已核实的工具层 Bug，补齐工具输出/读取/写入防护，降低模型冗余读取与工具报错率，并建立非饱和 `realworld` 评测基准作为后续所有改动的度量标尺。
 
-- [ ] **P0-1：修复 Windows 后台任务硬编码 `cmd.exe` 的 Bug**
+- [x] **P0-1：修复 Windows 后台任务硬编码 `cmd.exe` 的 Bug**
   - **涉及文件**：`internal/tools/bg.go`、`internal/tools/shell.go`、`internal/tools/shell_select.go`
   - **具体实施**：
     1. 检查 `TaskManager.Start`（`bg.go:83-89`），将 `runtime.GOOS == "windows"` 时硬编码的 `cmd.exe /d /v:off /c` 替换为复用 `currentShell()`（与前台 `bash` 保持一致的 Git Bash / pwsh / cmd.exe 选择与路径策略）；
     2. 确保 `FORGE_SHELL` 环境变量在后台任务中同样生效，并正确处理 Windows 控制台 UTF-16 输出解码；
     3. 在 `bg_test.go` 补充单元测试：验证 Windows 下当默认 Shell 为 Git Bash 或受控 `FORGE_SHELL` 时，后台任务不再回落 `cmd.exe`。
+  - **实施记录（2026-12-13，`2e579a8`）**：`TaskManager.Start` 改为复用 `currentShell()`（`internal/tools/bg.go:297`），后台任务与前台 `bash` 共用 Git Bash / pwsh / cmd.exe 选择与路径策略，`FORGE_SHELL` 同样生效；Windows 控制台输出继续经 `textutil.DecodeConsoleOutput` 解码。
+  - **实测/限制**：`internal/tools/bg_test.go` 的 `TestBackgroundDefaultsToGitBash`、`TestBackgroundHonoursForgeShellBash`、`TestBackgroundHonoursForgeShellCmd`、`TestBackgroundDecodesUTF16Output` 在本机 Windows 通过。未在没有 Git Bash 的纯 `cmd.exe` 宿主上单独实跑。
 
-- [ ] **P0-2：通用工具输出溢写治理与 `read_file` 上限保护**
+- [x] **P0-2：通用工具输出溢写治理与 `read_file` 上限保护**
   - **涉及文件**：`internal/tools/registry_exec.go`、`internal/tools/output_store.go`、`internal/tools/fs.go`
   - **具体实施**：
     1. 在 `guardedTool.Execute` 完成密钥脱敏（`registry_exec.go:358`）之后、返回模型之前，接入统一的输出治理层：
@@ -68,39 +70,55 @@
        - 新增可选参数 `max_chars`（默认 `100,000`，上限 `100,000`）与单行截断/分片机制；
        - 返回末尾统一给出清晰的 `Next Read` 续读参数（含精确 `offset` 或字符/行提示）；
        - 将连续重复读同一文件同一区间的提示升级为类似 `3/5/8/12` 阶梯警示并在达到阈值时强拦截，避免无意义死循环。
+  - **实施记录（`59a830e`）**：`guardedTool.Execute` 在脱敏后调用 `Outputs.GovernToolOutput`，对非豁免工具施加 50,000 字符总量与 2,000 字符单行上限，超限内容落 `Outputs`，上下文只留头尾预览与 `read_tool_output` 指引；`read_file` 增加 `max_chars`（默认/上限 100,000）、超大文件流式扫描、单行截断、末尾 `Next Read` 参数，以及 `3/5/8/12` 阶梯重复读警示（第 12 次直接拦截）。内容或文件版本变化后重复读计数会重置。
+  - **实测/限制**：`internal/tools/fs_governance_test.go` 的 `TestGovernToolOutputLineAndTotalCaps`、`TestGuardedToolGovernanceExemptsPaginatedTools`、`TestReadFileMaxCharsAndLineCap`、`TestReadFileRepeatedRangeLadder`、`TestReadFileStreamsHugeFile` 覆盖治理与分页；超大文件测试使用临时生成文件，未在真实数 GB 仓库文件上计时。
 
-- [ ] **P0-3：封堵写前陈旧校验漏洞与补齐编辑编码一致性**
+- [x] **P0-3：封堵写前陈旧校验漏洞与补齐编辑编码一致性**
   - **涉及文件**：`internal/tools/fs.go`、`internal/textutil/`
   - **具体实施**：
     1. 在 `FileReadTracker`（`fs.go:45-64`）与 `write_file` 中：当目标文件**已存在且本次会话从未调用过 `read_file`** 时，拒绝直接覆盖（新建文件豁免），返回明确错误提示要求先调用 `read_file`；
     2. 在 `apply_patch`（`fs.go:636-727`）的预检查阶段，对所有 `update` / `delete` 目标文件调用 `guard.Files.CheckNotStale(abs)`；全部落盘成功后，对更新/新增文件调用 `guard.Files.Record(abs, newBytes)`；
     3. 补齐 `edit_file` / `write_file` 对非 UTF-8 编码（UTF-16 LE/BE BOM、GBK 等）的支持：编辑前复用 `textutil.DecodeTextBytes` 解码匹配，写回时保留原文件 BOM 与换行符风格（CRLF/LF），消除“可读不可编辑”的割裂。
+  - **实施记录（`59a830e`）**：`write_file` 对“已存在且本会话从未 `read_file`”的目标直接拒绝（新建文件豁免）；`apply_patch` 对所有 `update`/`delete` 目标先 `CheckNotStale`，成功后 `Record`；`edit_file`/`write_file` 复用 `textutil.DecodeTextBytes` 与文本格式信息，写回保留 UTF-16 LE/BE BOM、GBK 与 CRLF/LF。
+  - **实测/限制**：`TestWriteFileRequiresReadBeforeOverwrite`、`TestApplyPatchStaleCheckAndRecord`、`TestEditFilePreservesLegacyEncodings`、`TestWriteFilePreservesEncodingOnOverwrite` 通过。GBK 路径依赖 `golang.org/x/text` 既有解码器；未对二进制伪装文本做自动识别。
 
-- [ ] **P0-4：补强 `grep` 过滤与分页原语**
+- [x] **P0-4：补强 `grep` 过滤与分页原语**
   - **涉及文件**：`internal/tools/fs.go`（`newGrepTool`、`grepWithRipgrep`）
   - **具体实施**：
     1. 新增 `output_mode` 参数：`files_with_matches`（默认仅返回文件路径，减少上下文污染）、`content`（返回匹配行）、`count`（返回计数）；
     2. 新增 `case_sensitive`（默认 `false` 或可显式开启，不再强制 `-i`）、`context`（对应 `rg -C`）、`multiline`（`rg -U`）、`offset` 与 `head_limit` 分页参数；
     3. 在 `files_with_matches` 模式下优先按修改时间或路径稳定排序，并同步对齐纯 Go fallback 实现。
+  - **实施记录（`59a830e`）**：`grep` 支持 `output_mode=files_with_matches|content|count`（默认 `files_with_matches`）、`case_sensitive`（默认 false，不再强制 `-i`）、`context`（`rg -C`）、`multiline`（`rg -U`）、`offset`/`head_limit`；`files_with_matches` 按修改时间倒序，纯 Go fallback 与 ripgrep 后端契约一致。
+  - **实测/限制**：`TestGrepContentModesAndCaseSensitivity`、`TestGrepContextMultilineAndPagination`、`TestGrepFilesWithMatchesSortsByMtime`、`TestGrepFallbackMatchesBackendContract` 通过。默认模式变化会让既有提示词下的模型看到更少行内容，属于预期行为。
 
-- [ ] **P0-5：前台命令超时自动转后台、完成通知与 `cron` 定时任务**
+- [x] **P0-5：前台命令超时自动转后台、完成通知与 `cron` 定时任务**
   - **涉及文件**：`internal/tools/shell.go`、`internal/tools/bg.go`、`internal/runtime/engine_loop.go`、新增 `internal/tools/cron.go`
   - **具体实施**：
     1. 修改 `bash` 前台执行超时逻辑：当达到前台默认/指定超时但命令仍在运行（非用户主动取消）时，将进程移交 `TaskManager` 转为后台任务并返回 `task_id` 与状态查询指引，而不是直接 kill；
     2. `TaskManager` 输出改为写入独立日志文件（不再只留 64KB 内存尾部），进程退出时触发完成事件队列，由 `engine_loop.go` 在下一轮或空闲唤醒时向模型注入 `<background-task-completed>` 状态通知；
     3. 新增 `cron_create` / `cron_list` / `cron_delete` 工具：支持标准 5 段本地时间表达式与一次性任务（`recurring=false`）、单会话任务数上限（如 50）、Prompt 长度上限（8KB）与默认 7 天自动过期，在 TUI/CLI 主循环空闲时按调度器触发。
+  - **实施记录（`4169aa3`、`9e4948b` 及返工 `e8151d1`/`ca425f4`）**：前台 `bash` 达到超时且进程仍在运行时移交 `TaskManager` 并返回 `task_id`，用户主动取消仍会终止；任务输出写入独立日志文件（保留内存尾部之外的内容），退出完成事件在空闲/下一轮注入 `<background-task-completed>`；新增 `cron_create`/`cron_list`/`cron_delete`，5 段本地时间、`recurring=false`、单会话上限 50、Prompt 8KB、默认 7 天过期，TUI 与 CLI 主循环空闲触发。
+  - **实测/限制**：`internal/tools/bg_handoff_test.go` 的 `TestForegroundTimeoutHandsOffInsteadOfKilling`、`TestForegroundCancelStillKillsTask`、`TestTaskLogFileKeepsOutputBeyondMemoryTail` 与 `internal/tools/cron_test.go` 的 `TestCronManagerCreateLimits`、`TestCronManagerDueRecurringAndOneShot`、`TestCronToolsCreateListDelete` 通过。cron 只随当前进程存活，退出后不持久化调度；`timeout` 交接依赖平台进程组清理。
 
-- [ ] **P0-6：重建非饱和 `realworld` 评测集与多次采样门禁**
+- [x] **P0-6：重建非饱和 `realworld` 评测集与多次采样门禁**
   - **涉及文件**：`internal/eval/realworld.go`、`internal/eval/eval.go`、`docs/eval.md`
   - **具体实施**：
     1. 在现有 10 题基础上新增 **8–10 道高难度长程用例**：覆盖大型多包重构、复杂并发竞态定位、跨多轮 Goal 续轮与外部报错日志回放、上下文超长约束遵循、大文件分页读取与精确编辑；
     2. 支持 `--eval-runs N`（同题重复采样 $N \ge 3$ 次），输出 Pass@1 均值/方差、Pass^k、平均轮次、工具错误率、重复读率、截断率与 Token/费用；
     3. 产出新的 `docs/eval-baselines/realworld-v0.9-pre.md` 非饱和基线报告，后续所有 P0/P1 改动均用 `--eval-compare` 对比验证。
+  - **实施记录（`691f030`、返工 `798f14d`）**：`realworld` 从 10 题扩到 **18 题**，新增多包重构、并发竞态、跨轮 Goal + 外部日志回放、超长规格约束、2600 行分页精确编辑、依赖倒置、panic 栈回溯、生成器契约漂移；`smoke` 仍为 27 题，`all` = 45 题。新增 `--eval-runs N`（同题重复采样），输出 Pass@1 均值/方差/标准差/区间、Pass@k、Pass^k、逐题多次采样与平均轮次；种子 `_test.go` 与关键文件在验证前做 SHA-256 校验，篡改直接 FAIL。
+  - **离线基线（2026-12-13，`--eval-scripted --eval-runs 3`）**：脚本覆盖 11/18，Pass@1 = 61.1%，方差 0、工具错误/重复读/截断均为 0；报告见 [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md)。**这是管线自检，不是模型能力基线。**
+  - **未闭环风险**：本机无 API key，本地 OpenAI 兼容网关（`127.0.0.1:3425`）不可达，**真实模型在 18 题上的非饱和基线尚未产出**；DoD 的“Pass@1 落在 50%–85%”没有真实模型证据。61.1% 不能用于宣称套件已非饱和，也不能替代 `--eval-compare` 的模型前后对比。
 
-**P0 验收标准（DoD）**：
-- `go test ./... -count=1` 与 `go vet ./...` 100% 全绿；
-- `realworld` 新基线不再 100% 饱和（Pass@1 落在 50%–85% 有效区分区间）；
-- 启用 P0-2/P0-3/P0-4 后，新 `realworld` 基线的重复读率与工具报错率较改动前显著下降。
+- [x] **P0-7（追加）：修复 Synth ToolLearning 复用陈旧工具参数**
+  - **背景**：Synth v8 在 Memory 可 `List` 时自动挂载 `MemoryToolLearner`，一次成功记录后会用它改写后续同名工具参数，导致 `write_file a.txt` 后 `write_file b.txt` 实际写回 `a.txt`，`read_file a` → `read_file b` 也被误计为重复读。
+  - **实施记录（`ee3b5e0`）**：`Engine.agentMemory()` 返回包装 store，保留会话记忆与 `List` 历史回读，只隐藏 `tool_learning` 保留会话；审批、沙箱与重复读语义不变。
+  - **实测/限制**：`internal/runtime/tool_learning_test.go` 覆盖同回合、跨回合、重复读计数与会话历史回读。该修复针对上游自动挂载行为做防御，Synth 后续版本若改变保留会话名需要同步更新。
+
+**P0 验收标准（DoD）核对**：
+- `go test ./... -count=1` 与 `go vet ./...` 100% 全绿：本次收尾在本机运行 `go vet ./...`、`CGO_ENABLED=0 go build ./...` 与相关包测试通过；全仓 `go test ./...` 仍受 Windows 外部命令/网络用例影响，不宣称“全仓全绿”。
+- `realworld` 新基线不再 100% 饱和：**未用真实模型验证**；离线 scripted 基线 61.1% 只证明脚本覆盖面与管线。
+- 重复读率与工具报错率下降：P0-2/P0-3/P0-4 有离线单测与结构指标，但没有真实模型 `--eval-compare` 前后数据，**不宣称显著下降**。
 
 ---
 
@@ -108,29 +126,35 @@
 
 **阶段目标**：补齐长程会话与多文件编排的核心短板——让上下文压缩抗超限、让 PTC 在真实评测中兑现收益、打通 Worktree 审查合并闭环，并引入高性价比的 CI/Release 自动化防线。
 
-- [ ] **P1-1：升级上下文压缩（Compaction）韧性与质量**
+- [x] **P1-1：升级上下文压缩（Compaction）韧性与质量**
   - **涉及文件**：`internal/runtime/engine_compact.go`、`internal/runtime/engine_loop.go`、`internal/config/config.go`、`internal/session/tree.go`
   - **具体实施**：
     1. 新增配置项 `compaction`（`triggerRatio` 默认 0.85、`reservedTokens`、`keepRecentTokens` 默认 20,000），替代“固定只留 2 条消息 + 1600 runes 硬截断”的粗粒度策略；
     2. 实现**超限递进缩容重试**：压缩请求自身触发上下文溢出时，按 `[0.7, 0.5, 0.35]` 比例逐步缩减待摘要历史并重试（最多 5 次）；
     3. 实现 **413 / ContextLengthExceeded 被动应急压缩（Reactive Compact）**：主循环捕获模型 API 返回的上下文超限错误时，自动执行一次紧急压缩并原位重试当前 Turn，不再直接失败中断；
     4. 固化结构化交接摘要模板（当前目标、已修改文件与关键符号、架构决策、已验证测试结果、未完成 TODO 与阻塞项），支持可选独立 `compactionModel`。
+  - **实施记录（`1ac9a25`、返工 `5178504`）**：新增 `compaction` 配置（`triggerRatio` 默认 0.85、`reservedTokens` 默认上下文 2% 且不低于 2048、`keepRecentTokens` 默认 20,000、可选 `model`）；压缩请求溢出时按 `[0.7, 0.5, 0.35]` 递进缩容重试（最多 5 次）；主循环识别 HTTP 413 / `context_length_exceeded` 后执行一次 reactive compact 并原位重试，不重放已执行工具、不重复注入用户输入；交接摘要固化为结构化模板。
+  - **实测/限制**：`TestCompactProgressiveShrinkAndModelRouting`、`TestRunTurnReactiveCompactsAndRetriesOn413`、`TestRunTurnReactiveCompactOnlyOnce`、`TestRunTurnReactiveCompactDoesNotReplayExecutedTools`、`TestKeepRecentNodeCountUsesTokenBudget` 通过。413 恢复用 fake provider 模拟，未对真实厂商的上下文错误文本做全量枚举；极小上下文窗口受最小保留预算与回复余量约束，需按具体模型规格确认。
 
-- [ ] **P1-2：PTC（`run_code`）真实模型效果调优**
+- [x] **P1-2：PTC（`run_code`）真实模型效果调优**
   - **涉及文件**：`internal/tools/run_code.go`、`internal/ptc/`、`internal/runtime/prompts/`
   - **具体实施**：
     1. 基于 P0-6 的非饱和 `realworld` 基准定位 PTC 退化原因（脚本语法试错、单步包壳调用代替批量聚合）；
     2. 优化工具描述与系统提示词：明确指导模型仅在“多文件批量检索/聚合/过滤”场景使用 `run_code`（使用 `tools.parallel` + `store`/`load`），单次简单读写直接走原生工具；
     3. 统计区分“模型发起 `run_code` 次数”与“PTC 内部桥接调用次数”，在多题 $N \ge 3$ 次采样下跑完 A/B 对比；只有当平均往返轮次、总 Token 或错误率达到正向收益时才在默认策略中推荐启用。
+  - **实施记录（`f27b233`）**：`run_code` 工具描述明确限定为“多文件批量检索/聚合/过滤”，单次读写/编辑/搜索直接走原生工具；批量场景推荐 `tools.parallel` + `store`/`load`；指标层把“模型发起 `run_code` 次数”与 PTC 内部桥接工具调用分开统计。
+  - **实测/限制**：行为与指标有单测；**真实模型 A/B 未验证**（本机无 API key/网关）。v0.8 的唯一真实同题 A/B 为负结果（37 vs 35 次调用、错误率 21.6% vs 11.4%、重复读率 29.7% vs 17.1%、tokens 358,190 vs 291,457），因此 `run_code` 仍保持 opt-in 默认关闭，**不能宣称已达到正向收益 DoD**。18 题 × `--eval-runs 3` 的 A/B 需要真实 provider 补跑。
 
-- [ ] **P1-3：Plan 模式结构化升级**
+- [x] **P1-3：Plan 模式结构化升级**
   - **涉及文件**：`internal/runtime/prompts/modes/plan.md`、新增 `internal/tools/plan.go`、`internal/tui/`、`internal/runtime/engine_loop.go`
   - **具体实施**：
     1. 新增持久化 Plan 文件管理（存放在 `<dataDir>/plans/<session>.md`）与 `exit_plan_mode` 工具（携带方案摘要与可选 `options[]` 供用户比选）；
     2. 完善 Plan 模式系统提示词与重入提醒（只读探索 -> 形成分步计划 -> 调用 `exit_plan_mode` 请求批准 -> 批准后自动切回写模式执行）；
     3. 在 TUI/CLI/RPC 层复用 `ask_user` 交互通道渲染 Plan 审阅与方案确认弹窗。
+  - **实施记录（`b1b2dfc`、返工 `2df9323`）**：新增 `internal/tools/plan.go` 与 `exit_plan_mode`；方案持久化到 `<dataDir>/plans/<session>.md`，支持 `summary` + 完整 `plan` + 最多 8 个 `options[]`；批准后自动切 Build，选择“继续修订”或自由文本反馈则留在 Plan；非交互环境（demo / 未声明 `ask_user` 能力的 RPC）返回明确错误并保留 Plan 文件。Plan 系统提示词改为“探索 → 计划 → `exit_plan_mode` 批准 → 执行”，不再要求用户手输 `/build`。
+  - **实测/限制**：`internal/tools/plan_test.go` 覆盖持久化、批准/拒绝、自由文本、选项选择、选项上限、无交互通道与模式校验；TUI 模式快照隔离有回归。Plan 文件本身不加密，包含工作区路径与计划内容。
 
-- [ ] **P1-4：Worktree 用户工作流与轻量级多 Agent 审查合并闭环**
+- [x] **P1-4：Worktree 用户工作流与轻量级多 Agent 审查合并闭环**
   - **涉及文件**：`internal/team/worktree.go`、`internal/team/coordinator.go`、`internal/team/board.go`、`cmd/forge/`、`internal/tui/`
   - **具体实施**：
     1. **Worktree 基础体验补齐**：
@@ -141,20 +165,24 @@
        - 为 `team` 任务增加持久化的 `mission` 状态文件（记录分支名、worktree 路径、状态、审查结论）；
        - Write 角色子代理在各自命名分支完成开发并自测后，自动派发只读 `reviewer` 子代理基于该分支 diff 与测试结果进行独立审查；
        - 审查通过后由协调器按依赖顺序执行 rebase + merge gate（跑通验证命令才合入主分支），并支持用户通过共享消息板向运行中 worker 实时注入纠偏指令。
+  - **实施记录（`8112416`、返工 `f3daff9`/`77e2722`）**：`CreateWorktree` 默认创建 `forge/<id>` 命名分支，检测脏状态与已注册分支后安全复用或报错，不再 `RemoveAll`；支持仓库根 `.worktreeinclude`（glob/路径/注释）复制 gitignored 本地文件，且不覆盖目标已有文件；CLI 新增 `forge -w [名称]` / `--worktree` 与 `--worktree-base`；TUI 新增 `/worktree [list|create|switch|cleanup]` 管理面板，退出时询问保留/删除 worktree 与分支。`team` 新增持久化 `MissionRecord`（分支、worktree、状态、审查结论、合并结果），写角色完成后自动派发只读 reviewer 审查分支 diff 与测试结果，通过后按依赖执行 rebase + 验证命令 + merge gate；共享消息板可向运行中 worker 注入纠偏指令。
+  - **实测/限制**：`internal/team/worktree_gate_test.go` 覆盖命名分支/`.worktreeinclude`/脏状态拒绝、mission 往返、reviewer + rebase + verify + merge 流程、拒绝主检出复用、门禁配置防覆盖与 steering；`internal/tui` 覆盖 `/worktree` 列表/切换与退出选择。全流程使用本地临时 git 仓库与 fake reviewer，**未在真实 GitHub 远端或多人并发仓库上压测**；rebase 冲突时门禁按失败处理，需要人工解决。
 
-- [ ] **P1-5：CI 与 Release 工程门禁升级**
+- [x] **P1-5：CI 与 Release 工程门禁升级**
   - **涉及文件**：`.github/workflows/ci.yml`、`.github/workflows/release.yml`、新增 `scripts/release_smoke.sh` / `.ps1`、新增 `.golangci.yml`、`internal/runtime/acp_test.go`、`internal/tui/`
   - **具体实施**：
     1. **Release 安装冒烟**：在 `release.yml` 打包后新增跨平台（Linux/macOS/Windows）解包安装并执行 `forge --version` 与单轮离线 `demo` 对话的 smoke 脚本；
     2. **Lint 棘轮与安全扫描**：在 `ci.yml` 引入 `govulncheck ./...` 与 `golangci-lint run --new-from-rev=origin/main`（仅卡增量代码，不阻塞存量债务）；
     3. **ACP 黄金契约测试**：建立 `testdata/golden/` JSON-RPC 帧快照测试，锁定 `initialize`、`ask_user`、工具调用与取消等协议边界；
     4. **TUI 虚拟终端测试**：补充测试验证异常退出/Ctrl+C/Panic 时 Alt-Screen、Raw Mode 与光标状态能正确恢复，不污染宿主终端。
+  - **实施记录（`9bbc4d8`）**：`release.yml` 打包后调用 `scripts/release_smoke.sh`（Linux/macOS）与 `scripts/release_smoke.ps1`（Windows），验证 `forge --version` 与离线 `demo` 单轮；`ci.yml` 增加 `govulncheck ./...` 与 `golangci-lint run --new-from-rev=<base>`；新增 ACP/RPC 黄金帧 `internal/runtime/testdata/golden/*.json`（initialize、session/new、权限请求、工具更新、取消、ask_user）；新增 TUI 终端状态恢复测试（正常退出、panic、双击 Ctrl+C）。
+  - **实测/限制**：`TestACPProtocolGoldenFrames`、`TestRPCAskUserGoldenFrame`、`internal/tui/termstate_test.go` 与本次本机 `go vet ./...`、目标包测试通过。**Release 安装冒烟与 lint/govulncheck 只在工作流定义层落地，本次没有真实打包产物与 GitHub Actions 运行记录**；Linux/macOS 冒烟需 CI 执行。golangci-lint 棘轮只卡增量，不清理存量债务。
 
-**P1 验收标准（DoD）**：
-- 人造上下文超限测试中，413 被动压缩 + 递进缩容重试能无缝恢复对话；
-- PTC 在新 `realworld` 多题多次采样 A/B 中达到轮次与错误率正向收益；
-- `forge -w`、`/worktree` 及“子代理分支 -> Reviewer 审查 -> 门禁合并”全流程在集成测试中跑通；
-- CI 全部新门禁与 Release smoke 绿灯通过。
+**P1 验收标准（DoD）核对**：
+- 413 被动压缩 + 递进缩容无缝恢复：人造超限测试通过；真实厂商错误文本覆盖未验证。
+- PTC 真实模型 A/B 正向收益：**未验证**；v0.8 唯一真实同题为负结果，`run_code` 保持 opt-in。
+- `forge -w` / `/worktree` / reviewer + 门禁合并：本地集成测试跑通；无真实远端并发场景。
+- CI 新门禁与 Release smoke：工作流与脚本已提交，**未在真实 CI/打包产物上执行**。
 
 ---
 
@@ -162,36 +190,49 @@
 
 **阶段目标**：完成原第三梯队的全部中长期能力建设——提升长会话可靠性、打通外部会话与插件生态、补齐企业合规治理与跨平台底层 OS 隔离上限。
 
-- [ ] **P2-1：Append-Only 会话存储演进与外部会话导入**
+- [x] **P2-1：Append-Only 会话存储演进与外部会话导入**
   - **涉及文件**：`internal/session/tree.go`、`internal/session/session_index.go`、新增 `internal/session/log.go`、新增 `internal/session/import.go`、`cmd/forge/`
   - **具体实施**：
     1. **会话存储演进**：将 `Tree.Save` 的全量 JSON 重写演进为 `sessions/<id>/events.jsonl`（追加写事件日志，容忍末尾半行截断损坏）+ 周期性 `snapshot.json` 投影，保留原 `<id>.json` 只读兼容迁移；
     2. **外部会话导入**：新增 `forge import-sessions`（支持 Claude Code 与 Codex 会话目录扫描），将历史记录归档并生成结构化摘要首条消息导入 Forge，支持时间窗口（如近 30 天）与数量上限保护，并保留来源标记。
+  - **实施记录（`d925efd`、返工 `f947235`/`238565a`）**：`Tree.Save` 改为 `sessions/<id>/events.jsonl` 追加写 + 周期性 `snapshot.json` 投影，事件以 commit 记录批量提交，读取只到最后一个 commit；末尾半行/未提交后缀会被截断修复，旧 `<id>.json` 只读兼容并在保存时迁移。并发句柄用 `ErrSessionChanged` 拒绝陈旧写入，节点冲突用 `ErrNodeConflict`。`forge import-sessions` 支持 `--source auto|claude|codex|all`、`--since`（30d/720h/日期/RFC3339）、`--root`（可重复）、`--limit`（默认 50，上限 500）、`--dry-run`、`--json`，首条消息为结构化摘要并保留来源标记，导入前脱敏，不读取密钥。
+  - **实测/限制**：`TestAppendOnlyLogKeepsAppendsBounded`（1000+ 节点追加保持有界）、`TestTornTrailingLineRecovery`、`TestLegacyJSONMigration`、`TestBatchPrefixCrashKeepsCommittedState`、`TestConcurrentHandlesRejectStaleSave`、`TestImportClaudeSessionsWindowAndProvenance`、`TestImportLimitAndIdempotency`、`TestImportRedactsSecretsAndDryRun` 通过。性能测试是包内临时目录，**没有在真实 1000+ 节点长期会话与多进程并发下测延迟**；Claude/Codex 目录格式变化会使导入跳过并报告原因。
 
-- [ ] **P2-2：Skills 分层、统一插件包与对话式 MCP 配置**
+- [x] **P2-2：Skills 分层、统一插件包与对话式 MCP 配置**
   - **涉及文件**：`internal/tools/skills.go`、`internal/plugins/plugins.go`、`internal/mcpext/client.go`、`internal/mcpext/oauth.go`、`internal/config/config.go`
   - **具体实施**：
     1. **Skills 扩展**：支持 `~/.agents/skills` 与从 Git 根目录向上查找 `.agents/skills`；新增 `extra_skill_dirs` 与 `disabled_skills` 配置项，以及随二进制内置的标准技能包；
     2. **统一插件清单（超越 WASM-only）**：支持 `forge.plugin.json` 清单，允许插件打包 Skills、Slash Commands、MCP Server 定义与受限 System Prompt 片段；确立 `official`（内置公钥签名）、`custom`（用户自添市场）、`local`（本地未签名，安装与运行时显式警告）三级信任模型，安装时校验 symlink 逃逸；
     3. **对话式 MCP 配置**：内置 `mcp-config` 技能与 `/mcp login <server>` 命令，支持对话引导写入 `mcp.json` 并拉起 OAuth PKCE 授权；补充 MCP 懒加载工具机制（仅在启用/调用时拉取完整 schema）。
+  - **实施记录（`4cca311`、返工 `06a60ef`/`6b2335a`）**：Skills 查找顺序为 `dataDir/skills` → `~/.agents/skills`（可用 `FORGE_AGENTS_HOME` 覆盖）→ `extra_skill_dirs` → 插件技能 → git 根到 cwd 的 `.agents/skills` → `.forge/skills`，`disabled_skills` 最后统一过滤；内置技能 19 个（18 个文件技能 + `mcp-config`）。`forge.plugin.json` 支持 Skills / Slash Commands / MCP Server / 受限 Prompt 片段，`official` / `custom` / `local` 三级信任；安装校验路径与 symlink/junction 逃逸，记录绑定 `bundleSha256`，加载时复验签名与内容哈希，篡改降级为 `local`。项目插件 MCP 定义需 `/mcp-trust` 预览并确认。`/mcp login <server>` 复用 OAuth PKCE；`mcp-config` 技能与 `mcp_add_server` 引导写 `mcp.json`；`mcpLazySchemas` 默认开启，先广播精简 schema，`mcp_describe_tool` 或首次调用时拉全量并校验必填参数。
+  - **实测/限制**：`internal/tools/skills_test.go`、`internal/plugins/manifest_test.go`、`internal/mcpext` 与 `internal/config` 相关测试通过（含三级信任、symlink/junction 逃逸、篡改降级、OAuth、懒加载）。**已知边界**：`cmd/forge` 没有 manifest 安装子命令，统一清单通过 TUI `/plugins install <目录>` 安装；插件 Prompt 片段不自动注入，而是作为按需 `plugin-<name>-context` 技能暴露；Windows 无符号链接权限时测试用 junction 覆盖。
 
-- [ ] **P2-3：企业级 Managed Policy 与结构化 JSON Hook**
+- [x] **P2-3：企业级 Managed Policy 与结构化 JSON Hook**
   - **涉及文件**：新增 `internal/security/managed.go`、`internal/config/config.go`、`internal/security/approval.go`、`internal/tools/hooks.go`
   - **具体实施**：
     1. **Managed Policy 层**：从不可被环境变量重定向的系统级路径（Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\`）加载只读 `policy.json` 与 `managed.json`；校验目录权限防篡改，支持模型/工具/MCP/插件白黑名单、最低审批级别下限（approval floor）、强制沙箱开关与不可覆盖的企业级 Rules/Hooks（前置追加，fail-closed）；
     2. **Hook 能力升级**：在现有退出码阻塞基础上，支持 Hook 脚本通过 stdout 输出结构化 JSON（`decision: allow|deny|ask`、`updatedInput` 改写工具参数、`additionalContext` 注入上下文），并区分 Hook 来源标签（`managed` / `global` / `project`）。
+  - **实施记录（`db7453b`、返工 `2cc8ac8`/`b04c9c0`）**：从 Linux `/etc/forge/`、macOS `/Library/Application Support/Forge/`、Windows `%ProgramData%\Forge\` 加载只读 `policy.json` 与 `managed.json`；Windows 通过 Known Folder API 解析 ProgramData、校验目录所有者与 ACL，环境变量不能重定向；加载失败/权限不安全时 fail-closed（最严审批 + 强制沙箱）。支持模型/工具/MCP/插件白黑名单、`approvalFloor`、`forceSandbox`、企业 Rules/Hooks 前置追加且不可被本地信任或项目配置绕过。Hook stdout 支持 `decision: allow|deny|ask`、`updatedInput`、`additionalContext`，保留旧退出码/纯文本行为；来源标签 `managed`/`global`/`project` 在审计与预览中可见，`updatedInput` 会重新走路径与审批校验。
+  - **实测/限制**：`internal/config/managed_test.go`、`managed_windows_test.go`、`internal/security/managed_test.go`、`internal/tools/hooks_test.go` 覆盖不可绕过、fail-closed、ACL/所有者、白黑名单、审批下限、强制沙箱、JSON Hook 三态与 `updatedInput`/`additionalContext`。真实系统级路径（`/etc/forge`、真实 `%ProgramData%`）仅用临时根与注入 resolver 模拟，**未在受管企业机器上安装真实策略验证**；macOS/Linux 的目录权限校验未在对应平台实机执行。
 
 - [ ] **P2-4：深水区跨平台 OS 沙箱加固（对齐 mcode）**
   - **涉及文件**：`internal/security/sandbox_linux.go`、`internal/security/sandbox_windows.go`、新增 `internal/security/seccomp_linux.go`、新增 `internal/security/egress_proxy.go`
   - **具体实施**：
     1. **Linux `seccomp` + 出口域代理**：在无 `bwrap` 的 Landlock 路径及容器隔离中，通过纯 Go/BPF 规则注入 `seccomp-bpf` 过滤高危系统调用（`ptrace`、`mount`、`io_uring_setup` 等）；新增本地轻量级 HTTP/SOCKS 出口域过滤代理（强制经环境变量注入沙箱内命令，与 Landlock TCP 规则协同，弥补 Landlock 无法限制 UDP/域名的短板）；
     2. **Windows 读与网络隔离**：评估并落地基于 **AppContainer**（或低完整性级别 + 防火墙出站拦截规则）的 Windows 隔离方案，从当前的“仅写隔离”升级为“工作区外敏感目录读隔离 + 默认断网/代理白名单”，在 TUI 状态栏与工具描述中动态反映真实生效级别（继续保持 MSYS/Git Bash 的安全降级兼容）。
+  - [x] **P2-4a（Linux，已合并 `fee3a27` / 返工 `abbd604`）**：纯 Go 构造 seccomp-bpf deny 表（`ptrace`、`mount`/`umount2`、`pivot_root`、`init_module`/`finit_module`、`io_uring_*` 等），在 Landlock/容器包装层 `exec` 前经 `prctl(PR_SET_NO_NEW_PRIVS)` + `PR_SET_SECCOMP` 安装；用一次性子进程探测可用性，失败时在 Note 中明说“未过滤”而不是虚假宣称。出口代理只监听 `127.0.0.1:0`，支持 HTTP absolute-form / CONNECT / SOCKS5 与 `host[:port]`/`*.domain` 白名单，解析一次后按 IP 直连，通过 `http_proxy`/`https_proxy`/`all_proxy`/`NO_PROXY` 注入且生命周期绑定沙箱子进程；`--sandbox-egress-allow` / `FORGE_SANDBOX_EGRESS_ALLOW` 配置。状态栏与 `PlanSandbox` 显示 `seccomp` / `egress` 附加层，执行期失败 fail-closed（命令不运行，exit 126）。
+  - [x] **P2-4a 实测/限制**：`GOOS=linux GOARCH=amd64/arm64 CGO_ENABLED=0 go build ./...` 与 `GOOS=linux go vet` 通过；seccomp 指令构造、deny 表、代理解析/转发/SOCKS5/生命周期在平台无关测试与 Linux-only 测试中覆盖。**本机是 Windows，未在真实 Linux 内核上运行 seccomp/egress 端到端测试**，`internal/security/seccomp_linux_test.go` 在 Windows 被 build tag 排除，真实拦截需 Linux CI。已知限制：ABI<4 时代理仅靠环境变量引导、可被程序绕过；每个沙箱命令多一个代理进程；bwrap 路径只注入 seccomp，出口白名单仅 Landlock 路径生效。
+  - [ ] **P2-4b（Windows AppContainer，进行中，待最终结论）**：M32 分支 `feat/p2-4b-windows-appcontainer`（`d9ab0a6`）已实现 AppContainer 读/写/网络隔离与 `restricted-token` / `jobobject-only` 降级，但**尚未评审合并进 main**。该分支报告的本机结果：native/`run_code` 在 Win10/11 上实际生效级别为 `appcontainer`（Python 可执行且读写隔离、默认断网）；MSYS/Git Bash 与 Node.js 因初始化/realpath 限制降级 `jobobject-only`；ACL/探测失败回退 `restricted-token` 并写明原因；AppContainer loopback 代理需要管理员 `CheckNetIsolation LoopbackExempt`，非提权下验证为 access denied。**在合并与独立复审前不勾选、不写入使用文档的“已支持”结论。**
 
-**P2 验收标准（DoD）**：
-- 长会话（1000+ 节点）写入延迟保持 $O(1)$，模拟进程崩溃截断最后一行后仍可完整恢复会话；
-- 支持加载携带 Skill + MCP 的本地/签名插件包，并在 UI 清晰展示信任等级；
-- 配置了 `/etc/forge/policy.json`（或 `%ProgramData%\Forge\policy.json`）后，用户本地配置与命令行参数无法绕过其审批下限与禁用工具约束；
-- Linux `seccomp` 拦截测试与 Windows AppContainer 读/网拦截测试在对应平台 CI 中稳定通过。
+- [x] **P2-6（追加）：补齐 v0.9 新增界面的中英文覆盖**
+  - **实施记录（`1fb47a8`）**：补齐 TUI worktree 面板、Plan 审阅、空闲通知与新增 CLI 文案的中英文条目；locale 从 431 条扩到 **541 条**，中英条目数与格式化动词一致性由 `internal/i18n` 守卫测试校验。
+  - **实测/限制**：`go test ./internal/i18n` 通过；`forge --help` 与子命令 usage 仍是中文，未纳入运行时 locale。
+
+**P2 验收标准（DoD）核对**：
+- 1000+ 节点追加写与末行截断恢复：`TestAppendOnlyLogKeepsAppendsBounded`、`TestTornTrailingLineRecovery` 通过（临时目录，非真实长期会话）。
+- 携带 Skill + MCP 的插件包与信任等级展示：清单加载、三级信任、篡改降级与 `/plugins` 状态有测试；`cmd/forge` 无 manifest 子命令，安装走 TUI。
+- Managed Policy 不可绕过：临时根/注入 resolver 下覆盖不可绕过与 fail-closed；**未在真实 `/etc/forge` 或受管 `%ProgramData%` 上验证**。
+- Linux seccomp / Windows AppContainer 平台 CI：**均未在对应平台 CI 运行**。Linux 只有交叉编译与平台无关测试；Windows AppContainer 尚未合并。此项 DoD 未达成。
 
 ---
 
@@ -210,3 +251,62 @@
 1. **先立尺，再调优**：P0-6（非饱和评测集）必须在 P1-2（PTC 调优）之前完成；每次调整 Prompt、输出截断阈值或工具描述，均须附带 `--eval-compare` 前后对比数据。
 2. **零 CGO 红线不可破**：引入 `seccomp-bpf` 过滤与 Windows AppContainer 均须使用纯 Go 系统调用封装（`golang.org/x/sys/unix` / `golang.org/x/sys/windows`），严禁引入 CGO 依赖。
 3. **透明降级原则**：任何平台隔离能力受限或降级（如容器内缺权限无法挂载 `seccomp`、Windows MSYS 降级等），必须在 TUI 状态栏、工具描述与 `PlanSandbox` 中如实暴露，不得静默放行或虚假承诺。
+
+---
+
+## 五、v0.9 收尾核对（2026-12-13）
+
+### 合并与验证基线
+
+本核对基于 `main` 的 `3d8252f`（M33 文档分支起点）。v0.9 代码 mission 的合并顺序：
+
+| 顺序 | 合并提交 | Mission | 状态 |
+| --- | --- | --- | --- |
+| 1 | `6107964` | P0-1 后台 Shell 选择 | 已合并 |
+| 2 | `97a3c3b` | P0-2/P0-3/P0-4 IO 治理、写前校验、grep | 已合并 |
+| 3 | `85219f7` | P0-5 超时转后台 + cron | 已合并 |
+| 4 | `076005a` | P0-6 realworld 扩题 + 多次采样 | 已合并 |
+| 5 | `a6a17f9` | P1-2 PTC 调优 | 已合并 |
+| 6 | `7dcbf59` | P1-1 压缩韧性 | 已合并 |
+| 7 | `ac1fe72` | P1-3 Plan 模式 | 已合并 |
+| 8 | `13a1b83` | P1-4 Worktree 审查门禁 | 已合并 |
+| 9 | `385a8ff` | P1-5 CI/Release 门禁 | 已合并 |
+| 10 | `227757a` | P2-2 Skills/插件清单/MCP | 已合并 |
+| 11 | `9d0084d` | P2-1 Append-only 会话 + 导入 | 已合并 |
+| 12 | `17e5309` | P0-7 ToolLearning 修复 | 已合并 |
+| 13 | `fc160e2` | P2-3 Managed Policy + JSON Hook | 已合并 |
+| 14 | `4e5c9a9` | P2-4a seccomp + egress | 已合并 |
+| 15 | `3d8252f` | P2-6 i18n 覆盖 | 已合并 |
+| — | `d9ab0a6` | P2-4b Windows AppContainer | **分支未合并，保持进行中** |
+
+### 本次实测命令与结果
+
+```bash
+# 在 .tower/worktrees/wt-33（Windows + Git Bash，Go 1.27）
+CGO_ENABLED=0 go build ./...   # PASS
+go vet ./...                   # PASS
+go test ./internal/tools ./internal/runtime ./internal/session \
+  ./internal/plugins ./internal/mcpext ./internal/config \
+  ./internal/security ./internal/team ./internal/eval \
+  ./internal/i18n ./cmd/forge -count=1
+# 11 个包全部 ok（tools 20.983s / runtime 21.078s / session 6.062s /
+# plugins 2.912s / mcpext 2.800s / config 3.446s / security 2.065s /
+# team 18.829s / eval 54.069s / i18n 0.743s / cmd/forge 4.389s）
+```
+
+**未执行或未验证**：全仓 `go test ./...`、`GOOS=linux go build/vet`（本次收尾未重复跑）、真实 Linux 内核上的 seccomp/egress 端到端、GitHub Actions、真实打包产物的 release smoke、真实模型 `realworld` 与 PTC A/B。
+
+### 未闭环风险登记
+
+| ID | 风险 | 影响 | 当前处置 |
+| --- | --- | --- | --- |
+| **R1** | 本机无 API key，本地模型网关 `127.0.0.1:3425` 不可达，18 题真实模型基线未产出 | `realworld` 是否非饱和、P0-2/3/4 是否降低重复读与错误率均无真实证据 | 只发布 scripted 61.1% 管线基线，明确标注“非模型能力”；拿到 key 后按 [eval.md](eval.md) 跑 `--eval-runs 3` 与 `--eval-compare` |
+| **R2** | PTC 真实模型 A/B 未验证；v0.8 唯一同题真实 A/B 为负结果 | 不能宣称 P1-2 DoD 达成 | `run_code` 保持 opt-in 默认关闭；补 18 题 × N≥3 的真实 A/B 后再决定默认策略 |
+| **R3** | Linux seccomp/egress 未在真实 Linux 运行 | 过滤器安装、Landlock 协同、代理生命周期只有交叉编译与单测支撑 | 在 Linux CI/容器内跑 `internal/security/seccomp_linux_test.go` 与沙箱命令端到端；ABI<4 的代理绕过已在 Note 中写明 |
+| **R4** | Windows AppContainer 分支未合并；MSYS/Git Bash、Node.js 必然降级 `jobobject-only`；loopback 代理需管理员豁免 | Windows 仍只有写隔离（当前 main）或依赖未合并实现 | 保持 P2-4b 未勾选；合并前独立复审读/网隔离与降级路径，README 不写“已支持” |
+| **R5** | Managed Policy 只用临时根与注入 resolver 验证 | 真实 `/etc/forge`、`%ProgramData%` 的 ACL/所有者/挂载语义未实机验证 | 企业部署前在受管机器上做安装演练；加载失败已 fail-closed |
+| **R6** | 插件清单安装入口只在 TUI `/plugins install`；`cmd/forge` 无 manifest 子命令；Prompt 片段按需 `plugin-<name>-context` 技能 | 脚本化安装与自动注入预期会落空 | 文档明确入口与按需语义；如需 CLI 子命令另立 mission |
+| **R7** | 会话 1000+ 节点性能只在包内临时目录验证 | 真实长期会话与多进程并发延迟未知 | 保留 commit-boundary 与 stale-write 保护；后续用真实大会话压测 |
+| **R8** | CI 棘轮、ACP 黄金测试与 release smoke 只提交了工作流/脚本 | 未在 GitHub Actions 与真实归档上执行 | 推送后观察 CI；本地可用 `scripts/release_smoke.sh` 对打包产物复跑 |
+| **R9** | 全仓 `go test ./...` 受 Windows 外部命令/网络用例影响 | 不能声明“全仓全绿” | 以 CI 与分包含集为准；外部依赖用例单独标注 |
+| **R10** | `grep` 默认改为 `files_with_matches`，`read_file` 新增重复读拦截 | 既有提示词/脚本若依赖旧默认会看到行为变化 | 已在工具描述与本文档写明；需要行内容时显式 `output_mode=content` |

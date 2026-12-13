@@ -17,6 +17,14 @@ FORGE_RUN_CODE=1 forge
 
 工具默认关闭；未启用时 `run_code` 不注册。JavaScript 路径不启动宿主解释器，也不依赖平台 OS 沙箱；`language=python|node|bash` 仍会启动宿主解释器，受 OS 沙箱与审批策略约束（见下文）。
 
+## 何时使用
+
+`run_code` 的目标是减少**多文件批量检索、循环过滤、聚合与跨结果计算**的往返，不是给每个工具调用套一层脚本：
+
+- 适合：一次扫描许多文件后按条件筛选、并行读取多个文件并汇总、把大结果留在 `store` 里只返回结论。
+- 不适合：单次 `read_file`/`write_file`/`edit_file`/`grep`/`glob`/`list_dir` 就能完成的任务；直接调用原生工具更快，也更容易审批与审计。
+- 批量只读用 `tools.parallel`，写与执行保持串行；单步包壳调用通常不会减少 Token 或轮次。真实收益仍需按 [eval.md](eval.md) 做前后 A/B，未验证前不要默认开启。
+
 ## JavaScript（PTC 主路径）
 
 ```js
