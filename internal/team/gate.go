@@ -1,0 +1,193 @@
+package team
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"time"
+)
+
+// GateOptions configures the review/merge gate for isolated worker branches.
+type GateOptions struct {
+	// VerifyCommands run inside the rebased worktree; all must succeed before
+	// the branch is fast-forward merged. Empty means DefaultVerifyCommands.
+	VerifyCommands []string
+	// Timeout bounds each verification command (default 5 minutes).
+	Timeout time.Duration
+}
+
+const gateOutputLimit = 6000
+
+// DefaultVerifyCommands returns the verification commands for repoRoot:
+//  1. FORGE_MERGE_VERIFY (newline or ";;" separated), else
+//  2. <repoRoot>/.forge/merge-verify (one command per line, # comments), else
+//  3. `go build ./...` when go.mod exists, else `git diff --check`.
+//
+// The default stays cheap and safe so an unconfigured repo still gets a
+// non-empty gate rather than silently merging everything.
+func DefaultVerifyCommands(repoRoot string) []string {
+	if env := strings.TrimSpace(os.Getenv("FORGE_MERGE_VERIFY")); env != "" {
+		return splitVerifyCommands(env)
+	}
+	if raw, err := os.ReadFile(filepath.Join(repoRoot, ".forge", "merge-verify")); err == nil {
+		if cmds := splitVerifyCommands(string(raw)); len(cmds) > 0 {
+			return cmds
+		}
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err == nil {
+		return []string{"go build ./..."}
+	}
+	return []string{"git diff --check"}
+}
+
+func splitVerifyCommands(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, ";;", "\n")
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func runShellCommand(ctx context.Context, dir, command string) (string, error) {
+	var cmd *exec.Cmd
+	if goruntime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", command)
+	}
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	if len(text) > gateOutputLimit {
+		text = "…(truncated)\n" + text[len(text)-gateOutputLimit:]
+	}
+	if err != nil {
+		return text, fmt.Errorf("验证命令 `%s` 失败：%v\n%s", command, err, strings.TrimSpace(text))
+	}
+	return text, nil
+}
+
+// RunVerification executes opts commands inside dir sequentially and returns
+// the combined transcript. The first failure stops the sequence.
+func RunVerification(ctx context.Context, dir string, opts GateOptions) (string, error) {
+	cmds := opts.VerifyCommands
+	if len(cmds) == 0 {
+		cmds = DefaultVerifyCommands(dir)
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	var transcript strings.Builder
+	for _, cmd := range cmds {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		out, err := runShellCommand(cctx, dir, cmd)
+		cancel()
+		if strings.TrimSpace(out) != "" {
+			fmt.Fprintf(&transcript, "$ %s\n%s\n", cmd, strings.TrimRight(out, "\n"))
+		} else {
+			fmt.Fprintf(&transcript, "$ %s\n(no output)\n", cmd)
+		}
+		if err != nil {
+			return transcript.String(), err
+		}
+	}
+	return transcript.String(), nil
+}
+
+// ParseReviewVerdict extracts the reviewer's explicit verdict. An unknown
+// verdict is treated as not passed by the gate (fail-safe).
+func ParseReviewVerdict(output string) string {
+	lower := strings.ToLower(output)
+	idx := strings.LastIndex(lower, "verdict:")
+	if idx >= 0 {
+		tail := strings.TrimSpace(lower[idx+len("verdict:"):])
+		tail = strings.TrimLeft(tail, "*`_ ")
+		switch {
+		case strings.HasPrefix(tail, "pass"), strings.HasPrefix(tail, "approve"), strings.HasPrefix(tail, "lgtm"):
+			return ReviewPassed
+		case strings.HasPrefix(tail, "fail"), strings.HasPrefix(tail, "block"), strings.HasPrefix(tail, "reject"), strings.HasPrefix(tail, "changes"):
+			return ReviewFailed
+		}
+	}
+	switch {
+	case strings.Contains(output, "审查通过"), strings.Contains(lower, "review passed"):
+		return ReviewPassed
+	case strings.Contains(output, "审查不通过"), strings.Contains(output, "必须修复"), strings.Contains(lower, "review failed"), strings.Contains(lower, "changes requested"):
+		return ReviewFailed
+	}
+	return ReviewUnknown
+}
+
+func currentBranch(repoRoot string) (string, error) {
+	out, err := runGit(repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	branch := strings.TrimSpace(out)
+	if branch == "" || branch == "HEAD" {
+		return "", fmt.Errorf("主仓库处于 detached HEAD，无法确定合并目标分支")
+	}
+	return branch, nil
+}
+
+// MergeGate rebases the worker branch onto the repository's current branch,
+// runs the configured verification commands inside the worktree, and only then
+// fast-forwards the target branch. Any failure leaves the branch (and the
+// worktree) intact so the work can be inspected or fixed.
+func MergeGate(ctx context.Context, h *WorktreeHandle, opts GateOptions) error {
+	if h == nil || h.Path == "" || strings.TrimSpace(h.Branch) == "" {
+		return fmt.Errorf("无效的 worktree 或分支")
+	}
+	target, err := currentBranch(h.RepoRoot)
+	if err != nil {
+		return err
+	}
+	if target == h.Branch {
+		return fmt.Errorf("worker 分支 %s 与目标分支相同，拒绝合并", h.Branch)
+	}
+	if dirty := dirtyTrackedFiles(h.RepoRoot); len(dirty) > 0 {
+		return fmt.Errorf("主工作区存在未提交改动（%s），合并门禁已阻止合并；请先提交或清理主工作区", summarizeFileList(dirty, 6))
+	}
+	if err := h.CommitAll("forge: " + h.ID + " worktree changes"); err != nil {
+		return fmt.Errorf("提交 worktree 改动失败：%w", err)
+	}
+
+	if _, err := runGit(h.Path, "rebase", target); err != nil {
+		_, _ = runGit(h.Path, "rebase", "--abort")
+		return fmt.Errorf("rebase 到 %s 失败：%w", target, err)
+	}
+
+	if _, err := RunVerification(ctx, h.Path, opts); err != nil {
+		return fmt.Errorf("合并门禁验证未通过：%w", err)
+	}
+
+	headBefore, _ := runGit(h.RepoRoot, "rev-parse", "HEAD")
+	if _, err := runGit(h.RepoRoot, "merge", "--ff-only", h.Branch); err != nil {
+		// A concurrent merge may have moved the target between rebase and merge:
+		// retry once with a fresh rebase, then report.
+		if _, rbErr := runGit(h.Path, "rebase", target); rbErr == nil {
+			if _, vErr := RunVerification(ctx, h.Path, opts); vErr == nil {
+				if _, retryErr := runGit(h.RepoRoot, "merge", "--ff-only", h.Branch); retryErr == nil {
+					return nil
+				}
+			}
+		}
+		now, _ := runGit(h.RepoRoot, "rev-parse", "HEAD")
+		if strings.TrimSpace(headBefore) != strings.TrimSpace(now) {
+			return fmt.Errorf("合并时目标分支已被其他合并推进（%s → %s），已保留分支 %s", strings.TrimSpace(headBefore), strings.TrimSpace(now), h.Branch)
+		}
+		return fmt.Errorf("快进合并 %s 失败：%w", h.Branch, err)
+	}
+	return nil
+}

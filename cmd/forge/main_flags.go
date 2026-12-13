@@ -17,6 +17,8 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   forge --no-tui                 使用轻量行式 REPL 交互模式
   forge run "问题"               单次非交互执行（适合脚本/管道）
   forge -p "问题"                同 run（-p 无文本时从 stdin 读取）
+  forge -w [名称]                在命名 worktree（分支 forge/<名称>）中启动；名称缺省为 default
+  forge -w=名称 "问题"           显式指定 worktree 名称并附带初始问题
   forge --serve-agui :8090       启动标准 AG-UI SSE HTTP 服务
   forge models [关键词]          查询 models.dev 模型目录（--provider 过滤，--limit 控制条数）
   forge skills [list|init|show]  查看或安装内置技能库（init 支持 --project / --force）
@@ -50,6 +52,8 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
   --setup                  启动全屏 TUI 并立即打开环境配置向导
   --cwd <目录>             工作目录（文件沙箱根目录）
+  -w, --worktree [名称]    在命名 git worktree（分支 forge/<名称>）中启动，自动安全复用
+  --worktree-base <目录>   worktree 根目录（默认 <数据目录>/worktrees）
   --mode <模式>        build（默认）| plan（只读规划）
   --agent <预设>       default（默认）| explore（只读）| worker | verifier
   --approval <模式>    all | writes（默认）| never
@@ -123,6 +127,9 @@ type cliOptions struct {
 	pluginIndex   string
 	pluginKey     string
 	pluginTrust   bool
+	worktree      bool
+	worktreeName  string
+	worktreeBase  string
 	positional    []string
 }
 
@@ -374,6 +381,21 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.Cwd, i = v, ni
+		case "-w", "--worktree":
+			opts.worktree = true
+			if idx := strings.IndexByte(arg, '='); idx >= 0 {
+				opts.worktreeName = strings.TrimSpace(arg[idx+1:])
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				opts.worktreeName = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--worktree-base":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.worktreeBase, i = v, ni
 		case "--mode":
 			v, ni, err := take(i, arg)
 			if err != nil {

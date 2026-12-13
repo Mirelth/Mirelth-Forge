@@ -35,6 +35,48 @@ func TestRunFlagsAndValidation(t *testing.T) {
 	}
 }
 
+func TestParseWorktreeFlags(t *testing.T) {
+	opts, code, done := parseFlags([]string{"-w", "feature", "--worktree-base", "/tmp/wt-base", "run", "hello"})
+	if done || code != 0 {
+		t.Fatalf("parseFlags failed: done=%v code=%d", done, code)
+	}
+	if !opts.worktree || opts.worktreeName != "feature" || opts.worktreeBase != "/tmp/wt-base" {
+		t.Fatalf("unexpected worktree options: %+v", opts)
+	}
+	if len(opts.positional) != 2 || opts.positional[0] != "run" || opts.positional[1] != "hello" {
+		t.Fatalf("unexpected positional args: %v", opts.positional)
+	}
+
+	opts, _, _ = parseFlags([]string{"--worktree=spike", "--no-tui"})
+	if !opts.worktree || opts.worktreeName != "spike" || !opts.noTUI {
+		t.Fatalf("unexpected --worktree=name parse: %+v", opts)
+	}
+
+	opts, _, _ = parseFlags([]string{"-w", "--no-tui", "hi"})
+	if !opts.worktree || opts.worktreeName != "" || len(opts.positional) != 1 {
+		t.Fatalf("bare -w should not consume a flag as name: %+v", opts)
+	}
+
+	if _, code, done := parseFlags([]string{"--worktree-base"}); !done || code != 1 {
+		t.Fatalf("missing --worktree-base value should be a usage error")
+	}
+}
+
+func TestNormalizeWorktreeName(t *testing.T) {
+	cases := map[string]string{
+		"feature":       "feature",
+		"forge/feature": "feature",
+		"my feature":    "my-feature",
+		"  ..  ":        "default",
+		"":              "default",
+	}
+	for in, want := range cases {
+		if got := normalizeWorktreeName(in); got != want {
+			t.Fatalf("normalizeWorktreeName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRunDemoPrintAndSelftest(t *testing.T) {
 	origWD, err := os.Getwd()
 	if err != nil {
