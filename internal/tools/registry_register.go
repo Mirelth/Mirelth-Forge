@@ -217,7 +217,7 @@ func newMCPAddServerTool(cfg *config.Config) *simpleTool {
 			var sb strings.Builder
 			fmt.Fprintf(&sb, "✓ 已写入 MCP 服务器 %q 到 %s（scope=%s）", name, path, strings.ToLower(strings.TrimSpace(scope)))
 			if strings.EqualFold(strings.TrimSpace(scope), "project") {
-				sb.WriteString("\n⚠ 项目 mcp.json 已变更：当前内容尚未信任，运行 /mcp-trust 后才会加载。")
+				sb.WriteString("\n⚠ 项目 mcp.json 已变更：当前内容尚未信任，先运行 /mcp-trust 预览，再运行 /mcp-trust confirm 后才会加载。")
 			} else {
 				sb.WriteString("\n运行 /mcp reload 使新配置生效。")
 			}

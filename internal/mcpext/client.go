@@ -192,7 +192,11 @@ func LoadServers(cfg config.Config) map[string]ServerConfig {
 }
 
 func pluginRecords(cfg config.Config) []plugins.ManifestRecord {
-	return plugins.LoadManifestRecords(plugins.PluginDirs(cfg.DataDir, cfg.Cwd))
+	dirs := plugins.PluginDirs(cfg.DataDir, cfg.Cwd)
+	return plugins.LoadManifestRecordsWithOptions(dirs, plugins.RecordLoadOptions{
+		CustomKeys:     plugins.LoadTrustedManifestKeys(cfg.DataDir),
+		ProjectTrusted: plugins.ProjectPluginsTrusted(cfg.DataDir, dirs["project"]),
+	})
 }
 
 func serverConfigFromManifest(s plugins.ManifestMCPServer) ServerConfig {
@@ -641,9 +645,11 @@ func (c *Client) InvalidateToolSchemas() {
 	c.mu.Unlock()
 }
 
+var emptyToolSchema = json.RawMessage(`{"type":"object","properties":{}}`)
+
 // ToolSchema returns the full input schema for one tool, pulling tools/list on
-// the first call. It is the lazy-loading entry point: discovery only advertises
-// tool names/descriptions until a schema is explicitly requested or invoked.
+// the first call. Tools that declare no inputSchema get the same empty object
+// schema as eager mode, so they remain callable.
 func (c *Client) ToolSchema(ctx context.Context, name string) (json.RawMessage, error) {
 	c.mu.Lock()
 	if cached, ok := c.schemaCache[name]; ok {
@@ -662,16 +668,18 @@ func (c *Client) ToolSchema(ctx context.Context, name string) (json.RawMessage, 
 		c.schemaCache = map[string]json.RawMessage{}
 	}
 	for _, t := range tools {
-		if len(t.InputSchema) > 0 {
-			c.schemaCache[t.Name] = t.InputSchema
+		schema := t.InputSchema
+		if len(schema) == 0 {
+			schema = emptyToolSchema
 		}
+		c.schemaCache[t.Name] = schema
 		if t.Name == name {
-			found = t.InputSchema
+			found = schema
 		}
 	}
 	c.mu.Unlock()
 	if found == nil {
-		return nil, fmt.Errorf("MCP %s 未提供工具 %s 的 inputSchema", c.name, name)
+		return nil, fmt.Errorf("MCP %s 未提供工具 %s", c.name, name)
 	}
 	return found, nil
 }
@@ -1042,6 +1050,13 @@ func (m *Manager) SynthTools() []ToolEntry {
 						if lazy {
 							schema, serr := srv.Client.ToolSchema(ctx, spec.Name)
 							if serr != nil {
+								// One-shot reconnect covers a dead transport or a
+								// server that restarted its MCP session.
+								if rerr := srv.Client.Reconnect(ctx); rerr == nil {
+									schema, serr = srv.Client.ToolSchema(ctx, spec.Name)
+								}
+							}
+							if serr != nil {
 								return synth.NewToolErrorResult("拉取 MCP 工具 schema 失败：" + serr.Error()), nil
 							}
 							if verr := validateToolArgs(schema, args); verr != nil {
@@ -1103,6 +1118,11 @@ func (m *Manager) describeTool() synth.Tool {
 				return synth.NewToolErrorResult("未知 MCP 服务器：" + p.Server), nil
 			}
 			schema, err := s.Client.ToolSchema(ctx, p.Tool)
+			if err != nil {
+				if rerr := s.Client.Reconnect(ctx); rerr == nil {
+					schema, err = s.Client.ToolSchema(ctx, p.Tool)
+				}
+			}
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}

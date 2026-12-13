@@ -166,6 +166,7 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 				SourceDir:    src,
 				DestDir:      dest,
 				Scope:        scope,
+				DataDir:      sc.eng.Cfg.DataDir,
 				OfficialKeys: plugins.DefaultOfficialKeys(),
 				CustomKeys:   customKeys,
 				Force:        force,
@@ -186,13 +187,17 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 			return true, false
 		}
 		dirs := plugins.PluginDirs(sc.eng.Cfg.DataDir, sc.eng.Cfg.Cwd)
-		installed := plugins.ListInstalled(dirs)
+		loadOpts := plugins.RecordLoadOptions{
+			CustomKeys:     plugins.LoadTrustedManifestKeys(sc.eng.Cfg.DataDir),
+			ProjectTrusted: plugins.ProjectPluginsTrusted(sc.eng.Cfg.DataDir, dirs["project"]),
+		}
+		installed := plugins.ListInstalledWithOptions(dirs, loadOpts)
 		if len(installed) == 0 {
 			sc.out.WriteString(i18n.T("未安装插件。使用 forge plugin install 安装 WASM 插件，或在任意目录放入 forge.plugin.json 后安装统一清单包。"))
 			return true, false
 		}
 		records := map[string]plugins.ManifestRecord{}
-		for _, r := range plugins.LoadManifestRecords(dirs) {
+		for _, r := range plugins.LoadManifestRecordsWithOptions(dirs, loadOpts) {
 			records[r.Name] = r
 		}
 		sc.out.WriteString(i18n.T("已安装插件（信任等级：official / custom / local）："))

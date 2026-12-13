@@ -456,7 +456,13 @@ type Installed struct {
 }
 
 // ListInstalled scans the given plugin directories (global, project).
-func ListInstalled(dirs map[string]string) []Installed {
+func ListInstalled(dirs map[string]string, customKeys ...[]byte) []Installed {
+	return ListInstalledWithOptions(dirs, RecordLoadOptions{CustomKeys: customKeys})
+}
+
+// ListInstalledWithOptions is ListInstalled with explicit load-time trust
+// options (custom keys and project pin state).
+func ListInstalledWithOptions(dirs map[string]string, opts RecordLoadOptions) []Installed {
 	var out []Installed
 	for scope, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -482,7 +488,7 @@ func ListInstalled(dirs map[string]string) []Installed {
 			out = append(out, rec)
 		}
 	}
-	for _, rec := range LoadManifestRecords(dirs) {
+	for _, rec := range LoadManifestRecordsWithOptions(dirs, opts) {
 		out = append(out, Installed{
 			Name:        rec.Name,
 			Version:     rec.Version,

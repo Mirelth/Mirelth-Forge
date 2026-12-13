@@ -38,7 +38,7 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /memory [add|global|clear|auto] 查看或管理跨会话持久记忆；auto on|off 切换自动提取
   /at <关键词>                 模糊补全工作区文件（对话中可直接输入 @路径 自动展开）
   /image <图片路径>            挂载多模态图片到下一条消息（也支持 @shot.png）
-  /mcp [login <服务器> | reload] / /mcp-trust 查看 MCP 状态、OAuth PKCE 登录、重新加载或信任项目配置
+  /mcp [login <服务器> | reload] / /mcp-trust [confirm] 查看/登录/重载 MCP；预览并信任项目配置
   /plugins [install <目录>]    查看/安装统一清单插件并显示 official/custom/local 信任等级
   /hooks / /hooks-trust       查看或信任项目级 .forge/hooks.json（PreToolUse / PostToolUse）
   /skills [init|show]         查看/安装内置 Agent Skills（init 支持 --project / --force）

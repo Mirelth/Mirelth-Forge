@@ -5,11 +5,25 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 )
+
+func TestMain(m *testing.M) {
+	// Keep every tools test away from the real ~/.agents library.
+	dir, err := os.MkdirTemp("", "forge-agents-home-")
+	if err == nil {
+		_ = os.Setenv("FORGE_AGENTS_HOME", dir)
+	}
+	code := m.Run()
+	if err == nil {
+		_ = os.RemoveAll(dir)
+	}
+	os.Exit(code)
+}
 
 func writeTestSkill(t *testing.T, root, name, desc string) string {
 	t.Helper()
@@ -37,7 +51,8 @@ func TestLoadSkillsDiscoversAgentsGitRootExtraAndProject(t *testing.T) {
 	t.Setenv("FORGE_EXTRA_SKILL_DIRS", "")
 	t.Setenv("FORGE_DISABLED_SKILLS", "")
 	root := t.TempDir()
-	t.Setenv("FORGE_AGENTS_HOME", filepath.Join(root, "home"))
+	userAgents := filepath.Join(root, "home", ".agents")
+	t.Setenv("FORGE_AGENTS_HOME", userAgents)
 
 	repo := filepath.Join(root, "repo")
 	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
@@ -58,7 +73,7 @@ func TestLoadSkillsDiscoversAgentsGitRootExtraAndProject(t *testing.T) {
 	writeTestSkill(t, filepath.Join(cwd, ".forge", "skills"), "root-skill", "project override")
 
 	dataDir := filepath.Join(root, "home", ".forge")
-	writeTestSkill(t, filepath.Join(root, "home", ".agents", "skills"), "user-skill", "user level")
+	writeTestSkill(t, filepath.Join(userAgents, "skills"), "user-skill", "user level")
 	extra := filepath.Join(root, "team-skills")
 	writeTestSkill(t, extra, "extra-skill", "extra level")
 
@@ -79,6 +94,49 @@ func TestLoadSkillsDiscoversAgentsGitRootExtraAndProject(t *testing.T) {
 	}
 	if got := skillByName(skills, "extra-skill"); got == nil || got.Source != "extra" {
 		t.Fatalf("extra_skill_dirs source = %+v", got)
+	}
+}
+
+func TestUserAgentsRootIgnoresCustomForgeHome(t *testing.T) {
+	t.Setenv("FORGE_EXTRA_SKILL_DIRS", "")
+	t.Setenv("FORGE_DISABLED_SKILLS", "")
+	root := t.TempDir()
+	userAgents := filepath.Join(root, "user-profile", ".agents")
+	t.Setenv("FORGE_AGENTS_HOME", userAgents)
+	writeTestSkill(t, filepath.Join(userAgents, "skills"), "user-only", "from user agents root")
+
+	cwd := filepath.Join(root, "work")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A sibling of a custom FORGE_HOME must not be mistaken for ~/.agents.
+	writeTestSkill(t, filepath.Join(root, ".agents", "skills"), "forge-home-sibling", "wrong root")
+	dataDir := filepath.Join(root, "custom-forge-home")
+
+	skills := LoadSkills(cwd, dataDir)
+	if got := skillByName(skills, "user-only"); got == nil || got.Source != "user" {
+		t.Fatalf("user-level skill missing under custom FORGE_HOME: %+v", skills)
+	}
+	if skillByName(skills, "forge-home-sibling") != nil {
+		t.Fatalf("FORGE_HOME parent must not be used as ~/.agents: %+v", skills)
+	}
+}
+
+func TestUserAgentsRootFallsBackToUserHomeDir(t *testing.T) {
+	t.Setenv("FORGE_EXTRA_SKILL_DIRS", "")
+	t.Setenv("FORGE_DISABLED_SKILLS", "")
+	t.Setenv("FORGE_AGENTS_HOME", "")
+	home := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	} else {
+		t.Setenv("HOME", home)
+	}
+	writeTestSkill(t, filepath.Join(home, ".agents", "skills"), "home-skill", "from os.UserHomeDir")
+
+	skills := LoadSkills(t.TempDir(), filepath.Join(t.TempDir(), "custom-forge-home"))
+	if got := skillByName(skills, "home-skill"); got == nil || got.Source != "user" {
+		t.Fatalf("os.UserHomeDir fallback for ~/.agents/skills failed: %+v", skills)
 	}
 }
 

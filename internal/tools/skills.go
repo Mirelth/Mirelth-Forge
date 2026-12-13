@@ -141,13 +141,18 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 	if dataDir != "" {
 		addRoot(filepath.Join(dataDir, "skills"), "global")
 	}
-	addRoot(filepath.Join(agentsHome(dataDir), ".agents", "skills"), "user")
+	if userDir := agentsDir(); userDir != "" {
+		addRoot(filepath.Join(userDir, "skills"), "user")
+	}
 	for _, dir := range extraDirs {
 		addRoot(dir, "extra")
 	}
 
 	pluginDirs := plugins.PluginDirs(dataDir, cwd)
-	records := plugins.LoadManifestRecords(pluginDirs)
+	records := plugins.LoadManifestRecordsWithOptions(pluginDirs, plugins.RecordLoadOptions{
+		CustomKeys:     plugins.LoadTrustedManifestKeys(dataDir),
+		ProjectTrusted: plugins.ProjectPluginsTrusted(dataDir, pluginDirs["project"]),
+	})
 	for _, rec := range records {
 		if rec.Scope != "global" {
 			continue
@@ -243,17 +248,19 @@ func scanSkillRoot(root, source string, byName map[string]SkillSpec) {
 	}
 }
 
-// agentsHome anchors ~/.agents to the parent of the data directory so tests and
-// FORGE_HOME overrides stay hermetic. FORGE_AGENTS_HOME wins when set.
-func agentsHome(dataDir string) string {
+// agentsDir returns the user-level ~/.agents directory. FORGE_AGENTS_HOME
+// points directly at the .agents directory (not at the home directory), which
+// keeps tests isolated from the real user profile. The data directory is
+// deliberately ignored so a custom FORGE_HOME cannot hide user skills.
+func agentsDir() string {
 	if v := strings.TrimSpace(os.Getenv("FORGE_AGENTS_HOME")); v != "" {
-		return v
+		return filepath.Clean(v)
 	}
-	if strings.TrimSpace(dataDir) != "" {
-		return filepath.Dir(filepath.Clean(dataDir))
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
 	}
-	home, _ := os.UserHomeDir()
-	return home
+	return filepath.Join(home, ".agents")
 }
 
 // FindGitRoot walks upward looking for a .git file or directory.

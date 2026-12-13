@@ -28,7 +28,12 @@ func LoadCustomCommands(cwd, dataDir string) map[string]CustomCommand {
 	if dataDir != "" {
 		loadCommandsFromDir(filepath.Join(dataDir, "commands"), "global", cmds)
 	}
-	for _, rec := range plugins.LoadManifestRecords(plugins.PluginDirs(dataDir, cwd)) {
+	dirs := plugins.PluginDirs(dataDir, cwd)
+	records := plugins.LoadManifestRecordsWithOptions(dirs, plugins.RecordLoadOptions{
+		CustomKeys:     plugins.LoadTrustedManifestKeys(dataDir),
+		ProjectTrusted: plugins.ProjectPluginsTrusted(dataDir, dirs["project"]),
+	})
+	for _, rec := range records {
 		source := "plugin:" + rec.Name
 		for _, p := range rec.SlashCmds {
 			info, err := os.Stat(p)

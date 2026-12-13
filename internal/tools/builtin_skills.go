@@ -45,7 +45,7 @@ Use when the user wants to add, inspect, or repair an MCP server.
    That command runs the authorization-code + PKCE (S256) flow, listens on the loopback
    callback, saves the token to mcp-oauth-tokens.json, and is never stored in mcp.json.
 6. Verify with ` + "`/mcp`" + `; run ` + "`/mcp reload`" + ` after a global write, or
-   ` + "`/mcp-trust`" + ` for a project-scoped server, so tools are rediscovered.
+   ` + "`/mcp-trust`" + ` to preview a project-scoped server and ` + "`/mcp-trust confirm`" + ` to pin it, so tools are rediscovered.
 
 ## Guardrails
 - Secrets belong in env/headers only; do not echo tokens back to the user.
