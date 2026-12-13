@@ -38,17 +38,18 @@ type exportNode struct {
 }
 
 type exportDocument struct {
-	ID            string       `json:"id"`
-	Title         string       `json:"title"`
-	Cwd           string       `json:"cwd"`
-	Branch        string       `json:"branch"`
-	CreatedAt     int64        `json:"createdAt"`
-	UpdatedAt     int64        `json:"updatedAt"`
-	UsageInput    int          `json:"usageInput,omitempty"`
-	UsageOutput   int          `json:"usageOutput,omitempty"`
-	CostUSD       float64      `json:"costUsd,omitempty"`
-	RedactedCount int          `json:"redactedCount,omitempty"`
-	Nodes         []exportNode `json:"nodes"`
+	ID            string         `json:"id"`
+	Title         string         `json:"title"`
+	Cwd           string         `json:"cwd"`
+	Branch        string         `json:"branch"`
+	CreatedAt     int64          `json:"createdAt"`
+	UpdatedAt     int64          `json:"updatedAt"`
+	UsageInput    int            `json:"usageInput,omitempty"`
+	UsageOutput   int            `json:"usageOutput,omitempty"`
+	CostUSD       float64        `json:"costUsd,omitempty"`
+	RedactedCount int            `json:"redactedCount,omitempty"`
+	Source        *SessionSource `json:"source,omitempty"`
+	Nodes         []exportNode   `json:"nodes"`
 }
 
 // branchPath returns the nodes from root to the current branch head.
@@ -103,6 +104,10 @@ func ExportJSON(t *Tree) ([]byte, error) {
 		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		UsageInput: t.UsageInput, UsageOutput: t.UsageOutput, CostUSD: t.CostUSD,
 	}
+	if t.Source != nil {
+		src := *t.Source
+		doc.Source = &src
+	}
 	for _, n := range branchPath(t) {
 		en, redacted := redactNode(n)
 		doc.Nodes = append(doc.Nodes, en)
@@ -122,6 +127,13 @@ func ExportMarkdown(t *Tree) string {
 	fmt.Fprintf(&sb, "# %s\n\n", title)
 	fmt.Fprintf(&sb, "- Session: `%s`\n- Workspace: `%s`\n- Branch: `%s`\n", t.ID, t.Cwd, t.CurrentBranch)
 	fmt.Fprintf(&sb, "- Created: %s\n- Updated: %s\n", formatMillis(t.CreatedAt), formatMillis(t.UpdatedAt))
+	if t.Source != nil && t.Source.Kind != "" {
+		origin := t.Source.Kind
+		if t.Source.OriginalID != "" {
+			origin += " · " + t.Source.OriginalID
+		}
+		fmt.Fprintf(&sb, "- Imported from: %s\n", origin)
+	}
 	if t.UsageInput+t.UsageOutput > 0 || t.CostUSD > 0 {
 		fmt.Fprintf(&sb, "- Tokens: in %d / out %d · Cost: $%.4f\n", t.UsageInput, t.UsageOutput, t.CostUSD)
 	}

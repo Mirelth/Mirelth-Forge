@@ -59,7 +59,11 @@ type Tree struct {
 	CostUSD       float64           `json:"costUsd,omitempty"`
 	CreatedAt     int64             `json:"createdAt"`
 	UpdatedAt     int64             `json:"updatedAt"`
-	seq           int
+	// Source is set for sessions imported from an external agent transcript.
+	Source *SessionSource `json:"source,omitempty"`
+	seq    int
+	// journal tracks the append-only event log so Save only writes the delta.
+	journal *logJournal
 }
 
 // SessionSummary is a lightweight descriptor returned by ListSessions for --resume / /resume.
@@ -70,6 +74,8 @@ type SessionSummary struct {
 	CurrentBranch string `json:"currentBranch"`
 	NodeCount     int    `json:"nodeCount"`
 	UpdatedAt     int64  `json:"updatedAt"`
+	// Source marks sessions imported from an external agent transcript.
+	Source string `json:"source,omitempty"`
 	// Snippet carries a matched excerpt for SearchSessions; it is not persisted.
 	Snippet string `json:"snippet,omitempty"`
 }
@@ -573,32 +579,30 @@ func (t *Tree) RenderTree() string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
+// Save persists the tree as an append-only event log plus a periodic snapshot
+// projection (sessions/<id>/). A legacy sessions/<id>.json is still read by
+// Load and is migrated to the new layout by the next Save; the legacy file is
+// left untouched as a read-only fallback.
 func (t *Tree) Save(dataDir string) error {
 	if !IsValidID(t.ID) {
 		return fmt.Errorf("无效会话 id：%s", t.ID)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.UpdatedAt = time.Now().UnixMilli()
-	dir := filepath.Join(dataDir, "sessions")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(t, "", "  ")
-	if err != nil {
-		return err
-	}
-	target := filepath.Join(dir, t.ID+".json")
-	tmp := fmt.Sprintf("%s.%d.tmp", target, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
+	return t.saveLogLocked(dataDir)
 }
 
+// Load restores a session, preferring the append-only log layout and falling
+// back to the legacy single-file JSON.
 func Load(dataDir, id string) (*Tree, error) {
 	if !IsValidID(id) {
 		return nil, fmt.Errorf("无效会话 id：%s", id)
+	}
+	if tree, ok, err := loadLogTree(dataDir, id); ok {
+		if err != nil {
+			return nil, err
+		}
+		return tree, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(dataDir, "sessions", id+".json"))
 	if err != nil {
@@ -614,7 +618,7 @@ func Load(dataDir, id string) (*Tree, error) {
 	if t.Nodes == nil {
 		t.Nodes = map[string]*Node{}
 	}
-	t.seq = len(t.Nodes)
+	t.seq = maxNodeSeq(t.Nodes)
 	return &t, nil
 }
 
@@ -622,12 +626,8 @@ func Load(dataDir, id string) (*Tree, error) {
 // non-empty, only sessions matching that working directory (case-insensitive on
 // Windows via filepath.Clean) are returned.
 func ListSessions(dataDir, cwdFilter string, limit int) ([]SessionSummary, error) {
-	dir := filepath.Join(dataDir, "sessions")
-	entries, err := os.ReadDir(dir)
+	entries, err := listStoredSessions(dataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	normFilter := ""
@@ -635,15 +635,8 @@ func ListSessions(dataDir, cwdFilter string, limit int) ([]SessionSummary, error
 		normFilter = filepath.Clean(cwdFilter)
 	}
 	var out []SessionSummary
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		summary, _, ok := loadSessionSummaryAndText(dataDir, filepath.Join(dir, e.Name()), info)
+	for _, entry := range entries {
+		summary, _, ok := loadSessionSummaryAndText(dataDir, entry)
 		if !ok {
 			continue
 		}

@@ -81,40 +81,112 @@ func writeSessionCache(dataDir, id string, info os.FileInfo, summary SessionSumm
 	_ = os.Rename(tmp, path)
 }
 
+// storedSession describes one on-disk session in either the append-only log
+// layout (sessions/<id>/) or the legacy single-file layout (sessions/<id>.json).
+type storedSession struct {
+	id   string
+	path string // storage file used as the cache-invalidation key
+	info os.FileInfo
+	log  bool
+}
+
+// listStoredSessions enumerates session storage, preferring the append-only log
+// layout when both it and a legacy JSON exist for the same id.
+func listStoredSessions(dataDir string) ([]storedSession, error) {
+	dir := filepath.Join(dataDir, "sessions")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	logIDs := map[string]bool{}
+	var out []storedSession
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") || !IsValidID(name) {
+			continue
+		}
+		var info os.FileInfo
+		for _, candidate := range []string{"events.jsonl", "snapshot.json"} {
+			fi, statErr := os.Stat(filepath.Join(dir, name, candidate))
+			if statErr == nil && !fi.IsDir() {
+				info = fi
+				break
+			}
+		}
+		if info == nil {
+			continue
+		}
+		logIDs[name] = true
+		out = append(out, storedSession{id: name, path: filepath.Join(dir, name), info: info, log: true})
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if id == "" || !IsValidID(id) || logIDs[id] {
+			continue
+		}
+		info, infoErr := e.Info()
+		if infoErr != nil {
+			continue
+		}
+		out = append(out, storedSession{id: id, path: filepath.Join(dir, name), info: info})
+	}
+	return out, nil
+}
+
 // loadSessionSummaryAndText returns the summary and cached search text for a
-// session file, refreshing the sidecar when the session changed or has no cache.
-func loadSessionSummaryAndText(dataDir, path string, info os.FileInfo) (SessionSummary, string, bool) {
-	id := strings.TrimSuffix(filepath.Base(path), ".json")
-	if id == "" {
+// session, refreshing the sidecar when the session changed or has no cache.
+func loadSessionSummaryAndText(dataDir string, entry storedSession) (SessionSummary, string, bool) {
+	id := entry.id
+	if id == "" || entry.info == nil {
 		return SessionSummary{}, "", false
 	}
 	if raw, err := os.ReadFile(sessionCachePath(dataDir, id)); err == nil {
-		var entry sessionCacheEntry
-		if json.Unmarshal(raw, &entry) == nil &&
-			entry.MTime == info.ModTime().UnixNano() &&
-			entry.Size == info.Size() &&
-			entry.Summary.ID == id {
-			return entry.Summary, entry.SearchText, true
+		var cached sessionCacheEntry
+		if json.Unmarshal(raw, &cached) == nil &&
+			cached.MTime == entry.info.ModTime().UnixNano() &&
+			cached.Size == entry.info.Size() &&
+			cached.Summary.ID == id {
+			return cached.Summary, cached.SearchText, true
 		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return SessionSummary{}, "", false
-	}
-	var t Tree
-	if err := json.Unmarshal(raw, &t); err != nil || t.ID == "" {
-		return SessionSummary{}, "", false
+	var tree *Tree
+	if entry.log {
+		loaded, err := Load(dataDir, id)
+		if err != nil {
+			return SessionSummary{}, "", false
+		}
+		tree = loaded
+	} else {
+		raw, err := os.ReadFile(entry.path)
+		if err != nil {
+			return SessionSummary{}, "", false
+		}
+		var legacy Tree
+		if err := json.Unmarshal(raw, &legacy); err != nil || legacy.ID == "" {
+			return SessionSummary{}, "", false
+		}
+		tree = &legacy
 	}
 	summary := SessionSummary{
-		ID:            t.ID,
-		Title:         t.Title,
-		Cwd:           t.Cwd,
-		CurrentBranch: t.CurrentBranch,
-		NodeCount:     len(t.Nodes),
-		UpdatedAt:     t.UpdatedAt,
+		ID:            tree.ID,
+		Title:         tree.Title,
+		Cwd:           tree.Cwd,
+		CurrentBranch: tree.CurrentBranch,
+		NodeCount:     len(tree.Nodes),
+		UpdatedAt:     tree.UpdatedAt,
 	}
-	text := buildSessionSearchText(&t)
-	writeSessionCache(dataDir, id, info, summary, text)
+	if tree.Source != nil {
+		summary.Source = tree.Source.Kind
+	}
+	text := buildSessionSearchText(tree)
+	writeSessionCache(dataDir, id, entry.info, summary, text)
 	return summary, text, true
 }
 
@@ -182,12 +254,8 @@ func SearchSessions(dataDir, cwdFilter, query string, limit int) ([]SessionSumma
 	if limit > 100 {
 		limit = 100
 	}
-	dir := filepath.Join(dataDir, "sessions")
-	entries, err := os.ReadDir(dir)
+	entries, err := listStoredSessions(dataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	normFilter := ""
@@ -195,15 +263,8 @@ func SearchSessions(dataDir, cwdFilter, query string, limit int) ([]SessionSumma
 		normFilter = filepath.Clean(cwdFilter)
 	}
 	var out []SessionSummary
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		summary, text, ok := loadSessionSummaryAndText(dataDir, filepath.Join(dir, e.Name()), info)
+	for _, entry := range entries {
+		summary, text, ok := loadSessionSummaryAndText(dataDir, entry)
 		if !ok {
 			continue
 		}

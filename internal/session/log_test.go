@@ -1,0 +1,384 @@
+package session
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+type treeView struct {
+	ID            string
+	Title         string
+	Cwd           string
+	CurrentBranch string
+	HeadID        string
+	Branches      map[string]string
+	Nodes         map[string]Node
+	Order         []string
+	State         *SessionState
+	UsageInput    int
+	UsageOutput   int
+	CostUSD       float64
+	CreatedAt     int64
+	UpdatedAt     int64
+	Source        *SessionSource
+}
+
+func viewOf(t *Tree) treeView {
+	nodes := make(map[string]Node, len(t.Nodes))
+	for id, n := range t.Nodes {
+		nodes[id] = *n
+	}
+	return treeView{
+		ID:            t.ID,
+		Title:         t.Title,
+		Cwd:           t.Cwd,
+		CurrentBranch: t.CurrentBranch,
+		HeadID:        t.HeadID,
+		Branches:      t.Branches,
+		Nodes:         nodes,
+		Order:         t.Order,
+		State:         t.State,
+		UsageInput:    t.UsageInput,
+		UsageOutput:   t.UsageOutput,
+		CostUSD:       t.CostUSD,
+		CreatedAt:     t.CreatedAt,
+		UpdatedAt:     t.UpdatedAt,
+		Source:        t.Source,
+	}
+}
+
+func TestAppendOnlyLogRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	n1 := tree.Append("user", "开始重构", "", 0)
+	tree.Append("assistant", "先读代码", "", 1)
+	if err := tree.Fork("experiment", n1.ID); err != nil {
+		t.Fatal(err)
+	}
+	tree.Append("user", "另一条路径", "", 0)
+	if err := tree.Checkout("main"); err != nil {
+		t.Fatal(err)
+	}
+	tree.Append("assistant", "继续主线", "", 2)
+	tree.RecordUsage(1234, 567, 0.0456)
+	tree.SetState(SessionState{
+		Mode:        "build",
+		Todos:       []SavedTodo{{ID: "1", Content: "跑测试", Status: "pending"}},
+		OutputFiles: map[string]string{"call-1": "/tmp/out.txt"},
+		Tainted:     true,
+		TaintSource: "web",
+	})
+	tree.Source = &SessionSource{Kind: "codex", OriginalID: "orig-1", ImportedAt: 42}
+
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := os.Stat(sessionEventsPath(dir, tree.ID)); err != nil {
+		t.Fatalf("events.jsonl missing: %v", err)
+	}
+	if _, err := os.Stat(sessionSnapshotPath(dir, tree.ID)); err != nil {
+		t.Fatalf("snapshot.json missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sessions", tree.ID+".json")); !os.IsNotExist(err) {
+		t.Fatalf("new sessions must not write the legacy json, got err=%v", err)
+	}
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := viewOf(loaded), viewOf(tree); !reflect.DeepEqual(got, want) {
+		t.Fatalf("round-trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+	if loaded.Branch() != "main" || loaded.NodeCount() != len(tree.Nodes) {
+		t.Fatalf("unexpected loaded branch/nodes: %s/%d", loaded.Branch(), loaded.NodeCount())
+	}
+
+	// A second save with no mutations must not append records.
+	evPath := sessionEventsPath(dir, tree.ID)
+	before, _ := os.ReadFile(evPath)
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("no-op Save: %v", err)
+	}
+	after, _ := os.ReadFile(evPath)
+	if string(before) != string(after) {
+		t.Fatalf("no-op Save appended %d bytes", len(after)-len(before))
+	}
+}
+
+func TestAppendOnlyLogKeepsAppendsBounded(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	for i := 0; i < 1200; i++ {
+		tree.Append("user", fmt.Sprintf("node-%04d", i), "", 0)
+	}
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	evPath := sessionEventsPath(dir, tree.ID)
+	snapPath := sessionSnapshotPath(dir, tree.ID)
+	beforeInfo, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBefore, err := os.Stat(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSeqBefore := readSnapshotSeq(snapPath)
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.NodeCount() != 1200 {
+		t.Fatalf("loaded %d nodes, want 1200", loaded.NodeCount())
+	}
+	loaded.Append("assistant", "delta-node", "", 0)
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("delta Save: %v", err)
+	}
+	afterInfo, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	growth := afterInfo.Size() - beforeInfo.Size()
+	if growth <= 0 {
+		t.Fatalf("expected appended bytes, got %d", growth)
+	}
+	if growth > 2048 {
+		t.Fatalf("appending one node to 1200 nodes wrote %d bytes; expected an O(1) delta", growth)
+	}
+	if growth*8 > snapBefore.Size() {
+		t.Fatalf("delta append (%d bytes) is not small relative to the projection (%d bytes)", growth, snapBefore.Size())
+	}
+	if seq := readSnapshotSeq(snapPath); seq != snapSeqBefore {
+		t.Fatalf("snapshot was rewritten for a small delta: seq %d -> %d", snapSeqBefore, seq)
+	}
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.NodeCount() != 1201 {
+		t.Fatalf("reloaded %d nodes, want 1201", reloaded.NodeCount())
+	}
+	if reloaded.HeadID != reloaded.Order[len(reloaded.Order)-1] {
+		t.Fatalf("head %s is not the last ordered node", reloaded.HeadID)
+	}
+	if last := reloaded.Nodes[reloaded.HeadID]; last == nil || last.Content != "delta-node" {
+		t.Fatalf("delta node content lost: %+v", last)
+	}
+	if reloaded.Nodes["n1"] == nil || reloaded.Nodes["n1"].Content != "node-0000" {
+		t.Fatalf("early node content lost: %+v", reloaded.Nodes["n1"])
+	}
+}
+
+func TestTornTrailingLineRecovery(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	for i := 0; i < 5; i++ {
+		tree.Append("user", fmt.Sprintf("消息 %d", i), "", 0)
+	}
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	evPath := sessionEventsPath(dir, tree.ID)
+	f, err := os.OpenFile(evPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"seq":9999,"type":"node","data":{"id":"n9999","role":"user","content":"tor`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load with torn tail: %v", err)
+	}
+	if loaded.NodeCount() != 5 {
+		t.Fatalf("torn tail leaked a node: %d nodes", loaded.NodeCount())
+	}
+	if loaded.Nodes["n9999"] != nil {
+		t.Fatal("torn record was applied")
+	}
+
+	loaded.Append("assistant", "crash-recovered", "", 0)
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("Save after crash: %v", err)
+	}
+	raw, err := os.ReadFile(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"tor`) || strings.Contains(string(raw), "n9999") {
+		t.Fatal("torn tail was not truncated before the next append")
+	}
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.NodeCount() != 6 {
+		t.Fatalf("post-crash append lost: %d nodes, want 6", reloaded.NodeCount())
+	}
+	found := false
+	for _, n := range reloaded.Nodes {
+		if n.Content == "crash-recovered" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("post-crash message missing after reload")
+	}
+}
+
+func TestLegacyJSONMigration(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Title = "旧格式会话"
+	tree.Append("user", "legacy-marker", "", 0)
+	tree.Append("assistant", "旧回复", "", 0)
+	tree.RecordUsage(10, 5, 0.01)
+	tree.SetState(SessionState{Mode: "plan"})
+	tree.Source = &SessionSource{Kind: "claude-code", OriginalID: "legacy-1"}
+
+	legacyPath := filepath.Join(dir, "sessions", tree.ID+".json")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyRaw, err := json.MarshalIndent(tree, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, legacyRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got, want := viewOf(loaded), viewOf(tree); got.HeadID != want.HeadID || len(got.Nodes) != len(want.Nodes) {
+		t.Fatalf("legacy load mismatch: got %d nodes (%s) want %d (%s)", len(got.Nodes), got.HeadID, len(want.Nodes), want.HeadID)
+	}
+	if loaded.Source == nil || loaded.Source.Kind != "claude-code" {
+		t.Fatalf("legacy source marker lost: %+v", loaded.Source)
+	}
+	if in, out, cost := loaded.UsageTotals(); in != 10 || out != 5 || cost != 0.01 {
+		t.Fatalf("legacy usage lost: %d/%d/%v", in, out, cost)
+	}
+	if st, ok := loaded.GetState(); !ok || st.Mode != "plan" {
+		t.Fatalf("legacy state lost: %+v ok=%v", st, ok)
+	}
+
+	loaded.Append("user", "post-migration marker", "", 0)
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("migrating Save: %v", err)
+	}
+	if _, err := os.Stat(sessionEventsPath(dir, tree.ID)); err != nil {
+		t.Fatalf("events.jsonl not created on migration: %v", err)
+	}
+	if _, err := os.Stat(sessionSnapshotPath(dir, tree.ID)); err != nil {
+		t.Fatalf("snapshot.json not created on migration: %v", err)
+	}
+	still, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("legacy json must stay readable: %v", err)
+	}
+	if string(still) != string(legacyRaw) {
+		t.Fatal("legacy json was rewritten instead of left read-only")
+	}
+
+	// The new layout must win over the stale legacy file.
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPost := false
+	for _, n := range reloaded.Nodes {
+		if n.Content == "post-migration marker" {
+			foundPost = true
+		}
+	}
+	if !foundPost {
+		t.Fatalf("post-migration node missing, order=%v", reloaded.Order)
+	}
+	if reloaded.Source == nil || reloaded.Source.OriginalID != "legacy-1" {
+		t.Fatalf("source marker lost during migration: %+v", reloaded.Source)
+	}
+
+	list, err := ListSessions(dir, dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("legacy+log duplication: %d sessions, want 1 (%+v)", len(list), list)
+	}
+	hits, err := SearchSessions(dir, dir, "post-migration", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != tree.ID {
+		t.Fatalf("search over migrated session failed: %+v", hits)
+	}
+}
+
+func TestSnapshotProjectionPeriodic(t *testing.T) {
+	prev := snapshotEventInterval
+	snapshotEventInterval = 3
+	defer func() { snapshotEventInterval = prev }()
+
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Append("user", "一", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	snapPath := sessionSnapshotPath(dir, tree.ID)
+	seq := readSnapshotSeq(snapPath)
+	if seq == 0 {
+		t.Fatal("expected an initial snapshot sequence")
+	}
+	for i := 0; i < 5; i++ {
+		tree.Append("assistant", fmt.Sprintf("回答 %d", i), "", 0)
+		if err := tree.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newSeq := readSnapshotSeq(snapPath)
+	if newSeq <= seq {
+		t.Fatalf("snapshot sequence did not advance: %d -> %d", seq, newSeq)
+	}
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.NodeCount() != 6 {
+		t.Fatalf("nodes after periodic snapshots = %d, want 6", loaded.NodeCount())
+	}
+
+	// Garbage in the middle of the log is skipped without losing valid records.
+	evPath := sessionEventsPath(dir, tree.ID)
+	f, err := os.OpenFile(evPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("not-json\n")
+	f.Close()
+	tree.Append("user", "after-garbage", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.NodeCount() != 7 {
+		t.Fatalf("nodes after garbage line = %d, want 7", loaded.NodeCount())
+	}
+}
