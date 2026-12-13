@@ -143,7 +143,7 @@ func (e *Engine) RebuildAgent() error {
 	opts := []synth.AgentOption{
 		synth.WithMaxTurns(e.Cfg.MaxTurns),
 		synth.WithTemperature(e.Cfg.Temperature),
-		synth.WithMemory(e.Memory),
+		synth.WithMemory(e.agentMemory()),
 		synth.WithSessionID(e.MemorySessionID()),
 		synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
 		synth.WithHooks(hooks),

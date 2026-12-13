@@ -357,6 +357,46 @@ func (sessionOnlyMemory) Search(_ context.Context, _ string, _ *synth.SearchOpti
 	return nil, nil
 }
 
+// synthToolLearningSessionID is the reserved memory session Synth's
+// auto-wired MemoryToolLearner records tool usage into and reads best
+// practices back from.
+const synthToolLearningSessionID = "tool_learning"
+
+// noToolLearningMemory is the store handed to Synth's Agent through WithMemory.
+// It preserves conversation memory, including the List-based session history
+// readback, but hides ToolLearning's reserved session: Synth auto-wires a
+// MemoryToolLearner whenever the store can List, and once a tool has one
+// successful record the learner replays those historical arguments over the
+// model's current ones (same tool name, different arguments). Suppressing the
+// learner's records keeps the current call authoritative without touching
+// approval, sandboxing, or duplicate-read accounting.
+type noToolLearningMemory struct {
+	synth.Memory
+}
+
+func (m noToolLearningMemory) Add(ctx context.Context, ep *synth.Episode) error {
+	if ep != nil && ep.SessionID == synthToolLearningSessionID {
+		return nil
+	}
+	return m.Memory.Add(ctx, ep)
+}
+
+func (m noToolLearningMemory) List(ctx context.Context, opts *synth.ListOptions) ([]*synth.Episode, error) {
+	if opts != nil && opts.SessionID == synthToolLearningSessionID {
+		return nil, nil
+	}
+	return m.Memory.List(ctx, opts)
+}
+
+// agentMemory returns the memory store Synth's Agent should use. History stays
+// intact; only ToolLearning's argument replay is disabled.
+func (e *Engine) agentMemory() synth.MemoryStore {
+	if e.Memory == nil {
+		return nil
+	}
+	return noToolLearningMemory{Memory: e.Memory}
+}
+
 // MemorySessionID scopes Synth's persistent Memory to the active session branch
 // so /fork, /checkout, and /undo never bleed context across divergent branches.
 func (e *Engine) MemorySessionID() string {
