@@ -377,8 +377,11 @@ func (m *TaskManager) startTask(
 		tail := task.readOutputLocked()
 		doneInfo := task.info
 		task.closeLogLocked()
-		task.mu.Unlock()
-		cancel()
+		// Queue the completion before the task becomes observable as finished:
+		// List/Output need task.mu, so an idle drain that sees the exit can no
+		// longer race ahead of the notification. Lock order is task.mu ->
+		// TaskManager.mu; no manager method holds its lock while waiting for a
+		// task lock.
 		// A kill is requested by the model itself (kill_task) and already
 		// acknowledged there, so it does not need a completion notification.
 		if pending && doneInfo.Status != BGStatusKilled {
@@ -393,6 +396,8 @@ func (m *TaskManager) startTask(
 				Tail:       tail,
 			})
 		}
+		task.mu.Unlock()
+		cancel()
 		if doneInfo.LogPath != "" {
 			pruneBGLogs(filepath.Dir(doneInfo.LogPath))
 		}
