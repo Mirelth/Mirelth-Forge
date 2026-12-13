@@ -206,6 +206,18 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		return synth.NewToolErrorResult(msg), nil
 	}
 
+	// 0.8 Managed policy tool gate. Registration also filters denied tools, but
+	// execution is re-checked so dynamic registration paths cannot bypass it.
+	if g.guard != nil && g.guard.Cfg != nil {
+		if denial := managedToolDenial(g.guard.Cfg, name); denial != "" {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "managed_denied", Rule: "managed", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult(denial), nil
+		}
+	}
+
 	// 1. Plan/Build Mode Gate
 	if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
 		g.guard.recordAudit(security.AuditEntry{
@@ -229,12 +241,61 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		}
 	}
 
-	// 2. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
+	// 2. PreToolUse hooks run before approval so managed/global/project hooks can
+	// deny, ask, inject context, or rewrite arguments before the final approval
+	// decision. Managed hooks are first and their rewrites cannot be overridden.
+	var pre HookOutcome
+	if g.guard != nil && g.guard.Cfg != nil {
+		pre = RunToolHooks(ctx, *g.guard.Cfg, HookPreToolUse, name, args, "")
+		if pre.Blocked {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "hook_blocked", Rule: joinAuditRule("", hookAuditTag(pre)),
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult("PreToolUse hook 拦截了工具 " + name + "：" + pre.Message), nil
+		}
+		if pre.InputUpdated && pre.UpdatedInput != nil {
+			args = pre.UpdatedInput
+			if encoded, err := json.Marshal(args); err == nil {
+				raw = encoded
+			}
+			effReadOnly = g.isEffectiveReadOnly(args)
+			if err := revalidateHookInput(g.guard.Cfg, name, args); err != nil {
+				g.guard.recordAudit(security.AuditEntry{
+					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+					Decision: "hook_invalid_input", Rule: joinAuditRule("", hookAuditTag(pre)),
+					IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+				})
+				return synth.NewToolErrorResult("hook updatedInput 未通过重新校验：" + err.Error()), nil
+			}
+			if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
+				g.guard.recordAudit(security.AuditEntry{
+					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+					Decision: "plan_blocked", Rule: joinAuditRule("", hookAuditTag(pre)),
+					IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+				})
+				return synth.NewToolErrorResult("hook 改写的参数在 Plan 模式下产生副作用，已拒绝。"), nil
+			}
+			if denial := managedToolDenial(g.guard.Cfg, name); denial != "" {
+				g.guard.recordAudit(security.AuditEntry{
+					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+					Decision: "managed_denied", Rule: "managed", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+				})
+				return synth.NewToolErrorResult(denial), nil
+			}
+		}
+	}
+
+	// 3. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
 	approvalReadOnly := g.readOnly
 	if name == "spawn_agent" {
 		approvalReadOnly = effReadOnly
 	}
 	decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly)
+	if pre.Decision == "ask" && decision == security.DecisionAllow {
+		decision = security.DecisionAsk
+	}
 	taintEscalated := false
 	if decision == security.DecisionAllow && tainted &&
 		g.guard.Policy.Mode() != config.ApprovalNever &&
@@ -250,13 +311,14 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	if matched != nil {
 		ruleLabel = matched.Label
 	}
+	auditRuleLabel := joinAuditRule(ruleLabel, hookAuditTag(pre))
 	decisionLabel := "allow"
 	userChoiceStr := ""
 	if decision == security.DecisionDeny {
 		decisionLabel = "deny"
 		label := name
-		if ruleLabel != "" {
-			label = ruleLabel
+		if auditRuleLabel != "" {
+			label = auditRuleLabel
 		}
 		g.guard.recordAudit(security.AuditEntry{
 			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
@@ -268,6 +330,13 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		detail, preview := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
 		if taintEscalated {
 			preview = fmt.Sprintf("[污点安全升级] 本会话已读取外部不可信数据源（%s），为防间接 Prompt 注入外泄已强制要求人工确认。\n%s", taintSrc, preview)
+		}
+		if pre.Decision == "ask" {
+			source := pre.SourceLabel()
+			if source == "" {
+				source = "unknown"
+			}
+			preview = fmt.Sprintf("[hook 要求人工确认（来源：%s）] %s\n%s", source, pre.Message, preview)
 		}
 		rule := security.RuleFor(name, args)
 		choice := ChoiceNo
@@ -284,7 +353,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		case ChoiceNo:
 			g.guard.recordAudit(security.AuditEntry{
 				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
-				Decision: decisionLabel, Rule: ruleLabel, UserChoice: userChoiceStr,
+				Decision: decisionLabel, Rule: auditRuleLabel, UserChoice: userChoiceStr,
 				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
 			})
 			return synth.NewToolErrorResult("用户拒绝了此工具调用。不要假定它已执行，请说明或换一种方式。"), nil
@@ -297,18 +366,6 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				g.guard.Policy.Remember(*rule)
 				_ = security.SavePersistentRule(*g.guard.Cfg, security.ScopeProject, *rule)
 			}
-		}
-	}
-
-	// 2.5 PreToolUse Hooks (global + SHA-256 trusted project hooks.json)
-	if g.guard != nil && g.guard.Cfg != nil {
-		if pre := RunToolHooks(ctx, *g.guard.Cfg, HookPreToolUse, name, args, ""); pre.Blocked {
-			g.guard.recordAudit(security.AuditEntry{
-				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
-				Decision: "hook_blocked", Rule: ruleLabel, UserChoice: userChoiceStr,
-				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
-			})
-			return synth.NewToolErrorResult("PreToolUse hook 拦截了工具 " + name + "：" + pre.Message), nil
 		}
 	}
 
@@ -393,9 +450,14 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n[LSP 自动诊断]\n" + strings.Join(diagParts, "\n")
 		}
 	}
-	if g.guard != nil && g.guard.Cfg != nil && res != nil {
-		if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
-			res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
+	if g.guard != nil && res != nil {
+		if ctxText := pre.ContextText(); ctxText != "" {
+			res.Content = ctxText + "\n\n" + res.Content
+		}
+		if g.guard.Cfg != nil {
+			if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
+				res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
+			}
 		}
 	}
 	if dupMode != "off" && dupCount >= 2 && !dupBlocked && res != nil {
@@ -454,13 +516,91 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		ReadOnly:     effReadOnly,
 		Tainted:      tainted || isUntrustedSourceTool(name),
 		Decision:     decisionLabel,
-		Rule:         ruleLabel,
+		Rule:         auditRuleLabel,
 		UserChoice:   userChoiceStr,
 		IsError:      isErr,
 		RedactedHits: redactedHits,
 		DurationMs:   time.Since(startTime).Milliseconds(),
 	})
 	return res, err
+}
+
+func joinAuditRule(base, tag string) string {
+	switch {
+	case strings.TrimSpace(base) == "":
+		return tag
+	case tag == "":
+		return base
+	default:
+		return base + ";" + tag
+	}
+}
+
+// hookAuditTag makes hook provenance visible in audit.jsonl without changing
+// the AuditEntry schema.
+func hookAuditTag(out HookOutcome) string {
+	parts := make([]string, 0, 3)
+	if src := out.SourceLabel(); src != "" {
+		parts = append(parts, "hook="+src)
+	}
+	if out.Decision != "" {
+		parts = append(parts, out.Decision)
+	}
+	if out.InputUpdated {
+		parts = append(parts, "updatedInput")
+	}
+	return strings.Join(parts, ",")
+}
+
+// managedToolDenial returns a non-empty fail-closed reason when the system
+// policy forbids the tool. MCP names are additionally checked against the MCP
+// allow/deny lists (full name and server name).
+func managedToolDenial(cfg *config.Config, name string) string {
+	if cfg == nil || cfg.Managed == nil {
+		return ""
+	}
+	if strings.HasPrefix(name, "mcp__") && !cfg.Managed.MCPAllowed(name) {
+		return "managed policy 禁止 MCP 工具：" + name
+	}
+	if !cfg.Managed.ToolAllowed(name) {
+		return "managed policy 禁止工具：" + name
+	}
+	return ""
+}
+
+var pathArgTools = map[string]bool{
+	"read_file": true, "write_file": true, "edit_file": true, "list_dir": true,
+	"grep": true, "glob": true, "repo_map": true, "diagnostics": true,
+	"lsp_definition": true, "lsp_references": true, "lsp_hover": true, "lsp_symbols": true,
+}
+
+// revalidateHookInput re-checks paths and patch targets after a hook rewrites
+// tool arguments, before approval is evaluated and the tool runs.
+func revalidateHookInput(cfg *config.Config, name string, args map[string]any) error {
+	if cfg == nil {
+		return nil
+	}
+	if p, ok := strArg(args, "path"); ok && strings.TrimSpace(p) != "" && pathArgTools[name] {
+		if _, err := security.ResolveWithin(cfg.Cwd, p); err != nil {
+			return err
+		}
+	}
+	if name == "apply_patch" {
+		patch, _ := strArg(args, "patch")
+		for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+			if !strings.HasPrefix(line, "+++ ") {
+				continue
+			}
+			p := strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "+++ ")), "b/")
+			if p == "" || p == "/dev/null" {
+				continue
+			}
+			if _, err := security.ResolveWithin(cfg.Cwd, p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func extractModifiedPaths(toolName string, args map[string]any) []string {

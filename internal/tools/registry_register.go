@@ -117,6 +117,9 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 	}
 	out := make([]synth.Tool, 0, len(builtins))
 	for _, bt := range builtins {
+		if !managedRegistrationAllowed(&subCfg, bt.name, false) {
+			continue
+		}
 		out = append(out, &guardedTool{inner: bt, readOnly: bt.readOnly, guard: subGuard})
 	}
 	return out
@@ -354,6 +357,9 @@ func RegisterAll(
 		}
 	}
 	for _, bt := range builtins {
+		if !managedRegistrationAllowed(cfg, bt.name, false) {
+			continue
+		}
 		wrapped := &guardedTool{inner: bt, readOnly: bt.readOnly, guard: guard}
 		if err := reg.Register(wrapped); err != nil {
 			return nil, err
@@ -361,15 +367,37 @@ func RegisterAll(
 	}
 	if mcp != nil {
 		for _, entry := range mcp.SynthTools() {
+			if !managedRegistrationAllowed(cfg, entry.Tool.Name(), false) {
+				continue
+			}
 			wrapped := &guardedTool{inner: entry.Tool, readOnly: entry.ReadOnly, guard: guard}
 			_ = reg.Register(wrapped)
 		}
 	}
 	for _, wt := range wasmTools {
+		if !managedRegistrationAllowed(cfg, wt.Name(), true) {
+			continue
+		}
 		wrapped := &guardedTool{inner: wt, readOnly: true, guard: guard}
 		_ = reg.Register(wrapped)
 	}
 	return reg, nil
+}
+
+// managedRegistrationAllowed filters tools before they are advertised to the
+// model. Execution re-checks the same policy, so a tool registered through a
+// dynamic path still fails closed.
+func managedRegistrationAllowed(cfg *config.Config, name string, plugin bool) bool {
+	if cfg == nil || cfg.Managed == nil {
+		return true
+	}
+	if plugin && !cfg.Managed.PluginAllowed(name) {
+		return false
+	}
+	if strings.HasPrefix(name, "mcp__") && !cfg.Managed.MCPAllowed(name) {
+		return false
+	}
+	return cfg.Managed.ToolAllowed(name)
 }
 
 // Unused import guard for filepath in case future platform rules need it

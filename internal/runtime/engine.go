@@ -456,6 +456,34 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 	if next.MemoryPath == "" {
 		next.MemoryPath = e.Cfg.MemoryPath
 	}
+
+	// Managed policy is revalidated at runtime: /model, /provider and /setup all
+	// funnel through ApplyConfig, so a runtime switch must not enable a model
+	// or approval level that startup policy rejected. The session snapshot is
+	// authoritative; when absent, reload from disk in case policy was installed.
+	managed := next.Managed
+	if managed == nil {
+		managed = config.LoadManagedPolicy()
+	}
+	if managed != nil && (managed.Present || managed.FailClosed) {
+		if !managed.ModelAllowed(next.Model) {
+			return fmt.Errorf("managed policy 禁止使用模型 %q；当前模型 %q 保持不变", next.Model, e.Cfg.Model)
+		}
+		next.Approval = config.StricterApproval(next.Approval, managed.ApprovalFloor)
+		if managed.ForceSandbox || managed.FailClosed {
+			next.Sandbox = true
+		}
+		if managed.FailClosed {
+			next.Approval = config.ApprovalAll
+		}
+		// A policy installed (or tightened) while the session is running must
+		// affect the live approval Policy immediately, not only cfg.Approval.
+		if e.Policy != nil {
+			e.Policy.ApplyManaged(managed)
+		}
+	}
+	next.Managed = managed
+
 	p, err := config.BuildProvider(next)
 	if err != nil {
 		return err
