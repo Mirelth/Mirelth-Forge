@@ -446,6 +446,13 @@ type Installed struct {
 	Path        string `json:"path"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Scope       string `json:"scope"`
+	// Trust is the manifest trust tier (official/custom/local). WASM plugins
+	// verified through a pinned index leave it empty.
+	Trust string `json:"trust,omitempty"`
+	// Warning is the explicit local-unsigned notice, if any.
+	Warning string `json:"warning,omitempty"`
+	// Kind distinguishes "wasm" artifacts from unified "manifest" packages.
+	Kind string `json:"kind,omitempty"`
 }
 
 // ListInstalled scans the given plugin directories (global, project).
@@ -468,12 +475,24 @@ func ListInstalled(dirs map[string]string) []Installed {
 			if json.Unmarshal(raw, &meta) != nil || meta.Name == "" {
 				continue
 			}
-			rec := Installed{Name: meta.Name, Version: meta.Version, Description: meta.Description, Path: filepath.Join(dir, meta.Name+".wasm"), Scope: scope}
+			rec := Installed{Name: meta.Name, Version: meta.Version, Description: meta.Description, Path: filepath.Join(dir, meta.Name+".wasm"), Scope: scope, Kind: "wasm"}
 			if len(meta.PublicKey) > 0 {
 				rec.Fingerprint = synth.WASMKeyFingerprint(meta.PublicKey)
 			}
 			out = append(out, rec)
 		}
+	}
+	for _, rec := range LoadManifestRecords(dirs) {
+		out = append(out, Installed{
+			Name:        rec.Name,
+			Version:     rec.Version,
+			Description: rec.Description,
+			Path:        rec.Path,
+			Scope:       rec.Scope,
+			Trust:       string(rec.Trust),
+			Warning:     rec.Warning,
+			Kind:        "manifest",
+		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Scope != out[j].Scope {
@@ -484,18 +503,26 @@ func ListInstalled(dirs map[string]string) []Installed {
 	return out
 }
 
-// Remove deletes a plugin's wasm/meta/sig files from dir.
+// Remove deletes a plugin's WASM files or manifest package from dir.
 func Remove(dir, name string) error {
 	if !validPluginName(name) {
 		return fmt.Errorf("非法插件名：%s", name)
 	}
 	found := false
-	for _, ext := range []string{".wasm", ".meta.json", ".sig"} {
+	for _, ext := range []string{".wasm", ".meta.json", ".sig", ManifestRecordExt} {
 		p := filepath.Join(dir, name+ext)
 		if err := os.Remove(p); err == nil {
 			found = true
 		} else if !os.IsNotExist(err) {
 			return err
+		}
+	}
+	if pkg := filepath.Join(dir, name); withinRoot(dir, pkg) {
+		if info, err := os.Stat(pkg); err == nil && info.IsDir() {
+			if err := os.RemoveAll(pkg); err != nil {
+				return err
+			}
+			found = true
 		}
 	}
 	if !found {

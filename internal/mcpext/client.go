@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -166,12 +167,55 @@ func LoadServers(cfg config.Config) map[string]ServerConfig {
 	for k, v := range readServerFile(globalFile(cfg)) {
 		out[k] = v
 	}
+	// Plugin manifests contribute MCP definitions. Explicit mcp.json entries
+	// always win. Project-scoped plugin definitions additionally require the
+	// project plugin directory hash to be pinned via /mcp-trust, because they
+	// can launch arbitrary processes.
+	records := pluginRecords(cfg)
+	projectPluginDir := plugins.PluginDirs(cfg.DataDir, cfg.Cwd)["project"]
+	projectPluginsTrusted := plugins.ProjectPluginsTrusted(cfg.DataDir, projectPluginDir)
+	for name, ps := range plugins.ManifestMCPServers(records) {
+		if _, exists := out[name]; exists {
+			continue
+		}
+		if ps.Scope == "project" && !projectPluginsTrusted {
+			continue
+		}
+		out[name] = serverConfigFromManifest(ps.Server)
+	}
 	if ProjectTrusted(cfg) {
 		for k, v := range readServerFile(projectFile(cfg)) {
 			out[k] = v
 		}
 	}
 	return out
+}
+
+func pluginRecords(cfg config.Config) []plugins.ManifestRecord {
+	return plugins.LoadManifestRecords(plugins.PluginDirs(cfg.DataDir, cfg.Cwd))
+}
+
+func serverConfigFromManifest(s plugins.ManifestMCPServer) ServerConfig {
+	sc := ServerConfig{
+		Command: s.Command,
+		Args:    s.Args,
+		Env:     s.Env,
+		URL:     s.URL,
+		Headers: s.Headers,
+		Trust:   s.Trust,
+	}
+	if s.OAuth != nil {
+		sc.OAuth = &OAuthSettings{
+			ClientID:         s.OAuth.ClientID,
+			ClientSecret:     s.OAuth.ClientSecret,
+			AuthorizationURL: s.OAuth.AuthorizationURL,
+			TokenURL:         s.OAuth.TokenURL,
+			Scopes:           s.OAuth.Scopes,
+			RedirectURL:      s.OAuth.RedirectURL,
+			Resource:         s.OAuth.Resource,
+		}
+	}
+	return sc
 }
 
 // ---- Stdio JSON-RPC Client ----
@@ -198,6 +242,7 @@ type Client struct {
 	bearerToken    string
 	nextID         int
 	pending        map[int]chan rpcResponse
+	schemaCache    map[string]json.RawMessage
 	closed         bool
 	onToolsChanged func()
 }
@@ -217,16 +262,18 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	c.closed = false
 	c.sessionID = ""
 	c.pending = map[int]chan rpcResponse{}
+	c.schemaCache = nil
 	c.mu.Unlock()
 	return c.Connect(ctx)
 }
 
 func NewClient(name string, cfg ServerConfig) *Client {
 	return &Client{
-		name:    name,
-		cfg:     cfg,
-		nextID:  1,
-		pending: map[int]chan rpcResponse{},
+		name:        name,
+		cfg:         cfg,
+		nextID:      1,
+		pending:     map[int]chan rpcResponse{},
+		schemaCache: map[string]json.RawMessage{},
 	}
 }
 
@@ -586,6 +633,79 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolSpec, error) {
 	return out.Tools, nil
 }
 
+// InvalidateToolSchemas drops the lazily fetched input schemas (called when the
+// server announces notifications/tools/list_changed).
+func (c *Client) InvalidateToolSchemas() {
+	c.mu.Lock()
+	c.schemaCache = map[string]json.RawMessage{}
+	c.mu.Unlock()
+}
+
+// ToolSchema returns the full input schema for one tool, pulling tools/list on
+// the first call. It is the lazy-loading entry point: discovery only advertises
+// tool names/descriptions until a schema is explicitly requested or invoked.
+func (c *Client) ToolSchema(ctx context.Context, name string) (json.RawMessage, error) {
+	c.mu.Lock()
+	if cached, ok := c.schemaCache[name]; ok {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	c.mu.Unlock()
+
+	tools, err := c.ListTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var found json.RawMessage
+	c.mu.Lock()
+	if c.schemaCache == nil {
+		c.schemaCache = map[string]json.RawMessage{}
+	}
+	for _, t := range tools {
+		if len(t.InputSchema) > 0 {
+			c.schemaCache[t.Name] = t.InputSchema
+		}
+		if t.Name == name {
+			found = t.InputSchema
+		}
+	}
+	c.mu.Unlock()
+	if found == nil {
+		return nil, fmt.Errorf("MCP %s 未提供工具 %s 的 inputSchema", c.name, name)
+	}
+	return found, nil
+}
+
+// validateToolArgs checks required top-level fields from the full schema before
+// a lazy MCP call. Servers still validate the payload themselves.
+func validateToolArgs(schema json.RawMessage, args json.RawMessage) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	var spec struct {
+		Required []string `json:"required"`
+	}
+	if json.Unmarshal(schema, &spec) != nil || len(spec.Required) == 0 {
+		return nil
+	}
+	values := map[string]any{}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &values); err != nil {
+			return fmt.Errorf("MCP 工具参数不是有效 JSON 对象：%w", err)
+		}
+	}
+	var missing []string
+	for _, key := range spec.Required {
+		if _, ok := values[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("缺少必填参数 %s（可先调用 mcp_describe_tool 查看完整 schema）", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage) (string, bool, error) {
 	var parsed any = map[string]any{}
 	if len(args) > 0 {
@@ -746,12 +866,41 @@ type Manager struct {
 	mu      sync.RWMutex
 	Servers map[string]*ServerState
 	Status  []string
+	// LazySchemas advertises compact MCP tool schemas and pulls the full
+	// inputSchema only when a tool is described or invoked.
+	LazySchemas bool
+	// Origins maps an MCP server name to "plugin:<name> (<trust>)" when the
+	// definition came from a unified plugin manifest.
+	Origins map[string]string
 }
 
 func NewManager(ctx context.Context, cfg config.Config) *Manager {
-	m := &Manager{Servers: map[string]*ServerState{}}
+	m := &Manager{Servers: map[string]*ServerState{}, LazySchemas: cfg.MCPLazySchemas, Origins: map[string]string{}}
+	records := pluginRecords(cfg)
+	pluginServers := plugins.ManifestMCPServers(records)
+	projectPluginDir := plugins.PluginDirs(cfg.DataDir, cfg.Cwd)["project"]
+	projectPluginsTrusted := plugins.ProjectPluginsTrusted(cfg.DataDir, projectPluginDir)
+	for _, rec := range records {
+		if rec.Trust == plugins.TrustLocal {
+			m.Status = append(m.Status, rec.Warning)
+		}
+	}
+	for name, ps := range pluginServers {
+		if ps.Scope == "project" && !projectPluginsTrusted {
+			m.Status = append(m.Status, fmt.Sprintf("项目插件 %s 的 MCP 服务器 %s 未信任：运行 /mcp-trust 后加载", ps.Plugin, name))
+		}
+	}
 	if notice := PendingProjectNotice(cfg); notice != "" {
 		m.Status = append(m.Status, notice)
+	}
+	explicit := map[string]bool{}
+	for name := range readServerFile(globalFile(cfg)) {
+		explicit[name] = true
+	}
+	if ProjectTrusted(cfg) {
+		for name := range readServerFile(projectFile(cfg)) {
+			explicit[name] = true
+		}
 	}
 	configs := LoadServers(cfg)
 	for name, sc := range configs {
@@ -782,6 +931,11 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 			continue
 		}
 		tools, _ := client.ListTools(ctx)
+		if m.LazySchemas {
+			for i := range tools {
+				tools[i].InputSchema = nil
+			}
+		}
 		resources, _ := client.ListResources(ctx)
 		prompts, _ := client.ListPrompts(ctx)
 		st := &ServerState{
@@ -797,6 +951,12 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 			rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if updated, err := client.ListTools(rCtx); err == nil {
+				client.InvalidateToolSchemas()
+				if m.LazySchemas {
+					for i := range updated {
+						updated[i].InputSchema = nil
+					}
+				}
 				m.mu.Lock()
 				if cur, ok := m.Servers[srvName]; ok {
 					cur.Tools = updated
@@ -804,9 +964,21 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 				m.mu.Unlock()
 			}
 		})
+		if !explicit[name] {
+			if ps, ok := pluginServers[name]; ok {
+				m.Origins[name] = fmt.Sprintf("plugin:%s (%s)", ps.Plugin, ps.Trust)
+			}
+		}
 		m.Servers[name] = st
-		m.Status = append(m.Status, fmt.Sprintf("MCP %s 已连接（%d tools, %d resources, %d prompts）",
-			name, len(tools), len(resources), len(prompts)))
+		origin := ""
+		if o := m.Origins[name]; o != "" {
+			origin = " · " + o
+		}
+		m.Status = append(m.Status, fmt.Sprintf("MCP %s 已连接（%d tools, %d resources, %d prompts）%s",
+			name, len(tools), len(resources), len(prompts), origin))
+	}
+	if m.LazySchemas && len(m.Servers) > 0 {
+		m.Status = append(m.Status, "MCP 工具 schema 懒加载已开启：完整 inputSchema 仅在 mcp_describe_tool 或首次调用时拉取。")
 	}
 	return m
 }
@@ -837,9 +1009,12 @@ type ToolEntry struct {
 	ReadOnly bool
 }
 
+var compactToolSchema = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
+
 func (m *Manager) SynthTools() []ToolEntry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	lazy := m.LazySchemas
 	var out []ToolEntry
 	for _, s := range m.Servers {
 		readOnly := s.Config.Trust == "read"
@@ -848,16 +1023,31 @@ func (m *Manager) SynthTools() []ToolEntry {
 			srv := s
 			id := fmt.Sprintf("mcp__%s__%s", safeID(srv.Name), spec.Name)
 			params := spec.InputSchema
-			if len(params) == 0 {
+			desc := fmt.Sprintf("[MCP %s] %s", srv.Name, spec.Description)
+			if lazy {
+				// Only names/descriptions are advertised; the full schema is
+				// fetched on first describe/call.
+				params = compactToolSchema
+				desc += "（schema 懒加载：调用前自动拉取完整参数并校验必填项）"
+			} else if len(params) == 0 {
 				params = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			out = append(out, ToolEntry{
 				ReadOnly: readOnly,
 				Tool: &fnTool{
 					name:   id,
-					desc:   fmt.Sprintf("[MCP %s] %s", srv.Name, spec.Description),
+					desc:   desc,
 					params: params,
 					fn: func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
+						if lazy {
+							schema, serr := srv.Client.ToolSchema(ctx, spec.Name)
+							if serr != nil {
+								return synth.NewToolErrorResult("拉取 MCP 工具 schema 失败：" + serr.Error()), nil
+							}
+							if verr := validateToolArgs(schema, args); verr != nil {
+								return synth.NewToolErrorResult(verr.Error()), nil
+							}
+						}
 						txt, isErr, err := srv.Client.CallTool(ctx, spec.Name, args)
 						if err != nil {
 							// Transparent one-shot reconnect on broken transport/disconnect.
@@ -878,6 +1068,9 @@ func (m *Manager) SynthTools() []ToolEntry {
 		}
 	}
 	if len(m.Servers) > 0 {
+		if lazy {
+			out = append(out, ToolEntry{ReadOnly: true, Tool: m.describeTool()})
+		}
 		out = append(out,
 			ToolEntry{ReadOnly: true, Tool: m.listResourcesTool()},
 			ToolEntry{ReadOnly: true, Tool: m.readResourceTool()},
@@ -886,6 +1079,40 @@ func (m *Manager) SynthTools() []ToolEntry {
 		)
 	}
 	return out
+}
+
+// describeTool exposes a full MCP input schema on demand so lazy mode never
+// forces the model to guess parameter names.
+func (m *Manager) describeTool() synth.Tool {
+	return &fnTool{
+		name:   "mcp_describe_tool",
+		desc:   "返回某个 MCP 工具的完整 inputSchema（懒加载模式下按需拉取参数定义）。",
+		params: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string","description":"MCP 服务器名称"},"tool":{"type":"string","description":"工具名称（不含 mcp__ 前缀）"}},"required":["server","tool"]}`),
+		fn: func(ctx context.Context, raw json.RawMessage) (*synth.ToolResult, error) {
+			var p struct {
+				Server string `json:"server"`
+				Tool   string `json:"tool"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil || p.Server == "" || p.Tool == "" {
+				return synth.NewToolErrorResult("需要 server 和 tool 参数"), nil
+			}
+			m.mu.RLock()
+			s := m.Servers[p.Server]
+			m.mu.RUnlock()
+			if s == nil {
+				return synth.NewToolErrorResult("未知 MCP 服务器：" + p.Server), nil
+			}
+			schema, err := s.Client.ToolSchema(ctx, p.Tool)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			var pretty bytes.Buffer
+			if json.Indent(&pretty, schema, "", "  ") != nil {
+				return synth.NewToolResult(string(schema)), nil
+			}
+			return synth.NewToolResult(fmt.Sprintf("MCP %s / %s inputSchema:\n%s", p.Server, p.Tool, pretty.String())), nil
+		},
+	}
 }
 
 func (m *Manager) listResourcesTool() synth.Tool {

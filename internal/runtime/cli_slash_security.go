@@ -9,6 +9,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/mcpext"
+	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -131,22 +132,63 @@ func slashSecurityCommands(sc *slashContext) (bool, bool) {
 			sc.out.WriteString(i18n.T("用法：/telemetry [on|off]"))
 		}
 	case "mcp":
-		if len(sc.eng.MCP.Status) == 0 {
-			sc.out.WriteString(i18n.T("未配置 MCP 服务器（~/.forge/mcp.json 或 .forge/mcp.json）。"))
-		} else {
-			for i, s := range sc.eng.MCP.Status {
-				if i > 0 {
-					sc.out.WriteByte('\n')
-				}
-				sc.out.WriteString("  " + s)
+		sub := ""
+		if len(sc.args) > 0 {
+			sub = strings.ToLower(sc.args[0])
+		}
+		switch sub {
+		case "login", "auth":
+			if len(sc.args) < 2 {
+				sc.out.WriteString(i18n.T("用法：/mcp login <服务器>（先在 mcp.json 配置 url 与 oauth）"))
+				return true, false
 			}
+			server := sc.args[1]
+			fmt.Fprintf(&sc.out, i18n.T("正在为 %s 启动 OAuth 2.1 + PKCE 授权（浏览器回调等待最多 5 分钟）…\n"), server)
+			if err := mcpext.RunOAuthFlow(sc.ctx, sc.eng.Cfg, server, &sc.out); err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("登录失败：%v"), err)
+				return true, false
+			}
+			sc.eng.ReloadMCP(sc.ctx)
+			sc.out.WriteString(i18n.T("\n✓ 已重新连接 MCP 服务器。"))
+		case "", "status", "list":
+			if len(sc.eng.MCP.Status) == 0 {
+				sc.out.WriteString(i18n.T("未配置 MCP 服务器（~/.forge/mcp.json、.forge/mcp.json 或插件清单）。"))
+			} else {
+				for i, s := range sc.eng.MCP.Status {
+					if i > 0 {
+						sc.out.WriteByte('\n')
+					}
+					sc.out.WriteString("  " + s)
+				}
+			}
+		case "reload", "reconnect":
+			sc.eng.ReloadMCP(sc.ctx)
+			sc.out.WriteString(i18n.T("已重新加载 MCP 配置与插件清单。"))
+		default:
+			sc.out.WriteString(i18n.T("用法：/mcp [login <服务器> | reload]（无参数查看状态）"))
 		}
 	case "mcp-trust":
-		if mcpext.TrustProject(sc.eng.Cfg) {
+		trustedMCP := mcpext.TrustProject(sc.eng.Cfg)
+		projectPlugins := plugins.PluginDirs(sc.eng.Cfg.DataDir, sc.eng.Cfg.Cwd)["project"]
+		trustedPlugins, err := plugins.TrustProjectPlugins(sc.eng.Cfg.DataDir, projectPlugins)
+		if err != nil {
+			fmt.Fprintf(&sc.out, i18n.T("信任项目插件失败：%v"), err)
+			return true, false
+		}
+		if trustedMCP || trustedPlugins {
 			sc.eng.ReloadMCP(sc.ctx)
-			sc.out.WriteString(i18n.T("已信任项目 .forge/mcp.json 并重新连接。"))
+			if trustedMCP {
+				sc.out.WriteString(i18n.T("已信任项目 .forge/mcp.json。"))
+			}
+			if trustedPlugins {
+				if trustedMCP {
+					sc.out.WriteByte('\n')
+				}
+				sc.out.WriteString(i18n.T("已按 SHA-256 信任项目 .forge/plugins 清单（文件或记录变更后信任自动失效）。"))
+			}
+			sc.out.WriteString(i18n.T("已重新连接 MCP。"))
 		} else {
-			sc.out.WriteString(i18n.T("没有待信任的项目 MCP 配置。"))
+			sc.out.WriteString(i18n.T("没有待信任的项目 MCP 配置或插件清单。"))
 		}
 	case "hooks":
 		pre, post := tools.LoadActiveHooks(sc.eng.Cfg)
