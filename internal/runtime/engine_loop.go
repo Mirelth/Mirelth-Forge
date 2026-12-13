@@ -228,11 +228,17 @@ func (e *Engine) RunTurn(
 		}
 	}
 
-	// Auto-compact when estimated context exceeds 80% of the configured window
+	// Auto-compact when estimated context reaches the configured trigger ratio
+	// (default 0.85) or breaks the reserved-headroom margin, whichever is lower.
 	active := e.Tree.ActiveContextPath()
-	if e.Cfg.ContextLength > 0 && len(active) >= 6 {
+	if e.Cfg.ContextLength > 0 && len(active) >= 2 {
 		est := e.Tree.EstimatedContextTokens() + session.EstimateTokens(BuildSystemPrompt(e.Cfg))
-		if est >= (e.Cfg.ContextLength*80)/100 {
+		opts := e.compactionOptions()
+		limit := int(float64(e.Cfg.ContextLength) * opts.TriggerRatio)
+		if headroom := e.Cfg.ContextLength - opts.EffectiveReservedTokens(e.Cfg.ContextLength); headroom > 0 && headroom < limit {
+			limit = headroom
+		}
+		if est >= limit {
 			if _, compacted, saved, cerr := e.Compact(ctx, ""); cerr == nil && compacted > 0 {
 				if onThought != nil {
 					onThought(fmt.Sprintf(i18n.T("[自动上下文压缩] 已归档 %d 条早期消息，释放约 %d tokens\n"), compacted, saved))
@@ -300,49 +306,84 @@ func (e *Engine) RunTurn(
 	toolCalls := 0
 	var streamErr error
 
-	for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
-		if evErr != nil {
-			streamErr = evErr
+	// Reactive compaction: when the model rejects a turn for exceeding the
+	// context window (HTTP 413 / ContextLengthExceeded), compact once in place
+	// and retry the same turn instead of failing it outright.
+	reactiveCompactUsed := false
+	for {
+		answerBuf.Reset()
+		finalBuf.Reset()
+		thoughtBuf.Reset()
+		completeText = ""
+		toolCalls = 0
+		streamErr = nil
+
+		for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
+			if evErr != nil {
+				streamErr = evErr
+				break
+			}
+			switch ev.Type {
+			case synth.StreamEventThought:
+				if ev.Content != "" {
+					thoughtBuf.WriteString(ev.Content)
+					if onThought != nil {
+						onThought(ev.Content)
+					}
+				}
+			case synth.StreamEventToken:
+				if ev.Content != "" {
+					answerBuf.WriteString(ev.Content)
+					finalBuf.WriteString(ev.Content)
+					if onToken != nil {
+						onToken(ev.Content)
+					}
+				}
+			case synth.StreamEventToolCall:
+				toolCalls++
+				// Reset final-turn buffer so pre-tool-call narration or intermediate
+				// chatter is not concatenated onto the final assistant answer.
+				finalBuf.Reset()
+				if onTool != nil {
+					onTool("call", ev.Content)
+				}
+			case synth.StreamEventToolResult:
+				if onTool != nil {
+					onTool("result", ev.Content)
+				}
+			case synth.StreamEventComplete:
+				if c := strings.TrimSpace(ev.Content); c != "" {
+					completeText = c
+					if answerBuf.Len() == 0 && onToken != nil {
+						onToken(ev.Content)
+					}
+				}
+			case synth.StreamEventError:
+				streamErr = fmt.Errorf("%s", ev.Content)
+			}
+		}
+
+		// A failed attempt that already executed tools must not be replayed from
+		// scratch: tool results are not part of the retried history, so the model
+		// could repeat non-idempotent writes/shell commands. Surface the error.
+		if streamErr == nil || reactiveCompactUsed || ctx.Err() != nil || toolCalls > 0 || !isContextOverflowError(streamErr) {
 			break
 		}
-		switch ev.Type {
-		case synth.StreamEventThought:
-			if ev.Content != "" {
-				thoughtBuf.WriteString(ev.Content)
-				if onThought != nil {
-					onThought(ev.Content)
-				}
+		reactiveCompactUsed = true
+		// skipTailFromMemory=1 keeps the current user node out of the rebuilt
+		// Memory: the retried agent loads history and appends this turn's input
+		// again, so including it would duplicate the final user message.
+		if _, compacted, saved, cerr := e.compact(ctx, "", 1); cerr == nil && compacted > 0 {
+			if onThought != nil {
+				onThought(fmt.Sprintf(i18n.T("[应急上下文压缩] 已归档 %d 条早期消息，释放约 %d tokens，正在原位重试当前回合\n"), compacted, saved))
 			}
-		case synth.StreamEventToken:
-			if ev.Content != "" {
-				answerBuf.WriteString(ev.Content)
-				finalBuf.WriteString(ev.Content)
-				if onToken != nil {
-					onToken(ev.Content)
-				}
+			if rerr := e.RebuildAgent(); rerr != nil {
+				streamErr = rerr
+				break
 			}
-		case synth.StreamEventToolCall:
-			toolCalls++
-			// Reset final-turn buffer so pre-tool-call narration or intermediate
-			// chatter is not concatenated onto the final assistant answer.
-			finalBuf.Reset()
-			if onTool != nil {
-				onTool("call", ev.Content)
-			}
-		case synth.StreamEventToolResult:
-			if onTool != nil {
-				onTool("result", ev.Content)
-			}
-		case synth.StreamEventComplete:
-			if c := strings.TrimSpace(ev.Content); c != "" {
-				completeText = c
-				if answerBuf.Len() == 0 && onToken != nil {
-					onToken(ev.Content)
-				}
-			}
-		case synth.StreamEventError:
-			streamErr = fmt.Errorf("%s", ev.Content)
+			continue
 		}
+		break
 	}
 
 	rawAnswer := strings.TrimSpace(finalBuf.String())
