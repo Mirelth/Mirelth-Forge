@@ -96,9 +96,17 @@ forge --eval-compare baseline.json current.json
 
 模型基线需用真实 provider 重跑并附命令与日期；重跑会因模型版本与采样而变化。历史记录中 27 题合成套件曾在特定模型上接近饱和。
 
+### 真实模型基线（2026-12-14，v0.9，18 题 × N=3）
+
+`openai / openkodo/deepseek-v4.1-flash-1017`（本地网关 `http://127.0.0.1:3425/v1`，`promptVersion v2.1`）在扩充后的 **18 题 `realworld`（`--eval-runs 3 --eval-workers 4`）** 上取得 **18/18（Pass@1 100.0%、Pass@3 = Pass^3 = 100.0%、方差 0.00）**：3 次合计 503 次工具调用、错误率 **10.1%**（较 v0.8 10.8% 降 0.7 个百分点）、重复读率 **1.2%**（较 v0.8 11.5% 大幅下降）、0 截断、3,589,082 tokens（均值 1,196,361/轮）、\$0.6016（\$0.2005/轮）、总耗时 1,032,971ms。明细见 [eval-baselines/realworld-v0.9-real.md](eval-baselines/realworld-v0.9-real.md)（原始 JSON：`realworld-v0.9-real.json`）。
+
+全量 PTC A/B（`--run-code`，同 18 题 × N=3，`realworld-v0.9-ptc.json`）：Pass@1 仍 18/18（0 回归），工具调用 **−2.0%**（503 → 493）、错误率 **−0.4 个百分点**（10.1% → 9.7%）、重复读率持平（1.2%），止住了 v0.8 单题对照中的错误/重复读劣化；但受长程续轮与分页编辑题拖累，整体 **Tokens +21.6%**（4,362,909）、**费用 +21.6%**（\$0.7317）、**耗时 +20.4%**（1,243,451ms），因此 `--run-code` 继续保持 **opt-in 默认关闭**。
+
+> 注：该模型在 18 题上仍为 100% 饱和，Pass@1 尚未落入 50%–85% 非饱和区间；但效率指标（重复读率 11.5% → 1.2%）已验证 P0 IO 治理收益。
+
 ### 离线 scripted 基线（2026-12-13，v0.9-pre）
 
-`--eval-scripted --eval-runs 3` 在 `realworld` 18 题上覆盖 11 题，离线 Pass@1 61.1%、方差 0、0 工具错误/重复读/截断。该基线**只验证评测管线、用例结构与指标**；本机没有 API key、网关不可达，真实模型的饱和性尚未验证。明细、限制与复现命令见 [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md)，原始 JSON 可直接作为 `--eval-compare` 的 baseline。
+`--eval-scripted --eval-runs 3` 在 `realworld` 18 题上覆盖 11 题，离线 Pass@1 61.1%、方差 0、0 工具错误/重复读/截断。该基线**只验证评测管线、用例结构与指标**（真实模型基线已于 2026-12-14 补齐）。明细、限制与复现命令见 [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md)，原始 JSON 可直接作为 `--eval-compare` 的 baseline。
 
 ### 真实模型基线（2026-12-12）
 

@@ -108,7 +108,8 @@
     3. 产出新的 `docs/eval-baselines/realworld-v0.9-pre.md` 非饱和基线报告，后续所有 P0/P1 改动均用 `--eval-compare` 对比验证。
   - **实施记录（`691f030`、返工 `798f14d`）**：`realworld` 从 10 题扩到 **18 题**，新增多包重构、并发竞态、跨轮 Goal + 外部日志回放、超长规格约束、2600 行分页精确编辑、依赖倒置、panic 栈回溯、生成器契约漂移；`smoke` 仍为 27 题，`all` = 45 题。新增 `--eval-runs N`（同题重复采样），输出 Pass@1 均值/方差/标准差/区间、Pass@k、Pass^k、逐题多次采样与平均轮次；种子 `_test.go` 与关键文件在验证前做 SHA-256 校验，篡改直接 FAIL。
   - **离线基线（2026-12-13，`--eval-scripted --eval-runs 3`）**：脚本覆盖 11/18，Pass@1 = 61.1%，方差 0、工具错误/重复读/截断均为 0；报告见 [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md)。**这是管线自检，不是模型能力基线。**
-  - **未闭环风险**：本机无 API key，本地 OpenAI 兼容网关（`127.0.0.1:3425`）不可达，**真实模型在 18 题上的非饱和基线尚未产出**；DoD 的“Pass@1 落在 50%–85%”没有真实模型证据。61.1% 不能用于宣称套件已非饱和，也不能替代 `--eval-compare` 的模型前后对比。
+  - **真实模型基线（2026-12-14，`openkodo/deepseek-v4.1-flash-1017`，`--eval-runs 3 --eval-workers 4`）**：18/18 全部通过（Pass@1 = 100.0%、Pass@3 = Pass^3 = 100.0%、方差 0.00），3 次合计 503 次工具调用、错误率 **10.1%**（较 v0.8 10.8% 降 0.7 个百分点）、重复读率 **1.2%**（较 v0.8 11.5% 大幅下降）、0 截断、3,589,082 tokens、\$0.6016、1,032,971ms，`--eval-compare` 0 回归；报告见 [eval-baselines/realworld-v0.9-real.md](eval-baselines/realworld-v0.9-real.md)。
+  - **残留风险**：该模型在 18 题上仍处于 100% 饱和（未落入 DoD 的 50%–85% 非饱和区间），效率指标改善已获实证，但作为能力区分门禁仍需更难题目或更弱参照模型。
 
 - [x] **P0-7（追加）：修复 Synth ToolLearning 复用陈旧工具参数**
   - **背景**：Synth v8 在 Memory 可 `List` 时自动挂载 `MemoryToolLearner`，一次成功记录后会用它改写后续同名工具参数，导致 `write_file a.txt` 后 `write_file b.txt` 实际写回 `a.txt`，`read_file a` → `read_file b` 也被误计为重复读。
@@ -117,8 +118,8 @@
 
 **P0 验收标准（DoD）核对**：
 - `go test ./... -count=1` 与 `go vet ./...` 100% 全绿：本次最终收尾已运行 `CGO_ENABLED=0 go test ./... -count=1`（24 个测试包 ok，62.8s）、`go vet ./...` 与 `CGO_ENABLED=0 go build ./...`，均通过。
-- `realworld` 新基线不再 100% 饱和：**未用真实模型验证**；离线 scripted 基线 61.1% 只证明脚本覆盖面与管线。
-- 重复读率与工具报错率下降：P0-2/P0-3/P0-4 有离线单测与结构指标，但没有真实模型 `--eval-compare` 前后数据，**不宣称显著下降**。
+- `realworld` 新基线不再 100% 饱和：**未达成**（2026-12-14 真实模型 `openkodo/deepseek-v4.1-flash-1017` 在 18 题 × 3 次采样下仍为 18/18、Pass@1 100.0%）。
+- 重复读率与工具报错率下降：**已验证**（对比 v0.8 2026-12-12 基线，重复读率 11.5% → **1.2%**，工具错误率 10.8% → **10.1%**，`--eval-compare` 0 回归）。
 
 ---
 
@@ -143,7 +144,7 @@
     2. 优化工具描述与系统提示词：明确指导模型仅在“多文件批量检索/聚合/过滤”场景使用 `run_code`（使用 `tools.parallel` + `store`/`load`），单次简单读写直接走原生工具；
     3. 统计区分“模型发起 `run_code` 次数”与“PTC 内部桥接调用次数”，在多题 $N \ge 3$ 次采样下跑完 A/B 对比；只有当平均往返轮次、总 Token 或错误率达到正向收益时才在默认策略中推荐启用。
   - **实施记录（`f27b233`）**：`run_code` 工具描述明确限定为“多文件批量检索/聚合/过滤”，单次读写/编辑/搜索直接走原生工具；批量场景推荐 `tools.parallel` + `store`/`load`；指标层把“模型发起 `run_code` 次数”与 PTC 内部桥接工具调用分开统计。
-  - **实测/限制**：行为与指标有单测；**真实模型 A/B 未验证**（本机无 API key/网关）。v0.8 的唯一真实同题 A/B 为负结果（37 vs 35 次调用、错误率 21.6% vs 11.4%、重复读率 29.7% vs 17.1%、tokens 358,190 vs 291,457），因此 `run_code` 仍保持 opt-in 默认关闭，**不能宣称已达到正向收益 DoD**。18 题 × `--eval-runs 3` 的 A/B 需要真实 provider 补跑。
+  - **实测/限制（2026-12-14，18 题 × `--eval-runs 3` 真实模型 A/B）**：`openkodo/deepseek-v4.1-flash-1017` 下 Pass@1 均 18/18（0 回归），开启 `--run-code` 后工具调用 **−2.0%**（503 → 493）、错误率 **−0.4 个百分点**（10.1% → 9.7%）、重复读率持平（1.2%），且在多包迁移/超大规格/并发题上明显减量，止住了 v0.8 的错误/重复读劣化；但受 `realworld-goal-handoff-multiturn` 与 `realworld-paginated-precise-edit` 拖累，整体 **Tokens +21.6%**（3,589,082 → 4,362,909）、**费用 +21.6%**（\$0.6016 → \$0.7317）、**耗时 +20.4%**（1,032,971ms → 1,243,451ms）。未达到“整体 Token 与耗时正向收益”的默认开启门槛，`run_code` **继续保持 opt-in 默认关闭**。详情见 [eval-baselines/realworld-v0.9-real.md](eval-baselines/realworld-v0.9-real.md)。
 
 - [x] **P1-3：Plan 模式结构化升级**
   - **涉及文件**：`internal/runtime/prompts/modes/plan.md`、新增 `internal/tools/plan.go`、`internal/tui/`、`internal/runtime/engine_loop.go`
@@ -180,7 +181,7 @@
 
 **P1 验收标准（DoD）核对**：
 - 413 被动压缩 + 递进缩容无缝恢复：人造超限测试通过；真实厂商错误文本覆盖未验证。
-- PTC 真实模型 A/B 正向收益：**未验证**；v0.8 唯一真实同题为负结果，`run_code` 保持 opt-in。
+- PTC 真实模型 A/B 正向收益：**未达默认开启门槛**（2026-12-14 18 题 × 3 次采样下调用 −2.0%、错误率 −0.4 个百分点、重复读持平，但 Tokens/费用 +21.6%、耗时 +20.4%；`run_code` 保持 opt-in 默认关闭）。
 - `forge -w` / `/worktree` / reviewer + 门禁合并：本地集成测试跑通；无真实远端并发场景。
 - CI 新门禁与 Release smoke：工作流与脚本已提交，**未在真实 CI/打包产物上执行**。
 
@@ -320,14 +321,14 @@ CGO_ENABLED=0 go test ./... -count=1
 
 此前还跑过 11 个目标包（tools/runtime/session/plugins/mcpext/config/security/team/eval/i18n/cmd）的定向测试，全部通过。
 
-**未执行或未验证**：`GOOS=linux go build/vet`（本次收尾未重复跑）、真实 Linux 内核上的 seccomp/egress 端到端、GitHub Actions、真实打包产物的 release smoke、真实模型 `realworld` 与 PTC A/B。
+**未执行或未验证**：`GOOS=linux go build/vet`（本次收尾未重复跑）、真实 Linux 内核上的 seccomp/egress 端到端、GitHub Actions、真实打包产物的 release smoke（18 题真实模型基线与 PTC A/B 已于 2026-12-14 补跑完成）。
 
 ### 未闭环风险登记
 
 | ID | 风险 | 影响 | 当前处置 |
 | --- | --- | --- | --- |
-| **R1** | 本机无 API key，本地模型网关 `127.0.0.1:3425` 不可达，18 题真实模型基线未产出 | `realworld` 是否非饱和、P0-2/3/4 是否降低重复读与错误率均无真实证据 | 只发布 scripted 61.1% 管线基线，明确标注“非模型能力”；拿到 key 后按 [eval.md](eval.md) 跑 `--eval-runs 3` 与 `--eval-compare` |
-| **R2** | PTC 真实模型 A/B 未验证；v0.8 唯一同题真实 A/B 为负结果 | 不能宣称 P1-2 DoD 达成 | `run_code` 保持 opt-in 默认关闭；补 18 题 × N≥3 的真实 A/B 后再决定默认策略 |
+| **R1** | 2026-12-14 已补齐 18 题 × 3 次采样真实模型基线，重复读率降至 1.2%，但该模型仍 18/18（100% 饱和） | `realworld` 在 `openkodo/deepseek-v4.1-flash-1017` 上未落入 50%–85% 非饱和区间 | 已归档 [eval-baselines/realworld-v0.9-real.md](eval-baselines/realworld-v0.9-real.md) 并完成效率前后对比；后续如需非饱和区分度需补充更难题目或更弱参照模型 |
+| **R2** | 2026-12-14 已完成 18 题 × 3 次采样 PTC A/B：调用 −2.0%、错误 −0.4 个百分点，但 Tokens/费用 +21.6%、耗时 +20.4% | 未达到默认开启门槛，P1-2 DoD 未全项达成 | `run_code` 继续保持 opt-in 默认关闭；已在报告中区分单题减量与长程退化场景 |
 | **R3** | Linux seccomp/egress 未在真实 Linux 运行 | 过滤器安装、Landlock 协同、代理生命周期只有交叉编译与单测支撑 | 在 Linux CI/容器内跑 `internal/security/seccomp_linux_test.go` 与沙箱命令端到端；ABI<4 的代理绕过已在 Note 中写明 |
 | **R4** | Windows AppContainer 已实现并本机验证，但受宿主权限与 `LoopbackExempt` 限制；MSYS/Git Bash、Node.js 仍降级 `jobobject-only`；egress 白名单在 AppContainer 下是 advisory | native/`run_code` 获得 cwd 外读写拦截与 loopback TCP 断网（UDP 为能力推断）；shell 与 Node 仍无隔离；代理无法阻止忽略代理变量的程序直连 | 文档拆分“本机实测”与“token/ACL 保证”；强制出站控制需 bwrap/网络策略；企业环境由管理员配置 `CheckNetIsolation LoopbackExempt` |
 | **R5** | Managed Policy 只用临时根与注入 resolver 验证 | 真实 `/etc/forge`、`%ProgramData%` 的 ACL/所有者/挂载语义未实机验证 | 企业部署前在受管机器上做安装演练；加载失败已 fail-closed |
