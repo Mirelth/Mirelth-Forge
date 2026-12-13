@@ -248,15 +248,23 @@ func subjectFor(name string, args map[string]any) string {
 	return name
 }
 
-// Policy manages session and persisted approval rules.
+// Policy manages session and persisted approval rules. Managed rules and the
+// approval floor come from the immutable system policy and cannot be removed
+// through Remember/Forget or SetMode.
 type Policy struct {
-	mu    sync.RWMutex
-	mode  config.ApprovalMode
-	rules []ApprovalRule
+	mu            sync.RWMutex
+	mode          config.ApprovalMode
+	approvalFloor config.ApprovalMode
+	rules         []ApprovalRule
+	managed       []ApprovalRule
 }
 
+// NewPolicy creates a policy already clamped by the installed system policy so
+// call sites that only pass cfg.Approval cannot bypass an enterprise floor.
 func NewPolicy(mode config.ApprovalMode) *Policy {
-	return &Policy{mode: mode}
+	p := &Policy{mode: mode}
+	p.ApplyManaged(config.LoadManagedPolicy())
+	return p
 }
 
 func (p *Policy) Mode() config.ApprovalMode {
@@ -268,7 +276,7 @@ func (p *Policy) Mode() config.ApprovalMode {
 func (p *Policy) SetMode(mode config.ApprovalMode) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.mode = mode
+	p.mode = p.clampModeLocked(mode)
 }
 
 func (r ApprovalRule) effectiveEffect() RuleEffect {
@@ -285,33 +293,43 @@ func (p *Policy) Evaluate(name string, args map[string]any, readOnly bool) (Deci
 	outside := writeTools[name] && outsideWorkspace(sub)
 
 	p.mu.RLock()
-	mode := p.mode
+	mode := p.clampModeLocked(p.mode)
+	managed := append([]ApprovalRule(nil), p.managed...)
 	rules := append([]ApprovalRule(nil), p.rules...)
 	p.mu.RUnlock()
 
 	var askHit *ApprovalRule
 	var allowHit *ApprovalRule
-	for i := range rules {
-		r := rules[i]
-		if !ruleToolMatches(r.toolOrLabel(), name) || !GlobMatch(r.Pattern, sub) {
-			continue
-		}
-		eff := r.effectiveEffect()
-		switch eff {
-		case EffectDeny:
-			cp := r
-			return DecisionDeny, &cp
-		case EffectAsk:
-			if askHit == nil {
-				cp := r
-				askHit = &cp
+	scan := func(list []ApprovalRule) *ApprovalRule {
+		for i := range list {
+			r := list[i]
+			if !ruleToolMatches(r.toolOrLabel(), name) || !GlobMatch(r.Pattern, sub) {
+				continue
 			}
-		case EffectAllow:
-			if !hasShellOps && !outside && allowHit == nil {
+			switch r.effectiveEffect() {
+			case EffectDeny:
 				cp := r
-				allowHit = &cp
+				return &cp
+			case EffectAsk:
+				if askHit == nil {
+					cp := r
+					askHit = &cp
+				}
+			case EffectAllow:
+				if !hasShellOps && !outside && allowHit == nil {
+					cp := r
+					allowHit = &cp
+				}
 			}
 		}
+		return nil
+	}
+	// Managed rules are evaluated first; deny/ask always win over later rules.
+	if deny := scan(managed); deny != nil {
+		return DecisionDeny, deny
+	}
+	if deny := scan(rules); deny != nil {
+		return DecisionDeny, deny
 	}
 	if askHit != nil {
 		return DecisionAsk, askHit
@@ -346,9 +364,11 @@ func (p *Policy) Matches(name string, args map[string]any) bool {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	for _, r := range p.rules {
-		if r.effectiveEffect() == EffectAllow && ruleToolMatches(r.toolOrLabel(), name) && GlobMatch(r.Pattern, sub) {
-			return true
+	for _, list := range [][]ApprovalRule{p.managed, p.rules} {
+		for _, r := range list {
+			if r.effectiveEffect() == EffectAllow && ruleToolMatches(r.toolOrLabel(), name) && GlobMatch(r.Pattern, sub) {
+				return true
+			}
 		}
 	}
 	return false

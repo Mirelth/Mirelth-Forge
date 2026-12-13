@@ -30,10 +30,22 @@ const (
 	HookNotification     HookEvent = "Notification"
 )
 
+// HookSource identifies where a hook definition came from. Managed hooks are
+// enterprise policy: they run first, ignore the project trust flow, and fail
+// closed. The label is surfaced in prompts, tool output and audit records.
+type HookSource string
+
+const (
+	HookSourceManaged HookSource = "managed"
+	HookSourceGlobal  HookSource = "global"
+	HookSourceProject HookSource = "project"
+)
+
 type HookSpec struct {
-	Matcher   string `json:"matcher,omitempty"`
-	Command   string `json:"command"`
-	TimeoutMs int    `json:"timeoutMs,omitempty"`
+	Matcher   string     `json:"matcher,omitempty"`
+	Command   string     `json:"command"`
+	TimeoutMs int        `json:"timeoutMs,omitempty"`
+	Source    HookSource `json:"source,omitempty"`
 }
 
 type hookFile struct {
@@ -45,9 +57,66 @@ type hookFile struct {
 	Notification     []HookSpec `json:"Notification,omitempty"`
 }
 
+// HookContext is additional context injected by a hook, tagged with the source
+// that produced it.
+type HookContext struct {
+	Source HookSource
+	Text   string
+}
+
+// HookOutcome is the aggregated result of running one event's hooks.
+// Decision is "" when no structured decision was emitted (legacy behavior).
+// UpdatedInput contains the final tool arguments after every hook rewrite.
 type HookOutcome struct {
-	Blocked bool
-	Message string
+	Blocked           bool
+	Message           string
+	Decision          string
+	UpdatedInput      map[string]any
+	InputUpdated      bool
+	AdditionalContext []HookContext
+	Sources           []HookSource
+}
+
+// ContextText renders injected context with explicit source labels.
+func (o HookOutcome) ContextText() string {
+	if len(o.AdditionalContext) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(o.AdditionalContext))
+	for _, c := range o.AdditionalContext {
+		src := c.Source
+		if src == "" {
+			src = HookSourceGlobal
+		}
+		parts = append(parts, fmt.Sprintf("[hook:%s] %s", src, c.Text))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// SourceLabel renders the sources that participated, for audit records.
+func (o HookOutcome) SourceLabel() string {
+	if len(o.Sources) == 0 {
+		return ""
+	}
+	seen := map[HookSource]bool{}
+	var out []string
+	for _, s := range o.Sources {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, string(s))
+	}
+	return strings.Join(out, "+")
+}
+
+func (hf *hookFile) setSource(source HookSource) {
+	lists := [][]HookSpec{hf.PreToolUse, hf.PostToolUse, hf.SessionStart, hf.UserPromptSubmit, hf.Stop, hf.Notification}
+	for _, list := range lists {
+		for i := range list {
+			list[i].Source = source
+		}
+	}
 }
 
 func projectHooksPath(cfg config.Config) string {
@@ -131,7 +200,7 @@ func PendingHooksNotice(cfg config.Config) string {
 	return ""
 }
 
-func readHooksFile(path string) hookFile {
+func readHooksFile(path string, source HookSource) hookFile {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return hookFile{}
@@ -140,10 +209,31 @@ func readHooksFile(path string) hookFile {
 	if err := json.Unmarshal(raw, &hf); err != nil {
 		return hookFile{}
 	}
+	hf.setSource(source)
 	return hf
 }
 
-// LoadAllActiveHooks loads global + trusted project hooks across all lifecycle events.
+// managedHooks returns enterprise hooks for one event. They are always active:
+// no trust file, environment variable, or project hook can disable them.
+func managedHooks(cfg config.Config, event HookEvent) []HookSpec {
+	if cfg.Managed == nil {
+		return nil
+	}
+	list := cfg.Managed.Hooks[string(event)]
+	out := make([]HookSpec, 0, len(list))
+	for _, h := range list {
+		out = append(out, HookSpec{
+			Matcher:   h.Matcher,
+			Command:   h.Command,
+			TimeoutMs: h.TimeoutMs,
+			Source:    HookSourceManaged,
+		})
+	}
+	return out
+}
+
+// LoadAllActiveHooks loads managed + global + trusted project hooks across all
+// lifecycle events. Managed hooks are prepended so they always run first.
 func LoadAllActiveHooks(cfg config.Config) map[HookEvent][]HookSpec {
 	out := map[HookEvent][]HookSpec{}
 	merge := func(hf hookFile) {
@@ -154,15 +244,136 @@ func LoadAllActiveHooks(cfg config.Config) map[HookEvent][]HookSpec {
 		out[HookStop] = append(out[HookStop], hf.Stop...)
 		out[HookNotification] = append(out[HookNotification], hf.Notification...)
 	}
-	merge(readHooksFile(globalHooksPath(cfg)))
+	for _, event := range []HookEvent{HookPreToolUse, HookPostToolUse, HookSessionStart, HookUserPromptSubmit, HookStop, HookNotification} {
+		out[event] = append(out[event], managedHooks(cfg, event)...)
+	}
+	merge(readHooksFile(globalHooksPath(cfg), HookSourceGlobal))
 	if ProjectHooksHash(cfg) != "" && ProjectHooksTrusted(cfg) {
-		merge(readHooksFile(projectHooksPath(cfg)))
+		merge(readHooksFile(projectHooksPath(cfg), HookSourceProject))
 	}
 	return out
 }
 
+// ---- Structured hook output ----
+
+// hookJSONOutput is the structured stdout schema. Plain text stdout and exit
+// codes keep working exactly as before; JSON is additive.
+type hookJSONOutput struct {
+	Decision          string         `json:"decision,omitempty"`
+	UpdatedInput      map[string]any `json:"updatedInput,omitempty"`
+	AdditionalContext string         `json:"additionalContext,omitempty"`
+	Message           string         `json:"message,omitempty"`
+	Reason            string         `json:"reason,omitempty"`
+}
+
+type hookRun struct {
+	stdout     string
+	stderr     string
+	err        error
+	timedOut   bool
+	parsed     *hookJSONOutput
+	parsedOK   bool
+	invalidMsg string
+	message    string
+}
+
+func parseHookJSON(stdout string) (*hookJSONOutput, bool, string) {
+	trimmed := strings.TrimSpace(stdout)
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, false, ""
+	}
+	var out hookJSONOutput
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil, false, "结构化输出不是合法 JSON：" + err.Error()
+	}
+	if out.Decision == "" && out.UpdatedInput == nil && out.AdditionalContext == "" && out.Message == "" && out.Reason == "" {
+		// A JSON object with no recognized fields is treated as plain text for
+		// backward compatibility.
+		return nil, false, ""
+	}
+	out.Decision = strings.ToLower(strings.TrimSpace(out.Decision))
+	switch out.Decision {
+	case "", "allow", "deny", "ask":
+	default:
+		return nil, false, fmt.Sprintf("未知 hook decision %q", out.Decision)
+	}
+	return &out, true, ""
+}
+
+func runHook(ctx context.Context, cfg config.Config, spec HookSpec, payload any) hookRun {
+	out := hookRun{}
+	cmdStr := strings.TrimSpace(spec.Command)
+	if cmdStr == "" {
+		out.err = fmt.Errorf("hook command 为空")
+		return out
+	}
+	timeout := 10 * time.Second
+	if spec.TimeoutMs > 0 && spec.TimeoutMs <= 60_000 {
+		timeout = time.Duration(spec.TimeoutMs) * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", cmdStr)
+	} else {
+		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", cmdStr)
+	}
+	stdinJSON, _ := json.Marshal(payload)
+	cmd.Dir = cfg.Cwd
+	cmd.Stdin = bytes.NewReader(stdinJSON)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	configureProcessTree(cmd)
+	out.err = cmd.Run()
+	out.timedOut = runCtx.Err() == context.DeadlineExceeded
+	out.stdout = strings.TrimSpace(stdout.String())
+	out.stderr = strings.TrimSpace(stderr.String())
+
+	parsed, ok, invalid := parseHookJSON(out.stdout)
+	out.parsed, out.parsedOK, out.invalidMsg = parsed, ok, invalid
+
+	msg := ""
+	if parsed != nil {
+		msg = strings.TrimSpace(parsed.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(parsed.Reason)
+		}
+	}
+	if msg == "" {
+		msg = out.stderr
+	}
+	if msg == "" && !ok {
+		msg = out.stdout
+	}
+	if out.timedOut {
+		msg = fmt.Sprintf("hook 超时（%dms）：%s", timeout.Milliseconds(), cmdStr)
+	} else if out.err != nil && msg == "" {
+		msg = fmt.Sprintf("hook 退出失败（%v）：%s", out.err, cmdStr)
+	}
+	if trunc, cut := textutil.TruncateRunes(msg, 800); cut {
+		msg = trunc + "…"
+	}
+	out.message = msg
+	return out
+}
+
+func hookSource(spec HookSpec) HookSource {
+	if spec.Source == "" {
+		return HookSourceGlobal
+	}
+	return spec.Source
+}
+
+func hookNote(event HookEvent, source HookSource, msg string) string {
+	return fmt.Sprintf("[hook %s %s] %s", event, source, msg)
+}
+
 // RunLifecycleHooks executes all hooks registered for SessionStart, UserPromptSubmit,
-// Stop, or Notification. A non-zero exit from UserPromptSubmit blocks the prompt.
+// Stop, or Notification. Managed hooks run first. A non-zero exit or an
+// explicit deny/ask decision from UserPromptSubmit blocks the prompt; structured
+// additionalContext is surfaced with its source label.
 func RunLifecycleHooks(ctx context.Context, cfg config.Config, event HookEvent, payload map[string]any) HookOutcome {
 	list := LoadAllActiveHooks(cfg)[event]
 	if len(list) == 0 {
@@ -175,65 +386,88 @@ func RunLifecycleHooks(ctx context.Context, cfg config.Config, event HookEvent, 
 	for k, v := range payload {
 		body[k] = v
 	}
-	stdinJSON, _ := json.Marshal(body)
 
+	out := HookOutcome{}
 	var notes []string
 	for _, h := range list {
-		cmdStr := strings.TrimSpace(h.Command)
-		if cmdStr == "" {
+		if strings.TrimSpace(h.Command) == "" {
 			continue
 		}
-		timeout := 10 * time.Second
-		if h.TimeoutMs > 0 && h.TimeoutMs <= 60_000 {
-			timeout = time.Duration(h.TimeoutMs) * time.Millisecond
+		source := hookSource(h)
+		out.Sources = append(out.Sources, source)
+		hr := runHook(ctx, cfg, h, body)
+		if hr.invalidMsg != "" {
+			if source == HookSourceManaged {
+				out.Blocked = true
+				out.Message = hookNote(event, source, hr.invalidMsg)
+				return out
+			}
+			notes = append(notes, hookNote(event, source, hr.invalidMsg))
+			continue
 		}
-		runCtx, cancel := context.WithTimeout(ctx, timeout)
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", cmdStr)
-		} else {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", cmdStr)
-		}
-		cmd.Dir = cfg.Cwd
-		cmd.Stdin = bytes.NewReader(stdinJSON)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		configureProcessTree(cmd)
-		err := cmd.Run()
-		cancel()
-
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
-		}
-		if trunc, ok := textutil.TruncateRunes(msg, 400); ok {
-			msg = trunc + "…"
-		}
-		if err != nil {
-			if event == HookUserPromptSubmit {
+		if hr.parsed != nil {
+			if hr.parsed.AdditionalContext != "" {
+				out.AdditionalContext = append(out.AdditionalContext, HookContext{Source: source, Text: hr.parsed.AdditionalContext})
+			}
+			switch hr.parsed.Decision {
+			case "deny":
+				msg := hr.message
 				if msg == "" {
-					msg = fmt.Sprintf("UserPromptSubmit hook 拒绝了本次输入（%v）", err)
+					msg = "hook 拒绝了本次事件"
 				}
-				return HookOutcome{Blocked: true, Message: msg}
+				if event == HookUserPromptSubmit {
+					out.Blocked = true
+					out.Message = hookNote(event, source, msg)
+					return out
+				}
+				notes = append(notes, hookNote(event, source, "deny: "+msg))
+			case "ask":
+				msg := hr.message
+				if msg == "" {
+					msg = "hook 要求人工确认"
+				}
+				if event == HookUserPromptSubmit {
+					// Lifecycle hooks have no approval UI; ask fails closed.
+					out.Blocked = true
+					out.Message = hookNote(event, source, "ask: "+msg)
+					return out
+				}
+				notes = append(notes, hookNote(event, source, "ask: "+msg))
+			}
+		}
+		if hr.err != nil {
+			msg := hr.message
+			if event == HookUserPromptSubmit {
+				out.Blocked = true
+				out.Message = hookNote(event, source, msg)
+				return out
 			}
 			if msg != "" {
-				notes = append(notes, fmt.Sprintf("[hook %s] %s", event, msg))
+				notes = append(notes, hookNote(event, source, msg))
 			}
-		} else if msg != "" {
-			notes = append(notes, fmt.Sprintf("[hook %s] %s", event, msg))
+			continue
+		}
+		if hr.message != "" && (hr.parsed == nil || hr.parsed.Decision == "") {
+			notes = append(notes, hookNote(event, source, hr.message))
 		}
 	}
-	return HookOutcome{Message: strings.Join(notes, "\n")}
+	if ctxText := out.ContextText(); ctxText != "" {
+		notes = append(notes, ctxText)
+	}
+	out.Message = strings.Join(notes, "\n")
+	return out
 }
 
-// LoadActiveHooks loads global hooks plus project hooks (only if SHA-256 trusted).
+// LoadActiveHooks loads managed hooks, then global hooks, then project hooks
+// (only if SHA-256 trusted) for PreToolUse/PostToolUse.
 func LoadActiveHooks(cfg config.Config) (pre []HookSpec, post []HookSpec) {
-	gf := readHooksFile(globalHooksPath(cfg))
+	pre = append(pre, managedHooks(cfg, HookPreToolUse)...)
+	post = append(post, managedHooks(cfg, HookPostToolUse)...)
+	gf := readHooksFile(globalHooksPath(cfg), HookSourceGlobal)
 	pre = append(pre, gf.PreToolUse...)
 	post = append(post, gf.PostToolUse...)
 	if ProjectHooksHash(cfg) != "" && ProjectHooksTrusted(cfg) {
-		pf := readHooksFile(projectHooksPath(cfg))
+		pf := readHooksFile(projectHooksPath(cfg), HookSourceProject)
 		pre = append(pre, pf.PreToolUse...)
 		post = append(post, pf.PostToolUse...)
 	}
@@ -252,78 +486,152 @@ func hookMatches(matcher, toolName string) bool {
 	return re.MatchString(toolName)
 }
 
-// RunToolHooks executes all matching PreToolUse or PostToolUse hooks for toolName.
-// A non-zero exit (or timeout) from PreToolUse blocks the tool call.
+func cloneArgs(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeHookInput(dst, src map[string]any, locked map[string]bool) {
+	for k, v := range src {
+		if locked[k] {
+			continue
+		}
+		dst[k] = v
+	}
+}
+
+// RunToolHooks executes matching PreToolUse or PostToolUse hooks. Legacy
+// behavior (non-zero exit blocks PreToolUse) is preserved. Structured stdout
+// adds decision allow|deny|ask, updatedInput rewrites, and additionalContext.
+// Managed hooks are first, their updatedInput keys cannot be overridden by
+// lower-trust hooks, and their malformed JSON fails closed.
 func RunToolHooks(ctx context.Context, cfg config.Config, event HookEvent, toolName string, args map[string]any, resultText string) HookOutcome {
 	pre, post := LoadActiveHooks(cfg)
 	list := pre
 	if event == HookPostToolUse {
 		list = post
 	}
+	out := HookOutcome{}
 	if len(list) == 0 {
-		return HookOutcome{}
+		return out
 	}
-	payloadMap := map[string]any{
-		"event": string(event),
-		"tool":  toolName,
-		"args":  args,
-		"cwd":   cfg.Cwd,
-	}
-	if event == HookPostToolUse {
-		if trunc, ok := textutil.TruncateBytes(resultText, 8000); ok {
-			resultText = trunc + "…"
-		}
-		payloadMap["result"] = resultText
-	}
-	stdinJSON, _ := json.Marshal(payloadMap)
+	currentArgs := cloneArgs(args)
+	managedKeys := map[string]bool{}
+	out.UpdatedInput = cloneArgs(currentArgs)
 
 	var notes []string
 	for _, h := range list {
-		cmdStr := strings.TrimSpace(h.Command)
-		if cmdStr == "" || !hookMatches(h.Matcher, toolName) {
+		if strings.TrimSpace(h.Command) == "" || !hookMatches(h.Matcher, toolName) {
 			continue
 		}
-		timeout := 10 * time.Second
-		if h.TimeoutMs > 0 && h.TimeoutMs <= 60_000 {
-			timeout = time.Duration(h.TimeoutMs) * time.Millisecond
-		}
-		runCtx, cancel := context.WithTimeout(ctx, timeout)
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/v:off", "/c", cmdStr)
-		} else {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", cmdStr)
-		}
-		cmd.Dir = cfg.Cwd
-		cmd.Stdin = bytes.NewReader(stdinJSON)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		configureProcessTree(cmd)
-		err := cmd.Run()
-		cancel()
+		source := hookSource(h)
+		out.Sources = append(out.Sources, source)
 
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
+		payloadMap := map[string]any{
+			"event": string(event),
+			"tool":  toolName,
+			"args":  currentArgs,
+			"cwd":   cfg.Cwd,
 		}
-		if trunc, ok := textutil.TruncateRunes(msg, 400); ok {
-			msg = trunc + "…"
-		}
-
-		if err != nil {
-			if runCtx.Err() == context.DeadlineExceeded {
-				msg = fmt.Sprintf("hook 超时（%dms）：%s", timeout.Milliseconds(), cmdStr)
-			} else if msg == "" {
-				msg = fmt.Sprintf("hook 退出失败（%v）：%s", err, cmdStr)
+		if event == HookPostToolUse {
+			trimmed := resultText
+			if trunc, ok := textutil.TruncateBytes(trimmed, 8000); ok {
+				trimmed = trunc + "…"
 			}
+			payloadMap["result"] = trimmed
+		}
+		hr := runHook(ctx, cfg, h, payloadMap)
+		if hr.invalidMsg != "" {
+			if source == HookSourceManaged {
+				out.Blocked = true
+				out.Message = hookNote(event, source, hr.invalidMsg)
+				return out
+			}
+			notes = append(notes, hookNote(event, source, hr.invalidMsg))
+			if hr.err != nil {
+				if event == HookPreToolUse {
+					out.Blocked = true
+					out.Message = strings.Join(notes, "\n")
+					return out
+				}
+				continue
+			}
+		}
+
+		structuredAllow := false
+		if hr.parsed != nil {
+			if hr.parsed.AdditionalContext != "" {
+				out.AdditionalContext = append(out.AdditionalContext, HookContext{Source: source, Text: hr.parsed.AdditionalContext})
+			}
+			if hr.err == nil {
+				if len(hr.parsed.UpdatedInput) > 0 {
+					mergeHookInput(currentArgs, hr.parsed.UpdatedInput, managedKeys)
+					mergeHookInput(out.UpdatedInput, hr.parsed.UpdatedInput, managedKeys)
+					out.InputUpdated = true
+					if source == HookSourceManaged {
+						for k := range hr.parsed.UpdatedInput {
+							managedKeys[k] = true
+						}
+					}
+				}
+				if hr.parsed.Decision == "allow" {
+					structuredAllow = true
+				}
+			}
+			switch hr.parsed.Decision {
+			case "deny":
+				msg := hr.message
+				if msg == "" {
+					msg = "hook 拒绝了本次工具调用"
+				}
+				if event == HookPreToolUse {
+					out.Blocked = true
+					out.Decision = "deny"
+					out.Message = hookNote(event, source, msg)
+					return out
+				}
+				notes = append(notes, hookNote(event, source, "deny: "+msg))
+			case "ask":
+				if event == HookPreToolUse {
+					if out.Decision != "deny" {
+						out.Decision = "ask"
+					}
+					if hr.message != "" {
+						notes = append(notes, hookNote(event, source, hr.message))
+					}
+				} else if hr.message != "" {
+					notes = append(notes, hookNote(event, source, hr.message))
+				}
+			}
+		}
+
+		if hr.err != nil {
+			// A structured allow cannot mask a failing process.
 			if event == HookPreToolUse {
-				return HookOutcome{Blocked: true, Message: msg}
+				msg := hr.message
+				if msg == "" {
+					msg = fmt.Sprintf("hook 执行失败（%v）", hr.err)
+				}
+				out.Blocked = true
+				if out.Decision != "ask" {
+					out.Decision = "deny"
+				}
+				out.Message = hookNote(event, source, msg)
+				return out
 			}
-			notes = append(notes, "[PostToolUse hook warning] "+msg)
-		} else if msg != "" && event == HookPostToolUse {
-			notes = append(notes, "[hook] "+msg)
+			notes = append(notes, hookNote(event, source, hr.message))
+			continue
+		}
+		if hr.message != "" && !structuredAllow && (hr.parsed == nil || (hr.parsed.Decision != "allow" && hr.parsed.Decision != "deny" && hr.parsed.Decision != "ask")) {
+			notes = append(notes, hookNote(event, source, hr.message))
 		}
 	}
-	return HookOutcome{Message: strings.Join(notes, "\n")}
+	if ctxText := out.ContextText(); ctxText != "" {
+		notes = append(notes, ctxText)
+	}
+	out.Message = strings.Join(notes, "\n")
+	return out
 }
