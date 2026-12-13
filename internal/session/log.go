@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,10 +22,12 @@ import (
 //
 // Save appends only the delta since the last successful save, so a 1000+ node
 // session costs one small line per new node instead of re-serializing the whole
-// tree. A torn trailing line (crash mid-write) is ignored on read and truncated
-// before the next append.
+// tree. Every Save batch ends with a commit record; Load applies events only up
+// to the last complete commit, so a crash that persisted just part of a batch
+// never leaves an orphaned node or a stale HEAD. A torn trailing line is
+// ignored on read and truncated before the next append.
 const (
-	logFormatVersion = 1
+	logFormatVersion = 2
 
 	eventInit   = "init"
 	eventNode   = "node"
@@ -34,6 +37,17 @@ const (
 	eventState  = "state"
 	eventUsage  = "usage"
 	eventSource = "source"
+	eventCommit = "commit"
+)
+
+var (
+	// ErrSessionChanged reports that the on-disk log moved past the journal base
+	// (another process or Tree handle saved this session). Callers must Load the
+	// session again instead of overwriting the other writer's events.
+	ErrSessionChanged = errors.New("会话已被其他进程修改，请重新加载后再保存")
+	// ErrNodeConflict reports that a node id about to be persisted is already part
+	// of the committed history.
+	ErrNodeConflict = errors.New("会话节点 ID 冲突，请重新加载后再保存")
 )
 
 // snapshotEventInterval controls how many appended events accumulate before the
@@ -84,6 +98,22 @@ type usageEvent struct {
 	Input  int     `json:"input"`
 	Output int     `json:"output"`
 	Cost   float64 `json:"costUsd,omitempty"`
+}
+
+// commitEvent marks the end of one Save batch. Its own Seq is the high-water
+// mark; From/To describe the events the batch covered for diagnostics.
+type commitEvent struct {
+	From int64 `json:"from"`
+	To   int64 `json:"to"`
+}
+
+// logTailState summarizes the last committed batch of an events file without
+// reading the whole log.
+type logTailState struct {
+	tailSeq   int64 // highest syntactically valid event seq
+	commitSeq int64 // seq of the last commit record (0 when none)
+	commitEnd int64 // byte offset just past the last commit line
+	hasCommit bool
 }
 
 type snapshotProjection struct {
@@ -162,11 +192,22 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 	now := time.Now().UnixMilli()
 	t.UpdatedAt = now
 
+	evPath := sessionEventsPath(dataDir, t.ID)
+	snapPath := sessionSnapshotPath(dataDir, t.ID)
+	tail, err := scanLogTail(evPath)
+	if err != nil {
+		return err
+	}
+
 	j := t.journal
+	truncateTo := int64(0)
 	if j == nil || j.dir != dir {
-		base := readSnapshotSeq(sessionSnapshotPath(dataDir, t.ID))
-		if tail := scanTailSeq(sessionEventsPath(dataDir, t.ID)); tail > base {
-			base = tail
+		base := readSnapshotSeq(snapPath)
+		if tail.hasCommit && tail.commitSeq > base {
+			base = tail.commitSeq
+		}
+		if !tail.hasCommit && tail.tailSeq > base {
+			base = tail.tailSeq
 		}
 		j = &logJournal{
 			dir:        dir,
@@ -176,11 +217,30 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 			branches:   map[string]string{},
 		}
 		t.journal = j
+		truncateTo = tail.commitEnd
+	} else if tail.hasCommit {
+		if tail.commitSeq != j.seq {
+			return fmt.Errorf("%w（磁盘 %d，内存 %d）", ErrSessionChanged, tail.commitSeq, j.seq)
+		}
+		// Drop an uncommitted prefix left by a crashed writer before reusing seq.
+		truncateTo = tail.commitEnd
+	} else if tail.tailSeq != j.seq {
+		// A snapshot-only session has no events file to compare against.
+		if !(tail.tailSeq == 0 && readSnapshotSeq(snapPath) == j.seq) {
+			return fmt.Errorf("%w（磁盘 %d，内存 %d）", ErrSessionChanged, tail.tailSeq, j.seq)
+		}
 	}
 
 	events, plan := t.planLogEvents(j, now)
-	if err := appendLogEvents(sessionEventsPath(dataDir, t.ID), events); err != nil {
-		return err
+	if plan.nodeConflict != "" {
+		return fmt.Errorf("%w：%s", ErrNodeConflict, plan.nodeConflict)
+	}
+	if len(events) > 0 {
+		commitSeq, appendErr := appendLogBatch(evPath, events, truncateTo, now)
+		if appendErr != nil {
+			return appendErr
+		}
+		plan.seq = commitSeq
 	}
 	plan.commit(j)
 
@@ -210,6 +270,7 @@ type logPlan struct {
 	usageOutput   int
 	costUSD       float64
 	sourceJSON    string
+	nodeConflict  string
 }
 
 func (p *logPlan) commit(j *logJournal) {
@@ -286,9 +347,16 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 	}
 	plan.orderLen = start
 	for i := start; i < len(t.Order); i++ {
-		node := t.Nodes[t.Order[i]]
+		id := t.Order[i]
+		node := t.Nodes[id]
 		if node == nil {
 			break // keep the cursor so a later save can retry this entry
+		}
+		if j.nodes[id] {
+			// A fresh in-memory node whose id is already committed means another
+			// writer advanced the log under us: refuse instead of dropping it.
+			plan.nodeConflict = id
+			break
 		}
 		appendNode(node)
 		plan.orderLen = i + 1
@@ -351,17 +419,32 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 	return events, plan
 }
 
-// appendLogEvents repairs a torn trailing line, then appends encoded events.
-func appendLogEvents(path string, events []sessionEvent) error {
+// appendLogBatch truncates any uncommitted suffix, repairs a torn trailing
+// line, then appends the batch followed by a commit record. It returns the
+// commit seq, which becomes the new journal base.
+func appendLogBatch(path string, events []sessionEvent, truncateTo int64, now int64) (int64, error) {
 	if len(events) == 0 {
-		return nil
+		return 0, nil
+	}
+	if truncateTo > 0 {
+		if err := truncateLog(path, truncateTo); err != nil {
+			return 0, err
+		}
 	}
 	if _, err := repairLogTail(path); err != nil {
-		return err
+		return 0, err
 	}
+	first, last := events[0].Seq, events[len(events)-1].Seq
+	commit := sessionEvent{Seq: last + 1, Type: eventCommit, At: now}
+	raw, err := json.Marshal(commitEvent{From: first, To: last})
+	if err != nil {
+		return 0, err
+	}
+	commit.Data = raw
+
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	w := bufio.NewWriterSize(f, 32*1024)
 	enc := json.NewEncoder(w)
@@ -373,12 +456,32 @@ func appendLogEvents(path string, events []sessionEvent) error {
 		}
 	}
 	if werr == nil {
+		werr = enc.Encode(commit)
+	}
+	if werr == nil {
 		werr = w.Flush()
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
-	return werr
+	if werr != nil {
+		return 0, werr
+	}
+	return commit.Seq, nil
+}
+
+func truncateLog(path string, size int64) error {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Size() <= size {
+		return nil
+	}
+	return os.Truncate(path, size)
 }
 
 // repairLogTail drops a trailing partial line left by a crash. A complete final
@@ -498,39 +601,79 @@ func readSnapshotSeq(path string) int64 {
 	return proj.Seq
 }
 
-// scanTailSeq returns the highest event sequence in the last chunk of the log.
-func scanTailSeq(path string) int64 {
+// scanLogTail inspects the tail of the events file to find the last commit
+// record and its end offset, without reading the whole log. It grows the scanned
+// window backwards only when the tail does not contain a commit (old-format logs
+// or very large uncommitted prefixes).
+func scanLogTail(path string) (logTailState, error) {
+	var st logTailState
 	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return st, nil
+	}
 	if err != nil {
-		return 0
+		return st, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return 0
+	if err != nil {
+		return st, err
 	}
-	const window = 64 * 1024
 	size := info.Size()
-	start := size - window
-	if start < 0 {
-		start = 0
+	if size == 0 {
+		return st, nil
 	}
-	buf := make([]byte, size-start)
-	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
-		return 0
-	}
-	lines := bytes.Split(buf, []byte("\n"))
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 {
-			continue
+
+	window := int64(64 * 1024)
+	for {
+		start := size - window
+		if start < 0 {
+			start = 0
 		}
-		var ev sessionEvent
-		if json.Unmarshal(line, &ev) == nil && ev.Seq > 0 {
-			return ev.Seq
+		buf := make([]byte, size-start)
+		if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+			return st, err
 		}
+		lines := bytes.Split(buf, []byte("\n"))
+		offsets := make([]int64, len(lines))
+		offset := start
+		for i, line := range lines {
+			offsets[i] = offset
+			offset += int64(len(line)) + 1 // account for the separating newline
+		}
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 {
+				continue
+			}
+			var ev sessionEvent
+			if json.Unmarshal(line, &ev) != nil || ev.Type == "" || ev.Seq <= 0 {
+				continue
+			}
+			if st.tailSeq == 0 {
+				st.tailSeq = ev.Seq
+			}
+			if ev.Type == eventCommit && !st.hasCommit {
+				st.hasCommit = true
+				st.commitSeq = ev.Seq
+				end := offsets[i] + int64(len(lines[i]))
+				if i < len(lines)-1 {
+					end++ // trailing newline of this line
+				}
+				if end > size {
+					end = size
+				}
+				st.commitEnd = end
+			}
+			if st.hasCommit {
+				return st, nil
+			}
+		}
+		if start == 0 {
+			return st, nil
+		}
+		window *= 4
 	}
-	return 0
 }
 
 func writeSnapshot(dir string, t *Tree, seq int64) error {
@@ -579,16 +722,24 @@ func loadLogTree(dataDir, id string) (tree *Tree, ok bool, err error) {
 		}
 	}
 
+	tail, terr := scanLogTail(evPath)
+	if terr != nil {
+		return nil, true, terr
+	}
 	events, dropped, rerr := readEvents(evPath, snapSeq)
 	if rerr != nil {
 		return nil, true, rerr
 	}
-	applied := replayEvents(tree, events)
 	_ = dropped
-	if !restoredFromSnapshot && applied == 0 && !evExists {
-		return nil, true, fmt.Errorf("会话日志不存在：%s", id)
+	appliedEvents, maxEventSeq := filterCommittedEvents(events, tail.commitSeq, tail.hasCommit)
+	applied := replayEvents(tree, appliedEvents)
+	// Logs written before commit records existed may end with a partial batch
+	// (node event persisted, head/branch events lost). Re-derive heads so those
+	// messages are not left orphaned.
+	if !tail.hasCommit && applied > 0 {
+		deriveHeadsFromNodes(tree)
 	}
-	if !restoredFromSnapshot && applied == 0 && len(events) == 0 {
+	if !restoredFromSnapshot && applied == 0 {
 		return nil, true, fmt.Errorf("会话日志损坏：%s", id)
 	}
 
@@ -604,10 +755,12 @@ func loadLogTree(dataDir, id string) (tree *Tree, ok bool, err error) {
 	tree.seq = maxNodeSeq(tree.Nodes)
 
 	lastSeq := snapSeq
-	if n := len(events); n > 0 {
-		if events[n-1].Seq > lastSeq {
-			lastSeq = events[n-1].Seq
+	if tail.hasCommit {
+		if tail.commitSeq > lastSeq {
+			lastSeq = tail.commitSeq
 		}
+	} else if maxEventSeq > lastSeq {
+		lastSeq = maxEventSeq
 	}
 	j := &logJournal{
 		dir:           dir,
@@ -727,6 +880,9 @@ func replayEvents(t *Tree, events []sessionEvent) int {
 				}
 				t.Source = &src
 			}
+		case eventCommit:
+			// Batch boundary: already filtered out by filterCommittedEvents.
+			continue
 		default:
 			// Unknown event kinds are ignored so newer writers stay readable.
 			continue
@@ -750,4 +906,95 @@ func maxNodeSeq(nodes map[string]*Node) int {
 		}
 	}
 	return maxSeq
+}
+
+// filterCommittedEvents keeps only the events covered by the last complete
+// commit record. Logs written before commit records existed are applied in full
+// and fixed up by deriveHeadsFromNodes.
+func filterCommittedEvents(events []sessionEvent, committedSeq int64, hasCommit bool) (applied []sessionEvent, lastSeq int64) {
+	for _, ev := range events {
+		if ev.Seq > lastSeq {
+			lastSeq = ev.Seq
+		}
+		if ev.Type == eventCommit {
+			continue
+		}
+		if hasCommit && ev.Seq >= committedSeq {
+			continue
+		}
+		applied = append(applied, ev)
+	}
+	return applied, lastSeq
+}
+
+// deriveHeadsFromNodes repairs branch heads and HEAD after replaying a
+// pre-commit-record log: if the newest node on a branch descends from the
+// recorded head, the recorded head is stale and is advanced. Legitimate
+// checkouts/rollbacks to older nodes are preserved because those nodes are not
+// descendants of the new head.
+func deriveHeadsFromNodes(t *Tree) {
+	if len(t.Nodes) == 0 {
+		return
+	}
+	if t.Branches == nil {
+		t.Branches = map[string]string{}
+	}
+	newest := map[string]string{}
+	for _, id := range t.Order {
+		if n := t.Nodes[id]; n != nil {
+			newest[n.Branch] = id
+		}
+	}
+	for id, n := range t.Nodes {
+		if n == nil {
+			continue
+		}
+		if _, ok := newest[n.Branch]; !ok {
+			newest[n.Branch] = id
+		}
+	}
+	for branch, next := range newest {
+		head, ok := t.Branches[branch]
+		if !ok {
+			t.Branches[branch] = next
+			continue
+		}
+		if next != "" && (head == "" || t.Nodes[head] == nil || isStrictDescendant(t.Nodes, head, next)) {
+			t.Branches[branch] = next
+		}
+	}
+	if t.CurrentBranch == "" {
+		t.CurrentBranch = "main"
+	}
+	cur := t.CurrentBranch
+	head := t.HeadID
+	if head == "" || t.Nodes[head] == nil {
+		head = t.Branches[cur]
+	}
+	if next := newest[cur]; next != "" && next != head && (head == "" || isStrictDescendant(t.Nodes, head, next)) {
+		head = next
+	}
+	if head != "" {
+		t.HeadID = head
+		t.Branches[cur] = head
+	}
+}
+
+func isStrictDescendant(nodes map[string]*Node, ancestor, descendant string) bool {
+	if ancestor == "" || descendant == "" || ancestor == descendant {
+		return false
+	}
+	seen := map[string]bool{}
+	for cur := descendant; cur != "" && !seen[cur]; {
+		seen[cur] = true
+		if cur == ancestor {
+			return true
+		}
+		n := nodes[cur]
+		if n == nil {
+			return false
+		}
+		cur = n.ParentID
+	}
+	return false
 }

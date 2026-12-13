@@ -2,12 +2,14 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type treeView struct {
@@ -380,5 +382,252 @@ func TestSnapshotProjectionPeriodic(t *testing.T) {
 	}
 	if loaded.NodeCount() != 7 {
 		t.Fatalf("nodes after garbage line = %d, want 7", loaded.NodeCount())
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func appendRawLine(t *testing.T, path string, line []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func treeContains(t *Tree, content string) bool {
+	for _, n := range t.Nodes {
+		if n.Content == content {
+			return true
+		}
+	}
+	return false
+}
+
+// A crash that persisted only the node event of a Save batch (before its
+// branch/head events and commit record) must not apply that partial batch: the
+// last committed HEAD, branches, order and active path stay intact.
+func TestBatchPrefixCrashKeepsCommittedState(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	n1 := tree.Append("user", "已确认第一条", "", 0)
+	n2 := tree.Append("assistant", "已确认第二条", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if tree.HeadID != n2.ID {
+		t.Fatalf("test setup head = %s, want %s", tree.HeadID, n2.ID)
+	}
+
+	// Simulate the crash: only the node event of the next batch reached disk.
+	orphan := &Node{
+		ID:        "n999",
+		ParentID:  n2.ID,
+		Branch:    "main",
+		Role:      "user",
+		Content:   "未提交的半批消息",
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	appendRawLine(t, sessionEventsPath(dir, tree.ID), mustJSON(t, sessionEvent{
+		Seq: 999, Type: eventNode, Data: mustJSON(t, orphan),
+	}))
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.NodeCount() != 2 {
+		t.Fatalf("partial batch leaked into the tree: %d nodes", loaded.NodeCount())
+	}
+	if _, ok := loaded.Nodes[orphan.ID]; ok {
+		t.Fatal("uncommitted node was applied")
+	}
+	if loaded.HeadID != n2.ID {
+		t.Fatalf("head = %s, want committed head %s", loaded.HeadID, n2.ID)
+	}
+	if loaded.Branches["main"] != n2.ID {
+		t.Fatalf("branch head = %s, want %s", loaded.Branches["main"], n2.ID)
+	}
+	if len(loaded.Order) != 2 || loaded.Order[0] != n1.ID || loaded.Order[1] != n2.ID {
+		t.Fatalf("order = %v, want [%s %s]", loaded.Order, n1.ID, n2.ID)
+	}
+	path := loaded.ActivePath()
+	if len(path) != 2 || path[0].Content != "已确认第一条" || path[1].Content != "已确认第二条" {
+		t.Fatalf("active path lost committed messages: %+v", path)
+	}
+
+	// The next save must drop the uncommitted suffix and start from the commit.
+	loaded.Append("user", "恢复后的消息", "", 0)
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("Save after crash: %v", err)
+	}
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.NodeCount() != 3 || treeContains(reloaded, "未提交的半批消息") {
+		t.Fatalf("crash recovery wrong: nodes=%d containsOrphan=%v", reloaded.NodeCount(), treeContains(reloaded, "未提交的半批消息"))
+	}
+	if !treeContains(reloaded, "恢复后的消息") {
+		t.Fatal("post-crash message missing")
+	}
+	raw, err := os.ReadFile(sessionEventsPath(dir, tree.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "未提交的半批消息") {
+		t.Fatal("uncommitted batch prefix was not truncated")
+	}
+}
+
+// Logs written before commit records existed can end with a partial batch. They
+// are applied in full and the head/branch pointers are re-derived from the node
+// events so the newest message stays on the active path.
+func TestCommitlessLogDerivesHeadsFromNodes(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	n1 := tree.Append("user", "旧日志第一条", "", 0)
+	n2 := tree.Append("assistant", "旧日志第二条", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	evPath := sessionEventsPath(dir, tree.ID)
+
+	// Strip commit records to produce a pre-commit-record log.
+	raw, err := os.ReadFile(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept [][]byte
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" || strings.Contains(line, `"type":"commit"`) {
+			continue
+		}
+		kept = append(kept, []byte(line))
+	}
+	if err := os.WriteFile(evPath, append(bytesJoinLines(kept), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Crash after appending only the node for the third message.
+	orphan := &Node{
+		ID:        "n3",
+		ParentID:  n2.ID,
+		Branch:    "main",
+		Role:      "user",
+		Content:   "旧日志未完成的第三条",
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	appendRawLine(t, evPath, mustJSON(t, sessionEvent{
+		Seq: 9999, Type: eventNode, Data: mustJSON(t, orphan),
+	}))
+
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.HeadID != orphan.ID {
+		t.Fatalf("derived head = %s, want %s", loaded.HeadID, orphan.ID)
+	}
+	if loaded.Branches["main"] != orphan.ID {
+		t.Fatalf("derived branch head = %s, want %s", loaded.Branches["main"], orphan.ID)
+	}
+	if len(loaded.Order) != 3 || loaded.Order[2] != orphan.ID {
+		t.Fatalf("order = %v, want three nodes in append order", loaded.Order)
+	}
+	path := loaded.ActivePath()
+	if len(path) != 3 || path[2].Content != "旧日志未完成的第三条" {
+		t.Fatalf("active path lost the newest message: %+v", path)
+	}
+	if loaded.Nodes[n1.ID] == nil {
+		t.Fatal("earliest node lost during derivation")
+	}
+}
+
+func bytesJoinLines(lines [][]byte) []byte {
+	var out []byte
+	for i, line := range lines {
+		if i > 0 {
+			out = append(out, '\n')
+		}
+		out = append(out, line...)
+	}
+	return out
+}
+
+// Two handles loaded from the same session must not silently overwrite each
+// other: the stale handle's Save is rejected, and after reloading both messages
+// are persisted.
+func TestConcurrentHandlesRejectStaleSave(t *testing.T) {
+	dir := t.TempDir()
+	seed := NewTree(dir)
+	seed.Append("user", "seed", "", 0)
+	if err := seed.Save(dir); err != nil {
+		t.Fatalf("seed Save: %v", err)
+	}
+
+	a, err := Load(dir, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(dir, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a.Append("assistant", "from-a", "", 0)
+	if err := a.Save(dir); err != nil {
+		t.Fatalf("first handle Save: %v", err)
+	}
+
+	b.Append("assistant", "from-b stale", "", 0)
+	err = b.Save(dir)
+	if !errors.Is(err, ErrSessionChanged) {
+		t.Fatalf("stale handle Save err = %v, want ErrSessionChanged", err)
+	}
+
+	mid, err := Load(dir, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !treeContains(mid, "from-a") {
+		t.Fatal("confirmed message from the first handle was lost")
+	}
+	if treeContains(mid, "from-b stale") {
+		t.Fatal("stale handle silently overwrote the session")
+	}
+
+	// Reloading the stale handle lets it append without losing either message.
+	b2, err := Load(dir, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2.Append("assistant", "from-b", "", 0)
+	if err := b2.Save(dir); err != nil {
+		t.Fatalf("reloaded handle Save: %v", err)
+	}
+	final, err := Load(dir, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !treeContains(final, "from-a") || !treeContains(final, "from-b") {
+		t.Fatalf("messages lost after reload: %v", final.Order)
+	}
+	if path := final.ActivePath(); len(path) != 3 {
+		t.Fatalf("active path = %d messages, want 3", len(path))
+	}
+	if final.HeadID == "" || final.Branches["main"] != final.HeadID {
+		t.Fatalf("head/branch inconsistent: head=%s branch=%s", final.HeadID, final.Branches["main"])
 	}
 }

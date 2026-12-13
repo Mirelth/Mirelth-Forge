@@ -324,15 +324,15 @@ func ImportSessions(opts ImportOptions) (ImportReport, error) {
 				ImportedAt: time.Now().UnixMilli(),
 				Messages:   len(tr.Messages),
 			}
+			// Persist the ledger per session so an interrupted run does not
+			// re-import everything it already wrote.
+			if err := saveImportLedger(ledgerPath, ledger); err != nil {
+				return report, fmt.Errorf("写入导入索引失败：%w", err)
+			}
 		}
 		report.Imported = append(report.Imported, entry)
 		report.Messages += len(tr.Messages)
 		imported++
-	}
-	if !opts.DryRun && imported > 0 {
-		if err := saveImportLedger(ledgerPath, ledger); err != nil {
-			return report, fmt.Errorf("写入导入索引失败：%w", err)
-		}
 	}
 	return report, nil
 }
