@@ -332,20 +332,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		return runtime.RunInteractive(ctx, cfg, initialPrompt, initialImages)
 	}
 
-	cleanupTerm := func() {
-		// Show cursor, disable mouse/bracketed paste, leave alt screen, restore raw mode.
-		_, _ = os.Stdout.WriteString("\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l")
-		restoreRaw()
-	}
-	defer func() {
-		cleanupTerm()
-		if r := recover(); r != nil {
-			panic(r)
-		}
-	}()
-
-	// Enter alt screen + bracketed paste + SGR mouse wheel
-	_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+	cleanupTerm := enterTerminal(os.Stdout, restoreRaw)
+	defer cleanupTerm.restoreOnPanic()
 
 	w, h := GetSize(outFD)
 	m := NewModel(w, h)
@@ -1522,7 +1510,7 @@ func openExternalEditor(initial string) (string, bool, error) {
 	_ = tmp.Close()
 	defer os.Remove(tmpPath)
 
-	_, _ = os.Stdout.WriteString("\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l")
+	_, _ = os.Stdout.WriteString(exitScreenSequence)
 	parts := strings.Fields(ed)
 	args := append(parts[1:], tmpPath)
 	cmd := exec.Command(parts[0], args...)
@@ -1530,7 +1518,7 @@ func openExternalEditor(initial string) (string, bool, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	runErr := cmd.Run()
-	_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+	_, _ = os.Stdout.WriteString(enterScreenSequence)
 	if runErr != nil {
 		return "", false, runErr
 	}

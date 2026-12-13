@@ -1,0 +1,22 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+    "modes": {
+      "availableModes": [
+        {
+          "description": "Full read/write & tool execution with snapshots",
+          "id": "build",
+          "name": "Build"
+        },
+        {
+          "description": "Read-only analysis and planning mode",
+          "id": "plan",
+          "name": "Plan"
+        }
+      ],
+      "currentModeId": "build"
+    },
+    "sessionId": "<SESSION_ID>"
+  }
+}

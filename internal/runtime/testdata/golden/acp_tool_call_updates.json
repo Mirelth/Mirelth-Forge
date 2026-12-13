@@ -1,0 +1,27 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "<SESSION_ID>",
+      "update": {
+        "sessionUpdate": "tool_call",
+        "status": "in_progress",
+        "title": "write_file",
+        "toolCallId": "<TOOL_CALL_ID>"
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "session/update",
+    "params": {
+      "sessionId": "<SESSION_ID>",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "toolCallId": "<TOOL_CALL_ID>"
+      }
+    }
+  }
+]

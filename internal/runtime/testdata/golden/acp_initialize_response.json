@@ -1,0 +1,19 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "embeddedContext": true,
+        "image": true
+      }
+    },
+    "agentInfo": {
+      "name": "forge",
+      "title": "Forge (Mirelth-Synth v8.0)",
+      "version": "<FORGE_VERSION>"
+    },
+    "protocolVersion": 1
+  }
+}
