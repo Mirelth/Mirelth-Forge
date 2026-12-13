@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +17,8 @@ import (
 
 // scriptedCompactionProvider is a deterministic offline stand-in for a model
 // endpoint. Complete records the estimated prompt size of every summarization
-// request so shrink behavior can be asserted.
+// request so shrink behavior can be asserted. Stream can reject requests by
+// size (streamLimit) to prove a retry actually falls back inside the window.
 type scriptedCompactionProvider struct {
 	mu sync.Mutex
 
@@ -28,8 +31,16 @@ type scriptedCompactionProvider struct {
 	streamCalls       int
 	streamOverflow    bool
 	streamOverflowN   int
+	streamFailAt      map[int]bool
+	streamLimit       int
+	streamSizes       []int
+	streamDuplicates  []bool
 	streamAnswer      string
 	streamOverflowErr string
+
+	toolCalls    int
+	toolCallName string
+	toolCallArgs func(n int) string
 }
 
 func (p *scriptedCompactionProvider) Complete(_ context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
@@ -57,18 +68,27 @@ func (p *scriptedCompactionProvider) Complete(_ context.Context, req *synth.Comp
 	return &synth.CompletionResponse{Content: summary}, nil
 }
 
-func (p *scriptedCompactionProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+func (p *scriptedCompactionProvider) Stream(_ context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	size, duplicate := estimateRequestMessages(req)
 	p.mu.Lock()
 	p.streamCalls++
 	call := p.streamCalls
-	p.mu.Unlock()
-
-	ch := make(chan synth.Chunk, 2)
+	p.streamSizes = append(p.streamSizes, size)
+	p.streamDuplicates = append(p.streamDuplicates, duplicate)
+	failAt := p.streamFailAt != nil && p.streamFailAt[call]
+	limit := p.streamLimit
+	overflow := p.streamOverflow
 	overflowCalls := p.streamOverflowN
 	if overflowCalls == 0 {
 		overflowCalls = 1
 	}
-	if p.streamOverflow && call <= overflowCalls {
+	if overflow {
+		overflow = call <= overflowCalls
+	}
+	p.mu.Unlock()
+
+	ch := make(chan synth.Chunk, 2)
+	if failAt || overflow || (limit > 0 && size > limit) {
 		msg := p.streamOverflowErr
 		if msg == "" {
 			msg = "provider stream HTTP 413: context_length_exceeded"
@@ -84,15 +104,56 @@ func (p *scriptedCompactionProvider) Stream(context.Context, *synth.CompletionRe
 }
 
 func (p *scriptedCompactionProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
-	return &synth.ToolCallResponse{}, nil
+	p.mu.Lock()
+	p.toolCalls++
+	n := p.toolCalls
+	name := p.toolCallName
+	args := p.toolCallArgs
+	p.mu.Unlock()
+	if name == "" {
+		return &synth.ToolCallResponse{}, nil
+	}
+	raw := "{}"
+	if args != nil {
+		raw = args(n)
+	}
+	return &synth.ToolCallResponse{
+		ToolCalls: []synth.FunctionCall{{ID: fmt.Sprintf("call-%d", n), Name: name, Arguments: raw}},
+	}, nil
 }
 
 func (p *scriptedCompactionProvider) Info() synth.ModelInfo { return synth.ModelInfo{Name: "scripted"} }
+
+func estimateRequestMessages(req *synth.CompletionRequest) (tokens int, duplicateAdjacentUser bool) {
+	if req == nil {
+		return 0, false
+	}
+	for i, m := range req.Messages {
+		tokens += session.EstimateTokens(m.Content) + 8
+		if i > 0 && m.Role == "user" && req.Messages[i-1].Role == "user" &&
+			strings.TrimSpace(m.Content) == strings.TrimSpace(req.Messages[i-1].Content) {
+			duplicateAdjacentUser = true
+		}
+	}
+	return tokens, duplicateAdjacentUser
+}
+
+func (p *scriptedCompactionProvider) streamSnapshot() (sizes []int, duplicates []bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]int(nil), p.streamSizes...), append([]bool(nil), p.streamDuplicates...)
+}
 
 func (p *scriptedCompactionProvider) requestSnapshot() ([]int, []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]int(nil), p.requests...), append([]string(nil), p.requestModels...)
+}
+
+func (p *scriptedCompactionProvider) toolCallCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.toolCalls
 }
 
 func compactionHistoryTree(t *testing.T, dir string, nodes int) *session.Tree {
@@ -367,5 +428,193 @@ func TestRunTurnReactiveCompactOnlyOnce(t *testing.T) {
 	}
 	if provider.completeCalls != 1 {
 		t.Fatalf("compaction calls = %d, want exactly 1", provider.completeCalls)
+	}
+}
+
+// TestRunTurnReactiveCompactDoesNotReplayExecutedTools covers the P1 review
+// finding: if the 413 arrives after a tool already ran, retrying the whole turn
+// from scratch would execute a non-idempotent tool again.
+func TestRunTurnReactiveCompactDoesNotReplayExecutedTools(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
+	cfg.AutoMemory = false
+	eng, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for i := 0; i < 3; i++ {
+		eng.Tree.Append("user", fmt.Sprintf("早期需求 %d", i), "", 0)
+		eng.Tree.Append("assistant", fmt.Sprintf("早期实现 %d", i), "", 0)
+	}
+
+	provider := &scriptedCompactionProvider{
+		streamAnswer: "pre-tool narration",
+		// Second model request of the first attempt follows the tool execution.
+		streamFailAt: map[int]bool{2: true, 4: true},
+		toolCallName: "write_file",
+		toolCallArgs: func(n int) string {
+			return fmt.Sprintf(`{"path":"side_effect.txt","content":"call-%d"}`, n)
+		},
+	}
+	eng.Cfg.Provider = "openai"
+	eng.Cfg.Model = "fake-model"
+	eng.Provider = provider
+	if err := eng.RebuildAgent(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.RunTurn(ctx, "执行一次工具", nil, nil, nil, nil); err == nil {
+		t.Fatal("expected the post-tool 413 to surface as an error")
+	}
+	if got := provider.toolCallCount(); got != 1 {
+		t.Fatalf("tool executions = %d, want 1 (no replay after side effects)", got)
+	}
+	if provider.streamCalls != 2 {
+		t.Fatalf("stream calls = %d, want 2 (no second attempt)", provider.streamCalls)
+	}
+	if provider.completeCalls != 0 {
+		t.Fatalf("compaction calls = %d, want 0 after tool side effects", provider.completeCalls)
+	}
+	data, err := os.ReadFile(filepath.Join(tmp, "side_effect.txt"))
+	if err != nil {
+		t.Fatalf("tool side effect missing: %v", err)
+	}
+	if string(data) != "call-1" {
+		t.Fatalf("side effect content = %q, want only the first write", data)
+	}
+}
+
+// TestRunTurnReactiveCompactSizeAwareWindowAndNoDuplicateUser covers the two P2
+// review findings: the retry must actually fall back inside the model window
+// (413 decided by prompt size) and must not re-inject the current user input.
+func TestRunTurnReactiveCompactSizeAwareWindowAndNoDuplicateUser(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
+	cfg.AutoMemory = false
+	eng, err := NewEngine(ctx, cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for i := 0; i < 12; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		eng.Tree.Append(role, fmt.Sprintf("第%02d轮：%s", i, strings.Repeat("历史上下文细节 ", 300)), "", 0)
+	}
+	eng.Cfg.ContextLength = 200000
+	eng.Cfg.Compaction.KeepRecentTokens = 2000
+
+	const streamLimit = 8000
+	provider := &scriptedCompactionProvider{
+		streamLimit:  streamLimit,
+		streamAnswer: "window recovered",
+		summary:      "## 当前目标\n- 历史已压缩\n\n## 未完成 TODO 与阻塞项\n- 无",
+	}
+	eng.Cfg.Provider = "openai"
+	eng.Cfg.Model = "fake-model"
+	eng.Provider = provider
+	if err := eng.RebuildAgent(); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := eng.RunTurn(ctx, "继续当前任务", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RunTurn should recover after size-aware overflow: %v", err)
+	}
+	if !strings.Contains(out.Answer, "window recovered") {
+		t.Fatalf("answer = %q", out.Answer)
+	}
+
+	sizes, duplicates := provider.streamSnapshot()
+	if len(sizes) != 2 {
+		t.Fatalf("stream requests = %d, want 2", len(sizes))
+	}
+	if sizes[0] <= streamLimit {
+		t.Fatalf("first request %d tokens did not exceed the %d-token window", sizes[0], streamLimit)
+	}
+	if sizes[1] > streamLimit {
+		t.Fatalf("retry request %d tokens still exceeds the %d-token window", sizes[1], streamLimit)
+	}
+	if duplicates[0] || duplicates[1] {
+		t.Fatalf("request contained duplicate adjacent user messages: %v", duplicates)
+	}
+	if provider.completeCalls != 1 {
+		t.Fatalf("compaction calls = %d, want 1", provider.completeCalls)
+	}
+}
+
+// TestSyncMemoryFromTreeUsesTokenBudget covers the P2 review finding that the
+// model-side verbatim window was still governed by a fixed 6-node/1200-rune
+// fold rather than the configured keepRecentTokens budget.
+func TestSyncMemoryFromTreeUsesTokenBudget(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tree := session.NewTree(tmp)
+	const nodeCount = 10
+	for i := 0; i < nodeCount; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		tree.Append(role, fmt.Sprintf("第%02d节点 %s", i, strings.Repeat("内容", 700)), "", 0)
+	}
+	mem, err := synth.WithInMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{
+		Cfg: config.Config{
+			ContextLength: 128000,
+			Compaction:    config.CompactionOptions{KeepRecentTokens: 100},
+		},
+		Tree:   tree,
+		Memory: mem,
+	}
+	if err := eng.SyncMemoryFromTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	episodes, err := mem.List(ctx, &synth.ListOptions{SessionID: eng.MemorySessionID(), Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(episodes) != nodeCount {
+		t.Fatalf("episodes = %d, want %d", len(episodes), nodeCount)
+	}
+	verbatim := 0
+	for _, ep := range episodes {
+		if !strings.Contains(ep.Content, "历史轮次已折叠") {
+			verbatim++
+			if !strings.Contains(ep.Content, "第09节点") {
+				t.Fatalf("unexpected verbatim episode: %.80s", ep.Content)
+			}
+		}
+	}
+	if verbatim != 1 {
+		t.Fatalf("verbatim episodes = %d, want 1 under a 100-token budget", verbatim)
+	}
+
+	// skipTail excludes the newest node so a reactive retry can append its own
+	// input exactly once.
+	if err := eng.syncMemoryFromTree(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	episodes, err = mem.List(ctx, &synth.ListOptions{SessionID: eng.MemorySessionID(), Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(episodes) != nodeCount-1 {
+		t.Fatalf("episodes after skipTail = %d, want %d", len(episodes), nodeCount-1)
+	}
+	for _, ep := range episodes {
+		if strings.Contains(ep.Content, "第09节点") {
+			t.Fatalf("skipTail left the newest node in memory: %.80s", ep.Content)
+		}
 	}
 }

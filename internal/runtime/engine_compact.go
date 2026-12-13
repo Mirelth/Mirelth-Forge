@@ -30,22 +30,48 @@ func foldAgedContent(content string, maxRunes int) string {
 }
 
 // SyncMemoryFromTree synchronizes Synth's session Memory with the active context
-// path of e.Tree (from the most recent compaction summary to HEAD). Older turns
-// beyond the recent 6-node window are gently folded to conserve token budget.
+// path of e.Tree (from the most recent compaction summary to HEAD).
 func (e *Engine) SyncMemoryFromTree(ctx context.Context) error {
+	return e.syncMemoryFromTree(ctx, 0)
+}
+
+// syncMemoryFromTree rebuilds Memory from the active path. skipTail drops the
+// newest N path nodes from Memory; reactive compaction uses skipTail=1 so the
+// retried turn does not see its own user input twice. Turns outside the
+// configured keepRecentTokens budget are folded, so the verbatim window the
+// model sees matches the compaction tail budget instead of a fixed 6 nodes.
+func (e *Engine) syncMemoryFromTree(ctx context.Context, skipTail int) error {
 	if e.Memory == nil || e.Tree == nil {
 		return nil
 	}
 	sid := e.MemorySessionID()
 	_ = e.Memory.ClearAll(ctx, sid)
 	nodes := e.Tree.ActiveContextPath()
-	const verbatimTail = 6
+	if skipTail > 0 {
+		if skipTail >= len(nodes) {
+			nodes = nil
+		} else {
+			nodes = nodes[:len(nodes)-skipTail]
+		}
+	}
+	opts := e.compactionOptions()
+	verbatimTokens := e.compactionKeepBudget(opts)
+	verbatimFrom := len(nodes)
+	used := 0
+	for i := len(nodes) - 1; i >= 0; i-- {
+		cost := session.EstimateTokens(nodes[i].Content) + 8
+		if verbatimFrom < len(nodes) && used+cost > verbatimTokens {
+			break
+		}
+		used += cost
+		verbatimFrom = i
+	}
 	for i, n := range nodes {
 		role := n.Role
 		content := n.Content
 		switch role {
 		case "user", "assistant":
-			if len(nodes)-i > verbatimTail {
+			if i < verbatimFrom {
 				content = foldAgedContent(content, 1200)
 			}
 		case "summary":
@@ -554,6 +580,13 @@ func offlineHandoffSummary(nodes []*session.Node, focus string, omitted int) str
 // pre-compaction head to `pre-compact-*`, retains the most recent turns verbatim
 // within the configured token budget, and re-syncs Synth Memory.
 func (e *Engine) Compact(ctx context.Context, focus string) (summary string, compactedNodes int, savedTokens int, err error) {
+	return e.compact(ctx, focus, 0)
+}
+
+// compact is Compact with control over the Memory rebuild. skipTailFromMemory=1
+// makes the reactive retry path drop the current user node from Memory, because
+// the retried agent appends the same input again after loading session history.
+func (e *Engine) compact(ctx context.Context, focus string, skipTailFromMemory int) (summary string, compactedNodes int, savedTokens int, err error) {
 	if e.Tree == nil {
 		return "", 0, 0, fmt.Errorf("%s", i18n.T("当前没有活跃会话"))
 	}
@@ -571,7 +604,7 @@ func (e *Engine) Compact(ctx context.Context, focus string) (summary string, com
 	summary = e.summarizeWithProgressiveShrink(ctx, toSummarize, focus, opts)
 
 	_, compactedNodes = e.Tree.Compact(summary, keepRecent)
-	_ = e.SyncMemoryFromTree(ctx)
+	_ = e.syncMemoryFromTree(ctx, skipTailFromMemory)
 	_ = e.Tree.Save(e.Cfg.DataDir)
 	afterToks := e.Tree.EstimatedContextTokens()
 	savedTokens = beforeToks - afterToks

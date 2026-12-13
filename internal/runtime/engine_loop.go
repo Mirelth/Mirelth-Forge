@@ -363,11 +363,17 @@ func (e *Engine) RunTurn(
 			}
 		}
 
-		if streamErr == nil || reactiveCompactUsed || ctx.Err() != nil || !isContextOverflowError(streamErr) {
+		// A failed attempt that already executed tools must not be replayed from
+		// scratch: tool results are not part of the retried history, so the model
+		// could repeat non-idempotent writes/shell commands. Surface the error.
+		if streamErr == nil || reactiveCompactUsed || ctx.Err() != nil || toolCalls > 0 || !isContextOverflowError(streamErr) {
 			break
 		}
 		reactiveCompactUsed = true
-		if _, compacted, saved, cerr := e.Compact(ctx, ""); cerr == nil && compacted > 0 {
+		// skipTailFromMemory=1 keeps the current user node out of the rebuilt
+		// Memory: the retried agent loads history and appends this turn's input
+		// again, so including it would duplicate the final user message.
+		if _, compacted, saved, cerr := e.compact(ctx, "", 1); cerr == nil && compacted > 0 {
 			if onThought != nil {
 				onThought(fmt.Sprintf(i18n.T("[应急上下文压缩] 已归档 %d 条早期消息，释放约 %d tokens，正在原位重试当前回合\n"), compacted, saved))
 			}
