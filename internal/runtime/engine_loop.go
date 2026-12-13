@@ -30,7 +30,10 @@ func (e *Engine) advertisedRegistry(reg *synth.ToolRegistry) *synth.ToolRegistry
 		revealed[name] = true
 	}
 	for _, name := range reg.List() {
-		if !tools.CoreToolName(name) && !revealed[name] {
+		// exit_plan_mode is the Plan-mode approval gate, so it must stay
+		// advertised in deferred mode even though it is not a core tool.
+		planGate := e.Cfg.Mode == config.ModePlan && name == tools.ExitPlanModeToolName
+		if !tools.CoreToolName(name) && !revealed[name] && !planGate {
 			continue
 		}
 		if t, ok := reg.Get(name); ok {
@@ -197,6 +200,7 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	turnMode := e.Cfg.Mode
 	if e.goalDepth == 0 {
 		e.goalTurnSig = ""
 		if e.Cfg.GoalContinuations > 0 && e.Guard != nil && strings.TrimSpace(e.Guard.Goal()) != "" {
@@ -251,6 +255,9 @@ func (e *Engine) RunTurn(
 	msg, refs, warnings, err := fctx.BuildUserMessage(e.Cfg.Cwd, userInput, imagePaths)
 	if err != nil {
 		return nil, err
+	}
+	if reminder := e.planModeReminder(); reminder != "" {
+		msg.Content = reminder + "\n\n" + msg.Content
 	}
 	if goal := e.Guard.Goal(); goal != "" {
 		msg.Content = "<session-goal>\n" + goal + "\n</session-goal>\n完成前请调用 goal(action=\"check\") 做独立达成判定。\n\n" + msg.Content
@@ -384,6 +391,16 @@ func (e *Engine) RunTurn(
 			continue
 		}
 		break
+	}
+
+	// exit_plan_mode approves inside the tool call and flips Cfg.Mode mid-turn;
+	// rebuild after the agent iterator finishes so the next request carries the
+	// Build-mode prompt. Writes in this same turn are already unblocked because
+	// the guard reads Cfg.Mode live.
+	if e.Cfg.Mode != turnMode {
+		if rerr := e.RebuildAgent(); rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("模式已切换但重建 Agent 失败：%v", rerr))
+		}
 	}
 
 	rawAnswer := strings.TrimSpace(finalBuf.String())
@@ -521,6 +538,42 @@ func (e *Engine) RunTurn(
 		out.Reason = cont.Reason
 	}
 	return out, nil
+}
+
+// planModeReminder re-injects the Plan workflow on every Plan-mode turn. It
+// points at the persisted session plan so the model can resume after a
+// compaction or a restart without losing the approved/rejected draft.
+func (e *Engine) planModeReminder() string {
+	if e == nil || e.Cfg.Mode != config.ModePlan {
+		return ""
+	}
+	sessionID := ""
+	if e.Tree != nil {
+		sessionID = e.Tree.ID
+	}
+	store := tools.NewPlanStore(e.Cfg.DataDir, sessionID)
+
+	var b strings.Builder
+	b.WriteString("<plan-mode-reminder>\n")
+	b.WriteString("当前处于 Plan（只读规划）模式：write_file / edit_file / apply_patch 与非只读 bash 会被工具守卫拦截。\n")
+	b.WriteString("工作流：只读探索 -> 形成分步计划 -> 调用 exit_plan_mode（summary + 可选 plan/options）请求用户批准 -> 批准后自动切换到 Build 模式执行。\n")
+	b.WriteString("- 计划必须具体：涉及的文件、符号、步骤、风险与验证命令。\n")
+	b.WriteString("- 不要要求用户手动输入 /build；审批统一通过 exit_plan_mode 完成。\n")
+	b.WriteString("- 用户未批准时留在 Plan 模式，按反馈修订后再次调用 exit_plan_mode。\n")
+	b.WriteString("- 若 exit_plan_mode 报告没有交互式审批通道，输出完整计划并说明需要用户在交互式前端批准后才能执行。\n")
+	if path := store.Path(); path != "" {
+		b.WriteString("计划文件：")
+		b.WriteString(path)
+		b.WriteString("\n")
+		if plan, err := store.Load(); err == nil && strings.TrimSpace(plan) != "" {
+			trimmed, _ := textutil.TruncateRunes(strings.TrimSpace(plan), 6000)
+			b.WriteString("<current-plan>\n")
+			b.WriteString(trimmed)
+			b.WriteString("\n</current-plan>\n")
+		}
+	}
+	b.WriteString("</plan-mode-reminder>")
+	return b.String()
 }
 
 // dedupRepeatedAnswer collapses exact duplicated completions (e.g. A+"\n"+A or A+A)

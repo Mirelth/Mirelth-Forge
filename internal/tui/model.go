@@ -74,13 +74,18 @@ type PickerItem struct {
 }
 
 type PickerState struct {
-	Kind   string // "tree" | "resume" | "model"
+	Kind   string // "tree" | "resume" | "model" | "ask_user"
 	Title  string
 	Hint   string
 	Items  []PickerItem
 	Idx    int
 	All    []PickerItem // unfiltered items, used by the model picker
 	Filter string
+	// Body carries multi-line context rendered between the header and items.
+	// Plan review uses it for the summary/plan text.
+	Body []string
+	// PlanReview marks an ask_user prompt emitted by exit_plan_mode.
+	PlanReview bool
 }
 
 type Model struct {

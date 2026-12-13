@@ -81,6 +81,26 @@ func newAskUserPicker(req tools.AskUserRequest) *PickerState {
 	if req.AllowFreeText {
 		hint = i18n.T("↑/↓ 选择 · 直接输入文字=自由回答 · Enter 确认 · Esc 取消")
 	}
+	if strings.HasPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix) {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix))
+		body = strings.TrimLeft(body, "：: \n")
+		lines := strings.Split(body, "\n")
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		const maxBodyLines = 16
+		if len(lines) > maxBodyLines {
+			lines = append(lines[:maxBodyLines-1], "…")
+		}
+		return &PickerState{
+			Kind:       "ask_user",
+			PlanReview: true,
+			Title:      i18n.T("Plan 审阅"),
+			Hint:       i18n.T("↑/↓ 选择方案 · Enter 批准 · 输入文字=修订反馈 · Esc 取消"),
+			Items:      items,
+			Body:       lines,
+		}
+	}
 	return &PickerState{Kind: "ask_user", Title: req.Question, Hint: hint, Items: items}
 }
 
@@ -112,7 +132,21 @@ func resolveAskUser(m *Model, pending *pendingAskUser, resp tools.AskUserRespons
 	}
 	switch {
 	case err != nil:
-		m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+		if picker.PlanReview {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 审阅已取消：")+err.Error())
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+		}
+	case picker.PlanReview && pending != nil:
+		if tools.PlanReviewApproved(pending.msg.req, resp) {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 已批准 → ")+resp.Answer+i18n.T("（已自动切换到 Build 模式）"))
+		} else {
+			detail := strings.TrimSpace(resp.Answer)
+			if detail == "" {
+				detail = i18n.T("继续修订")
+			}
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 未批准，继续留在 Plan 模式：")+detail)
+		}
 	case resp.Answer != "":
 		m.AppendEntry(RoleNotice, "", "ask_user → "+resp.Answer)
 	}
