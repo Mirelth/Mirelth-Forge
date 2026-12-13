@@ -1,0 +1,15 @@
+version: "2"
+
+linters:
+  # Standard set: errcheck, govet, ineffassign, staticcheck, unused.
+  # CI only reports findings on lines added relative to origin/main, so this
+  # config ratchets new code without blocking on legacy debt.
+  default: standard
+  exclusions:
+    presets:
+      - std-error-handling
+      - common-false-positives
+
+formatters:
+  enable:
+    - gofmt

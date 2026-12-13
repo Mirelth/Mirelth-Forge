@@ -63,3 +63,75 @@ jobs:
         with:
           name: forge-${{ github.event.inputs.version }}-binaries
           path: dist-release/*
+
+  install-smoke:
+    name: install smoke / ${{ matrix.os }}
+    needs: verify-and-cross-build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: forge-${{ github.event.inputs.version }}-binaries
+          path: dist-release
+      - name: Resolve target archive
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ runner.os }}" in
+            Linux) goos=linux ;;
+            macOS) goos=darwin ;;
+            Windows) goos=windows ;;
+            *) echo "unsupported runner os: ${{ runner.os }}" >&2; exit 1 ;;
+          esac
+          case "${{ runner.arch }}" in
+            X64|AMD64) goarch=amd64 ;;
+            ARM64) goarch=arm64 ;;
+            *) echo "unsupported runner arch: ${{ runner.arch }}" >&2; exit 1 ;;
+          esac
+          if [ "${goos}" = "windows" ]; then
+            archive="forge-${VERSION}-${goos}-${goarch}.zip"
+          else
+            archive="forge-${VERSION}-${goos}-${goarch}.tar.gz"
+          fi
+          test -f "dist-release/${archive}"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+          echo "resolved ${archive} for ${{ runner.os }}/${{ runner.arch }}"
+      - name: Unpack archive (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          tar -xzf "dist-release/${{ steps.target.outputs.archive }}" -C extracted
+          bin="$(find extracted -type f -name forge -print -quit)"
+          test -n "${bin}"
+          echo "FORGE_BIN=${bin}" >> "$GITHUB_ENV"
+      - name: Unpack archive (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "dist-release/${{ steps.target.outputs.archive }}" -DestinationPath extracted -Force
+          $bin = Get-ChildItem -Path extracted -Recurse -Filter forge.exe | Select-Object -First 1
+          if (-not $bin) { throw 'forge.exe not found in archive' }
+          # Forward slashes keep the path usable from both pwsh and Git Bash.
+          $binPath = $bin.FullName -replace '\\', '/'
+          "FORGE_BIN=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install smoke (bash)
+        shell: bash
+        env:
+          FORGE_SMOKE_VERSION: ${{ github.event.inputs.version }}
+        run: bash scripts/release_smoke.sh "$FORGE_BIN"
+      - name: Install smoke (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FORGE_SMOKE_VERSION: ${{ github.event.inputs.version }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/release_smoke.ps1 -ForgeBinary $env:FORGE_BIN -ExpectedVersion $env:FORGE_SMOKE_VERSION

@@ -1,0 +1,36 @@
+{
+  "id": "<PERMISSION_ID>",
+  "jsonrpc": "2.0",
+  "method": "session/request_permission",
+  "params": {
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "Allow once",
+        "optionId": "allow_once"
+      },
+      {
+        "kind": "allow_always",
+        "name": "Always allow",
+        "optionId": "allow_always"
+      },
+      {
+        "kind": "reject_once",
+        "name": "Reject",
+        "optionId": "reject_once"
+      }
+    ],
+    "sessionId": "<SESSION_ID>",
+    "toolCall": {
+      "kind": "edit",
+      "rawInput": {
+        "detail": "rpc_out.txt",
+        "preview": "\u001b[1m--- a/rpc_out.txt\u001b[0m\n\u001b[1m+++ b/rpc_out.txt\u001b[0m\n\u001b[36m@@ -1,0 +1,1 @@\u001b[0m\n\u001b[32m+rpc-ok\u001b[0m",
+        "tool": "write_file"
+      },
+      "status": "pending",
+      "title": "write_file rpc_out.txt",
+      "toolCallId": "<PERMISSION_ID>"
+    }
+  }
+}

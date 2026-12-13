@@ -1,0 +1,19 @@
+{
+  "id": "<ASK_USER_ID>",
+  "jsonrpc": "2.0",
+  "method": "ask_user/request",
+  "params": {
+    "allowFreeText": true,
+    "options": [
+      {
+        "description": "Production",
+        "label": "stable"
+      },
+      {
+        "description": "Preview",
+        "label": "beta"
+      }
+    ],
+    "question": "Which release channel?"
+  }
+}
