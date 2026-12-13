@@ -229,6 +229,9 @@ func RegisterAll(
 	}
 	if guard != nil {
 		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard), newAskUserTool(guard))
+		if cfg != nil && cfg.Mode == config.ModePlan {
+			builtins = append(builtins, newExitPlanModeTool(cfg, guard))
+		}
 	}
 	for _, bt := range builtins {
 		wrapped := &guardedTool{inner: bt, readOnly: bt.readOnly, guard: guard}

@@ -74,13 +74,18 @@ type PickerItem struct {
 }
 
 type PickerState struct {
-	Kind   string // "tree" | "resume" | "model"
+	Kind   string // "tree" | "resume" | "model" | "ask_user"
 	Title  string
 	Hint   string
 	Items  []PickerItem
 	Idx    int
 	All    []PickerItem // unfiltered items, used by the model picker
 	Filter string
+	// Body carries multi-line context rendered between the header and items.
+	// Plan review uses it for the summary/plan text.
+	Body []string
+	// PlanReview marks an ask_user prompt emitted by exit_plan_mode.
+	PlanReview bool
 }
 
 type Model struct {
@@ -91,7 +96,12 @@ type Model struct {
 	StreamThought string
 	Streaming     bool
 	SpinnerIdx    int
-	ShowThoughts  bool
+	// Mode is the UI-owned snapshot used by paint and the idle gate. It is only
+	// mutated on the event-loop goroutine: initialized from the engine once,
+	// refreshed from TurnOutput.Mode after a turn, and updated by idle slash or
+	// shortcut mode switches. It must never be read from eng.Cfg concurrently.
+	Mode         config.Mode
+	ShowThoughts bool
 	// ShowToolOutput expands every long tool output in the transcript; false
 	// keeps them folded to a summary plus head/tail lines.
 	ShowToolOutput bool

@@ -81,6 +81,26 @@ func newAskUserPicker(req tools.AskUserRequest) *PickerState {
 	if req.AllowFreeText {
 		hint = i18n.T("↑/↓ 选择 · 直接输入文字=自由回答 · Enter 确认 · Esc 取消")
 	}
+	if strings.HasPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix) {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix))
+		body = strings.TrimLeft(body, "：: \n")
+		lines := strings.Split(body, "\n")
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		const maxBodyLines = 16
+		if len(lines) > maxBodyLines {
+			lines = append(lines[:maxBodyLines-1], "…")
+		}
+		return &PickerState{
+			Kind:       "ask_user",
+			PlanReview: true,
+			Title:      i18n.T("Plan 审阅"),
+			Hint:       i18n.T("↑/↓ 选择方案 · Enter 批准 · 输入文字=修订反馈 · Esc 取消"),
+			Items:      items,
+			Body:       lines,
+		}
+	}
 	return &PickerState{Kind: "ask_user", Title: req.Question, Hint: hint, Items: items}
 }
 
@@ -112,7 +132,21 @@ func resolveAskUser(m *Model, pending *pendingAskUser, resp tools.AskUserRespons
 	}
 	switch {
 	case err != nil:
-		m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+		if picker.PlanReview {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 审阅已取消：")+err.Error())
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+		}
+	case picker.PlanReview && pending != nil:
+		if tools.PlanReviewApproved(pending.msg.req, resp) {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 已批准 → ")+resp.Answer+i18n.T("（已自动切换到 Build 模式）"))
+		} else {
+			detail := strings.TrimSpace(resp.Answer)
+			if detail == "" {
+				detail = i18n.T("继续修订")
+			}
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 未批准，继续留在 Plan 模式：")+detail)
+		}
 	case resp.Answer != "":
 		m.AppendEntry(RoleNotice, "", "ask_user → "+resp.Answer)
 	}
@@ -257,6 +291,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	w, h := GetSize(outFD)
 	m := NewModel(w, h)
+	m.Mode = eng.Cfg.Mode
 	m.Mono = strings.EqualFold(eng.Cfg.Theme, "mono")
 	m.CompactStatus = eng.Cfg.StatuslineCompact
 	m.IntroActive = true
@@ -530,7 +565,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			Model:          eng.Cfg.Model,
 			ContextLength:  eng.Cfg.ContextLength,
 			ThinkingEffort: eng.Cfg.ThinkingEffort,
-			Mode:           eng.Cfg.Mode,
+			Mode:           m.Mode,
 			Branch:         branch,
 			Snapshots:      eng.Snapshots.Count(),
 			Cwd:            eng.Cfg.Cwd,
@@ -640,7 +675,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		case idleTickMsg:
 			needRender = false
-			planMode := eng.Cfg.Mode == config.ModePlan
+			planMode := m.Mode == config.ModePlan
 			if !CanWakeIdle(m, planMode) {
 				break
 			}
@@ -753,6 +788,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 					thought = strings.TrimSpace(ev.out.Reasoning)
 				}
 			}
+			applyTurnOutputMode(m, ev.out)
 			if thought != "" {
 				m.AppendEntry(RoleThought, "", thought)
 			}
@@ -913,6 +949,7 @@ func handleKeyEvent(
 				m.Setup.ErrMsg = i18n.T("应用配置失败：") + err.Error()
 				return false
 			}
+			syncModeFromEngine(m, eng)
 			m.Setup = nil
 			refreshBanner()
 			m.StatusNote = fmt.Sprintf(i18n.T("已更新配置：%s / %s · %s · %s"),
@@ -1306,6 +1343,7 @@ func handleKeyEvent(
 			if quit {
 				return true
 			}
+			syncModeFromEngine(m, eng)
 			if (firstCmd == "/resume" || firstCmd == "/checkout" || firstCmd == "/fork") && len(fields) >= 2 {
 				hydrateFromTree(eng, m)
 			}
@@ -1428,14 +1466,43 @@ func openExternalEditor(initial string) (string, bool, error) {
 	return strings.TrimRight(string(raw), "\r\n"), true, nil
 }
 
+// applyTurnOutputMode refreshes the UI-owned mode snapshot from the turn's
+// final mode. The TurnOutput arrives over the event-loop channel, which gives
+// the turn goroutine's exit_plan_mode write a happens-before edge, so the TUI
+// never reads eng.Cfg.Mode while a turn is running.
+func applyTurnOutputMode(m *Model, out *runtime.TurnOutput) {
+	if m == nil || out == nil || out.Mode == "" {
+		return
+	}
+	m.Mode = out.Mode
+}
+
+// syncModeFromEngine refreshes the UI snapshot after an idle slash command
+// (for example /plan, /build, /agent) has mutated the engine mode. It is only
+// safe when no turn goroutine is running.
+func syncModeFromEngine(m *Model, eng *runtime.Engine) {
+	if m == nil || eng == nil || m.Streaming {
+		return
+	}
+	m.Mode = eng.Cfg.Mode
+}
+
 func togglePlanBuild(eng *runtime.Engine, m *Model) {
-	if eng.Cfg.Mode == config.ModePlan {
-		eng.Cfg.Mode = config.ModeBuild
+	if m.Streaming {
+		m.StatusNote = i18n.T("当前回合进行中，结束后再切换 Plan/Build 模式")
+		return
+	}
+	if m.Mode == "" {
+		m.Mode = eng.Cfg.Mode
+	}
+	if m.Mode == config.ModePlan {
+		m.Mode = config.ModeBuild
 		m.StatusNote = i18n.T("已切换到 Build 模式")
 	} else {
-		eng.Cfg.Mode = config.ModePlan
+		m.Mode = config.ModePlan
 		m.StatusNote = i18n.T("已切换到 Plan（只读规划）模式")
 	}
+	eng.Cfg.Mode = m.Mode
 	_ = eng.RebuildAgent()
 }
 
