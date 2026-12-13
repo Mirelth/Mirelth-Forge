@@ -110,7 +110,7 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 		builtins = append(builtins,
 			newWriteFileTool(targetCwd, subGuard),
 			newEditFileTool(targetCwd, subGuard),
-			newApplyPatchTool(targetCwd),
+			newApplyPatchTool(targetCwd, subGuard),
 			newBashTool(&subCfg, subGuard),
 		)
 	}
@@ -157,7 +157,7 @@ func RegisterAll(
 		newReadFileTool(cfg.Cwd, guard),
 		newWriteFileTool(cfg.Cwd, guard),
 		newEditFileTool(cfg.Cwd, guard),
-		newApplyPatchTool(cfg.Cwd),
+		newApplyPatchTool(cfg.Cwd, guard),
 		newListDirTool(cfg.Cwd),
 		newGlobTool(cfg.Cwd),
 		newGrepTool(cfg.Cwd, guard),

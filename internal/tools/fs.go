@@ -1,11 +1,13 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -23,23 +26,110 @@ import (
 )
 
 // FileReadTracker tracks SHA-256 hashes of files read or written during a session
-// to detect external modifications before overwriting (stale-read conflict guard).
+// to detect external modifications before overwriting (stale-read conflict guard),
+// remembers which files the agent has actually seen, and counts repeated reads of
+// the same file range so read_file can escalate warnings and finally break loops.
 type FileReadTracker struct {
 	mu     sync.Mutex
 	hashes map[string][32]byte
+	reads  map[string]bool
+	ranges map[string]int
 }
 
 func NewFileReadTracker() *FileReadTracker {
-	return &FileReadTracker{hashes: map[string][32]byte{}}
+	return &FileReadTracker{
+		hashes: map[string][32]byte{},
+		reads:  map[string]bool{},
+		ranges: map[string]int{},
+	}
 }
 
 func (ft *FileReadTracker) Record(abs string, data []byte) {
+	ft.RecordSum(abs, sha256.Sum256(data))
+}
+
+// RecordSum stores a precomputed content hash, used after streaming reads that
+// hash the file without keeping it in memory. A changed hash resets the
+// repeated-read counters for that file.
+func (ft *FileReadTracker) RecordSum(abs string, sum [32]byte) {
 	if ft == nil || abs == "" {
 		return
 	}
+	key := filepath.Clean(abs)
 	ft.mu.Lock()
-	ft.hashes[filepath.Clean(abs)] = sha256.Sum256(data)
+	prev, tracked := ft.hashes[key]
+	ft.hashes[key] = sum
+	if tracked && prev != sum {
+		ft.clearRangesLocked(key)
+	}
 	ft.mu.Unlock()
+}
+
+// MarkRead records the content hash and marks abs as read this session.
+func (ft *FileReadTracker) MarkRead(abs string, data []byte) {
+	if ft == nil || abs == "" {
+		return
+	}
+	key := filepath.Clean(abs)
+	sum := sha256.Sum256(data)
+	ft.mu.Lock()
+	prev, tracked := ft.hashes[key]
+	ft.hashes[key] = sum
+	if ft.reads == nil {
+		ft.reads = map[string]bool{}
+	}
+	ft.reads[key] = true
+	if tracked && prev != sum {
+		ft.clearRangesLocked(key)
+	}
+	ft.mu.Unlock()
+}
+
+// clearRangesLocked forgets repeated-read counters for one file. It runs
+// whenever the content hash changes so only consecutive reads of unchanged
+// content accumulate toward the loop guard.
+func (ft *FileReadTracker) clearRangesLocked(key string) {
+	if len(ft.ranges) == 0 {
+		return
+	}
+	prefix := key + "\x00"
+	for k := range ft.ranges {
+		if strings.HasPrefix(k, prefix) {
+			delete(ft.ranges, k)
+		}
+	}
+}
+
+// Known reports whether this session has read or written abs, so its content
+// may be overwritten without a fresh read.
+func (ft *FileReadTracker) Known(abs string) bool {
+	if ft == nil || abs == "" {
+		return false
+	}
+	key := filepath.Clean(abs)
+	ft.mu.Lock()
+	_, tracked := ft.hashes[key]
+	read := ft.reads[key]
+	ft.mu.Unlock()
+	return tracked || read
+}
+
+// NoteReadRange counts how many times this session has read the same file
+// range. The counter never resets so a loop cannot dodge it by interleaving
+// reads of other ranges.
+func (ft *FileReadTracker) NoteReadRange(abs string, offset, limit int) int {
+	if ft == nil || abs == "" {
+		return 0
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%d", filepath.Clean(abs), offset, limit)
+	ft.mu.Lock()
+	if ft.ranges == nil {
+		ft.ranges = map[string]int{}
+	}
+	ft.ranges[key]++
+	n := ft.ranges[key]
+	ft.mu.Unlock()
+	return n
 }
 
 func (ft *FileReadTracker) CheckNotStale(abs string) error {
@@ -53,14 +143,44 @@ func (ft *FileReadTracker) CheckNotStale(abs string) error {
 	if !tracked {
 		return nil
 	}
-	cur, err := os.ReadFile(abs)
+	cur, err := hashFileAbs(abs)
 	if err != nil {
 		return nil
 	}
-	if sha256.Sum256(cur) != prev {
+	if cur != prev {
 		return fmt.Errorf("文件 %s 在上次读取后已被外部修改（内容哈希不一致），请先重新调用 read_file 查看最新内容后再修改", filepath.Base(abs))
 	}
 	return nil
+}
+
+// hashFileAbs streams a file through SHA-256 so stale checks on multi-GB files
+// never load them into memory.
+func hashFileAbs(abs string) ([32]byte, error) {
+	var sum [32]byte
+	f, err := os.Open(abs)
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return sum, err
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+// readFileHead reads at most maxBytes from the start of a file, used to sniff
+// the encoding of oversized files without loading them.
+func readFileHead(abs string, maxBytes int) []byte {
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	head := make([]byte, maxBytes)
+	n, _ := io.ReadFull(f, head)
+	return head[:n]
 }
 
 func renderNotebookText(data []byte) (string, bool) {
@@ -145,12 +265,25 @@ func boolArg(args map[string]any, key string) bool {
 
 // ---- read_file / write_file / edit_file / apply_patch / list_dir / glob / grep / repo_map ----
 
+const (
+	readFileDefaultMaxChars = 100_000
+	readFileMaxCharsLimit   = 100_000
+	readFileMaxLineChars    = 2_000
+	// Files above this size are streamed line-by-line instead of being loaded
+	// whole, so a multi-GB file can never balloon the agent's memory.
+	readFileStreamThreshold = 16 << 20
+
+	repeatedReadBlockAt = 12
+)
+
+var repeatedReadWarnSteps = []int{3, 5, 8}
+
 func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "read_file",
-		desc:     "读取文件内容（支持代码文本与 .ipynb Notebook），输出带行号。大文件可用 offset/limit 分段读取。",
+		desc:     "读取文件内容（支持代码文本与 .ipynb Notebook），输出带行号；单行超过 2,000 字符会截断。大文件用 offset/limit 分页，max_chars 控制单次返回的字符预算（默认/上限 100,000），结果末尾给出 Next Read 续读参数。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["path"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
@@ -160,32 +293,13 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			data, err := os.ReadFile(abs)
+			info, err := os.Stat(abs)
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			if guard != nil && guard.Files != nil {
-				guard.Files.Record(abs, data)
+			if info.IsDir() {
+				return synth.NewToolErrorResult("这是一个目录，无法按文件读取：" + target), nil
 			}
-			text := string(data)
-			encodingNote := ""
-			if strings.EqualFold(filepath.Ext(abs), ".ipynb") {
-				if nbText, ok := renderNotebookText(data); ok {
-					text = nbText
-				}
-			} else if textutil.HasUTF16BOM(data) {
-				// UTF-16 text is common on Windows (PowerShell redirection,
-				// registry exports); its NUL bytes look binary otherwise.
-				decoded := textutil.DecodeTextBytes(data)
-				text = decoded.Text
-				encodingNote = "[decoded from " + decoded.Encoding + "]\n"
-			} else if security.IsBinary(data) {
-				return synth.NewToolErrorResult("二进制文件，无法按文本读取：" + target), nil
-			} else if decoded := textutil.DecodeTextBytes(data); decoded.Encoding != "utf-8" {
-				text = decoded.Text
-				encodingNote = "[decoded from " + decoded.Encoding + "]\n"
-			}
-			lines := strings.Split(text, "\n")
 			offset := intArg(args, "offset", 1)
 			if offset < 1 {
 				offset = 1
@@ -196,31 +310,308 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 			} else if limit > 5000 {
 				limit = 5000
 			}
-			start := offset - 1
-			if start > len(lines) {
-				start = len(lines)
+			maxChars := intArg(args, "max_chars", readFileDefaultMaxChars)
+			if maxChars < 1 {
+				maxChars = 1
+			} else if maxChars > readFileMaxCharsLimit {
+				maxChars = readFileMaxCharsLimit
 			}
-			end := start + limit
-			if end > len(lines) {
-				end = len(lines)
+			disp := security.RelativeDisplay(cwd, abs)
+
+			var repeatNote string
+			if guard != nil && guard.Files != nil {
+				n := guard.Files.NoteReadRange(abs, offset, limit)
+				if n >= repeatedReadBlockAt {
+					return synth.NewToolErrorResult(fmt.Sprintf(
+						"已阻止本次 read_file：本会话已 %d 次读取 %s 的同一区间（offset=%d, limit=%d）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit，或改用 grep 定位。",
+						n, disp, offset, limit)), nil
+				}
+				for _, step := range repeatedReadWarnSteps {
+					if n == step {
+						repeatNote = fmt.Sprintf("\n\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一区间（%s，offset=%d, limit=%d）。请复用上文内容；达到 12 次将被直接拦截。",
+							n, repeatedReadBlockAt, n, disp, offset, limit)
+						break
+					}
+				}
 			}
-			var out []string
-			for i := start; i < end; i++ {
-				out = append(out, fmt.Sprintf("%4d | %s", i+1, lines[i]))
+
+			note, body := "", ""
+			lastLine, totalLines := 0, 0
+			hasMore, beyond := false, false
+			if info.Size() > readFileStreamThreshold {
+				page, serr := readFileStreamed(abs, offset, limit, maxChars)
+				if guard != nil && guard.Files != nil && page.sumValid {
+					guard.Files.RecordSum(abs, page.sum)
+				}
+				if serr != nil {
+					return synth.NewToolErrorResult(serr.Error()), nil
+				}
+				body, lastLine, hasMore = page.body, page.line, page.hasMore
+				totalLines, beyond = page.total, page.beyond
+			} else {
+				data, rerr := os.ReadFile(abs)
+				if rerr != nil {
+					return synth.NewToolErrorResult(rerr.Error()), nil
+				}
+				text, encNote, derr := decodeReadableText(abs, data)
+				if derr != "" {
+					return synth.NewToolErrorResult(derr), nil
+				}
+				if guard != nil && guard.Files != nil {
+					guard.Files.MarkRead(abs, data)
+				}
+				note = encNote
+				body, lastLine, totalLines, hasMore = pageReadLines(text, offset, limit, maxChars)
 			}
-			more := ""
-			if end < len(lines) {
-				more = fmt.Sprintf("\n… 共 %d 行，可用 offset=%d 继续读取", len(lines), end+1)
+
+			hint := ""
+			switch {
+			case beyond:
+				hint = fmt.Sprintf("\n… 文件在 offset=%d 之前已结束（共 %d 行），没有更多内容", offset, totalLines)
+			case body == "" && totalLines > 0:
+				hint = fmt.Sprintf("\n… 文件共 %d 行，offset=%d 超出末尾", totalLines, offset)
+			case body == "":
+				hint = fmt.Sprintf("\n… offset=%d 处没有可显示的内容（文件可能为空）", offset)
+			case hasMore && totalLines > 0:
+				hint = fmt.Sprintf("\n… 共 %d 行，已显示到第 %d 行；Next Read: offset=%d, limit=%d", totalLines, lastLine, lastLine+1, limit)
+			case hasMore:
+				hint = fmt.Sprintf("\n… 已显示到第 %d 行（文件较大，流式读取）；Next Read: offset=%d, limit=%d", lastLine, lastLine+1, limit)
 			}
-			return synth.NewToolResult(encodingNote + security.RelativeDisplay(cwd, abs) + "\n" + strings.Join(out, "\n") + more), nil
+			return synth.NewToolResult(note + disp + "\n" + body + hint + repeatNote), nil
 		},
 	}
+}
+
+// decodeReadableText turns on-disk bytes into UTF-8 text for display, reporting
+// the legacy encoding it had to decode.
+func decodeReadableText(abs string, data []byte) (text, note, errMsg string) {
+	if strings.EqualFold(filepath.Ext(abs), ".ipynb") {
+		if nbText, ok := renderNotebookText(data); ok {
+			return nbText, "", ""
+		}
+	}
+	if textutil.HasUTF16BOM(data) {
+		// UTF-16 text is common on Windows (PowerShell redirection,
+		// registry exports); its NUL bytes look binary otherwise.
+		decoded := textutil.DecodeTextBytes(data)
+		return decoded.Text, "[decoded from " + decoded.Encoding + "]\n", ""
+	}
+	if security.IsBinary(data) {
+		return "", "", "二进制文件，无法按文本读取：" + filepath.Base(abs)
+	}
+	decoded := textutil.DecodeTextBytes(data)
+	if decoded.Encoding != "utf-8" {
+		return decoded.Text, "[decoded from " + decoded.Encoding + "]\n", ""
+	}
+	return decoded.Text, "", ""
+}
+
+// renderReadLine formats one numbered line, truncating over-long lines so a
+// minified file cannot monopolize the context window.
+func renderReadLine(no int, line string) string {
+	line = strings.TrimSuffix(line, "\r")
+	if n := utf8.RuneCountInString(line); n > readFileMaxLineChars {
+		head, _ := textutil.TruncateRunes(line, readFileMaxLineChars)
+		return fmt.Sprintf("%4d | %s …[单行超长，已省略 %d 字符]", no, head, n-readFileMaxLineChars)
+	}
+	return fmt.Sprintf("%4d | %s", no, line)
+}
+
+// pageReadLines renders at most limit lines starting at offset, stopping once
+// the maxChars rune budget is exhausted. It always returns at least one line.
+func pageReadLines(text string, offset, limit, maxChars int) (body string, lastLine, totalLines int, hasMore bool) {
+	lines := strings.Split(text, "\n")
+	totalLines = len(lines)
+	start := offset - 1
+	if start > totalLines {
+		start = totalLines
+	}
+	end := start + limit
+	if end > totalLines {
+		end = totalLines
+	}
+	var sb strings.Builder
+	used := 0
+	lastLine = start
+	for i := start; i < end; i++ {
+		rendered := renderReadLine(i+1, lines[i])
+		cost := utf8.RuneCountInString(rendered) + 1
+		if used+cost > maxChars {
+			if lastLine == start {
+				head, _ := textutil.TruncateRunes(rendered, maxChars)
+				sb.WriteString(head)
+				sb.WriteString(" …[已达 max_chars 上限]")
+				lastLine = i + 1
+			}
+			break
+		}
+		if lastLine > start {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(rendered)
+		used += cost
+		lastLine = i + 1
+	}
+	return sb.String(), lastLine, totalLines, lastLine < totalLines
+}
+
+// readLineBounded reads one newline-terminated line, keeping at most maxBytes
+// of it. truncated reports that content was dropped. It returns io.EOF only
+// when the stream ends, with any trailing unterminated line still returned.
+func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var out []byte
+	truncated := false
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if len(out) < maxBytes {
+			keep := chunk
+			if len(out)+len(keep) > maxBytes {
+				keep = keep[:maxBytes-len(out)]
+				truncated = true
+			}
+			out = append(out, keep...)
+		} else if len(chunk) > 0 {
+			truncated = true
+		}
+		switch err {
+		case nil:
+			return out, truncated, nil
+		case bufio.ErrBufferFull:
+			continue
+		case io.EOF:
+			return out, truncated, io.EOF
+		default:
+			return out, truncated, err
+		}
+	}
+}
+
+// streamPage is one page of a streamed read, plus enough state for the caller
+// to render continuation and end-of-file hints.
+type streamPage struct {
+	sum      [32]byte
+	sumValid bool
+	body     string
+	line     int  // last line number rendered (0 = nothing)
+	total    int  // known line count when offset ran past EOF
+	hasMore  bool // more lines remain after the page
+	beyond   bool // offset was past the end of the file
+}
+
+// readFileStreamed pages a very large text file without loading it whole. It
+// hashes the file first so a fingerprint is available even when the encoding is
+// unsupported and the caller must bail out.
+func readFileStreamed(abs string, offset, limit, maxChars int) (streamPage, error) {
+	var page streamPage
+	f, oerr := os.Open(abs)
+	if oerr != nil {
+		return page, oerr
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, herr := io.Copy(h, f); herr != nil {
+		return page, herr
+	}
+	copy(page.sum[:], h.Sum(nil))
+	page.sumValid = true
+
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return page, serr
+	}
+	sniff := make([]byte, 8192)
+	n, _ := io.ReadFull(f, sniff)
+	sniff = sniff[:n]
+	if textutil.HasUTF16BOM(sniff) {
+		return page, fmt.Errorf("文件超过 %d MB 且为 UTF-16 编码，暂不支持流式读取；已记录该文件指纹，可直接用 write_file 重写，或拆分/grep 定位后再按小文件读取", readFileStreamThreshold>>20)
+	}
+	if security.IsBinary(sniff) {
+		return page, fmt.Errorf("二进制文件，无法按文本读取：%s", filepath.Base(abs))
+	}
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return page, serr
+	}
+	br := bufio.NewReaderSize(f, 64<<10)
+	lineNo := 1
+	for lineNo < offset {
+		raw, _, lerr := readLineBounded(br, 0)
+		if lerr == io.EOF {
+			if len(raw) > 0 {
+				lineNo++
+			}
+			page.beyond = true
+			page.total = lineNo - 1
+			return page, nil
+		} else if lerr != nil {
+			return page, lerr
+		}
+		lineNo++
+	}
+
+	var sb strings.Builder
+	used := 0
+	page.line = lineNo - 1
+	emitted := false
+	atEOF := false
+	for count := 0; count < limit; count++ {
+		raw, truncated, lerr := readLineBounded(br, readFileMaxLineChars*4)
+		if lerr != nil && lerr != io.EOF {
+			return page, lerr
+		}
+		if lerr == io.EOF && len(raw) == 0 {
+			atEOF = true
+			break
+		}
+		line := strings.TrimSuffix(string(raw), "\r")
+		if truncated || utf8.RuneCountInString(line) > readFileMaxLineChars {
+			head, _ := textutil.TruncateRunes(line, readFileMaxLineChars)
+			line = head + " …[单行超长，已截断]"
+		}
+		rendered := fmt.Sprintf("%4d | %s", lineNo, line)
+		cost := utf8.RuneCountInString(rendered) + 1
+		if used+cost > maxChars {
+			if !emitted {
+				head, _ := textutil.TruncateRunes(rendered, maxChars)
+				sb.WriteString(head)
+				sb.WriteString(" …[已达 max_chars 上限]")
+				page.line = lineNo
+				emitted = true
+			}
+			break
+		}
+		if emitted {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(rendered)
+		used += cost
+		page.line = lineNo
+		emitted = true
+		lineNo++
+		if lerr == io.EOF {
+			atEOF = true
+			break
+		}
+	}
+	if !atEOF && emitted {
+		if _, _, perr := readLineBounded(br, 0); perr == io.EOF {
+			atEOF = true
+		}
+	}
+	if atEOF && !emitted {
+		// Offset landed on or past the end of the file; report it explicitly
+		// instead of returning an empty page.
+		page.beyond = true
+		page.total = page.line
+	}
+	page.body = sb.String()
+	page.hasMore = !atEOF
+	return page, nil
 }
 
 func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "write_file",
-		desc:     "创建或完整覆盖一个文件（自动创建父目录）。修改已有文件优先用 edit_file。",
+		desc:     "创建或完整覆盖一个文件（自动创建父目录）。覆盖已存在的文件前必须先 read_file；写回会保留原文件编码（UTF-16/GBK 等）与 CRLF/LF 换行风格。修改已有文件优先用 edit_file。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -236,27 +627,67 @@ func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			_, statErr := os.Stat(abs)
-			existed := statErr == nil
+			disp := security.RelativeDisplay(cwd, abs)
+			var raw []byte
+			existed, largeExisting := false, false
+			if info, statErr := os.Stat(abs); statErr == nil {
+				existed = true
+				if info.Size() > readFileStreamThreshold {
+					largeExisting = true
+					raw = readFileHead(abs, 8192)
+				} else if data, rerr := os.ReadFile(abs); rerr == nil {
+					raw = data
+				}
+			}
 			if existed && guard != nil && guard.Files != nil {
+				if !guard.Files.Known(abs) {
+					return synth.NewToolErrorResult("文件已存在且本会话从未读取过：" + disp + "。请先调用 read_file 查看当前内容后再覆盖（新建文件不受此限）。"), nil
+				}
 				if serr := guard.Files.CheckNotStale(abs); serr != nil {
 					return synth.NewToolErrorResult(serr.Error()), nil
+				}
+			}
+			data := []byte(content)
+			formatNote := ""
+			if existed {
+				format := textutil.DetectTextFormat(raw)
+				if format.CRLF {
+					content = textutil.NormalizeNewlines(content, true)
+				} else {
+					content = textutil.NormalizeNewlines(content, false)
+				}
+				switch {
+				case largeExisting:
+					data = []byte(content)
+					formatNote = fmt.Sprintf("（既有文件超过 %dMB，仅读取头部探测编码，已按 UTF-8 写入）", readFileStreamThreshold>>20)
+				case format.Encoding == "latin1":
+					data = []byte(content)
+					formatNote = "（原文件编码无法识别，已按 UTF-8 写入）"
+				default:
+					encoded, encErr := format.Encode(content)
+					if encErr != nil {
+						return synth.NewToolErrorResult(encErr.Error()), nil
+					}
+					data = encoded
+					if format.Encoding != "utf-8" {
+						formatNote = fmt.Sprintf("（保留 %s 编码）", format.Encoding)
+					}
 				}
 			}
 			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			if err := os.WriteFile(abs, data, 0o644); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
-				guard.Files.Record(abs, []byte(content))
+				guard.Files.Record(abs, data)
 			}
 			verb := "已创建"
 			if existed {
 				verb = "已覆盖"
 			}
-			return synth.NewToolResult(fmt.Sprintf("%s %s（%d 字符，%d 行）", verb, security.RelativeDisplay(cwd, abs), len(content), strings.Count(content, "\n")+1)), nil
+			return synth.NewToolResult(fmt.Sprintf("%s %s（%d 字符，%d 行）%s", verb, disp, len(content), strings.Count(content, "\n")+1, formatNote)), nil
 		},
 	}
 }
@@ -403,7 +834,7 @@ func computeEditResult(original, oldStr, newStr string, replaceAll bool) (update
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "edit_file",
-		desc:     "替换文件中的一段文本。精确失败时模糊匹配并检查歧义。",
+		desc:     "替换文件中的一段文本。精确失败时模糊匹配并检查歧义。支持 UTF-16/GBK 等非 UTF-8 文件，写回保留原编码、BOM 与换行风格。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_str","new_str"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -429,17 +860,44 @@ func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			upd, note, errMsg := computeEditResult(string(raw), oldStr, newStr, boolArg(args, "replace_all"))
+			format := textutil.DetectTextFormat(raw)
+			if format.Encoding == "latin1" {
+				// Unknown legacy bytes: keep the raw byte view so untouched
+				// content is preserved exactly.
+				format.Encoding = ""
+			}
+			original := format.Decode(raw)
+			if format.Encoding == "" {
+				original = string(raw)
+			}
+			upd, note, errMsg := computeEditResult(original, oldStr, newStr, boolArg(args, "replace_all"))
 			if errMsg != "" {
 				return synth.NewToolErrorResult(errMsg), nil
 			}
-			if err := os.WriteFile(abs, []byte(upd), 0o644); err != nil {
+			if format.CRLF {
+				upd = textutil.NormalizeNewlines(upd, true)
+			} else if !strings.Contains(original, "\r") {
+				upd = textutil.NormalizeNewlines(upd, false)
+			}
+			out := []byte(upd)
+			encNote := ""
+			if format.Encoding != "" {
+				encoded, encErr := format.Encode(upd)
+				if encErr != nil {
+					return synth.NewToolErrorResult(encErr.Error()), nil
+				}
+				out = encoded
+				if format.Encoding != "utf-8" {
+					encNote = "，" + format.Encoding + " 编码已保留"
+				}
+			}
+			if err := os.WriteFile(abs, out, 0o644); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
-				guard.Files.Record(abs, []byte(upd))
+				guard.Files.Record(abs, out)
 			}
-			return synth.NewToolResult(fmt.Sprintf("已修改 %s（%s）", security.RelativeDisplay(cwd, abs), note)), nil
+			return synth.NewToolResult(fmt.Sprintf("已修改 %s（%s%s）", security.RelativeDisplay(cwd, abs), note, encNote)), nil
 		},
 	}
 }
@@ -633,10 +1091,10 @@ func applyHunks(content string, hunks []patchHunk) (string, error) {
 	return out, nil
 }
 
-func newApplyPatchTool(cwd string) *simpleTool {
+func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "apply_patch",
-		desc:     "按 unified diff 原子修改多个文件/多处位置；任一 hunk 落不了位则整体放弃。",
+		desc:     "按 unified diff 原子修改多个文件/多处位置；任一 hunk 落不了位则整体放弃。改动前会校验目标文件未被外部修改。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"patch":{"type":"string"}},"required":["patch"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -661,6 +1119,11 @@ func newApplyPatchTool(cwd string) *simpleTool {
 					return synth.NewToolErrorResult(err.Error()), nil
 				}
 				rel := security.RelativeDisplay(cwd, abs)
+				if (f.kind == "update" || f.kind == "delete") && guard != nil && guard.Files != nil {
+					if serr := guard.Files.CheckNotStale(abs); serr != nil {
+						return synth.NewToolErrorResult(fmt.Sprintf("%s：%v（未写入任何文件）", rel, serr)), nil
+					}
+				}
 				switch f.kind {
 				case "delete":
 					plan = append(plan, staged{abs: abs, rel: rel, del: true})
@@ -720,6 +1183,14 @@ func newApplyPatchTool(cwd string) *simpleTool {
 					return synth.NewToolErrorResult("写入中途失败，已回滚：" + err.Error()), nil
 				}
 				summary = append(summary, "写入 "+item.rel)
+			}
+			if guard != nil && guard.Files != nil {
+				for _, item := range plan {
+					if item.del {
+						continue
+					}
+					guard.Files.Record(item.abs, []byte(item.content))
+				}
 			}
 			return synth.NewToolResult(strings.Join(summary, "\n")), nil
 		},
@@ -879,68 +1350,421 @@ func newGlobTool(cwd string) *simpleTool {
 	}
 }
 
-func grepWithRipgrep(ctx context.Context, cwd, start, pat, globPat string, limit int) ([]string, bool) {
+const grepMaxRecords = 20000
+
+type grepOptions struct {
+	pattern       string
+	glob          string
+	outputMode    string // files_with_matches | content | count
+	caseSensitive bool
+	context       int
+	multiline     bool
+	offset        int
+	headLimit     int
+}
+
+type grepHit struct {
+	path    string
+	line    int
+	text    string
+	context bool
+}
+
+type grepCount struct {
+	path  string
+	count int
+}
+
+type grepResult struct {
+	hits   []grepHit
+	files  []string
+	counts []grepCount
+}
+
+// rgEvent is one line of ripgrep --json output.
+type rgEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		Path struct {
+			Text string `json:"text"`
+		} `json:"path"`
+		Lines struct {
+			Text string `json:"text"`
+		} `json:"lines"`
+		LineNumber *int `json:"line_number"`
+	} `json:"data"`
+}
+
+func normalizeGrepPath(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	return strings.TrimPrefix(p, "./")
+}
+
+func firstLine(s string) string {
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		return s[:nl]
+	}
+	return s
+}
+
+func parseGrepCountLine(s string) (string, int, bool) {
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s[idx+1:]))
+	if err != nil {
+		return "", 0, false
+	}
+	return s[:idx], n, true
+}
+
+// buildRGArgs assembles the ripgrep invocation for one grep request.
+func buildRGArgs(opts grepOptions, relTarget string) []string {
+	args := []string{"--color=never", "--max-filesize", "2M"}
+	if !opts.caseSensitive {
+		args = append(args, "--ignore-case")
+	}
+	if opts.multiline {
+		args = append(args, "--multiline")
+	}
+	switch opts.outputMode {
+	case "files_with_matches":
+		args = append(args, "--files-with-matches")
+	case "count":
+		args = append(args, "--count-matches")
+	default:
+		// --json gives unambiguous path/line fields; plain output cannot be
+		// parsed reliably when paths or match text contain ':' or '-'.
+		args = append(args, "--json")
+		if opts.context > 0 {
+			args = append(args, "-C", strconv.Itoa(opts.context))
+		}
+	}
+	if opts.glob != "" {
+		args = append(args, "-g", opts.glob)
+	}
+	return append(args, "--", opts.pattern, relTarget)
+}
+
+func grepWithRipgrep(ctx context.Context, cwd, start string, opts grepOptions) (grepResult, bool) {
 	rgBin := lsp.ResolveOnPath("rg", cwd)
 	if rgBin == "" {
-		return nil, false
-	}
-	rgCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	rgArgs := []string{
-		"--line-number", "--no-heading", "--color=never", "--ignore-case",
-		"--max-count", "50", "--max-filesize", "2M",
-	}
-	if globPat != "" {
-		rgArgs = append(rgArgs, "-g", globPat)
+		return grepResult{}, false
 	}
 	relTarget, err := filepath.Rel(cwd, start)
 	if err != nil || relTarget == "" {
 		relTarget = "."
 	}
-	rgArgs = append(rgArgs, "--", pat, relTarget)
-	cmd := exec.CommandContext(rgCtx, rgBin, rgArgs...)
+	rgCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(rgCtx, rgBin, buildRGArgs(opts, relTarget)...)
 	cmd.Dir = cwd
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	err = cmd.Run()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
-			return nil, true
-		}
-		return nil, false
+		return grepResult{}, false
 	}
-	var hits []string
-	for _, rawLine := range strings.Split(strings.TrimRight(stdout.String(), "\r\n"), "\n") {
-		if rawLine == "" {
-			continue
+	if err := cmd.Start(); err != nil {
+		return grepResult{}, false
+	}
+	var res grepResult
+	records := 0
+	capped := false
+	// Stream ripgrep's stdout line by line and stop at grepMaxRecords instead
+	// of buffering an unbounded result set in memory.
+	br := bufio.NewReaderSize(stdout, 64<<10)
+	for {
+		line, rerr := br.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if line != "" {
+			switch opts.outputMode {
+			case "files_with_matches":
+				if p := normalizeGrepPath(line); p != "" {
+					res.files = append(res.files, p)
+					records++
+				}
+			case "count":
+				if p, n, ok := parseGrepCountLine(line); ok {
+					res.counts = append(res.counts, grepCount{path: normalizeGrepPath(p), count: n})
+					records++
+				}
+			default:
+				var ev rgEvent
+				if json.Unmarshal([]byte(line), &ev) == nil && (ev.Type == "match" || ev.Type == "context") && ev.Data.LineNumber != nil {
+					text := strings.TrimSuffix(ev.Data.Lines.Text, "\n")
+					text = strings.TrimSuffix(text, "\r")
+					res.hits = append(res.hits, grepHit{
+						path:    normalizeGrepPath(ev.Data.Path.Text),
+						line:    *ev.Data.LineNumber,
+						text:    strings.TrimSpace(firstLine(text)),
+						context: ev.Type == "context",
+					})
+					records++
+				}
+			}
 		}
-		line := strings.ReplaceAll(rawLine, `\`, "/")
-		line = strings.TrimPrefix(line, "./")
-		if trunc, ok := textutil.TruncateRunes(line, 340); ok {
-			line = trunc
+		if records >= grepMaxRecords {
+			capped = true
+			cancel()
+			break
 		}
-		hits = append(hits, line)
-		if len(hits) >= limit {
+		if rerr != nil {
 			break
 		}
 	}
-	return hits, true
+	werr := cmd.Wait()
+	if capped {
+		return res, true
+	}
+	if werr != nil {
+		if ee, ok := werr.(*exec.ExitError); ok && ee.ExitCode() == 1 {
+			return grepResult{}, true
+		}
+		return grepResult{}, false
+	}
+	return res, true
+}
+
+// grepWithGo is the pure-Go fallback used when ripgrep is unavailable; it must
+// match the ripgrep backend's filtering, ordering and pagination semantics.
+func grepWithGo(ctx context.Context, cwd, start string, opts grepOptions) grepResult {
+	var filter *regexp.Regexp
+	if opts.glob != "" {
+		filter, _ = globToRe(opts.glob)
+	}
+	prefix := ""
+	if !opts.caseSensitive {
+		prefix = "(?i)"
+	}
+	re, err := regexp.Compile(prefix + opts.pattern)
+	if err != nil {
+		return grepResult{}
+	}
+	var res grepResult
+	walkRepo(start, func(abs, rel string) {
+		if ctx.Err() != nil || len(res.hits) >= grepMaxRecords || len(res.files) >= grepMaxRecords || len(res.counts) >= grepMaxRecords {
+			return
+		}
+		if filter != nil && !filter.MatchString(rel) && !filter.MatchString(filepath.Base(abs)) {
+			return
+		}
+		info, err := os.Stat(abs)
+		if err != nil || info.Size() > 2*1024*1024 {
+			return
+		}
+		raw, err := os.ReadFile(abs)
+		if err != nil || security.IsBinary(raw) {
+			return
+		}
+		text := textutil.DecodeTextBytes(raw).Text
+		relCwd := security.RelativeDisplay(cwd, abs)
+		switch opts.outputMode {
+		case "files_with_matches":
+			if re.MatchString(text) {
+				res.files = append(res.files, relCwd)
+			}
+			return
+		case "count":
+			if n := len(re.FindAllString(text, -1)); n > 0 {
+				res.counts = append(res.counts, grepCount{path: relCwd, count: n})
+			}
+			return
+		}
+		lines := strings.Split(text, "\n")
+		if opts.multiline {
+			for _, m := range re.FindAllStringIndex(text, -1) {
+				line := 1 + strings.Count(text[:m[0]], "\n")
+				res.hits = append(res.hits, grepHit{path: relCwd, line: line, text: strings.TrimSpace(firstLine(text[m[0]:m[1]]))})
+				if len(res.hits) >= grepMaxRecords {
+					return
+				}
+			}
+			return
+		}
+		for i, l := range lines {
+			if !re.MatchString(l) {
+				continue
+			}
+			if opts.context > 0 {
+				from := max(0, i-opts.context)
+				to := min(len(lines)-1, i+opts.context)
+				for j := from; j <= to; j++ {
+					res.hits = append(res.hits, grepHit{path: relCwd, line: j + 1, text: strings.TrimSpace(lines[j]), context: j != i})
+				}
+			} else {
+				res.hits = append(res.hits, grepHit{path: relCwd, line: i + 1, text: strings.TrimSpace(l)})
+			}
+			if len(res.hits) >= grepMaxRecords {
+				return
+			}
+		}
+	})
+	return res
+}
+
+func paginateGrep[T any](items []T, offset, limit int) []T {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(items) {
+		return nil
+	}
+	items = items[offset:]
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	return items
+}
+
+func renderGrepResult(cwd string, opts grepOptions, res grepResult) (string, bool) {
+	var lines []string
+	var total int
+	switch opts.outputMode {
+	case "files_with_matches":
+		total = len(res.files)
+		if total == 0 {
+			return "", false
+		}
+		mtimes := make(map[string]time.Time, len(res.files))
+		for _, f := range res.files {
+			if info, err := os.Stat(filepath.Join(cwd, filepath.FromSlash(f))); err == nil {
+				mtimes[f] = info.ModTime()
+			}
+		}
+		sort.SliceStable(res.files, func(i, j int) bool {
+			a, b := mtimes[res.files[i]], mtimes[res.files[j]]
+			if a.Equal(b) {
+				return res.files[i] < res.files[j]
+			}
+			return a.After(b)
+		})
+		for _, f := range paginateGrep(res.files, opts.offset, opts.headLimit) {
+			lines = append(lines, f)
+		}
+	case "count":
+		total = len(res.counts)
+		if total == 0 {
+			return "", false
+		}
+		sort.SliceStable(res.counts, func(i, j int) bool { return res.counts[i].path < res.counts[j].path })
+		for _, c := range paginateGrep(res.counts, opts.offset, opts.headLimit) {
+			lines = append(lines, fmt.Sprintf("%s:%d", c.path, c.count))
+		}
+	default:
+		// Dedupe by (path, line): a line can show up as context in one match
+		// block and as a match itself in another, and the match must win.
+		index := map[string]int{}
+		hits := make([]grepHit, 0, len(res.hits))
+		for _, h := range res.hits {
+			key := fmt.Sprintf("%s\x00%d", h.path, h.line)
+			if at, ok := index[key]; ok {
+				if hits[at].context && !h.context {
+					hits[at] = h
+				}
+				continue
+			}
+			index[key] = len(hits)
+			hits = append(hits, h)
+		}
+		total = len(hits)
+		if total == 0 {
+			return "", false
+		}
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].path != hits[j].path {
+				return hits[i].path < hits[j].path
+			}
+			return hits[i].line < hits[j].line
+		})
+		for _, h := range paginateGrep(hits, opts.offset, opts.headLimit) {
+			txt := h.text
+			if trunc, ok := textutil.TruncateRunes(txt, 340); ok {
+				txt = trunc
+			}
+			if h.context {
+				lines = append(lines, fmt.Sprintf("%s-%d- %s", h.path, h.line, txt))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s:%d: %s", h.path, h.line, txt))
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return fmt.Sprintf("offset=%d 超出结果总数 %d，没有更多结果", opts.offset, total), true
+	}
+	out := strings.Join(lines, "\n")
+	shown := len(lines)
+	if total > opts.offset+shown {
+		out += fmt.Sprintf("\n… 还有 %d 项，可用 offset=%d 继续（head_limit=%d）", total-opts.offset-shown, opts.offset+shown, opts.headLimit)
+	}
+	return out, true
 }
 
 func newGrepTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "grep",
-		desc:     "在文件中按正则表达式搜索内容（优先使用 ripgrep 并自动遵循 .gitignore），输出 路径:行号:内容。",
+		desc:     "按正则表达式搜索文件内容（优先用 ripgrep 并遵循 .gitignore）。output_mode：content（默认，返回 路径:行号:内容）、files_with_matches（仅路径，按修改时间排序）、count（每文件匹配数）；支持 case_sensitive/context/multiline/offset/head_limit。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}`),
+		params: json.RawMessage(`{"type":"object","properties":{
+			"pattern":{"type":"string"},
+			"path":{"type":"string"},
+			"glob":{"type":"string"},
+			"output_mode":{"type":"string","enum":["content","files_with_matches","count"]},
+			"case_sensitive":{"type":"boolean"},
+			"context":{"type":"integer"},
+			"multiline":{"type":"boolean"},
+			"offset":{"type":"integer"},
+			"head_limit":{"type":"integer"},
+			"limit":{"type":"integer"}
+		},"required":["pattern"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			pat, _ := strArg(args, "pattern")
 			if pat == "" {
 				return synth.NewToolErrorResult("缺少 pattern 参数"), nil
 			}
-			re, err := regexp.Compile("(?i)" + pat)
-			if err != nil {
+			globPat, _ := strArg(args, "glob")
+			mode, _ := strArg(args, "output_mode")
+			if mode == "" {
+				mode = "content"
+			}
+			switch mode {
+			case "content", "files_with_matches", "count":
+			default:
+				return synth.NewToolErrorResult("output_mode 必须是 content、files_with_matches 或 count"), nil
+			}
+			opts := grepOptions{
+				pattern:       pat,
+				glob:          globPat,
+				outputMode:    mode,
+				caseSensitive: boolArg(args, "case_sensitive"),
+				context:       intArg(args, "context", 0),
+				multiline:     boolArg(args, "multiline"),
+				offset:        intArg(args, "offset", 0),
+			}
+			if opts.context < 0 {
+				opts.context = 0
+			} else if opts.context > 20 {
+				opts.context = 20
+			}
+			if opts.offset < 0 {
+				opts.offset = 0
+			}
+			headLimit := intArg(args, "head_limit", 0)
+			if headLimit <= 0 {
+				headLimit = intArg(args, "limit", 100)
+			}
+			if headLimit < 1 {
+				headLimit = 1
+			} else if headLimit > 500 {
+				headLimit = 500
+			}
+			opts.headLimit = headLimit
+			prefix := ""
+			if !opts.caseSensitive {
+				prefix = "(?i)"
+			}
+			if _, err := regexp.Compile(prefix + pat); err != nil {
 				return synth.NewToolErrorResult("无效正则：" + err.Error()), nil
 			}
 			base, _ := strArg(args, "path")
@@ -951,54 +1775,15 @@ func newGrepTool(cwd string, guard *Guard) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			globPat, _ := strArg(args, "glob")
-			limit := intArg(args, "limit", 100)
-			if limit < 1 {
-				limit = 1
-			} else if limit > 500 {
-				limit = 500
-			}
 
-			hits, usedRG := grepWithRipgrep(ctx, cwd, start, pat, globPat, limit)
+			res, usedRG := grepWithRipgrep(ctx, cwd, start, opts)
 			if !usedRG {
-				var filter *regexp.Regexp
-				if globPat != "" {
-					filter, _ = globToRe(globPat)
-				}
-				walkRepo(start, func(abs, rel string) {
-					if len(hits) >= limit {
-						return
-					}
-					if filter != nil && !filter.MatchString(rel) && !filter.MatchString(filepath.Base(abs)) {
-						return
-					}
-					info, err := os.Stat(abs)
-					if err != nil || info.Size() > 512*1024 {
-						return
-					}
-					raw, err := os.ReadFile(abs)
-					if err != nil || security.IsBinary(raw) {
-						return
-					}
-					relCwd := security.RelativeDisplay(cwd, abs)
-					for i, line := range strings.Split(string(raw), "\n") {
-						if len(hits) >= limit {
-							break
-						}
-						if re.MatchString(line) {
-							txt := strings.TrimSpace(line)
-							if trunc, ok := textutil.TruncateRunes(txt, 300); ok {
-								txt = trunc
-							}
-							hits = append(hits, fmt.Sprintf("%s:%d: %s", relCwd, i+1, txt))
-						}
-					}
-				})
+				res = grepWithGo(ctx, cwd, start, opts)
 			}
-			if len(hits) == 0 {
+			joined, found := renderGrepResult(cwd, opts, res)
+			if !found {
 				return synth.NewToolResult("没有匹配结果"), nil
 			}
-			joined := strings.Join(hits, "\n")
 			if guard != nil && guard.Outputs != nil {
 				joined = guard.Outputs.FormatOffloaded("grep", joined, 32000)
 			}
