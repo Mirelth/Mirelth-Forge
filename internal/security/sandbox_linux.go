@@ -3,12 +3,17 @@
 package security
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -148,6 +153,8 @@ func planLandlockSandbox(command string, opts SandboxOptions) SandboxPlan {
 		}
 	}
 	plan.Network = opts.Network
+	plan.Seccomp = spec.Seccomp
+	plan.EgressProxy = spec.EgressProxy
 	return plan
 }
 
@@ -158,33 +165,152 @@ func planRestrictedTokenSandbox(string, SandboxOptions) SandboxPlan {
 	}
 }
 
-// applySandboxAndExec runs inside the re-exec'd wrapper: it applies the
-// Landlock rules to the calling thread and replaces it with the target command.
-// Any failure is fatal so the command never runs unrestricted.
+// applySandboxAndExec runs inside the re-exec'd wrapper: it starts the egress
+// proxy (unrestricted), applies the Landlock rules and the seccomp filter to the
+// calling thread, then replaces it with the target command. Any failure is fatal
+// so the command never runs with a level weaker than the plan advertised.
 func applySandboxAndExec(spec *sandboxExecSpec) error {
 	runtime.LockOSThread()
-	if spec.Kind != string(SandboxLandlock) {
-		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
-	}
-	abi := landlockABI()
-	if abi < 1 {
-		return fmt.Errorf("Landlock 不可用（ABI 探测失败）")
-	}
-	if err := landlockApply(spec, abi); err != nil {
-		return err
-	}
 	if len(spec.Argv) == 0 || spec.Argv[0] == "" {
 		return fmt.Errorf("缺少目标命令")
 	}
-	return syscall.Exec(spec.Argv[0], spec.Argv, os.Environ())
+	proxyPort := 0
+	switch spec.Kind {
+	case string(SandboxLandlock):
+		abi := landlockABI()
+		if abi < 1 {
+			return fmt.Errorf("Landlock 不可用（ABI 探测失败）")
+		}
+		port, err := startEgressProxy(spec)
+		if err != nil {
+			return err
+		}
+		proxyPort = port
+		if err := landlockApply(spec, abi, proxyPort); err != nil {
+			return err
+		}
+	case sandboxSpecSeccompOnly:
+		// Inside bwrap: mount/namespace isolation is already in place, only the
+		// syscall deny list is added.
+	default:
+		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
+	}
+	if spec.Seccomp {
+		filterSpec, err := seccompFilterSpecForRuntime(spec.SeccompBlockUDP)
+		if err != nil {
+			return err
+		}
+		if err := applySeccompFilter(filterSpec); err != nil {
+			return fmt.Errorf("seccomp-bpf 过滤应用失败：%w", err)
+		}
+	}
+	env := os.Environ()
+	if spec.EgressProxy && proxyPort > 0 {
+		env = mergeEnvOverrides(env, egressProxyEnv(net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))))
+	}
+	return syscall.Exec(spec.Argv[0], spec.Argv, env)
 }
 
-func landlockApply(spec *sandboxExecSpec, abi int) error {
-	mask := landlockFSMask(abi)
-	attr := landlockRulesetAttr{HandledAccessFS: mask}
-	if !spec.Network {
-		attr.HandledAccessNet = landlockNetMask(abi)
+// egressProxyKeepAlive holds the write end of the proxy's stdin pipe. The pipe
+// must stay open across syscall.Exec so the proxy sees EOF (and exits) only when
+// the sandboxed command and its children are gone; keeping the *os.File
+// reachable also stops the garbage collector from closing it early.
+var egressProxyKeepAlive *os.File
+
+// startEgressProxy spawns the loopback proxy before any restriction is applied,
+// so the proxy itself keeps unrestricted network access. It returns the bound
+// port, or 0 when the spec asks for no proxy.
+func startEgressProxy(spec *sandboxExecSpec) (int, error) {
+	if !spec.EgressProxy {
+		return 0, nil
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, fmt.Errorf("无法定位出口代理可执行文件：%w", err)
+	}
+	encoded, err := encodeEgressProxyConfig(egressProxyConfig{Allow: spec.EgressAllow})
+	if err != nil {
+		return 0, err
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return 0, fmt.Errorf("创建出口代理生命周期管道失败：%w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		return 0, fmt.Errorf("创建出口代理地址管道失败：%w", err)
+	}
+	cmd := exec.Command(exe, egressProxyArg, encoded)
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		stdoutR.Close()
+		stdoutW.Close()
+		return 0, fmt.Errorf("无法启动出口代理：%w", err)
+	}
+	stdinR.Close()
+	stdoutW.Close()
+	// Clear close-on-exec: the sandboxed command inherits the write end, and the
+	// proxy exits on EOF once every holder is gone.
+	if _, err := unix.FcntlInt(stdinW.Fd(), unix.F_SETFD, 0); err != nil {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		stdoutR.Close()
+		return 0, fmt.Errorf("出口代理生命周期句柄设置失败：%w", err)
+	}
+	addr, err := readEgressProxyAddr(stdoutR)
+	stdoutR.Close()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		return 0, err
+	}
+	_, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		return 0, fmt.Errorf("出口代理返回的地址无效（%q）：%w", addr, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		_ = cmd.Process.Kill()
+		stdinW.Close()
+		return 0, fmt.Errorf("出口代理返回的端口无效（%q）", addr)
+	}
+	egressProxyKeepAlive = stdinW
+	go func() { _ = cmd.Wait() }()
+	return port, nil
+}
+
+// readEgressProxyAddr waits for the helper to print its loopback address. The
+// deadline keeps a broken helper from stalling the command forever.
+func readEgressProxyAddr(f *os.File) (string, error) {
+	_ = f.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReader(f).ReadString('\n')
+	if err != nil {
+		return "", fmt.Errorf("出口代理未就绪：%w", err)
+	}
+	addr := strings.TrimSpace(line)
+	if addr == "" {
+		return "", fmt.Errorf("出口代理未返回监听地址")
+	}
+	return addr, nil
+}
+
+// landlockApply builds and enforces the ruleset. When the egress proxy is
+// active, TCP connect is handled (even if the caller allowed network) and the
+// only permitted destination is the proxy port: that is what makes the proxy
+// mandatory instead of advisory.
+func landlockApply(spec *sandboxExecSpec, abi int, proxyPort int) error {
+	mask := landlockFSMask(abi)
+	netMask := landlockNetHandledMask(*spec, abi)
+	attr := landlockRulesetAttr{HandledAccessFS: mask, HandledAccessNet: netMask}
 	rulesetFD, err := landlockCreateRuleset(&attr, landlockRulesetAttrSize(abi))
 	if err != nil {
 		return fmt.Errorf("landlock_create_ruleset 失败：%w", err)
@@ -209,5 +335,21 @@ func landlockApply(spec *sandboxExecSpec, abi int) error {
 	for _, file := range files {
 		_ = landlockAddPathRule(rulesetFD, file, landlockReadRights(mask))
 	}
+	if netMask != 0 && spec.EgressProxy {
+		if proxyPort <= 0 {
+			return fmt.Errorf("出口代理端口缺失，拒绝在未放行代理的状态下运行")
+		}
+		if err := landlockAddNetPortRule(rulesetFD, landlockAccessNetConnectTCP, proxyPort); err != nil {
+			return fmt.Errorf("landlock_add_rule(TCP 代理端口 %d) 失败：%w", proxyPort, err)
+		}
+	}
 	return landlockRestrictSelf(rulesetFD)
+}
+
+func landlockAddNetPortRule(rulesetFD int, access uint64, port int) error {
+	attr := landlockNetPortAttr{AllowedAccess: access, Port: uint64(port)}
+	if _, _, errno := syscall.Syscall6(sysLandlockAddRule, uintptr(rulesetFD), landlockRuleNetPort, uintptr(unsafe.Pointer(&attr)), 0, 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
 }

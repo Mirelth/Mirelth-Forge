@@ -11,6 +11,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 )
 
@@ -49,6 +50,9 @@ func run(args []string) int {
 		return exitCode
 	}
 	ov := opts.ov
+	// The sandbox egress allowlist is process-wide: the TUI badge, the tool
+	// descriptions and every sandbox plan read the same value.
+	security.SetEgressAllowlist(opts.sandboxEgress)
 
 	logCleanup, logErr := runtime.ConfigureLogging(opts.debugLogPath)
 	if logErr != nil {

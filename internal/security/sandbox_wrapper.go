@@ -25,7 +25,22 @@ type sandboxExecSpec struct {
 	DenyDirs  []string `json:"denyDirs,omitempty"`
 	DenyFiles []string `json:"denyFiles,omitempty"`
 	Network   bool     `json:"network,omitempty"`
+	// Seccomp installs the seccomp-bpf deny list right before exec. It is only
+	// set when the plan-time probe proved this host accepts the filter.
+	Seccomp bool `json:"seccomp,omitempty"`
+	// SeccompBlockUDP additionally denies AF_INET/AF_INET6 datagram sockets so
+	// the egress proxy cannot be bypassed over UDP.
+	SeccompBlockUDP bool `json:"seccompBlockUDP,omitempty"`
+	// EgressProxy starts the loopback HTTP/SOCKS proxy and injects its address
+	// through the proxy environment variables.
+	EgressProxy bool `json:"egressProxy,omitempty"`
+	// EgressAllow is the proxy allowlist (host[:port], "*.domain" wildcards).
+	EgressAllow []string `json:"egressAllow,omitempty"`
 }
+
+// sandboxSpecSeccompOnly is the wrapper kind used inside bwrap: namespaces and
+// bind mounts already confine the command, only the syscall filter is added.
+const sandboxSpecSeccompOnly = "seccomp"
 
 func encodeSandboxExecSpec(spec sandboxExecSpec) (string, error) {
 	raw, err := json.Marshal(spec)
@@ -122,9 +137,25 @@ func ParsePosixSingleQuotedArgv(command string) ([]string, bool) {
 	return argv, true
 }
 
-// init installs the wrapper entry point. It fires only when argv[1] is the
-// marker, so normal forge startup is untouched.
+// init installs the wrapper entry points. They fire only when argv[1] is one
+// of the markers, so normal forge startup is untouched.
 func init() {
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case sandboxProbeArg:
+			if err := probeSandboxSeccomp(); err != nil {
+				fmt.Fprintf(os.Stderr, "[sandbox] seccomp 探测失败：%v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case egressProxyArg:
+			if len(os.Args) < 3 {
+				fmt.Fprintln(os.Stderr, "[egress] 缺少代理配置")
+				os.Exit(125)
+			}
+			os.Exit(runEgressProxyHelper(os.Args[2]))
+		}
+	}
 	if len(os.Args) >= 3 && os.Args[1] == sandboxWrapperArg {
 		spec, err := decodeSandboxExecSpec(os.Args[2])
 		if err != nil {
