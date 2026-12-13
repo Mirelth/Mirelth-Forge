@@ -438,3 +438,24 @@ func TestLandlockNetHandledMask(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxStatusLabelForLayers(t *testing.T) {
+	cases := []struct {
+		kind    SandboxKind
+		seccomp bool
+		want    string
+	}{
+		{SandboxBubblewrap, false, "bwrap+net-off"},
+		{SandboxBubblewrap, true, "bwrap+net-off+seccomp"},
+		{SandboxLandlock, false, "landlock+egress"},
+		{SandboxLandlock, true, "landlock+seccomp+egress"},
+		{SandboxSeatbelt, false, "seatbelt"},
+		{SandboxRestrictedToken, true, "restricted-token"},
+		{SandboxUnsupported, false, "unsupported"},
+	}
+	for _, tc := range cases {
+		if got := sandboxStatusLabelFor(tc.kind, tc.seccomp); got != tc.want {
+			t.Errorf("%s seccomp=%v: label=%q, want %q", tc.kind, tc.seccomp, got, tc.want)
+		}
+	}
+}

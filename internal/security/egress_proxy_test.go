@@ -2,6 +2,7 @@ package security
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -408,5 +409,141 @@ func TestEgressProxyHelperLifecycle(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("helper did not exit after stdin closed (deadline %s)", deadline.Format(time.RFC3339))
+	}
+}
+
+// startEchoServer runs a raw TCP echo server so tunnel tests can prove that
+// bytes sent before the tunnel is ready still reach the upstream.
+func startEchoServer(t *testing.T) (string, int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+	host, portText, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	return host, port, func() { _ = ln.Close() }
+}
+
+func TestEgressProxyConnectPreservesEarlyBytes(t *testing.T) {
+	host, port, stopEcho := startEchoServer(t)
+	defer stopEcho()
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	addr, stopProxy := startTestProxy(t, []string{target})
+	defer stopProxy()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	payload := []byte("EARLY-TLS-HELLO")
+	// The CONNECT request and the first payload arrive in one write, which is
+	// what a pipelining client does. The proxy's bufio.Reader holds the payload
+	// after http.ReadRequest, so it must be replayed into the tunnel.
+	request := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	if _, err := conn.Write(append([]byte(request), payload...)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	status, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200") {
+		t.Fatalf("CONNECT status=%q err=%v", status, err)
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("CONNECT header terminator: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil {
+		t.Fatalf("early tunnel bytes were lost: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo=%q, want %q", got, payload)
+	}
+}
+
+func TestEgressProxySOCKS5PreservesEarlyBytes(t *testing.T) {
+	host, port, stopEcho := startEchoServer(t)
+	defer stopEcho()
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	addr, stopProxy := startTestProxy(t, []string{target})
+	defer stopProxy()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	payload := []byte("EARLY-SOCKS-PAYLOAD")
+	// Greeting, request and the first payload go out together so the payload is
+	// already sitting in the proxy's buffered reader when the tunnel starts.
+	request := []byte{0x05, 0x01, 0x00}
+	request = append(request, 0x05, 0x01, 0x00, 0x03, byte(len(host)))
+	request = append(request, host...)
+	request = append(request, byte(port>>8), byte(port&0xff))
+	request = append(request, payload...)
+	if _, err := conn.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(reader, method); err != nil || method[0] != 0x05 || method[1] != 0x00 {
+		t.Fatalf("method reply=%v err=%v", method, err)
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil || head[1] != 0x00 {
+		t.Fatalf("CONNECT reply=%v err=%v", head, err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 6)); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil {
+		t.Fatalf("early tunnel bytes were lost: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo=%q, want %q", got, payload)
+	}
+}
+
+func TestEgressProxySOCKS5RejectsMissingNoAuth(t *testing.T) {
+	addr, stop := startTestProxy(t, nil)
+	defer stop()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// The client offers only username/password (0x02); the proxy has no auth
+	// method to select and must answer 0xFF.
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("method reply: %v", err)
+	}
+	if reply[0] != 0x05 || reply[1] != 0xFF {
+		t.Fatalf("method reply=%v, want 05 ff", reply)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("connection must close after refusing every method")
 	}
 }

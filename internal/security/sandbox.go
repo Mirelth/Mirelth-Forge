@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -207,19 +206,30 @@ var (
 
 // SandboxStatusLabel renders the level shown in the TUI: the mechanism plus the
 // default network policy (commands request network explicitly; the default is
-// denied). Levels that cannot mediate the whole network say so by omitting the
-// suffix: Landlock only restricts TCP, so it never renders as net-off.
+// denied) and every layer that really applies. Levels that cannot mediate the
+// whole network say so by omitting the suffix: Landlock only restricts TCP, so
+// it never renders as net-off.
 func SandboxStatusLabel() string {
-	switch kind := DetectSandbox(); kind {
+	return sandboxStatusLabelFor(DetectSandbox(), seccompFilterAvailable())
+}
+
+// sandboxStatusLabelFor builds the badge for one detected kind. seccomp is a
+// parameter so the label logic stays testable without a probe.
+func sandboxStatusLabelFor(kind SandboxKind, seccomp bool) string {
+	switch kind {
 	case SandboxBubblewrap:
-		return "bwrap+net-off"
+		parts := []string{"bwrap", "net-off"}
+		if seccomp {
+			parts = append(parts, "seccomp")
+		}
+		return strings.Join(parts, "+")
 	case SandboxLandlock:
 		// Landlock mediates TCP only; UDP stays open on every ABI, so the status
 		// must not claim a network-off level. seccomp and the egress proxy are
 		// the layers that close the remaining gaps, and both are listed so the
 		// badge reflects what actually runs.
 		parts := []string{"landlock"}
-		if seccompFilterAvailable() {
+		if seccomp {
 			parts = append(parts, "seccomp")
 		}
 		parts = append(parts, "egress")
@@ -963,14 +973,6 @@ func seccompNoteText(blockDatagram bool) string {
 // filter is the only reliable capability check: the kernel config and the
 // container's own seccomp policy both decide it.
 const sandboxProbeArg = "__forge-sandbox-probe"
-
-// errSeccompUnsupported marks hosts that cannot install a seccomp filter.
-var errSeccompUnsupported = errors.New("当前平台不支持 seccomp-bpf")
-
-// probeSandboxSeccomp is replaced by the Linux build at init time and reports
-// whether this host accepts the real filter. The default keeps non-Linux hosts
-// honest: they never claim the level.
-var probeSandboxSeccomp = func() error { return errSeccompUnsupported }
 
 var (
 	seccompProbeOnce sync.Once

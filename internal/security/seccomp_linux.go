@@ -124,12 +124,13 @@ func applySeccompFilter(spec seccompFilterSpec) error {
 	return nil
 }
 
-func init() {
-	probeSandboxSeccomp = func() error {
-		spec, err := seccompFilterSpecForRuntime(false)
-		if err != nil {
-			return err
-		}
-		return applySeccompFilter(spec)
+// probeSandboxSeccomp reports whether this host accepts the real filter by
+// installing it in the throwaway probe child. It is dispatched by build tag, so
+// no package init ordering can substitute a stub on Linux.
+func probeSandboxSeccomp() error {
+	spec, err := seccompFilterSpecForRuntime(false)
+	if err != nil {
+		return err
 	}
+	return applySeccompFilter(spec)
 }

@@ -166,3 +166,23 @@ func TestSandboxExecSpecRoundTripWithLayers(t *testing.T) {
 		t.Fatalf("round trip mismatch: %+v vs %+v", *decoded, spec)
 	}
 }
+
+// TestSandboxProbeExitsZeroOnSupportedKernel re-execs the binary with the probe
+// marker and requires exit 0. It deliberately does not consult
+// seccompFilterAvailable(): that helper is what this test guards, so skipping on
+// it would hide exactly the regression it is meant to catch (a stub winning over
+// the Linux implementation through package init ordering).
+func TestSandboxProbeExitsZeroOnSupportedKernel(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Skipf("no executable: %v", err)
+	}
+	out, runErr := exec.Command(exe, sandboxProbeArg).CombinedOutput()
+	if runErr == nil {
+		return
+	}
+	if strings.Contains(string(out), "当前平台不支持 seccomp-bpf") {
+		t.Fatalf("Linux probe reached the non-Linux stub: %v\n%s", runErr, out)
+	}
+	t.Skipf("seccomp 在当前内核/容器中不可用（探测如实失败）：%v\n%s", runErr, out)
+}

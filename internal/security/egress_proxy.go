@@ -385,7 +385,7 @@ func (p *egressProxy) handleHTTP(conn net.Conn, reader *bufio.Reader) {
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		relayBoth(conn, upstream)
+		relayTunnel(conn, reader, upstream)
 		return
 	}
 	if req.URL == nil || req.URL.Host == "" {
@@ -434,6 +434,12 @@ func (p *egressProxy) handleSOCKS5(conn net.Conn, reader *bufio.Reader) {
 	}
 	methods := make([]byte, int(header[1]))
 	if _, err := io.ReadFull(reader, methods); err != nil {
+		return
+	}
+	// Only the no-auth method is offered; if the client did not ask for it,
+	// answer 0xFF (no acceptable methods) instead of silently picking one.
+	if !containsByte(methods, 0x00) {
+		_, _ = conn.Write([]byte{0x05, 0xFF})
 		return
 	}
 	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
@@ -497,7 +503,7 @@ func (p *egressProxy) handleSOCKS5(conn net.Conn, reader *bufio.Reader) {
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
-	relayBoth(conn, upstream)
+	relayTunnel(conn, reader, upstream)
 }
 
 // dialTarget resolves a host once and dials the resolved address, so the
@@ -542,19 +548,32 @@ func splitEgressTarget(primary, fallback string, defaultPort int) (string, int) 
 	return normalizeEgressHost(host), port
 }
 
-func relayBoth(a, b net.Conn) {
+// relayTunnel forwards a tunnel in both directions. buffered holds bytes the
+// client sent together with its handshake; they must be replayed ahead of the
+// socket or the first payload (a pipelined request, a TLS ClientHello, ...) is
+// silently dropped.
+func relayTunnel(client net.Conn, buffered *bufio.Reader, upstream net.Conn) {
 	done := make(chan struct{}, 2)
-	copyTo := func(dst, src net.Conn) {
+	copyTo := func(dst net.Conn, src io.Reader) {
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}
-	go copyTo(a, b)
-	go copyTo(b, a)
+	go copyTo(upstream, io.MultiReader(buffered, client))
+	go copyTo(client, upstream)
 	<-done
 	<-done
+}
+
+func containsByte(haystack []byte, want byte) bool {
+	for _, b := range haystack {
+		if b == want {
+			return true
+		}
+	}
+	return false
 }
 
 func writeEgressStatus(w io.Writer, code int) {
