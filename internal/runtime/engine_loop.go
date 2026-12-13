@@ -257,7 +257,7 @@ func (e *Engine) RunTurn(
 		return nil, err
 	}
 	if reminder := e.planModeReminder(); reminder != "" {
-		msg.Content = reminder + "\n\n" + msg.Content
+		injectPlanReminder(&msg, reminder)
 	}
 	if goal := e.Guard.Goal(); goal != "" {
 		msg.Content = "<session-goal>\n" + goal + "\n</session-goal>\n完成前请调用 goal(action=\"check\") 做独立达成判定。\n\n" + msg.Content
@@ -463,6 +463,7 @@ func (e *Engine) RunTurn(
 			Refs:       refs,
 			Truncated:  true,
 			Reason:     textutil.SanitizeFmtArtifacts(streamErr.Error()),
+			Mode:       e.Cfg.Mode,
 		}, sanitizeTurnError(streamErr)
 	}
 
@@ -529,6 +530,7 @@ func (e *Engine) RunTurn(
 		Trajectory: traj,
 		Warnings:   warnings,
 		Refs:       refs,
+		Mode:       e.Cfg.Mode,
 	}
 	if cont := e.autoContinueGoal(ctx, onToken, onThought, onTool); cont != nil {
 		out.Answer = strings.TrimSpace(out.Answer + "\n\n" + cont.Answer)
@@ -538,6 +540,29 @@ func (e *Engine) RunTurn(
 		out.Reason = cont.Reason
 	}
 	return out, nil
+}
+
+// injectPlanReminder prepends the Plan-mode reminder to both the plain content
+// and the first text part. Image-only turns are executed from ContentParts by
+// runMultimodalTurn, so updating Content alone would silently drop the
+// persisted <current-plan> context.
+func injectPlanReminder(msg *synth.Message, reminder string) {
+	if msg == nil || reminder == "" {
+		return
+	}
+	msg.Content = reminder + "\n\n" + msg.Content
+	for i := range msg.ContentParts {
+		if msg.ContentParts[i].Type == string(synth.ContentTypeText) {
+			msg.ContentParts[i].Text = reminder + "\n\n" + msg.ContentParts[i].Text
+			return
+		}
+	}
+	if len(msg.ContentParts) > 0 {
+		msg.ContentParts = append([]synth.ContentPart{{
+			Type: string(synth.ContentTypeText),
+			Text: reminder,
+		}}, msg.ContentParts...)
+	}
 }
 
 // planModeReminder re-injects the Plan workflow on every Plan-mode turn. It

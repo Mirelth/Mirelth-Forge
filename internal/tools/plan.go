@@ -118,7 +118,7 @@ func (s *PlanStore) Save(summary, plan string) error {
 		body = summary
 	}
 	var content string
-	if summary != "" && summary != body {
+	if summary != "" && summary != body && !strings.HasPrefix(body, summary) {
 		content = summary + "\n\n" + body
 	} else {
 		content = body

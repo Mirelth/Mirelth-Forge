@@ -213,7 +213,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			Decision: "plan_blocked", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
 		})
 		return synth.NewToolErrorResult(fmt.Sprintf(
-			"当前处于 Plan（只读规划）模式，禁止执行写操作或有副作用命令 %s。请先向用户说明计划，并让用户执行 /build 切换到 Build 模式后再修改。",
+			"当前处于 Plan（只读规划）模式，禁止执行写操作或有副作用命令 %s。请先调用 exit_plan_mode 提交分步计划并请求用户批准；批准后会自动切换到 Build 模式执行。",
 			name,
 		)), nil
 	}

@@ -82,6 +82,25 @@ func TestPlanStoreSaveLoadAndDecision(t *testing.T) {
 	}
 }
 
+func TestPlanStoreSaveDoesNotDuplicateSummary(t *testing.T) {
+	store := NewPlanStore(t.TempDir(), "sess-1")
+	summary := "迁移到新 API"
+	plan := summary + "\n\n1. 修改 a.go\n2. 运行 go test"
+	if err := store.Save(summary, plan); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	raw, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := strings.Count(raw, summary); got != 1 {
+		t.Fatalf("summary repeated %d times:\n%s", got, raw)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(raw), summary) || !strings.Contains(raw, "1. 修改 a.go") {
+		t.Fatalf("unexpected plan content:\n%s", raw)
+	}
+}
+
 func TestExitPlanModeToolPersistsAndSwitchesToBuild(t *testing.T) {
 	cfg := newPlanTestConfig(t)
 	var gotReq AskUserRequest

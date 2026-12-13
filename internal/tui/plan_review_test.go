@@ -63,3 +63,29 @@ func TestTUIPlanReviewReviseNotice(t *testing.T) {
 		t.Fatalf("rejection notice missing: %+v", m.Entries)
 	}
 }
+
+func TestTUIPlanReviewFreeTextRevision(t *testing.T) {
+	m, reply := setupAskUserPrompt(t, planReviewRequest())
+	for _, r := range "先补测试" {
+		pressAskUserKey(t, m, KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	pressAskUserKey(t, m, KeyEvent{Kind: KeyEnter})
+
+	got := receiveAskUserReply(t, reply)
+	if got.err != nil {
+		t.Fatalf("err = %v", got.err)
+	}
+	if !got.resp.FreeText || got.resp.Answer != "先补测试" || got.resp.SelectedIndex != -1 {
+		t.Fatalf("response = %+v", got.resp)
+	}
+	if tools.PlanReviewApproved(planReviewRequest(), got.resp) {
+		t.Fatalf("free-text feedback must not approve the plan: %+v", got.resp)
+	}
+	if len(m.Entries) == 0 {
+		t.Fatal("missing revision notice")
+	}
+	body := m.Entries[len(m.Entries)-1].Body
+	if !strings.Contains(body, "Plan 未批准") || !strings.Contains(body, "先补测试") {
+		t.Fatalf("revision notice = %q", body)
+	}
+}

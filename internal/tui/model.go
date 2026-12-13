@@ -96,7 +96,12 @@ type Model struct {
 	StreamThought string
 	Streaming     bool
 	SpinnerIdx    int
-	ShowThoughts  bool
+	// Mode is the UI-owned snapshot used by paint and the idle gate. It is only
+	// mutated on the event-loop goroutine: initialized from the engine once,
+	// refreshed from TurnOutput.Mode after a turn, and updated by idle slash or
+	// shortcut mode switches. It must never be read from eng.Cfg concurrently.
+	Mode         config.Mode
+	ShowThoughts bool
 	// ShowToolOutput expands every long tool output in the transcript; false
 	// keeps them folded to a summary plus head/tail lines.
 	ShowToolOutput bool

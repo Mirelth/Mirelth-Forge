@@ -496,4 +496,8 @@ type TurnOutput struct {
 	Refs       []fctx.ResolvedRef
 	Truncated  bool   // turn ended early (error, cancel, max turns)
 	Reason     string // sanitized user-facing reason when Truncated is true
+	// Mode is the effective mode when the turn finished. Frontends that keep
+	// their own mode snapshot (the TUI) use it to observe exit_plan_mode
+	// switching to Build without reading Config concurrently from a paint loop.
+	Mode config.Mode
 }
