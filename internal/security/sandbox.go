@@ -32,6 +32,11 @@ const (
 	// write-restricted token plus a per-user capability SID granted on the
 	// writable roots. Writes outside cwd/temp are denied by the ACL check.
 	SandboxRestrictedToken SandboxKind = "restricted-token"
+	// SandboxAppContainer is the Windows read/write/network isolation level: a
+	// per-user AppContainer token (no user SID, so the user's sensitive
+	// directories are unreadable) with ACL grants for the workspace and, unless
+	// internetClient is granted, no network at all.
+	SandboxAppContainer SandboxKind = "appcontainer"
 	// SandboxJobObject only cleans up the process tree; it isolates nothing.
 	SandboxJobObject   SandboxKind = "jobobject-only"
 	SandboxUnsupported SandboxKind = "unsupported"
@@ -76,6 +81,11 @@ func (p SandboxPlan) HasRealIsolation() bool {
 		return p.File != ""
 	case SandboxLandlock:
 		return p.File != "" && landlockApprovalFree(landlockABI(), p.Network)
+	case SandboxAppContainer:
+		// Reads, writes and (without internetClient) the network are enforced by
+		// the token. A caller that explicitly allowed the network removed the
+		// network part on purpose, exactly like the Landlock network=true path.
+		return p.File != ""
 	}
 	return false
 }
@@ -84,7 +94,7 @@ func (p SandboxPlan) HasRealIsolation() bool {
 // a real OS mechanism (seatbelt/bwrap/landlock rules, or the Windows token ACL).
 func (p SandboxPlan) WriteIsolated() bool {
 	switch p.Kind {
-	case SandboxSeatbelt, SandboxBubblewrap, SandboxLandlock, SandboxRestrictedToken:
+	case SandboxSeatbelt, SandboxBubblewrap, SandboxLandlock, SandboxRestrictedToken, SandboxAppContainer:
 		return p.File != ""
 	}
 	return false
@@ -111,6 +121,15 @@ func (p SandboxPlan) Label() string {
 		}
 		if p.EgressProxy {
 			parts = append(parts, "egress")
+		}
+		return strings.Join(parts, "+")
+	case SandboxAppContainer:
+		parts := []string{"appcontainer"}
+		if !p.Network {
+			parts = append(parts, "net-off")
+		}
+		if p.EgressProxy {
+			parts = append(parts, "proxy")
 		}
 		return strings.Join(parts, "+")
 	}

@@ -22,6 +22,7 @@ type sandboxExecSpec struct {
 	Kind      string   `json:"kind"`
 	Argv      []string `json:"argv"`
 	Writable  []string `json:"writable,omitempty"`
+	ReadRoots []string `json:"readRoots,omitempty"`
 	DenyDirs  []string `json:"denyDirs,omitempty"`
 	DenyFiles []string `json:"denyFiles,omitempty"`
 	Network   bool     `json:"network,omitempty"`

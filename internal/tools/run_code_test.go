@@ -924,7 +924,7 @@ func TestRunCodeRealPlanBashWindows(t *testing.T) {
 
 func TestRunCodeRealPlanPythonWindows(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Skip("Windows-specific restricted-token check")
+		t.Skip("Windows-specific sandbox check")
 	}
 	py := requirePython(t)
 	cfg := runCodeTestConfig(t, config.ApprovalWrites)
@@ -938,12 +938,28 @@ func TestRunCodeRealPlanPythonWindows(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content, "real-plan-ok") {
 		t.Fatalf("real-plan python script did not run: %+v", res)
 	}
-	if prompts != 1 {
-		t.Fatalf("write-only isolation must keep the approval gate, got %d prompt(s)", prompts)
-	}
 	plan := security.PlanSandbox(runCodeShellCommand([]string{py, "script.py"}), security.SandboxOptions{Cwd: cfg.Cwd})
-	if plan.Kind != security.SandboxRestrictedToken || !plan.WriteIsolated() || plan.HasRealIsolation() {
-		t.Fatalf("python should use the write-isolated token plan: %+v", plan)
+	switch plan.Kind {
+	case security.SandboxAppContainer:
+		// Full read/write/network isolation replaces the approval gate.
+		if prompts != 0 {
+			t.Fatalf("AppContainer isolation must not ask for approval, got %d prompt(s)", prompts)
+		}
+		if !plan.WriteIsolated() || !plan.HasRealIsolation() {
+			t.Fatalf("AppContainer must report real isolation: %+v", plan)
+		}
+		if !strings.Contains(res.Content, "网络默认关闭") {
+			t.Fatalf("result must state the effective network level: %s", res.Content)
+		}
+	case security.SandboxRestrictedToken:
+		if prompts != 1 {
+			t.Fatalf("write-only isolation must keep the approval gate, got %d prompt(s)", prompts)
+		}
+		if !plan.WriteIsolated() || plan.HasRealIsolation() {
+			t.Fatalf("python should use the write-isolated token plan: %+v", plan)
+		}
+	default:
+		t.Fatalf("python plan fell back to %s: %+v", plan.Kind, plan)
 	}
 }
 
@@ -993,10 +1009,19 @@ func TestRunCodeDescriptionCaveatsOnWindows(t *testing.T) {
 		}
 	}
 	if _, err := exec.LookPath("python"); err == nil && strings.Contains(tool.desc, "language=python 在当前平台无法套用") {
-		t.Fatalf("python is write-isolated and must not get a no-isolation caveat: %s", tool.desc)
+		t.Fatalf("python is isolated and must not get a no-isolation caveat: %s", tool.desc)
 	}
-	if !strings.Contains(tool.desc, "部分隔离") {
-		t.Fatalf("native languages should still be described as partially isolated: %s", tool.desc)
+	py := requirePython(t)
+	plan := security.PlanSandbox(runCodeShellCommand([]string{py, "script.py"}), security.SandboxOptions{Cwd: cfg.Cwd})
+	if plan.HasRealIsolation() {
+		if !strings.Contains(tool.desc, "脚本在 OS 沙箱内执行") {
+			t.Fatalf("full isolation must be described as OS-sandboxed: %s", tool.desc)
+		}
+	} else if !strings.Contains(tool.desc, "部分隔离") {
+		t.Fatalf("write-only isolation must be described as partial: %s", tool.desc)
+	}
+	if plan.Note != "" && !strings.Contains(tool.desc, plan.Note) {
+		t.Fatalf("description must carry the real plan note: %s", tool.desc)
 	}
 }
 
