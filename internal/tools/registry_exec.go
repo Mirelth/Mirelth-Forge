@@ -332,7 +332,11 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			preview = fmt.Sprintf("[污点安全升级] 本会话已读取外部不可信数据源（%s），为防间接 Prompt 注入外泄已强制要求人工确认。\n%s", taintSrc, preview)
 		}
 		if pre.Decision == "ask" {
-			preview = "[hook 要求人工确认] " + pre.Message + "\n" + preview
+			source := pre.SourceLabel()
+			if source == "" {
+				source = "unknown"
+			}
+			preview = fmt.Sprintf("[hook 要求人工确认（来源：%s）] %s\n%s", source, pre.Message, preview)
 		}
 		rule := security.RuleFor(name, args)
 		choice := ChoiceNo

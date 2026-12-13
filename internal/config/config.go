@@ -1430,6 +1430,12 @@ const (
 // managedPolicyRootOverride is set only from tests in this package.
 var managedPolicyRootOverride string
 
+// managedProgramDataResolver resolves the machine-wide ProgramData known
+// folder. It deliberately does not read the process environment: a caller that
+// can set ProgramData could otherwise replace or hide enterprise policy.
+// It is a variable so tests can exercise resolver failure and non-C: drives.
+var managedProgramDataResolver = platformProgramDataDir
+
 // ManagedToolList is a glob-based allow/deny list. A deny match always wins;
 // a non-empty allow list restricts the subject to matching entries.
 type ManagedToolList struct {
@@ -1512,31 +1518,33 @@ func StricterApproval(a, b ApprovalMode) ApprovalMode {
 	return a
 }
 
-// managedFixedRoot returns the OS-level policy root, or "" when the platform
-// value is not trustworthy (for example an env-redirected Windows ProgramData).
-func managedFixedRoot() string {
+// managedFixedRoot returns the OS-level policy root. Windows resolves
+// ProgramData through the Known Folder API (never the environment); a failed
+// or untrustworthy resolution is an error so the caller can fail closed.
+func managedFixedRoot() (string, error) {
 	switch runtime.GOOS {
 	case "windows":
-		base := strings.TrimSpace(os.Getenv("ProgramData"))
-		if base == "" {
-			base = `C:\ProgramData`
+		base, err := managedProgramDataResolver()
+		if err != nil {
+			return "", fmt.Errorf("无法通过 Windows Known Folder 解析 ProgramData：%w", err)
 		}
-		if !filepath.IsAbs(base) {
-			return ""
+		base = strings.TrimSpace(base)
+		if base == "" || !filepath.IsAbs(base) || filepath.VolumeName(base) == "" {
+			return "", fmt.Errorf("Windows Known Folder 返回无效的 ProgramData 路径 %q", base)
 		}
 		base = filepath.Clean(base)
-		// A redirected ProgramData inside the user profile or the workspace is
-		// attacker-controlled; refuse it instead of silently loading policy.
+		// A machine-wide known folder must not live inside a user profile or
+		// the workspace, regardless of what the resolver returned.
 		for _, unsafe := range []string{userHomeDir(), currentWorkDir()} {
 			if unsafe != "" && withinPath(unsafe, base) {
-				return ""
+				return "", fmt.Errorf("ProgramData Known Folder 位于用户目录/工作区内：%s", base)
 			}
 		}
-		return filepath.Join(base, "Forge")
+		return filepath.Join(base, "Forge"), nil
 	case "darwin":
-		return filepath.Join("/Library", "Application Support", "Forge")
+		return filepath.Join("/Library", "Application Support", "Forge"), nil
 	default:
-		return filepath.Join("/etc", "forge")
+		return filepath.Join("/etc", "forge"), nil
 	}
 }
 
@@ -1576,7 +1584,7 @@ func failClosedManaged(root, reason string) *ManagedPolicy {
 	}
 }
 
-func managedRootSecure(root string) error {
+func managedRootSecure(root string, skipPlatform bool) error {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return err
@@ -1587,13 +1595,13 @@ func managedRootSecure(root string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("managed policy root 不是目录：%s", root)
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("managed policy 目录可被组/其他用户写入：%s（权限 %o）", root, info.Mode().Perm())
+	if skipPlatform {
+		return nil
 	}
-	return nil
+	return platformManagedRootSecure(root, info)
 }
 
-func managedFileSecure(path string) error {
+func managedFileSecure(path string, skipPlatform bool) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -1604,10 +1612,10 @@ func managedFileSecure(path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("managed policy 文件不是普通文件：%s", path)
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("managed policy 文件可被组/其他用户写入：%s（权限 %o）", path, info.Mode().Perm())
+	if skipPlatform {
+		return nil
 	}
-	return nil
+	return platformManagedFileSecure(path, info)
 }
 
 // LoadManagedPolicy loads the fixed system policy root. A nil result means no
@@ -1615,9 +1623,9 @@ func managedFileSecure(path string) error {
 // insecurely permissioned artifact returns a FailClosed policy instead of
 // silently ignoring the failure.
 func LoadManagedPolicy() *ManagedPolicy {
-	root := managedFixedRoot()
-	if root == "" {
-		return failClosedManaged("", "无法确定安全的系统级 managed policy 路径（疑似被环境变量重定向）")
+	root, err := managedFixedRoot()
+	if err != nil {
+		return failClosedManaged("", "无法确定安全的系统级 managed policy 路径："+err.Error())
 	}
 	override := managedPolicyRootOverride != ""
 	if override {
@@ -1632,7 +1640,11 @@ func LoadManagedPolicy() *ManagedPolicy {
 		}
 		return failClosedManaged(root, "无法读取 managed policy 目录："+err.Error())
 	}
-	if err := managedRootSecure(root); err != nil {
+	// Windows test roots live in user temp dirs whose ACL grants the current
+	// user full control; the explicit platform check is exercised directly by
+	// windows-specific tests. POSIX mode checks still run for test roots.
+	skipPlatform := override && runtime.GOOS == "windows"
+	if err := managedRootSecure(root, skipPlatform); err != nil {
 		return failClosedManaged(root, err.Error())
 	}
 
@@ -1646,7 +1658,7 @@ func LoadManagedPolicy() *ManagedPolicy {
 			}
 			return failClosedManaged(root, "无法读取 "+path+"："+err.Error())
 		}
-		if err := managedFileSecure(path); err != nil {
+		if err := managedFileSecure(path, skipPlatform); err != nil {
 			return failClosedManaged(root, err.Error())
 		}
 		raw, err := os.ReadFile(path)

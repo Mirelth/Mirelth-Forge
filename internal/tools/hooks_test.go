@@ -353,6 +353,36 @@ func TestManagedRuleDeniesExecution(t *testing.T) {
 	}
 }
 
+func TestHookAskPreviewIncludesSourceLabel(t *testing.T) {
+	exec, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	if err := os.WriteFile(filepath.Join(cwd, "note.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guard.Cfg.Managed = &config.ManagedPolicy{
+		Present: true,
+		Hooks: map[string][]config.ManagedHook{
+			"PreToolUse": {{Matcher: "read_file", Command: scriptedHook(t, *guard.Cfg, "managed-ask", emitJSON(`{"decision":"ask"}`))}},
+		},
+	}
+	writeGlobalHooks(t, *guard.Cfg, string(HookPreToolUse), HookSpec{
+		Matcher: "read_file", Command: scriptedHook(t, *guard.Cfg, "global-ask", emitJSON(`{"decision":"ask"}`)),
+	})
+	var preview string
+	calls := 0
+	guard.Confirm = func(req ApprovalPrompt) ApprovalChoice {
+		calls++
+		preview = req.Preview
+		return ChoiceYes
+	}
+	res := mustExec(t, exec, "read_file", map[string]any{"path": "note.txt"})
+	if res.IsError || calls != 1 {
+		t.Fatalf("expected one confirmation, calls=%d res=%+v", calls, res)
+	}
+	if !strings.Contains(preview, "来源") || !strings.Contains(preview, "managed+global") {
+		t.Fatalf("ask preview missing hook source label: %q", preview)
+	}
+}
+
 func TestHookPostToolUseInjectsContext(t *testing.T) {
 	exec, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
 	if err := os.WriteFile(filepath.Join(cwd, "note.txt"), []byte("hello"), 0o600); err != nil {
