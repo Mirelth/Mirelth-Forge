@@ -265,47 +265,59 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
 		lines = append(lines, "")
 	}
 
-	for _, e := range m.Entries {
+	for idx := range m.Entries {
+		e := &m.Entries[idx]
+		if e.cachedLines != nil && e.cachedW == contentW && e.cachedThoughts == m.ShowThoughts && e.cachedToolOut == m.ShowToolOutput {
+			lines = append(lines, e.cachedLines...)
+			continue
+		}
+		var entryLines []string
 		switch e.Role {
 		case RoleUser:
-			lines = append(lines, "")
+			entryLines = append(entryLines, "")
 			for i, l := range WrapText(e.Body, max(10, contentW-4)) {
 				if i == 0 {
-					lines = append(lines, "\x1b[1;38;2;92;156;255m> \x1b[0m\x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
+					entryLines = append(entryLines, "\x1b[1;38;2;92;156;255m> \x1b[0m\x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
 				} else {
-					lines = append(lines, "  \x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
+					entryLines = append(entryLines, "  \x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
 				}
 			}
 		case RoleThought:
 			if strings.TrimSpace(e.Body) == "" {
+				e.cachedLines = nil
 				continue
 			}
 			rawLines := strings.Split(strings.TrimRight(e.Body, "\n"), "\n")
 			if !m.ShowThoughts {
-				lines = append(lines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 思考过程（%d 行，按 Ctrl+T 展开）\x1b[0m"), len(rawLines)))
+				entryLines = append(entryLines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 思考过程（%d 行，按 Ctrl+T 展开）\x1b[0m"), len(rawLines)))
 			} else {
-				lines = append(lines, i18n.T("\x1b[90m  └ ▾ 思考过程：\x1b[0m"))
+				entryLines = append(entryLines, i18n.T("\x1b[90m  └ ▾ 思考过程：\x1b[0m"))
 				for _, l := range WrapText(e.Body, max(10, contentW-6)) {
-					lines = append(lines, "\x1b[90m    │ "+l+"\x1b[0m")
+					entryLines = append(entryLines, "\x1b[90m    │ "+l+"\x1b[0m")
 				}
 			}
 		case RoleTool:
-			lines = append(lines, renderToolEntry(e, contentW, m.ShowToolOutput)...)
+			entryLines = append(entryLines, renderToolEntry(*e, contentW, m.ShowToolOutput)...)
 		case RoleAssistant:
-			lines = append(lines, RenderMarkdown(e.Body, contentW)...)
+			entryLines = append(entryLines, RenderMarkdown(e.Body, contentW)...)
 		case RoleNotice, RoleSystem:
 			for i, l := range WrapText(e.Body, max(16, contentW-4)) {
 				prefix := "  "
 				if i == 0 {
 					prefix = "\x1b[90m  └ \x1b[0m"
 				}
-				lines = append(lines, prefix+"\x1b[38;2;165;173;188m"+l+"\x1b[0m")
+				entryLines = append(entryLines, prefix+"\x1b[38;2;165;173;188m"+l+"\x1b[0m")
 			}
 		case RoleError:
 			for _, l := range WrapText("\x1b[31m  ✗ "+e.Body+"\x1b[0m", contentW) {
-				lines = append(lines, l)
+				entryLines = append(entryLines, l)
 			}
 		}
+		e.cachedLines = entryLines
+		e.cachedW = contentW
+		e.cachedThoughts = m.ShowThoughts
+		e.cachedToolOut = m.ShowToolOutput
+		lines = append(lines, entryLines...)
 	}
 
 	if m.Streaming {

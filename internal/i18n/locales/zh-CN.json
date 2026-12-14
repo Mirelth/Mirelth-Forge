@@ -539,5 +539,6 @@
   "（已自动切换到 Build 模式）": "（已自动切换到 Build 模式）",
   "（跳过 %d 个已存在项，可用 --force 覆盖）": "（跳过 %d 个已存在项，可用 --force 覆盖）",
   "＋ 新建 worktree": "＋ 新建 worktree",
-  "🧹 清理当前 worktree": "🧹 清理当前 worktree"
+  "🧹 清理当前 worktree": "🧹 清理当前 worktree",
+  "正在执行本地命令...": "正在执行本地命令..."
 }

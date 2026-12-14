@@ -1,0 +1,642 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+)
+
+func handleKeyEvent(
+	ctx context.Context,
+	eng *runtime.Engine,
+	m *Model,
+	k KeyEvent,
+	turnCancel *context.CancelFunc,
+	startTurn func(string),
+	startAsyncTeam func(kind, prompt string),
+	refreshComp func(),
+	refreshBanner func(),
+) bool {
+	// 1. Approval modal has highest priority
+	if m.Modal != nil {
+		switch k.Kind {
+		case KeyRune:
+			switch strings.ToLower(string(k.Rune)) {
+			case "y":
+				m.Modal.Reply <- tools.ChoiceYes
+				m.Modal = nil
+			case "n":
+				m.Modal.Reply <- tools.ChoiceNo
+				m.Modal = nil
+			case "a":
+				m.Modal.Reply <- tools.ChoiceAlways
+				m.Modal = nil
+			case "s":
+				m.Modal.Reply <- tools.ChoicePersist
+				m.Modal = nil
+			}
+		case KeyEnter:
+			m.Modal.Reply <- tools.ChoiceYes
+			m.Modal = nil
+		case KeyEsc, KeyCtrlC:
+			m.Modal.Reply <- tools.ChoiceNo
+			m.Modal = nil
+		case KeyUp, KeyPgUp, KeyMouseWheelUp:
+			if m.Modal.Scroll > 0 {
+				m.Modal.Scroll--
+			}
+		case KeyDown, KeyPgDn, KeyMouseWheelDown:
+			m.Modal.Scroll++
+		}
+		return false
+	}
+
+	// 1.5 Interactive Setup / Onboarding modal
+	if m.Setup != nil {
+		if k.Kind == KeyCtrlC {
+			m.Setup = nil
+			m.StatusNote = i18n.T("已取消配置向导（随时输入 /setup 或按 Ctrl+G 重新打开）")
+			return false
+		}
+		if k.Kind == KeyCtrlV {
+			if txt, terr := readClipboardText(); terr == nil {
+				k = KeyEvent{Kind: KeyPaste, Text: txt}
+			} else {
+				m.Setup.ErrMsg = terr.Error()
+				return false
+			}
+		}
+		saved, closed := m.Setup.HandleKey(k, eng.Cfg.DataDir)
+		if saved {
+			nextCfg := m.Setup.BuildConfig(eng.Cfg)
+			saveCred := m.Setup.SaveCredential
+			if err := eng.ApplyConfig(nextCfg, true, saveCred); err != nil {
+				m.Setup.ErrMsg = i18n.T("应用配置失败：") + err.Error()
+				return false
+			}
+			syncModeFromEngine(m, eng)
+			m.Setup = nil
+			refreshBanner()
+			m.StatusNote = fmt.Sprintf(i18n.T("已更新配置：%s / %s · %s · %s"),
+				eng.Cfg.Provider, eng.Cfg.Model, eng.Cfg.ThinkingEffort, config.FormatContextLength(eng.Cfg.ContextLength))
+			m.AppendEntry(RoleNotice, "", fmt.Sprintf(
+				i18n.T("✓ 环境配置已生效并保存（服务商: %s · 模型: %s · 上下文: %s · 思考强度: %s）"),
+				eng.Cfg.Provider, eng.Cfg.Model, config.FormatContextLength(eng.Cfg.ContextLength), eng.Cfg.ThinkingEffort,
+			))
+			return false
+		}
+		if closed {
+			m.Setup = nil
+			m.StatusNote = i18n.T("已跳过配置向导（输入 /setup 或按 Ctrl+G 可随时配置）")
+		}
+		return false
+	}
+
+	// 1.5 Picker modal (/tree or /resume interactive selector, ask_user prompt)
+	if m.Picker != nil {
+		switch k.Kind {
+		case KeyEsc, KeyCtrlC:
+			if m.Picker.Kind == "ask_user" {
+				pending := pendingAskFor(m)
+				var err error
+				if pending != nil {
+					err = pending.ui.Cancel()
+				} else {
+					err = errors.New("用户取消了提问")
+				}
+				resolveAskUser(m, pending, tools.AskUserResponse{SelectedIndex: -1}, err)
+				return false
+			}
+			m.Picker = nil
+		case KeyUp:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Prev()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
+			}
+		case KeyDown:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Next()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx + 1) % len(m.Picker.Items)
+			}
+		case KeyEnter:
+			if m.Picker.Kind == "ask_user" {
+				handleAskUserEnter(m)
+				return false
+			}
+			if len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				kind := m.Picker.Kind
+				filter := m.Picker.Filter
+				m.Picker = nil
+				switch kind {
+				case "worktree":
+					if handleWorktreeSelection(ctx, eng, m, sel.ID, filter) {
+						return true
+					}
+				case "exit_worktree":
+					if handleWorktreeSelection(ctx, eng, m, sel.ID, "") {
+						return true
+					} else {
+						return false
+					}
+				case "tree":
+					if err := eng.Tree.Checkout(sel.ID); err != nil {
+						m.AppendEntry(RoleError, "", i18n.T("切换节点失败：")+err.Error())
+					} else {
+						_ = eng.RebuildAgent()
+						_ = eng.SyncMemoryFromTree(ctx)
+						hydrateFromTree(eng, m)
+						_, br, head := eng.Tree.SnapshotMeta()
+						m.StatusNote = fmt.Sprintf(i18n.T("已切换到分支 %s (HEAD=%s)"), br, head)
+					}
+				case "model":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/model "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "resume":
+					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
+					if err != nil {
+						m.AppendEntry(RoleError, "", i18n.T("加载会话失败：")+err.Error())
+					} else if err := eng.ResumeSession(ctx, loaded); err != nil {
+						m.AppendEntry(RoleError, "", i18n.T("恢复会话失败：")+err.Error())
+					} else {
+						hydrateFromTree(eng, m)
+						m.StatusNote = fmt.Sprintf(i18n.T("已恢复会话 %s (%s)"), loaded.ID, loaded.CurrentBranch)
+					}
+				}
+			} else {
+				m.Picker = nil
+			}
+		case KeyBackspace:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil && pending.ui.Backspace() {
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
+			if m.Picker.Kind == "model" && len(m.Picker.Filter) > 0 {
+				rs := []rune(m.Picker.Filter)
+				m.Picker.Filter = string(rs[:len(rs)-1])
+				filterModelPicker(m.Picker)
+			}
+			if m.Picker.Kind == "worktree" && len(m.Picker.Filter) > 0 {
+				rs := []rune(m.Picker.Filter)
+				m.Picker.Filter = string(rs[:len(rs)-1])
+			}
+		case KeyPaste:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					for _, r := range strings.TrimRight(k.Text, "\r\n") {
+						if !pending.ui.TypeRune(r) {
+							break
+						}
+					}
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
+		case KeyRune:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil && pending.ui.TypeRune(k.Rune) {
+					m.Picker.Filter = pending.ui.Text()
+				}
+				return false
+			}
+			if m.Picker.Kind == "model" {
+				m.Picker.Filter += string(k.Rune)
+				filterModelPicker(m.Picker)
+				return false
+			}
+			if m.Picker.Kind == "worktree" {
+				m.Picker.Filter += string(k.Rune)
+				return false
+			}
+			if m.Picker.Kind == "tree" && (k.Rune == 'f' || k.Rune == 'F') && len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				m.Picker = nil
+				branchName := fmt.Sprintf("fork-%s-%d", sel.ID, time.Now().Unix()%1000)
+				if err := eng.Tree.Fork(branchName, sel.ID); err != nil {
+					m.AppendEntry(RoleError, "", i18n.T("分叉失败：")+err.Error())
+				} else {
+					_ = eng.RebuildAgent()
+					_ = eng.SyncMemoryFromTree(ctx)
+					hydrateFromTree(eng, m)
+					m.StatusNote = fmt.Sprintf(i18n.T("已从 %s 分叉新分支 %s"), sel.ID, branchName)
+				}
+			}
+		}
+		return false
+	}
+
+	// 2. Global shortcuts
+	switch k.Kind {
+	case KeyCtrlC:
+		if m.Streaming && *turnCancel != nil {
+			(*turnCancel)()
+			m.StatusNote = i18n.T("正在中止当前推理...")
+			return false
+		}
+		if m.Input.Len() > 0 {
+			m.Input.Clear()
+			m.CloseCompletions()
+			m.StatusNote = i18n.T("已清空输入（再按 Ctrl+C 退出）")
+			m.LastCtrlC = time.Now()
+			return false
+		}
+		if time.Since(m.LastCtrlC) < 1500*time.Millisecond {
+			return requestQuit(eng, m)
+		}
+		m.LastCtrlC = time.Now()
+		m.StatusNote = i18n.T("再按一次 Ctrl+C 退出")
+		return false
+	case KeyCtrlD:
+		if m.Input.Len() == 0 && !m.Streaming {
+			return requestQuit(eng, m)
+		}
+		return false
+	case KeyCtrlG:
+		if !m.Streaming {
+			m.CloseCompletions()
+			m.Setup = NewSetupState(eng.Cfg, false)
+		}
+		return false
+	case KeyCtrlL:
+		m.ClearTranscript()
+		m.StatusNote = i18n.T("已清屏（会话树保留）")
+		return false
+	case KeyCtrlT:
+		m.ToggleThoughts()
+		return false
+	case KeyCtrlO:
+		m.ToggleToolOutput()
+		return false
+	case KeyCtrlP:
+		togglePlanBuild(eng, m)
+		return false
+	case KeyCtrlV:
+		if txt, terr := readClipboardText(); terr == nil {
+			if paste := NormalizePasteText(txt); paste != "" {
+				m.Input.InsertString(paste)
+				m.CloseCompletions()
+				refreshComp()
+				m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), PasteLineCount(paste))
+				return false
+			}
+		}
+		if imgPath, perr := readClipboardImage(eng.Cfg.DataDir); perr != nil {
+			m.StatusNote = perr.Error()
+		} else {
+			m.PendingImages = append(m.PendingImages, imgPath)
+			m.StatusNote = i18n.T("已从剪贴板贴图：") + filepath.Base(imgPath)
+		}
+		return false
+	case KeyCtrlX:
+		if !m.Streaming {
+			if txt, ok, eerr := openExternalEditor(m, m.Input.Text()); eerr != nil {
+				m.StatusNote = i18n.T("外部编辑器失败：") + eerr.Error()
+			} else if ok {
+				m.Input.Set(txt)
+				m.StatusNote = i18n.T("已从外部编辑器载入内容")
+			}
+		}
+		return false
+	case KeyAltM:
+		toggleMouseCapture(m)
+		return false
+	case KeyPgUp, KeyMouseWheelUp:
+		m.ScrollBy(5)
+		return false
+	case KeyPgDn, KeyMouseWheelDown:
+		m.ScrollBy(-5)
+		return false
+	case KeyEsc:
+		if m.CompOpen {
+			m.CloseCompletions()
+			return false
+		}
+		if m.Streaming && *turnCancel != nil {
+			(*turnCancel)()
+			m.StatusNote = i18n.T("已发送中止信号")
+			return false
+		}
+		if m.ShowTeamPanel {
+			m.ShowTeamPanel = false
+			return false
+		}
+		if m.Banner != nil {
+			m.Banner = nil
+			return false
+		}
+		return false
+	}
+
+	// 3. Completion popup navigation
+	if m.CompOpen {
+		switch k.Kind {
+		case KeyUp:
+			m.CycleCompletion(-1)
+			return false
+		case KeyDown:
+			m.CycleCompletion(1)
+			return false
+		case KeyTab:
+			if len(m.CompItems) == 1 {
+				m.AcceptCompletion()
+			} else {
+				m.CycleCompletion(1)
+			}
+			return false
+		case KeyShiftTab:
+			m.CycleCompletion(-1)
+			return false
+		case KeyEnter:
+			m.AcceptCompletion()
+			return false
+		case KeyRune:
+			if k.Rune == ' ' {
+				m.AcceptCompletion()
+				return false
+			}
+		}
+	}
+
+	if k.Kind == KeyShiftTab {
+		togglePlanBuild(eng, m)
+		return false
+	}
+
+	if k.Kind == KeyTab {
+		refreshComp()
+		if len(m.CompItems) == 1 {
+			m.AcceptCompletion()
+		}
+		return false
+	}
+
+	// 4. Input editing & submit (steering/queueing allowed while streaming!)
+	switch k.Kind {
+	case KeyEnter:
+		line := strings.TrimSpace(m.Input.Text())
+		m.Input.Clear()
+		m.CloseCompletions()
+		if line == "" {
+			return false
+		}
+		if m.Streaming {
+			m.Input.PushHistory(line)
+			eng.Steer(line)
+			m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已注入实时纠偏指令：")+line)
+			m.StatusNote = i18n.T("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）")
+			return false
+		}
+		if strings.HasPrefix(line, "!") {
+			m.Input.PushHistory(line)
+			cmdText := strings.TrimSpace(strings.TrimPrefix(line, "!"))
+			if cmdText != "" {
+				m.AppendEntry(RoleUser, "", line)
+				if m.runQuickShell != nil {
+					m.StatusNote = i18n.T("正在执行本地命令...")
+					m.runQuickShell(cmdText)
+				} else {
+					res := runtime.RunQuickShell(ctx, eng, cmdText)
+					m.AppendEntry(RoleTool, "! "+cmdText, res)
+					m.StatusNote = i18n.T("本地命令输出已注入上下文")
+				}
+			}
+			return false
+		}
+		if strings.HasPrefix(line, "/") {
+			m.Input.PushHistory(line)
+			fields := strings.Fields(line)
+			firstCmd := strings.ToLower(fields[0])
+			if firstCmd == "/clear" {
+				m.ClearTranscript()
+				m.StatusNote = i18n.T("已清空屏幕显示")
+				return false
+			}
+			if firstCmd == "/setup" || firstCmd == "/config" {
+				m.Setup = NewSetupState(eng.Cfg, false)
+				return false
+			}
+			if firstCmd == "/tree" && len(fields) == 1 && eng.Tree != nil && eng.Tree.NodeCount() > 0 {
+				m.Picker = buildTreePicker(eng.Tree)
+				return false
+			}
+			if firstCmd == "/paste" {
+				if txt, terr := readClipboardText(); terr == nil && NormalizePasteText(txt) != "" {
+					paste := NormalizePasteText(txt)
+					m.Input.InsertString(paste)
+					m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), PasteLineCount(paste))
+				} else if imgPath, perr := readClipboardImage(eng.Cfg.DataDir); perr != nil {
+					m.StatusNote = perr.Error()
+					m.AppendEntry(RoleError, "", perr.Error())
+				} else {
+					m.PendingImages = append(m.PendingImages, imgPath)
+					m.StatusNote = i18n.T("已从剪贴板贴图：") + filepath.Base(imgPath)
+				}
+				return false
+			}
+			if firstCmd == "/editor" {
+				if txt, ok, eerr := openExternalEditor(m, ""); eerr != nil {
+					m.AppendEntry(RoleError, "", i18n.T("外部编辑器失败：")+eerr.Error())
+				} else if ok {
+					m.Input.Set(txt)
+					m.StatusNote = i18n.T("已从外部编辑器载入内容")
+				}
+				return false
+			}
+			if firstCmd == "/mouse" {
+				toggleMouseCapture(m)
+				return false
+			}
+			if firstCmd == "/model" && len(fields) == 1 {
+				m.Picker = buildModelPicker(eng.Cfg)
+				return false
+			}
+			if (firstCmd == "/resume" || firstCmd == "/sessions") && len(fields) == 1 {
+				if p := buildResumePicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
+			if firstCmd == "/team" || firstCmd == "/swarm" {
+				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") {
+					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+					startAsyncTeam("team", goal)
+					return false
+				}
+			}
+			if firstCmd == "/debate" {
+				if len(fields) >= 2 {
+					topic := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+					startAsyncTeam("debate", topic)
+					return false
+				}
+			}
+			if cmdSpec, expanded, ok := runtime.ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
+				m.StatusNote = fmt.Sprintf(i18n.T("执行自定义命令 /%s (%s)"), cmdSpec.Name, cmdSpec.Source)
+				startTurn(expanded)
+				return false
+			}
+			if handled := handleTUICommand(line, firstCmd, fields, m, eng); handled {
+				refreshBanner()
+				return false
+			}
+			out, quit := runtime.ExecuteSlash(ctx, eng, line, &m.PendingImages)
+			if quit {
+				return requestQuit(eng, m)
+			}
+			syncModeFromEngine(m, eng)
+			if (firstCmd == "/resume" || firstCmd == "/checkout" || firstCmd == "/fork") && len(fields) >= 2 {
+				hydrateFromTree(eng, m)
+			}
+			refreshBanner()
+			if out != "" {
+				m.AppendEntry(RoleNotice, "", out)
+			}
+			return false
+		}
+		startTurn(line)
+		return false
+	case KeyRune:
+		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
+			m.AppendEntry(RoleNotice, "",
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+			return false
+		}
+		m.StatusNote = ""
+		m.Input.Insert(k.Rune)
+		refreshComp()
+	case KeyNewline:
+		m.StatusNote = ""
+		m.Input.InsertNewline()
+		m.CloseCompletions()
+	case KeyPaste:
+		m.StatusNote = ""
+		if paste := NormalizePasteText(k.Text); paste != "" {
+			m.Input.InsertString(paste)
+		}
+		refreshComp()
+	case KeyBackspace:
+		m.Input.Backspace()
+		refreshComp()
+	case KeyDelete:
+		m.Input.Delete()
+		refreshComp()
+	case KeyLeft:
+		m.Input.MoveLeft()
+	case KeyRight:
+		m.Input.MoveRight()
+	case KeyHome, KeyCtrlA:
+		m.Input.MoveLineHome()
+	case KeyEnd, KeyCtrlE:
+		if m.ScrollOffset > 0 {
+			m.ScrollOffset = 0
+		} else {
+			m.Input.MoveLineEnd()
+		}
+	case KeyCtrlK:
+		m.Input.KillToEnd()
+		refreshComp()
+	case KeyCtrlU:
+		m.Input.KillToStart()
+		refreshComp()
+	case KeyCtrlW:
+		m.Input.KillWordBack()
+		refreshComp()
+	case KeyUp:
+		if !m.Input.MoveLineUp() {
+			m.Input.HistoryPrev()
+		}
+		m.CloseCompletions()
+	case KeyDown:
+		if !m.Input.MoveLineDown() {
+			m.Input.HistoryNext()
+		}
+		m.CloseCompletions()
+	}
+	return false
+}
+
+func toggleMouseCapture(m *Model) {
+	m.MouseCapture = !m.MouseCapture
+	if m.MouseCapture {
+		_, _ = os.Stdout.WriteString("\x1b[?1000h\x1b[?1006h")
+		m.StatusNote = i18n.T("已开启鼠标滚轮捕获（Alt+M 可切回终端原生划选复制）")
+	} else {
+		_, _ = os.Stdout.WriteString("\x1b[?1000l\x1b[?1006l")
+		m.StatusNote = i18n.T("已关闭鼠标捕获（可直接拖选复制文本，Alt+M 恢复滚轮）")
+	}
+}
+
+func openExternalEditor(m *Model, initial string) (string, bool, error) {
+	ed := strings.TrimSpace(os.Getenv("VISUAL"))
+	if ed == "" {
+		ed = strings.TrimSpace(os.Getenv("EDITOR"))
+	}
+	if ed == "" {
+		if goruntime.GOOS == "windows" {
+			ed = "notepad"
+		} else {
+			ed = "vi"
+		}
+	}
+	tmp, err := os.CreateTemp("", "forge-edit-*.md")
+	if err != nil {
+		return "", false, err
+	}
+	tmpPath := tmp.Name()
+	_, _ = tmp.WriteString(initial)
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+
+	var resume func()
+	if m != nil && m.suspendTerm != nil {
+		resume = m.suspendTerm()
+	}
+	_, _ = os.Stdout.WriteString(exitScreenSequence)
+	parts := strings.Fields(ed)
+	args := append(parts[1:], tmpPath)
+	cmd := exec.Command(parts[0], args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	runErr := cmd.Run()
+	if resume != nil {
+		resume()
+	}
+	if m != nil && !m.MouseCapture {
+		_, _ = os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h")
+	} else {
+		_, _ = os.Stdout.WriteString(enterScreenSequence)
+	}
+	if runErr != nil {
+		return "", false, runErr
+	}
+	raw, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", false, err
+	}
+	return strings.TrimRight(string(raw), "\r\n"), true, nil
+}

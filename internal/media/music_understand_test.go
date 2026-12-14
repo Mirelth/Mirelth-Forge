@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -102,5 +103,35 @@ func TestVisualSearchParsesHits(t *testing.T) {
 	}
 	if len(hits) != 2 || hits[0].PageURL != "https://a.example/x" || hits[1].Title != "Page B" {
 		t.Fatalf("hits = %+v", hits)
+	}
+}
+
+func TestMusicEndpointRejectsPlaintextNonLoopback(t *testing.T) {
+	c, err := New(Config{APIKey: "k-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FORGE_MUSIC_ENDPOINT", "http://music.example.com/v1/audio/music")
+	if _, err := c.GenerateMusic(context.Background(), "ambient", "", ""); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("expected HTTPS rejection for non-loopback music endpoint, got %v", err)
+	}
+}
+
+func TestGetVideoEscapesID(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		_, _ = w.Write([]byte(`{"id":"ok","status":"completed"}`))
+	}))
+	defer srv.Close()
+	c, err := New(Config{BaseURL: srv.URL, APIKey: "k-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetVideo(context.Background(), "vid/1?x=2"); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/videos/vid%2F1%3Fx=2" {
+		t.Fatalf("escaped path = %q, want /videos/vid%%2F1%%3Fx=2", gotPath)
 	}
 }

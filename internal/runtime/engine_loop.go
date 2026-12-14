@@ -430,7 +430,9 @@ func (e *Engine) RunTurn(
 			e.syncedHeadID = e.Tree.HeadID
 		}
 		e.recordTurnUsage(msg.Content, ans)
-		_ = e.saveSession()
+		if serr := e.saveSession(); serr != nil {
+			warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
+		}
 		if e.Trace != nil {
 			sid, br, _ := e.Tree.SnapshotMeta()
 			_ = e.Trace.Record(TraceSpan{
@@ -480,7 +482,9 @@ func (e *Engine) RunTurn(
 	e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
 	e.syncedHeadID = e.Tree.HeadID
 	e.recordTurnUsage(msg.Content, ans)
-	_ = e.saveSession()
+	if serr := e.saveSession(); serr != nil {
+		warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
+	}
 	if e.Trace != nil {
 		sid, br, _ := e.Tree.SnapshotMeta()
 		var cacheRead, cacheCreate int

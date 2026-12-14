@@ -466,3 +466,43 @@ func TestStripSGRKeepsCursorCodes(t *testing.T) {
 		t.Fatalf("text lost: %q", got)
 	}
 }
+
+func TestCompletionPopupAcceptsOnSpace(t *testing.T) {
+	m := NewModel(80, 24)
+	m.Input.InsertString("/he")
+	m.SetCompletions("slash", []CompletionItem{{Insert: "/help", Label: "/help"}})
+	if !m.CompOpen {
+		t.Fatal("expected completion popup open")
+	}
+	var turnCancel context.CancelFunc
+	handleKeyEvent(context.Background(), nil, m, KeyEvent{Kind: KeyRune, Rune: ' '}, &turnCancel, nil, nil, nil, nil)
+	if m.CompOpen {
+		t.Fatal("expected Space to accept and close completion popup")
+	}
+	if got := m.Input.Text(); got != "/help " {
+		t.Fatalf("input after Space completion = %q, want %q", got, "/help ")
+	}
+}
+
+func TestEntryRenderCacheHitAndInvalidation(t *testing.T) {
+	m := NewModel(80, 24)
+	m.IntroActive = false
+	m.AppendEntry(RoleAssistant, "", "hello **world**")
+	meta := HeaderMeta{Provider: "demo", Model: "synth-demo", Cwd: t.TempDir()}
+
+	_, _, _ = Render(m, meta)
+	if len(m.Entries[0].cachedLines) == 0 || m.Entries[0].cachedW != 78 {
+		t.Fatalf("expected entry cache populated, got len=%d w=%d", len(m.Entries[0].cachedLines), m.Entries[0].cachedW)
+	}
+	firstSlice := &m.Entries[0].cachedLines[0]
+	_, _, _ = Render(m, meta)
+	if &m.Entries[0].cachedLines[0] != firstSlice {
+		t.Fatal("expected second Render at same width/flags to reuse cachedLines slice")
+	}
+
+	m.Width = 100
+	_, _, _ = Render(m, meta)
+	if m.Entries[0].cachedW != 98 {
+		t.Fatalf("expected cache width updated to 98, got %d", m.Entries[0].cachedW)
+	}
+}

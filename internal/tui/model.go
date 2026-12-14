@@ -34,6 +34,11 @@ type Entry struct {
 	// Incomplete marks a tool entry whose turn ended without a result, e.g. a
 	// tool error or a user abort. The streamed preview is kept for review.
 	Incomplete bool
+
+	cachedLines    []string
+	cachedW        int
+	cachedThoughts bool
+	cachedToolOut  bool
 }
 
 type HeaderMeta struct {
@@ -109,7 +114,9 @@ type Model struct {
 
 	IntroFrame  int
 	IntroActive bool
-	Banner      *BannerCard
+	Banner        *BannerCard
+	suspendTerm   func() func()
+	runQuickShell func(cmdText string)
 
 	Input         *InputEditor
 	CompKind      string
@@ -215,6 +222,7 @@ func (m *Model) AppendToolLine(line string) {
 	if lines := strings.Split(e.Body, "\n"); len(lines) > toolLiveMaxLines {
 		e.Body = strings.Join(lines[len(lines)-toolLiveMaxLines:], "\n")
 	}
+	e.cachedLines = nil
 }
 
 // AppendToolResult finalizes the latest tool entry with its result body,
@@ -229,6 +237,7 @@ func (m *Model) AppendToolResult(result string) {
 		}
 		e.Live = false
 		e.Incomplete = false
+		e.cachedLines = nil
 		return
 	}
 	if body == "" {
@@ -246,6 +255,7 @@ func (m *Model) FinalizeLiveTools() {
 		if e.Role == RoleTool && e.Live {
 			e.Live = false
 			e.Incomplete = true
+			e.cachedLines = nil
 		}
 	}
 }

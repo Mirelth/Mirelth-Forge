@@ -20,8 +20,11 @@ func runMedia(ctx context.Context, args []string, outPath, size, language string
 		return 1
 	}
 	sub := strings.ToLower(args[0])
-	baseURL := firstEnv("FORGE_MEDIA_BASE_URL", media.DefaultBaseURL)
-	apiKey := firstEnv("FORGE_MEDIA_API_KEY", os.Getenv("OPENAI_API_KEY"))
+	baseURL := firstEnv("FORGE_MEDIA_BASE_URL")
+	if baseURL == "" {
+		baseURL = media.DefaultBaseURL
+	}
+	apiKey := firstEnv("FORGE_MEDIA_API_KEY", "OPENAI_API_KEY")
 	client, err := media.New(media.Config{
 		BaseURL:    baseURL,
 		APIKey:     apiKey,

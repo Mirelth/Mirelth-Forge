@@ -526,6 +526,10 @@ func buildFTSQuery(raw string) string {
 // Search retrieves relevant project + global memories using SQLite FTS5 BM25
 // ranking, falling back to substring LIKE matching for CJK or punctuation queries.
 func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, error) {
+	return m.search(cwd, query, limit, true)
+}
+
+func (m *MemoryIndex) search(cwd, query string, limit int, touch bool) ([]MemoryRecord, error) {
 	if m == nil || m.db == nil {
 		return nil, nil
 	}
@@ -556,7 +560,7 @@ func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, erro
 		if err != nil {
 			return nil, err
 		}
-		return m.finishMemoryRecords(recs, limit), nil
+		return m.finishMemoryRecords(recs, limit, touch), nil
 	}
 
 	if ftsQ := buildFTSQuery(q); ftsQ != "" {
@@ -576,7 +580,7 @@ func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, erro
 			recs, serr := scanMemoryRows(rows)
 			_ = rows.Close()
 			if serr == nil && len(recs) > 0 {
-				return m.finishMemoryRecords(recs, limit), nil
+				return m.finishMemoryRecords(recs, limit, touch), nil
 			}
 		}
 	}
@@ -599,7 +603,7 @@ func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, erro
 	if err != nil {
 		return nil, err
 	}
-	return m.finishMemoryRecords(recs, limit), nil
+	return m.finishMemoryRecords(recs, limit, touch), nil
 }
 
 // MemoryDecayFactor returns a bounded recency weight in [0.25, 1.0].
@@ -625,7 +629,7 @@ func MemoryDecayFactor(createdAt, lastUsedAt, now int64) float64 {
 	return factor
 }
 
-func (m *MemoryIndex) finishMemoryRecords(recs []MemoryRecord, limit int) []MemoryRecord {
+func (m *MemoryIndex) finishMemoryRecords(recs []MemoryRecord, limit int, touch bool) []MemoryRecord {
 	now := time.Now().UnixMilli()
 	out := recs[:0]
 	for _, r := range recs {
@@ -648,7 +652,9 @@ func (m *MemoryIndex) finishMemoryRecords(recs []MemoryRecord, limit int) []Memo
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	m.touch(out)
+	if touch {
+		m.touch(out)
+	}
 	return out
 }
 
@@ -764,6 +770,10 @@ func memoryQueryTerms(q string) (latin []string, cjk []string) {
 
 // SearchLike matches any of the given substrings (used for CJK bigrams).
 func (m *MemoryIndex) SearchLike(cwd string, needles []string, limit int) ([]MemoryRecord, error) {
+	return m.searchLike(cwd, needles, limit, true)
+}
+
+func (m *MemoryIndex) searchLike(cwd string, needles []string, limit int, touch bool) ([]MemoryRecord, error) {
 	if m == nil || m.db == nil || len(needles) == 0 {
 		return nil, nil
 	}
@@ -796,7 +806,7 @@ func (m *MemoryIndex) SearchLike(cwd string, needles []string, limit int) ([]Mem
 	if err != nil {
 		return nil, err
 	}
-	return m.finishMemoryRecords(recs, limit), nil
+	return m.finishMemoryRecords(recs, limit, touch), nil
 }
 
 // SearchPersistentMemoryRelated is the recall used by the engine and the
@@ -823,21 +833,21 @@ func SearchPersistentMemoryRelated(dataDir, cwd, query string, limit int) ([]Mem
 		}
 	}
 	if len(latin) > 0 {
-		if got, err := idx.Search(cwd, strings.Join(latin, " "), limit*3); err == nil {
+		if got, err := idx.search(cwd, strings.Join(latin, " "), limit*3, false); err == nil {
 			add(got)
 		}
 	}
 	if len(cjk) > 0 {
-		if got, err := idx.SearchLike(cwd, cjk, limit*3); err == nil {
+		if got, err := idx.searchLike(cwd, cjk, limit*3, false); err == nil {
 			add(got)
 		}
 	}
 	if len(recs) == 0 {
-		if got, err := idx.Search(cwd, query, limit); err == nil {
+		if got, err := idx.search(cwd, query, limit, false); err == nil {
 			add(got)
 		}
 	}
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	sort.SliceStable(recs, func(i, j int) bool {
 		si := float64(byID[recs[i].ID])*2 + recs[i].Importance + MemoryDecayFactor(recs[i].CreatedAt, recs[i].LastUsedAt, now)
 		sj := float64(byID[recs[j].ID])*2 + recs[j].Importance + MemoryDecayFactor(recs[j].CreatedAt, recs[j].LastUsedAt, now)
@@ -846,6 +856,7 @@ func SearchPersistentMemoryRelated(dataDir, cwd, query string, limit int) ([]Mem
 	if len(recs) > limit {
 		recs = recs[:limit]
 	}
+	idx.touch(recs)
 	return recs, nil
 }
 

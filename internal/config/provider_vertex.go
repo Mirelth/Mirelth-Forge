@@ -144,11 +144,21 @@ func vertexContents(msgs []synth.ChatMessage) ([]vertexContent, string) {
 			if name == "" {
 				name = "tool"
 			}
-			contents = append(contents, vertexContent{Role: "user", Parts: []vertexPart{{
+			part := vertexPart{
 				FunctionResp: &vertexRespPart{Name: name, Response: map[string]any{"content": m.Content}},
-			}}})
+			}
+			if n := len(contents); n > 0 && contents[n-1].Role == "user" {
+				contents[n-1].Parts = append(contents[n-1].Parts, part)
+			} else {
+				contents = append(contents, vertexContent{Role: "user", Parts: []vertexPart{part}})
+			}
 		default:
-			contents = append(contents, vertexContent{Role: "user", Parts: []vertexPart{{Text: m.Content}}})
+			part := vertexPart{Text: m.Content}
+			if n := len(contents); n > 0 && contents[n-1].Role == "user" {
+				contents[n-1].Parts = append(contents[n-1].Parts, part)
+			} else {
+				contents = append(contents, vertexContent{Role: "user", Parts: []vertexPart{part}})
+			}
 		}
 	}
 	return contents, system

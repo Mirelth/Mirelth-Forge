@@ -80,17 +80,23 @@ type cdpMessage struct {
 	} `json:"error,omitempty"`
 }
 
+type cdpHandlerEntry struct {
+	id int64
+	fn func(json.RawMessage)
+}
+
 type cdpClient struct {
-	ws       *wsConn
-	mu       sync.Mutex
-	nextID   int64
-	pending  map[int64]chan cdpMessage
-	handlers map[string][]func(json.RawMessage)
-	closed   bool
+	ws        *wsConn
+	mu        sync.Mutex
+	nextID    int64
+	nextSubID int64
+	pending   map[int64]chan cdpMessage
+	handlers  map[string][]cdpHandlerEntry
+	closed    bool
 }
 
 func newCDPClient(ws *wsConn) *cdpClient {
-	c := &cdpClient{ws: ws, pending: map[int64]chan cdpMessage{}, handlers: map[string][]func(json.RawMessage){}}
+	c := &cdpClient{ws: ws, pending: map[int64]chan cdpMessage{}, handlers: map[string][]cdpHandlerEntry{}}
 	go c.readLoop()
 	return c
 }
@@ -123,18 +129,40 @@ func (c *cdpClient) readLoop() {
 			continue
 		}
 		c.mu.Lock()
-		hs := append([]func(json.RawMessage){}, c.handlers[msg.Method]...)
+		hs := append([]cdpHandlerEntry{}, c.handlers[msg.Method]...)
 		c.mu.Unlock()
 		for _, h := range hs {
-			go h(msg.Params)
+			go h.fn(msg.Params)
 		}
 	}
 }
 
 func (c *cdpClient) on(method string, fn func(json.RawMessage)) {
+	_ = c.onUnsub(method, fn)
+}
+
+func (c *cdpClient) onUnsub(method string, fn func(json.RawMessage)) func() {
 	c.mu.Lock()
-	c.handlers[method] = append(c.handlers[method], fn)
+	c.nextSubID++
+	id := c.nextSubID
+	c.handlers[method] = append(c.handlers[method], cdpHandlerEntry{id: id, fn: fn})
 	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		list := c.handlers[method]
+		for i, entry := range list {
+			if entry.id == id {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(c.handlers, method)
+		} else {
+			c.handlers[method] = list
+		}
+	}
 }
 
 func (c *cdpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -178,12 +206,21 @@ func (c *cdpClient) call(ctx context.Context, method string, params any) (json.R
 
 func (c *cdpClient) waitEvent(ctx context.Context, method string) <-chan struct{} {
 	ch := make(chan struct{}, 1)
-	c.on(method, func(json.RawMessage) {
+	var unsubOnce sync.Once
+	var unsub func()
+	unsub = c.onUnsub(method, func(json.RawMessage) {
+		unsubOnce.Do(unsub)
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
 	})
+	if ctx != nil {
+		go func() {
+			<-ctx.Done()
+			unsubOnce.Do(unsub)
+		}()
+	}
 	return ch
 }
 

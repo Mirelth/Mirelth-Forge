@@ -157,7 +157,9 @@ func (e *Engine) ResumeSession(ctx context.Context, t *session.Tree) error {
 	if t == nil {
 		return fmt.Errorf("%s", i18n.T("会话为空"))
 	}
+	e.metaMu.Lock()
 	e.Tree = t
+	e.metaMu.Unlock()
 	e.Snapshots = snapshot.NewStore(e.Cfg.Cwd, e.Cfg.DataDir, t.ID)
 	if e.Guard != nil {
 		e.Guard.Snapshots = e.Snapshots
@@ -176,6 +178,8 @@ func (e *Engine) UsageSnapshot() UsageStats {
 	ctxLimit := e.Cfg.ContextLength
 	sysToks := e.sysPromptTokens
 	cfgCopy := e.Cfg
+	tree := e.Tree
+	provider := e.Provider
 	e.metaMu.RUnlock()
 
 	if sysToks == 0 {
@@ -187,15 +191,15 @@ func (e *Engine) UsageSnapshot() UsageStats {
 	if st.ContextLimit <= 0 {
 		st.ContextLimit = 128000
 	}
-	if e.Tree != nil {
-		inTok, outTok, costUSD := e.Tree.UsageTotals()
+	if tree != nil {
+		inTok, outTok, costUSD := tree.UsageTotals()
 		st.InputTokens = inTok
 		st.OutputTokens = outTok
 		st.CostUSD = costUSD
-		st.ContextTokens = e.Tree.EstimatedContextTokens() + sysToks
+		st.ContextTokens = tree.EstimatedContextTokens() + sysToks
 	}
-	if e.Provider != nil {
-		if csp, ok := e.Provider.(config.CacheStatsProvider); ok {
+	if provider != nil {
+		if csp, ok := provider.(config.CacheStatsProvider); ok {
 			cs := csp.CacheStats()
 			st.CacheReadTokens = cs.CacheReadTokens
 			st.CacheCreationTokens = cs.CacheCreationTokens
@@ -649,8 +653,8 @@ func (e *Engine) recallMemoryBlock(userInput string) string {
 		if content == "" {
 			continue
 		}
-		if len(content) > 400 {
-			content = content[:400] + "…"
+		if trunc, cut := textutil.TruncateRunes(content, 400); cut {
+			content = trunc + "…"
 		}
 		fmt.Fprintf(&sb, "- [%s] %s\n", layer, content)
 		added++

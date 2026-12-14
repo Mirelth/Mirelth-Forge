@@ -352,10 +352,18 @@ func (e *Engine) DrainPendingSteer() []string {
 func (e *Engine) NewAGUIMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		e.metaMu.RLock()
+		mode := e.Cfg.Mode
+		e.metaMu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, e.Cfg.Mode))
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, mode))
 	})
-	mux.Handle("/agui", synth.NewAGUIHandler(e.Agent))
+	mux.HandleFunc("/agui", func(w http.ResponseWriter, r *http.Request) {
+		e.metaMu.RLock()
+		agent := e.Agent
+		e.metaMu.RUnlock()
+		synth.NewAGUIHandler(agent).ServeHTTP(w, r)
+	})
 	return mux
 }
 
@@ -372,7 +380,6 @@ func isLoopbackOrigin(raw string) bool {
 // loopback-only browser Origin enforcement while keeping /healthz open.
 func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 	base := e.NewAGUIMux()
-	aguiHandler := synth.NewAGUIHandler(e.Agent)
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", base)
 	mux.Handle("/agui", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -389,7 +396,10 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 				return
 			}
 		}
-		aguiHandler.ServeHTTP(w, r)
+		e.metaMu.RLock()
+		agent := e.Agent
+		e.metaMu.RUnlock()
+		synth.NewAGUIHandler(agent).ServeHTTP(w, r)
 	}))
 	return mux
 }

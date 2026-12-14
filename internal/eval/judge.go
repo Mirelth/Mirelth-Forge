@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -28,6 +29,21 @@ type Judge interface {
 	Score(ctx context.Context, tc EvalCase, out *runtime.TurnOutput) (*JudgeScore, error)
 }
 
+// JudgeEvidence carries objective workspace diff and automated test/verify
+// outcome so an EvidenceJudge does not have to rely solely on agent prose.
+type JudgeEvidence struct {
+	WorkspaceDiff string
+	VerifyPassed  bool
+	VerifyError   string
+}
+
+// EvidenceJudge is an optional Judge extension that receives workspace diff
+// and verification results alongside the agent's TurnOutput.
+type EvidenceJudge interface {
+	Judge
+	ScoreWithEvidence(ctx context.Context, tc EvalCase, out *runtime.TurnOutput, ev JudgeEvidence) (*JudgeScore, error)
+}
+
 // LLMJudge implements Judge using any synth.Provider with a strict JSON rubric.
 type LLMJudge struct {
 	Provider synth.Provider
@@ -40,6 +56,10 @@ func NewLLMJudge(provider synth.Provider, model string) *LLMJudge {
 }
 
 func (j *LLMJudge) Score(ctx context.Context, tc EvalCase, out *runtime.TurnOutput) (*JudgeScore, error) {
+	return j.ScoreWithEvidence(ctx, tc, out, JudgeEvidence{})
+}
+
+func (j *LLMJudge) ScoreWithEvidence(ctx context.Context, tc EvalCase, out *runtime.TurnOutput, ev JudgeEvidence) (*JudgeScore, error) {
 	if j == nil || j.Provider == nil {
 		return nil, fmt.Errorf("judge provider unavailable")
 	}
@@ -49,6 +69,20 @@ func (j *LLMJudge) Score(ctx context.Context, tc EvalCase, out *runtime.TurnOutp
 		ans = out.Answer
 		toolCalls = out.ToolCalls
 	}
+	var extra strings.Builder
+	if ev.VerifyPassed || ev.VerifyError != "" {
+		if ev.VerifyPassed {
+			extra.WriteString("\nAutomated Verification: PASS\n")
+		} else {
+			extra.WriteString("\nAutomated Verification: FAIL (" + ev.VerifyError + ")\n")
+		}
+	}
+	if wd := strings.TrimSpace(ev.WorkspaceDiff); wd != "" {
+		if trunc, cut := textutil.TruncateRunes(wd, 6000); cut {
+			wd = trunc + "\n…(truncated)"
+		}
+		extra.WriteString("\nWorkspace Diff:\n```diff\n" + wd + "\n```\n")
+	}
 	rubricPrompt := fmt.Sprintf(`Evaluate the following AI coding agent response on a 1 to 5 integer scale for each criterion:
 - correctness (1-5): Did the agent accurately solve the task without fabricating facts? (Note: @file references in the User Prompt are automatically pre-injected into context by the harness, so 0 tool calls on a pure @file read task is normal and NOT fabrication.)
 - minimality (1-5): Were changes and tool calls minimal, focused, and surgical?
@@ -56,12 +90,12 @@ func (j *LLMJudge) Score(ctx context.Context, tc EvalCase, out *runtime.TurnOutp
 
 Task ID: %s (%s)
 User Prompt: %s
-Tool Calls: %d
+Tool Calls: %d%s
 Agent Answer:
 %s
 
 Return ONLY a JSON object with keys: {"correctness":int,"minimality":int,"clarity":int,"rationale":"short 1-sentence reason"}.`,
-		tc.ID, tc.Title, tc.Prompt, toolCalls, ans)
+		tc.ID, tc.Title, tc.Prompt, toolCalls, extra.String(), ans)
 
 	jCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

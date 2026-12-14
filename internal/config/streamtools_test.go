@@ -275,3 +275,21 @@ func TestToolDefinitionsFromRegistry(t *testing.T) {
 		t.Fatalf("parameters = %s", raw)
 	}
 }
+
+func TestToolCallAccumulatorIndexReusePreservesBothCalls(t *testing.T) {
+	acc := newToolCallAccumulator()
+	acc.add(toolCallDelta{Index: 0, ID: "call_a", Name: "read_file", Arguments: `{"path":"a.go"`})
+	acc.add(toolCallDelta{Index: 0, Arguments: `}`})
+	acc.add(toolCallDelta{Index: 0, ID: "call_b", Name: "grep", Arguments: `{"pattern":"foo"}`})
+
+	calls := acc.result()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].ID != "call_a" || calls[0].Name != "read_file" || calls[0].Arguments != `{"path":"a.go"}` {
+		t.Fatalf("call[0] = %+v", calls[0])
+	}
+	if calls[1].ID != "call_b" || calls[1].Name != "grep" || calls[1].Arguments != `{"pattern":"foo"}` {
+		t.Fatalf("call[1] = %+v", calls[1])
+	}
+}

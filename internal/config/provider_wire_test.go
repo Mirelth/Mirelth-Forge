@@ -159,3 +159,52 @@ func TestBedrockConverseRequestAndToolUse(t *testing.T) {
 		t.Fatalf("response = %+v", resp)
 	}
 }
+
+func TestBedrockAndVertexMergeParallelToolResults(t *testing.T) {
+	msgs := []synth.ChatMessage{
+		{Role: "user", Content: "check both"},
+		{Role: "assistant", ToolCalls: []synth.FunctionCall{
+			{ID: "c1", Name: "read_file", Arguments: `{"path":"a.go"}`},
+			{ID: "c2", Name: "read_file", Arguments: `{"path":"b.go"}`},
+		}},
+		{Role: "tool", ToolCallID: "c1", Content: "body a"},
+		{Role: "tool", ToolCallID: "c2", Content: "body b"},
+	}
+	bMsgs, _ := bedrockMessages(msgs)
+	if len(bMsgs) != 3 {
+		t.Fatalf("bedrock expected 3 alternating messages, got %d: %+v", len(bMsgs), bMsgs)
+	}
+	if bMsgs[2].Role != "user" || len(bMsgs[2].Content) != 2 {
+		t.Fatalf("bedrock merged user message unexpected: %+v", bMsgs[2])
+	}
+
+	vMsgs, _ := vertexContents(msgs)
+	if len(vMsgs) != 3 {
+		t.Fatalf("vertex expected 3 alternating contents, got %d: %+v", len(vMsgs), vMsgs)
+	}
+	if vMsgs[2].Role != "user" || len(vMsgs[2].Parts) != 2 {
+		t.Fatalf("vertex merged user content unexpected: %+v", vMsgs[2])
+	}
+}
+
+func TestVertexStreamAssignsToolCallIDs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.go\"}}},{\"functionCall\":{\"name\":\"grep\",\"args\":{\"pattern\":\"x\"}}}]}}]}\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test"}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainChunks(t, ch)
+	resp, err := p.CallTools(context.Background(), &synth.ToolCallRequest{Messages: testMessages(), Tools: testTools()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.ToolCalls) != 2 || resp.ToolCalls[0].ID == "" || resp.ToolCalls[1].ID == "" || resp.ToolCalls[0].ID == resp.ToolCalls[1].ID {
+		t.Fatalf("expected distinct non-empty vertex call IDs, got %+v", resp.ToolCalls)
+	}
+}

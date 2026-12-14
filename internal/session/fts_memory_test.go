@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestMemoryIndexFTS5AndDedup(t *testing.T) {
@@ -172,5 +174,41 @@ func TestMemorySchemaMigratesOldIndex(t *testing.T) {
 	recs, err := idx.Search(filepath.Join(dataDir, "proj"), "legacy", 5)
 	if err != nil || len(recs) != 1 || recs[0].Importance != 1 {
 		t.Fatalf("legacy record not readable after migration: recs=%+v err=%v", recs, err)
+	}
+}
+
+func TestSearchPersistentMemoryRelatedDecayAndSingleTouch(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := filepath.Join(dataDir, "proj")
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Add("project", proj, "部署策略 使用蓝绿发布", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Add("project", proj, "部署策略 优先灰度验证", ""); err != nil {
+		t.Fatal(err)
+	}
+	oldMs := time.Now().Add(-90 * 24 * time.Hour).UnixMilli()
+	if _, err := idx.db.Exec(`UPDATE memories SET created_at=?, last_used_at=? WHERE content LIKE '%蓝绿%'`, oldMs, oldMs); err != nil {
+		t.Fatal(err)
+	}
+	idx.Close()
+
+	recs, err := SearchPersistentMemoryRelated(dataDir, proj, "部署策略 deployment", 5)
+	if err != nil {
+		t.Fatalf("SearchPersistentMemoryRelated: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	if !strings.Contains(recs[0].Content, "灰度") {
+		t.Fatalf("expected fresh record to rank first after millisecond decay, got %q", recs[0].Content)
+	}
+	for _, r := range recs {
+		if r.UseCount != 1 {
+			t.Fatalf("expected single touch (use_count=1), got %d for %q", r.UseCount, r.Content)
+		}
 	}
 }

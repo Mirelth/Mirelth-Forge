@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/diff"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
 
 // EvalCase defines a self-contained coding benchmark task.
@@ -148,7 +150,9 @@ type RunOptions struct {
 type EngineFactory func(ctx context.Context, cfg config.Config) (*runtime.Engine, error)
 
 func runGoCmd(ws string, args ...string) error {
-	cmd := exec.Command("go", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = ws
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -1335,6 +1339,15 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 	}
 	order := make([]string, 0, len(runs[0].Results))
 	perCase := make(map[string]*CaseResult, len(runs[0].Results))
+	type judgeAgg struct {
+		count       int
+		correctness int
+		minimality  int
+		clarity     int
+		overall     float64
+		rationale   string
+	}
+	judgeByCase := make(map[string]*judgeAgg, len(runs[0].Results))
 	for runIdx, rep := range runs {
 		for _, r := range rep.Results {
 			agg, ok := perCase[r.ID]
@@ -1360,6 +1373,21 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 			agg.CostUSD += r.CostUSD
 			agg.DurationMs += r.DurationMs
 			agg.Turns += r.Turns
+			if r.Judge != nil {
+				ja := judgeByCase[r.ID]
+				if ja == nil {
+					ja = &judgeAgg{}
+					judgeByCase[r.ID] = ja
+				}
+				ja.count++
+				ja.correctness += r.Judge.Correctness
+				ja.minimality += r.Judge.Minimality
+				ja.clarity += r.Judge.Clarity
+				ja.overall += r.Judge.Overall
+				if r.Judge.Rationale != "" {
+					ja.rationale = r.Judge.Rationale
+				}
+			}
 			if r.Error != "" {
 				agg.Error = fmt.Sprintf("run %d: %s", runIdx+1, r.Error)
 			}
@@ -1367,8 +1395,21 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 	}
 
 	results := make([]CaseResult, 0, len(order))
+	var judgeSum float64
+	var judgeCases int
 	for _, id := range order {
 		agg := perCase[id]
+		if ja := judgeByCase[id]; ja != nil && ja.count > 0 {
+			agg.Judge = &JudgeScore{
+				Correctness: (ja.correctness + ja.count/2) / ja.count,
+				Minimality:  (ja.minimality + ja.count/2) / ja.count,
+				Clarity:     (ja.clarity + ja.count/2) / ja.count,
+				Overall:     ja.overall / float64(ja.count),
+				Rationale:   ja.rationale,
+			}
+			judgeSum += agg.Judge.Overall
+			judgeCases++
+		}
 		agg.SamplePassRate = ratePercent(agg.Passes, agg.Samples)
 		agg.SampleVariance = agg.SamplePassRate * (100 - agg.SamplePassRate)
 		agg.PassAtK = agg.Passes > 0
@@ -1471,6 +1512,9 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 	report.MultiRun = multi
 	report.PassRate = multi.PassAt1Mean
 	report.PassAt1 = multi.PassAt1Mean
+	if judgeCases > 0 {
+		report.AvgJudgeScore = judgeSum / float64(judgeCases)
+	}
 	report.ToolErrorRate = ratePercent(report.TotalToolErrors, report.TotalToolCalls)
 	report.DuplicateReadRate = ratePercent(report.TotalDuplicateReads, report.TotalToolCalls)
 	report.TruncationRate = ratePercent(report.TruncatedCount, samples)
@@ -1583,19 +1627,95 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 			return res
 		}
 	}
+	var verifyErr error
+	if tc.Verify != nil {
+		verifyErr = tc.Verify(ws, out)
+	}
 	if judge != nil && out != nil {
-		if score, jerr := judge.Score(ctx, tc, out); jerr == nil && score != nil {
+		if ej, ok := judge.(EvidenceJudge); ok {
+			ev := JudgeEvidence{
+				WorkspaceDiff: collectWorkspaceDiff(ws, tc.SeedFiles),
+				VerifyPassed:  verifyErr == nil,
+			}
+			if verifyErr != nil {
+				ev.VerifyError = verifyErr.Error()
+			}
+			if score, jerr := ej.ScoreWithEvidence(ctx, tc, out, ev); jerr == nil && score != nil {
+				res.Judge = score
+			}
+		} else if score, jerr := judge.Score(ctx, tc, out); jerr == nil && score != nil {
 			res.Judge = score
 		}
 	}
-	if tc.Verify != nil {
-		if verr := tc.Verify(ws, out); verr != nil {
-			res.Error = verr.Error()
-			return res
-		}
+	if verifyErr != nil {
+		res.Error = verifyErr.Error()
+		return res
 	}
 	res.Passed = true
 	return res
+}
+
+func collectWorkspaceDiff(ws string, seeds map[string]string) string {
+	norm := make(map[string]string, len(seeds))
+	for rel, body := range seeds {
+		norm[filepath.ToSlash(filepath.Clean(rel))] = body
+	}
+	var paths []string
+	_ = filepath.WalkDir(ws, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(ws, p)
+		if rerr != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if slash == ".eval-data" || slash == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		paths = append(paths, slash)
+		return nil
+	})
+	sort.Strings(paths)
+	var sb strings.Builder
+	seen := make(map[string]bool, len(paths))
+	for _, rel := range paths {
+		seen[rel] = true
+		raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel)))
+		if err != nil {
+			continue
+		}
+		oldText := norm[rel]
+		if u := diff.Unified(rel, oldText, string(raw), 2); u != "" {
+			sb.WriteString(u)
+			if !strings.HasSuffix(u, "\n") {
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	var deleted []string
+	for rel := range norm {
+		if !seen[rel] {
+			deleted = append(deleted, rel)
+		}
+	}
+	sort.Strings(deleted)
+	for _, rel := range deleted {
+		if u := diff.Unified(rel, norm[rel], "", 2); u != "" {
+			sb.WriteString(u)
+			if !strings.HasSuffix(u, "\n") {
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	out := strings.TrimSpace(sb.String())
+	if trunc, cut := textutil.TruncateRunes(out, 6000); cut {
+		return trunc + "\n…(truncated)"
+	}
+	return out
 }
 
 // RenderMarkdown formats SuiteReport as a readable Markdown table with category breakdown.

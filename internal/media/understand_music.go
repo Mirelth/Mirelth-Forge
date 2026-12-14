@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,15 +17,22 @@ import (
 
 // musicEndpoint is configurable because music generation is provider-specific;
 // FORGE_MUSIC_ENDPOINT may be a full URL or a path under the media base URL.
-func (c *Client) musicEndpoint() string {
+func (c *Client) musicEndpoint() (string, error) {
 	raw := strings.TrimSpace(os.Getenv("FORGE_MUSIC_ENDPOINT"))
 	if raw == "" {
-		return c.baseURL + "/audio/music"
+		return c.baseURL + "/audio/music", nil
 	}
 	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		return raw
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("无效的音乐服务地址：%s", raw)
+		}
+		if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("音乐服务必须使用 HTTPS（本机回环地址除外）：%s", raw)
+		}
+		return raw, nil
 	}
-	return c.baseURL + "/" + strings.TrimLeft(raw, "/")
+	return c.baseURL + "/" + strings.TrimLeft(raw, "/"), nil
 }
 
 // MusicResult carries generated audio bytes.
@@ -55,7 +63,11 @@ func (c *Client) GenerateMusic(ctx context.Context, prompt, duration, format str
 	if err != nil {
 		return MusicResult{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.musicEndpoint(), bytes.NewReader(body))
+	endpoint, err := c.musicEndpoint()
+	if err != nil {
+		return MusicResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return MusicResult{}, err
 	}
@@ -134,7 +146,7 @@ func (c *Client) UnderstandImage(ctx context.Context, prompt, imagePath string) 
 		return "", fmt.Errorf("不是受支持的图片文件：%s", mimeType)
 	}
 	dataURL := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
-	return c.chatWithContent(ctx, "vision", prompt, []map[string]any{
+	return c.chatWithContent(ctx, "vision", []map[string]any{
 		{"type": "text", "text": defaultPrompt(prompt, "Describe this image precisely for a coding agent. Mention UI text, layout, and any visible errors.")},
 		{"type": "image_url", "image_url": map[string]any{"url": dataURL}},
 	})
@@ -161,7 +173,7 @@ func (c *Client) UnderstandAudio(ctx context.Context, prompt, audioPath string) 
 	if format == "" {
 		format = "wav"
 	}
-	return c.chatWithContent(ctx, "audio-understand", prompt, []map[string]any{
+	return c.chatWithContent(ctx, "audio-understand", []map[string]any{
 		{"type": "text", "text": defaultPrompt(prompt, "Transcribe and summarize this audio for a coding agent.")},
 		{"type": "input_audio", "input_audio": map[string]any{"data": base64.StdEncoding.EncodeToString(data), "format": format}},
 	})
@@ -174,9 +186,9 @@ func defaultPrompt(prompt, fallback string) string {
 	return prompt
 }
 
-func (c *Client) chatWithContent(ctx context.Context, envModel, prompt string, content []map[string]any) (string, error) {
-	model := strings.TrimSpace(os.Getenv(envModel))
-	switch envModel {
+func (c *Client) chatWithContent(ctx context.Context, kind string, content []map[string]any) (string, error) {
+	var model string
+	switch kind {
 	case "vision":
 		model = strings.TrimSpace(os.Getenv("FORGE_MEDIA_VISION_MODEL"))
 		if model == "" {

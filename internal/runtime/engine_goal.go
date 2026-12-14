@@ -178,7 +178,14 @@ EVALUATOR: %s`, goalBudgetPromptText(e.goalLoop.budget), e.goalLoop.rounds, e.go
 	cont, cerr := e.RunTurn(ctx, prompt, nil, onToken, onThought, onTool)
 	e.goalDepth--
 	if cerr != nil {
-		return nil
+		if cont != nil {
+			return cont
+		}
+		return &TurnOutput{
+			Truncated: true,
+			Reason:    sanitizeTurnError(cerr).Error(),
+			Mode:      e.Cfg.Mode,
+		}
 	}
 	return cont
 }
@@ -348,8 +355,8 @@ func (e *Engine) judgeGoal(ctx context.Context, goal string) (bool, string, erro
 	}
 	for _, n := range recent[start:] {
 		c := strings.TrimSpace(n.Content)
-		if len(c) > 1200 {
-			c = c[:1200] + "…"
+		if trunc, cut := textutil.TruncateRunes(c, 1200); cut {
+			c = trunc + "…"
 		}
 		fmt.Fprintf(&transcript, "[%s] %s\n", n.Role, c)
 	}

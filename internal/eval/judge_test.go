@@ -79,3 +79,41 @@ func TestCompareReports(t *testing.T) {
 		t.Fatalf("unexpected compare markdown:\n%s", md)
 	}
 }
+
+type captureJudgeProvider struct {
+	lastPrompt string
+}
+
+func (c *captureJudgeProvider) Complete(_ context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	if len(req.Messages) > 0 {
+		c.lastPrompt = req.Messages[len(req.Messages)-1].Content
+	}
+	return &synth.CompletionResponse{Content: `{"correctness":5,"minimality":5,"clarity":5,"rationale":"ok"}`}, nil
+}
+func (c *captureJudgeProvider) Stream(_ context.Context, _ *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	return nil, nil
+}
+func (c *captureJudgeProvider) CallTools(_ context.Context, _ *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	return nil, nil
+}
+func (c *captureJudgeProvider) Info() synth.ModelInfo {
+	return synth.ModelInfo{Name: "capture-judge", Provider: "mock"}
+}
+
+func TestLLMJudgeScoreWithEvidenceIncludesDiffAndVerify(t *testing.T) {
+	prov := &captureJudgeProvider{}
+	j := NewLLMJudge(prov, "capture-judge")
+	score, err := j.ScoreWithEvidence(context.Background(), EvalCase{ID: "c1", Title: "t1", Prompt: "fix"}, &runtime.TurnOutput{Answer: "done", ToolCalls: 1}, JudgeEvidence{
+		WorkspaceDiff: "--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-old\n+new\n",
+		VerifyPassed:  true,
+	})
+	if err != nil || score == nil || score.Correctness != 5 {
+		t.Fatalf("unexpected score=%+v err=%v", score, err)
+	}
+	if !strings.Contains(prov.lastPrompt, "Automated Verification: PASS") {
+		t.Fatalf("prompt missing verification status:\n%s", prov.lastPrompt)
+	}
+	if !strings.Contains(prov.lastPrompt, "--- a/main.go") || !strings.Contains(prov.lastPrompt, "+new") {
+		t.Fatalf("prompt missing workspace diff:\n%s", prov.lastPrompt)
+	}
+}

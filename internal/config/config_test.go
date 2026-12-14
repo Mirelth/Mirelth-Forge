@@ -427,3 +427,24 @@ func TestAgentPresetNormalizationAndMode(t *testing.T) {
 		t.Fatal("NormalizeAgentPreset should be case-insensitive")
 	}
 }
+
+func TestSaveNonSensitiveAndLoadPreserveThemeAndStatusline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Load(Overrides{
+		Provider:          "demo",
+		DataDir:           dir,
+		Cwd:               dir,
+		Theme:             "mono",
+		StatuslineCompact: true,
+	})
+	if cfg.Theme != "mono" || !cfg.StatuslineCompact {
+		t.Fatalf("overrides lost on Load: theme=%q compact=%v", cfg.Theme, cfg.StatuslineCompact)
+	}
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatalf("SaveNonSensitive: %v", err)
+	}
+	reloaded := Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if reloaded.Theme != "mono" || !reloaded.StatuslineCompact {
+		t.Fatalf("SaveNonSensitive dropped theme/statuslineCompact: theme=%q compact=%v", reloaded.Theme, reloaded.StatuslineCompact)
+	}
+}

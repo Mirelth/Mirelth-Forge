@@ -189,6 +189,11 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	unlock, err := lockSessionDir(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	now := time.Now().UnixMilli()
 	t.UpdatedAt = now
 
@@ -349,16 +354,19 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 		start = 0
 	}
 	plan.orderLen = start
+	stoppedEarly := false
 	for i := start; i < len(t.Order); i++ {
 		id := t.Order[i]
 		node := t.Nodes[id]
 		if node == nil {
+			stoppedEarly = true
 			break // keep the cursor so a later save can retry this entry
 		}
 		if j.nodes[id] {
 			// A fresh in-memory node whose id is already committed means another
 			// writer advanced the log under us: refuse instead of dropping it.
 			plan.nodeConflict = id
+			stoppedEarly = true
 			break
 		}
 		appendNode(node)
@@ -376,7 +384,9 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 			appendNode(t.Nodes[id])
 		}
 	}
-	plan.orderLen = len(t.Order)
+	if !stoppedEarly {
+		plan.orderLen = len(t.Order)
+	}
 	plan.nodeCount = len(t.Nodes)
 
 	branchNames := make([]string, 0, len(t.Branches))
@@ -463,6 +473,9 @@ func appendLogBatch(path string, events []sessionEvent, truncateTo int64, now in
 	}
 	if werr == nil {
 		werr = w.Flush()
+	}
+	if werr == nil {
+		werr = f.Sync()
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
@@ -688,9 +701,14 @@ func writeSnapshot(dir string, t *Tree, seq int64) error {
 	path := filepath.Join(dir, "snapshot.json")
 	tmp := fmt.Sprintf("%s.%d.tmp", path, time.Now().UnixNano())
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // loadLogTree restores a session from the append-only layout. ok reports

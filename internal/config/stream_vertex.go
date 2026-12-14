@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -112,7 +113,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 						if len(part.FunctionCall.Args) > 0 {
 							args = string(part.FunctionCall.Args)
 						}
-						ev.Calls = append(ev.Calls, toolCallDelta{Index: callIdx, Name: part.FunctionCall.Name, Arguments: args})
+						ev.Calls = append(ev.Calls, toolCallDelta{Index: callIdx, ID: fmt.Sprintf("vertex_call_%d", callIdx), Name: part.FunctionCall.Name, Arguments: args})
 						callIdx++
 					}
 				}
@@ -163,7 +164,7 @@ func vertexJSONEvents(resp *http.Response) (<-chan toolStreamEvent, error) {
 				if len(part.FunctionCall.Args) > 0 {
 					args = string(part.FunctionCall.Args)
 				}
-				ev.Calls = append(ev.Calls, toolCallDelta{Index: i, Name: part.FunctionCall.Name, Arguments: args})
+				ev.Calls = append(ev.Calls, toolCallDelta{Index: i, ID: fmt.Sprintf("vertex_call_%d", i), Name: part.FunctionCall.Name, Arguments: args})
 			}
 		}
 	}

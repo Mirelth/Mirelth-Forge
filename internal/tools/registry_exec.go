@@ -491,7 +491,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				case "edit_file":
 					hint = fmt.Sprintf("\n\n[熔断提示] edit_file 已连续失败 %d 次。请先 read_file 核对最新文件内容，或改用 write_file 一次性写入，切勿重复相同的失败匹配。", consec)
 				case "bash":
-					hint = fmt.Sprintf("\n\n[熔断提示] bash 已连续失败 %d 次。请停止盲目重试，先仔细分析上方报错根因（当前平台 %s；注意 Windows 下 filepath.IsAbs(\"/etc/passwd\") 为 false，需显式拦截前导 '/' 或 '\\'），定位根因后再修改测试。", consec, runtime.GOOS)
+					hint = fmt.Sprintf("\n\n[熔断提示] bash 已连续失败 %d 次。请停止盲目重试，先仔细分析上方报错根因（当前平台 %s），定位根因后再修改或重试。", consec, runtime.GOOS)
 				default:
 					hint = fmt.Sprintf("\n\n[熔断提示] 工具 %s 已连续失败 %d 次，请停止重复尝试并调整解决策略。", name, consec)
 				}

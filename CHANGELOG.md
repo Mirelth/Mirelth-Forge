@@ -2,7 +2,15 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] — v0.9 开发中
+## [1.0.0] — 2026-12-15
+
+### 源码全面审计修复与收口
+
+- **安全与配置**：Managed Policy 互斥白名单交集为空时改为 fail-closed（`DenyAll`）；`SaveNonSensitive` 与 `Load` 保留 `Theme` 和 `StatuslineCompact`；Windows AppContainer `CreateProcess` 补齐 `runtime.KeepAlive`；`FORGE_MUSIC_ENDPOINT` 强制非回环 HTTPS 校验；`GetVideo` 路径参数 `url.PathEscape`；修复 `forge media` 中 `OPENAI_API_KEY` 与 `DefaultBaseURL` 的环境变量回退错位。
+- **流式与多云 Provider**：`stream_http.go` 改为复用包级共享 `http.Client` 连接池；修复 `streamtools.go` 索引复用导致工具调用重复/丢失；Vertex 流式调用补齐唯一 `ID`；Bedrock/Vertex 合并连续 `tool`/`user` 消息以支持并行工具结果。
+- **会话与记忆**：新增零 CGO 跨进程排他文件锁（Unix `flock` / Windows `LockFileEx`）；修复 `planLogEvents` 游标覆写、补齐 `f.Sync()` 与失败 `.tmp` 清理；Memory v2 修复时间衰减秒/毫秒单位错配并改为召回最终单次 `touch`。
+- **运行时、浏览器、TUI 与 Eval**：`Engine` 补齐 `metaMu` 锁保护、`/agui` 动态读取最新 `Agent`、UTF-8 截断改用 `TruncateRunes`、`saveSession` 错误写入 `warnings`、Goal 续轮透传子轮次错误；清理 `bash` 熔断硬编码提示；修复 CDP `waitEvent` 处理器泄漏；TUI 增加 `pendingMsg` FIFO 防丢事件、条目渲染行缓存、异步 `!cmd`、外部编辑器 raw mode 暂挂恢复、Setup `Ctrl+V` 粘贴与补全 `Space` 确认；Eval 为 `runGoCmd` 增加 2 分钟超时、`AggregateRuns` 保留并聚合 Judge 评分，新增 `EvidenceJudge` 将工作区 Diff 与自动验证结果注入裁判提示词。
+- **仓库治理与验证**：移除历史 `legacy-ts/` 目录（89 个文件），将 `internal/tools/fs.go`、`internal/config/config.go`、`internal/tui/app.go` 按职责拆分为聚焦子文件；全仓 `go vet ./...`、`CGO_ENABLED=0 go build` 与 24 个测试包全绿。
 
 ### 修复与工具治理（P0）
 

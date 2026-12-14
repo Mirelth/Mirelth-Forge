@@ -236,3 +236,26 @@ func TestManagedPolicyNilSafety(t *testing.T) {
 		t.Fatal("nil policy has no hooks")
 	}
 }
+
+func TestManagedDisjointAllowlistsDenyAll(t *testing.T) {
+	useManagedRoot(t, map[string]string{
+		managedPolicyFile: `{
+			"tools": {"allow": ["read_file"]},
+			"models": {"allow": ["gpt-4o"]}
+		}`,
+		managedPolicyFile2: `{
+			"tools": {"allow": ["grep"]},
+			"models": {"allow": ["claude-sonnet-4-5"]}
+		}`,
+	})
+	pol := LoadManagedPolicy()
+	if pol == nil || !pol.Present || pol.FailClosed {
+		t.Fatalf("unexpected policy: %+v", pol)
+	}
+	if pol.ToolAllowed("read_file") || pol.ToolAllowed("grep") || pol.ToolAllowed("bash") {
+		t.Fatalf("disjoint tool allowlists must deny all, got %+v", pol.Tools)
+	}
+	if pol.ModelAllowed("gpt-4o") || pol.ModelAllowed("claude-sonnet-4-5") || pol.ModelAllowed("anything") {
+		t.Fatalf("disjoint model allowlists must deny all, got %+v", pol.Models)
+	}
+}

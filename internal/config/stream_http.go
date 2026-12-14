@@ -117,6 +117,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+var defaultStreamHTTPClient = newStreamHTTPClient()
+
 func newStreamHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
@@ -162,7 +164,7 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error)) (
 			return nil, err
 		}
 		req = req.WithContext(attemptCtx)
-		resp, err := newStreamHTTPClient().Do(req)
+		resp, err := defaultStreamHTTPClient.Do(req)
 		if err != nil {
 			cancel()
 			if ctx.Err() != nil {

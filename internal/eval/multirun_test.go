@@ -247,3 +247,18 @@ func TestLoadLegacyReportKeepsCompareWorking(t *testing.T) {
 		t.Fatalf("legacy self-compare failed: %+v", cmp)
 	}
 }
+
+func TestAggregateRunsPreservesJudgeScores(t *testing.T) {
+	run1 := SuiteReport{Results: []CaseResult{{ID: "c1", Passed: true, Judge: &JudgeScore{Correctness: 4, Minimality: 4, Clarity: 5, Overall: 4.33, Rationale: "r1"}}}}
+	run2 := SuiteReport{Results: []CaseResult{{ID: "c1", Passed: true, Judge: &JudgeScore{Correctness: 5, Minimality: 4, Clarity: 5, Overall: 4.67, Rationale: "r2"}}}}
+	agg := AggregateRuns("test", config.Config{}, []SuiteReport{run1, run2})
+	if len(agg.Results) != 1 || agg.Results[0].Judge == nil {
+		t.Fatalf("expected aggregated Judge score, got %+v", agg.Results)
+	}
+	if agg.Results[0].Judge.Overall < 4.49 || agg.Results[0].Judge.Overall > 4.51 {
+		t.Fatalf("averaged Overall = %v, want 4.5", agg.Results[0].Judge.Overall)
+	}
+	if agg.AvgJudgeScore < 4.49 || agg.AvgJudgeScore > 4.51 {
+		t.Fatalf("report.AvgJudgeScore = %v, want 4.5", agg.AvgJudgeScore)
+	}
+}

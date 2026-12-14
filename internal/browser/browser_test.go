@@ -191,3 +191,42 @@ page.observe().length;
 		t.Fatalf("program output leaked a password: %q", res.Output)
 	}
 }
+
+func TestCDPWaitEventUnsubscribesOnFireAndCancel(t *testing.T) {
+	c := &cdpClient{
+		pending:  map[int64]chan cdpMessage{},
+		handlers: map[string][]cdpHandlerEntry{},
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ch1 := c.waitEvent(ctx1, "Page.loadEventFired")
+	c.mu.Lock()
+	hs := append([]cdpHandlerEntry{}, c.handlers["Page.loadEventFired"]...)
+	c.mu.Unlock()
+	if len(hs) != 1 {
+		t.Fatalf("expected 1 handler before fire, got %d", len(hs))
+	}
+	hs[0].fn(nil)
+	<-ch1
+	c.mu.Lock()
+	afterFire := len(c.handlers["Page.loadEventFired"])
+	c.mu.Unlock()
+	if afterFire != 0 {
+		t.Fatalf("expected 0 handlers after fire, got %d", afterFire)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	_ = c.waitEvent(ctx2, "Page.domContentEventFired")
+	cancel2()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		n := len(c.handlers["Page.domContentEventFired"])
+		c.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("handler was not unsubscribed after context cancellation")
+}

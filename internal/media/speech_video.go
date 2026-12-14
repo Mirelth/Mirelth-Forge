@@ -136,7 +136,7 @@ func (c *Client) CreateVideo(ctx context.Context, prompt, size, seconds string) 
 
 // GetVideo polls one video job.
 func (c *Client) GetVideo(ctx context.Context, id string) (VideoJob, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/videos/"+id, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/videos/"+url.PathEscape(id), nil)
 	if err != nil {
 		return VideoJob{}, err
 	}

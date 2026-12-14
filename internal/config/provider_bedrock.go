@@ -125,16 +125,26 @@ func bedrockMessages(msgs []synth.ChatMessage) ([]bedrockMessage, string) {
 				out = append(out, bedrockMessage{Role: "assistant", Content: content})
 			}
 		case "tool":
-			out = append(out, bedrockMessage{Role: "user", Content: []bedrockContent{{ToolResult: &struct {
+			part := bedrockContent{ToolResult: &struct {
 				ToolUseID string `json:"toolUseId"`
 				Content   []struct {
 					Text string `json:"text"`
 				} `json:"content"`
 			}{ToolUseID: m.ToolCallID, Content: []struct {
 				Text string `json:"text"`
-			}{{Text: m.Content}}}}}})
+			}{{Text: m.Content}}}}
+			if n := len(out); n > 0 && out[n-1].Role == "user" {
+				out[n-1].Content = append(out[n-1].Content, part)
+			} else {
+				out = append(out, bedrockMessage{Role: "user", Content: []bedrockContent{part}})
+			}
 		default:
-			out = append(out, bedrockMessage{Role: "user", Content: []bedrockContent{{Text: m.Content}}})
+			part := bedrockContent{Text: m.Content}
+			if n := len(out); n > 0 && out[n-1].Role == "user" {
+				out[n-1].Content = append(out[n-1].Content, part)
+			} else {
+				out = append(out, bedrockMessage{Role: "user", Content: []bedrockContent{part}})
+			}
 		}
 	}
 	return out, system

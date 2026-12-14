@@ -489,9 +489,11 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 		return err
 	}
 	mm, _ := config.BuildMultimodalProvider(next)
+	e.metaMu.Lock()
 	e.Cfg = next
 	e.Provider = p
 	e.Multimodal = mm
+	e.metaMu.Unlock()
 	if err := e.RebuildAgent(); err != nil {
 		return err
 	}

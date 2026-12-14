@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -791,6 +792,78 @@ func TestNodeConflictRejected(t *testing.T) {
 	}
 	if treeContains(reloaded, "conflicting duplicate") {
 		t.Fatal("conflicting node reached the log")
+	}
+	if reloaded.NodeCount() != 2 {
+		t.Fatalf("nodes = %d, want 2", reloaded.NodeCount())
+	}
+}
+
+func TestPlanLogEventsPreservesCursorOnNilOrderEntry(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	n1 := tree.Append("user", "first", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	tree.Order = append(tree.Order, "missing-node")
+	events, plan := tree.planLogEvents(tree.journal, time.Now().UnixMilli())
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for nil order entry, got %d", len(events))
+	}
+	if plan.orderLen != 1 {
+		t.Fatalf("expected plan.orderLen=1 to preserve cursor before missing-node, got %d (n1=%s)", plan.orderLen, n1.ID)
+	}
+}
+
+func TestConcurrentSessionSavesSerializeWithFileLock(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Append("user", "init", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	h1, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1.Append("assistant", "from-h1", "", 0)
+	h2.Append("assistant", "from-h2", "", 0)
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, h := range []*Tree{h1, h2} {
+		wg.Add(1)
+		go func(tr *Tree) {
+			defer wg.Done()
+			<-start
+			errs <- tr.Save(dir)
+		}(h)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var okCount, changedCount int
+	for e := range errs {
+		if e == nil {
+			okCount++
+		} else if errors.Is(e, ErrSessionChanged) {
+			changedCount++
+		} else {
+			t.Fatalf("unexpected Save error: %v", e)
+		}
+	}
+	if okCount != 1 || changedCount != 1 {
+		t.Fatalf("expected 1 success and 1 ErrSessionChanged, got ok=%d changed=%d", okCount, changedCount)
+	}
+	reloaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("Load after concurrent Save: %v", err)
 	}
 	if reloaded.NodeCount() != 2 {
 		t.Fatalf("nodes = %d, want 2", reloaded.NodeCount())

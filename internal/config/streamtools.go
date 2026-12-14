@@ -50,7 +50,7 @@ type toolStreamEvent struct {
 // contract (first fragment carries id/name, later fragments append arguments).
 type toolCallAccumulator struct {
 	byIndex map[int]*synth.FunctionCall
-	order   []int
+	calls   []*synth.FunctionCall
 }
 
 func newToolCallAccumulator() *toolCallAccumulator {
@@ -60,12 +60,8 @@ func newToolCallAccumulator() *toolCallAccumulator {
 func (a *toolCallAccumulator) add(d toolCallDelta) {
 	call, ok := a.byIndex[d.Index]
 	if !ok || (d.ID != "" && call.ID != "" && d.ID != call.ID) {
-		if !ok {
-			a.order = append(a.order, d.Index)
-		} else {
-			a.order = append(a.order, d.Index)
-		}
 		call = &synth.FunctionCall{}
+		a.calls = append(a.calls, call)
 		a.byIndex[d.Index] = call
 	}
 	if d.ID != "" {
@@ -78,9 +74,9 @@ func (a *toolCallAccumulator) add(d toolCallDelta) {
 }
 
 func (a *toolCallAccumulator) result() []synth.FunctionCall {
-	out := make([]synth.FunctionCall, 0, len(a.order))
-	for _, idx := range a.order {
-		if c := a.byIndex[idx]; c != nil {
+	out := make([]synth.FunctionCall, 0, len(a.calls))
+	for _, c := range a.calls {
+		if c != nil {
 			out = append(out, *c)
 		}
 	}

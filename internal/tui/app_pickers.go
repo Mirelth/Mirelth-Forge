@@ -1,0 +1,393 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+func newAskUserPicker(req tools.AskUserRequest) *PickerState {
+	items := make([]PickerItem, 0, len(req.Options))
+	for i, opt := range req.Options {
+		items = append(items, PickerItem{ID: fmt.Sprintf("%d", i), Label: opt.Label, Detail: opt.Description})
+	}
+	hint := i18n.T("↑/↓ 选择 · Enter 确认 · Esc 取消")
+	if req.AllowFreeText {
+		hint = i18n.T("↑/↓ 选择 · 直接输入文字=自由回答 · Enter 确认 · Esc 取消")
+	}
+	if strings.HasPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix) {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Question), tools.PlanReviewPrefix))
+		body = strings.TrimLeft(body, "：: \n")
+		lines := strings.Split(body, "\n")
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		const maxBodyLines = 16
+		if len(lines) > maxBodyLines {
+			lines = append(lines[:maxBodyLines-1], "…")
+		}
+		return &PickerState{
+			Kind:       "ask_user",
+			PlanReview: true,
+			Title:      i18n.T("Plan 审阅"),
+			Hint:       i18n.T("↑/↓ 选择方案 · Enter 批准 · 输入文字=修订反馈 · Esc 取消"),
+			Items:      items,
+			Body:       lines,
+		}
+	}
+	return &PickerState{Kind: "ask_user", Title: req.Question, Hint: hint, Items: items}
+}
+
+func pendingAskFor(m *Model) *pendingAskUser {
+	if m.Picker == nil {
+		return nil
+	}
+	v, ok := askUserPending.Load(m.Picker)
+	if !ok {
+		return nil
+	}
+	pending, _ := v.(*pendingAskUser)
+	return pending
+}
+
+func resolveAskUser(m *Model, pending *pendingAskUser, resp tools.AskUserResponse, err error) {
+	if m.Picker == nil {
+		return
+	}
+	picker := m.Picker
+	m.Picker = nil
+	askUserPending.Delete(picker)
+	if pending == nil {
+		return
+	}
+	select {
+	case pending.msg.reply <- askUserReply{resp: resp, err: err}:
+	default:
+	}
+	switch {
+	case err != nil:
+		if picker.PlanReview {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 审阅已取消：")+err.Error())
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("ask_user 已取消：")+err.Error())
+		}
+	case picker.PlanReview && pending != nil:
+		if tools.PlanReviewApproved(pending.msg.req, resp) {
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 已批准 → ")+resp.Answer+i18n.T("（已自动切换到 Build 模式）"))
+		} else {
+			detail := strings.TrimSpace(resp.Answer)
+			if detail == "" {
+				detail = i18n.T("继续修订")
+			}
+			m.AppendEntry(RoleNotice, "", i18n.T("Plan 未批准，继续留在 Plan 模式：")+detail)
+		}
+	case resp.Answer != "":
+		m.AppendEntry(RoleNotice, "", "ask_user → "+resp.Answer)
+	}
+}
+
+// Run launches the zero-CGO full-screen terminal TUI powered by Mirelth-Synth v8.0.
+// handleTUICommand implements presentation/queue commands that only exist in the
+// interactive surface, before they reach the runtime slash dispatcher.
+func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *runtime.Engine) bool {
+	switch firstCmd {
+	case "/worktree":
+		sub := ""
+		if len(fields) > 1 {
+			sub = strings.ToLower(fields[1])
+		}
+		switch sub {
+		case "", "panel":
+			m.Picker = buildWorktreePicker(eng)
+		case "list":
+			m.AppendEntry(RoleNotice, "", renderWorktreeList(eng))
+		case "create", "new":
+			name := strings.TrimSpace(strings.Join(fields[2:], " "))
+			handleWorktreeSelection(context.Background(), eng, m, "__new__", name)
+		case "switch", "use":
+			if len(fields) < 3 {
+				m.AppendEntry(RoleNotice, "", i18n.T("用法：/worktree switch <路径|分支名>"))
+				return true
+			}
+			query := strings.Join(fields[2:], " ")
+			root, list, _ := repoWorktrees(eng)
+			matched := ""
+			if root != "" && (samePath(root, query) || strings.EqualFold(query, "main") || strings.EqualFold(query, "root")) {
+				matched = root
+			}
+			if matched == "" {
+				for _, wt := range list {
+					if wt.Branch == query || samePath(wt.Path, query) || strings.HasSuffix(strings.ToLower(wt.Path), strings.ToLower(query)) {
+						matched = wt.Path
+						break
+					}
+				}
+			}
+			if matched == "" {
+				m.AppendEntry(RoleError, "", i18n.T("未找到 worktree：")+query)
+				return true
+			}
+			handleWorktreeSelection(context.Background(), eng, m, matched, "")
+		case "cleanup", "remove":
+			handleWorktreeSelection(context.Background(), eng, m, "__cleanup__", "")
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/worktree [list|create <名称>|switch <路径>|cleanup]"))
+		}
+		return true
+	case "/team", "/swarm":
+		if len(fields) >= 3 && strings.EqualFold(fields[1], "steer") {
+			member := fields[2]
+			msg := strings.TrimSpace(strings.Join(fields[3:], " "))
+			if msg == "" {
+				m.AppendEntry(RoleNotice, "", i18n.T("用法：/team steer <成员> <纠偏指令>"))
+				return true
+			}
+			if eng.TeamBoard == nil || !eng.TeamBoard.Steer(member, msg) {
+				m.AppendEntry(RoleError, "", i18n.T("未找到运行中的团队成员：")+member)
+				return true
+			}
+			m.AppendEntry(RoleNotice, "", i18n.T("已向 ")+member+i18n.T(" 注入纠偏指令：")+msg)
+			return true
+		}
+	case "/queue":
+		text := strings.TrimSpace(strings.TrimPrefix(line, firstCmd))
+		if text == "" {
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/queue <要排队的问题>（本轮结束后自动发送）"))
+			return true
+		}
+		m.QueuedPrompts = append(m.QueuedPrompts, text)
+		m.StatusNote = i18n.T("⏳ 已排队 1 条追问")
+		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
+		return true
+	case "/hotkeys":
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		return true
+	case "/statusline":
+		mode := ""
+		if len(fields) > 1 {
+			mode = strings.ToLower(fields[1])
+		}
+		switch mode {
+		case "compact", "on":
+			m.CompactStatus = true
+		case "full", "off":
+			m.CompactStatus = false
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/statusline compact|full（compact 隐藏费用与思考强度）"))
+			return true
+		}
+		eng.Cfg.StatuslineCompact = m.CompactStatus
+		if err := config.SaveNonSensitive(eng.Cfg); err != nil {
+			m.AppendEntry(RoleError, "", fmt.Sprintf(i18n.T("保存状态栏设置失败：%v"), err))
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("✓ 状态栏设置已更新"))
+		}
+		return true
+	case "/theme":
+		mode := ""
+		if len(fields) > 1 {
+			mode = strings.ToLower(fields[1])
+		}
+		switch mode {
+		case "mono", "light", "none":
+			m.Mono = true
+			eng.Cfg.Theme = "mono"
+		case "color", "dark", "auto":
+			m.Mono = false
+			eng.Cfg.Theme = "auto"
+		default:
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/theme mono|color（mono 关闭 ANSI 颜色）"))
+			return true
+		}
+		if err := config.SaveNonSensitive(eng.Cfg); err != nil {
+			m.AppendEntry(RoleError, "", fmt.Sprintf(i18n.T("保存主题失败：%v"), err))
+		} else {
+			m.AppendEntry(RoleNotice, "", i18n.T("✓ 主题已更新"))
+		}
+		return true
+	}
+	return false
+}
+
+// applyTurnOutputMode refreshes the UI-owned mode snapshot from the turn's
+// final mode. The TurnOutput arrives over the event-loop channel, which gives
+// the turn goroutine's exit_plan_mode write a happens-before edge, so the TUI
+// never reads eng.Cfg.Mode while a turn is running.
+func applyTurnOutputMode(m *Model, out *runtime.TurnOutput) {
+	if m == nil || out == nil || out.Mode == "" {
+		return
+	}
+	m.Mode = out.Mode
+}
+
+// syncModeFromEngine refreshes the UI snapshot after an idle slash command
+// (for example /plan, /build, /agent) has mutated the engine mode. It is only
+// safe when no turn goroutine is running.
+func syncModeFromEngine(m *Model, eng *runtime.Engine) {
+	if m == nil || eng == nil || m.Streaming {
+		return
+	}
+	m.Mode = eng.Cfg.Mode
+}
+
+func togglePlanBuild(eng *runtime.Engine, m *Model) {
+	if m.Streaming {
+		m.StatusNote = i18n.T("当前回合进行中，结束后再切换 Plan/Build 模式")
+		return
+	}
+	if m.Mode == "" {
+		m.Mode = eng.Cfg.Mode
+	}
+	if m.Mode == config.ModePlan {
+		m.Mode = config.ModeBuild
+		m.StatusNote = i18n.T("已切换到 Build 模式")
+	} else {
+		m.Mode = config.ModePlan
+		m.StatusNote = i18n.T("已切换到 Plan（只读规划）模式")
+	}
+	eng.Cfg.Mode = m.Mode
+	_ = eng.RebuildAgent()
+}
+
+// SynthVersion exposes Synth runtime version string cleanly.
+func SynthVersion() string { return synth.Version }
+
+func hydrateFromTree(eng *runtime.Engine, m *Model) {
+	if eng == nil || eng.Tree == nil {
+		return
+	}
+	m.ClearTranscript()
+	for _, n := range eng.Tree.ActiveContextPath() {
+		switch n.Role {
+		case "user":
+			m.AppendEntry(RoleUser, "", n.Content)
+		case "assistant":
+			m.AppendEntry(RoleAssistant, "", n.Content)
+		case "summary":
+			m.AppendEntry(RoleNotice, i18n.T("上下文压缩摘要"), n.Content)
+		}
+	}
+}
+
+func handleAskUserEnter(m *Model) {
+	pending := pendingAskFor(m)
+	if pending == nil {
+		m.Picker = nil
+		return
+	}
+	resp, err := pending.ui.Confirm()
+	if err != nil {
+		m.StatusNote = err.Error()
+		return
+	}
+	resolveAskUser(m, pending, resp, nil)
+}
+
+func buildTreePicker(tree *session.Tree) *PickerState {
+	_, br, head := tree.SnapshotMeta()
+	p := &PickerState{
+		Kind:  "tree",
+		Title: fmt.Sprintf(i18n.T("会话分支树（当前分支: %s · HEAD: %s）"), br, head),
+		Hint:  i18n.T("Enter 切换节点 · f 从节点分叉 · Esc 关闭"),
+	}
+	for i := len(tree.Order) - 1; i >= 0; i-- {
+		id := tree.Order[i]
+		n := tree.Nodes[id]
+		if n == nil {
+			continue
+		}
+		preview := strings.Join(strings.Fields(n.Content), " ")
+		if rs := []rune(preview); len(rs) > 48 {
+			preview = string(rs[:48]) + "…"
+		}
+		tag := fmt.Sprintf("[%s|%s]", n.Branch, n.Role)
+		if n.ID == head {
+			tag += " HEAD"
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     n.ID,
+			Label:  fmt.Sprintf("%-5s %s", n.ID, tag),
+			Detail: preview,
+		})
+	}
+	return p
+}
+
+func buildResumePicker(eng *runtime.Engine) *PickerState {
+	list, err := session.ListSessions(eng.Cfg.DataDir, eng.Cfg.Cwd, 15)
+	if err != nil || len(list) == 0 {
+		list, err = session.ListSessions(eng.Cfg.DataDir, "", 15)
+	}
+	if err != nil || len(list) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "resume",
+		Title: i18n.T("恢复历史会话"),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 恢复 · Esc 关闭"),
+	}
+	curID, _, _ := eng.Tree.SnapshotMeta()
+	for _, s := range list {
+		mark := ""
+		if curID != "" && s.ID == curID {
+			mark = i18n.T(" (当前)")
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     s.ID,
+			Label:  fmt.Sprintf("%-18s %s%s", s.ID, time.UnixMilli(s.UpdatedAt).Format("01-02 15:04"), mark),
+			Detail: fmt.Sprintf(i18n.T("[%s|%d条] %s"), s.CurrentBranch, s.NodeCount, s.Title),
+		})
+	}
+	return p
+}
+
+// buildModelPicker opens a keyboard-driven model chooser for the active
+// provider. Typing filters, ↑/↓ moves, Enter applies, Esc cancels.
+func buildModelPicker(cfg config.Config) *PickerState {
+	models := config.SearchCatalog("", cfg.Provider, 300)
+	if len(models) == 0 {
+		models = config.SearchCatalog("", "", 300)
+	}
+	p := &PickerState{
+		Kind:  "model",
+		Title: fmt.Sprintf(i18n.T("选择模型（服务商: %s）"), cfg.Provider),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 切换 · Esc 关闭"),
+	}
+	for _, m := range models {
+		detail := fmt.Sprintf("%s · %s", m.Provider, config.FormatContextLength(m.Context))
+		if m.Input > 0 || m.OutputCost > 0 {
+			detail += fmt.Sprintf(i18n.T(" · $%.2f/$%.2f 每 1M"), m.Input, m.OutputCost)
+		}
+		if m.ID == cfg.Model {
+			detail += i18n.T(" (当前)")
+		}
+		p.Items = append(p.Items, PickerItem{ID: m.ID, Label: m.ID, Detail: detail})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func filterModelPicker(p *PickerState) {
+	if p == nil || p.Kind != "model" {
+		return
+	}
+	needle := strings.ToLower(strings.TrimSpace(p.Filter))
+	p.Items = p.All[:0:0]
+	for _, it := range p.All {
+		if needle == "" || strings.Contains(strings.ToLower(it.ID), needle) ||
+			strings.Contains(strings.ToLower(it.Detail), needle) {
+			p.Items = append(p.Items, it)
+		}
+	}
+	if p.Idx >= len(p.Items) {
+		p.Idx = max(0, len(p.Items)-1)
+	}
+}

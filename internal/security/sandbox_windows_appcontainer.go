@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -292,8 +293,12 @@ func windowsLaunchAppContainer(argv []string, cwd string, sid *windows.SID, capa
 
 	pi := new(windows.ProcessInformation)
 	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_DEFAULT_ERROR_MODE)
-	if err := windows.CreateProcess(exePtr, commandLine, nil, nil, true, flags, envPtr, cwdPtr, &si.StartupInfo, pi); err != nil {
-		return 0, fmt.Errorf("CreateProcess（AppContainer）失败：%w", err)
+	createErr := windows.CreateProcess(exePtr, commandLine, nil, nil, true, flags, envPtr, cwdPtr, &si.StartupInfo, pi)
+	runtime.KeepAlive(caps)
+	runtime.KeepAlive(&securityCaps)
+	runtime.KeepAlive(envBlock)
+	if createErr != nil {
+		return 0, fmt.Errorf("CreateProcess（AppContainer）失败：%w", createErr)
 	}
 	defer windows.CloseHandle(pi.Thread)
 	defer windows.CloseHandle(pi.Process)
