@@ -117,7 +117,12 @@ func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 
 // FormatOffloaded returns fullText unchanged if <= maxInlineBytes, otherwise saves
 // the full text to disk and returns a head+tail preview plus read_tool_output handle.
+// The head keeps compile errors near the top and the tail keeps test summaries
+// and failure lines at the end.
 func (s *OutputStore) FormatOffloaded(toolName, fullText string, maxInlineBytes int) string {
+	if maxInlineBytes <= 0 {
+		maxInlineBytes = 16000
+	}
 	if len(fullText) <= maxInlineBytes {
 		return fullText
 	}
@@ -136,17 +141,25 @@ func (s *OutputStore) FormatOffloaded(toolName, fullText string, maxInlineBytes 
 	}
 	headBudget := (maxInlineBytes * 60) / 100
 	tailBudget := maxInlineBytes - headBudget
-	head, _ := textutil.TruncateBytes(fullText, headBudget)
-	tailRaw := fullText
-	if len(tailRaw) > tailBudget {
-		tailRaw = tailRaw[len(tailRaw)-tailBudget:]
-		if nl := strings.IndexByte(tailRaw, '\n'); nl >= 0 && nl < len(tailRaw)-1 {
-			tailRaw = tailRaw[nl+1:]
-		}
+	head, headTrunc := textutil.TruncateBytes(fullText, headBudget)
+	if headTrunc {
+		head = trimPartialLastLine(head, headBudget/2)
 	}
+	tail := tailPreview(fullText, tailBudget)
 	totalLines := strings.Count(fullText, "\n") + 1
-	return fmt.Sprintf("%s\n\n… [已省略中间部分；共 %d 行 / %d 字节，完整输出已落盘 id=%s] …\n\n%s\n\n[提示：调用 read_tool_output(id=%q, offset=1, limit=200) 或传入 grep 正则查阅完整日志]",
-		strings.TrimRight(head, "\n"), totalLines, totalBytes, id, strings.TrimLeft(tailRaw, "\n"), id)
+	return fmt.Sprintf("%s\n\n… [已省略中间部分；共 %d 行 / %d 字节；已保留头部与尾部，完整输出已落盘 id=%s] …\n\n%s\n\n[提示：调用 read_tool_output(id=%q, offset=1, limit=200) 或传入 grep 正则查阅完整日志]",
+		strings.TrimRight(head, "\n"), totalLines, totalBytes, id, strings.TrimLeft(tail, "\n"), id)
+}
+
+// trimPartialLastLine drops the trailing partial line left by a byte cut when
+// doing so keeps at least minKeep bytes, so the head preview ends on a line
+// boundary whenever possible.
+func trimPartialLastLine(s string, minKeep int) string {
+	idx := strings.LastIndexByte(s, '\n')
+	if idx < 0 || idx < minKeep {
+		return s
+	}
+	return s[:idx]
 }
 
 // GovernToolOutput enforces the session-wide budget on a tool result before it

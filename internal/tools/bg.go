@@ -496,6 +496,40 @@ func (m *TaskManager) DrainCompletions() []BGCompletion {
 	return out
 }
 
+// Wait blocks until the task finishes or timeout elapses. It returns the
+// latest task info and whether the task has finished. The wait selects on the
+// task's done channel and a timer (no helper goroutine), so early returns and
+// context cancellation leak nothing.
+func (m *TaskManager) Wait(ctx context.Context, id string, timeout time.Duration) (BGTaskInfo, bool, error) {
+	if m == nil {
+		return BGTaskInfo{}, false, fmt.Errorf("未启用后台任务管理器")
+	}
+	m.mu.Lock()
+	t := m.tasks[strings.TrimSpace(id)]
+	m.mu.Unlock()
+	if t == nil {
+		return BGTaskInfo{}, false, fmt.Errorf("未找到后台任务：%s", id)
+	}
+	if timeout <= 0 {
+		info, _ := t.snapshot()
+		return info, info.Status != BGStatusRunning, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-t.done:
+		info, _ := t.snapshot()
+		return info, true, nil
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	info, _ := t.snapshot()
+	return info, info.Status != BGStatusRunning, nil
+}
+
 func (m *TaskManager) List() []BGTaskInfo {
 	if m == nil {
 		return nil
@@ -686,19 +720,58 @@ func readFileTail(path string, maxBytes int) string {
 	return text
 }
 
+const (
+	bgWaitDefaultMS = 30_000
+	bgWaitMaxMS     = 60_000
+	bgWaitMinMS     = 50
+)
+
+// clampBGWaitMS bounds a requested blocking wait for task_output.
+func clampBGWaitMS(ms int) int {
+	if ms <= 0 {
+		return bgWaitDefaultMS
+	}
+	if ms < bgWaitMinMS {
+		return bgWaitMinMS
+	}
+	if ms > bgWaitMaxMS {
+		return bgWaitMaxMS
+	}
+	return ms
+}
+
 func newTaskOutputTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "task_output",
-		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。",
+		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。长任务可传 wait=true 阻塞等待完成（timeout_ms 毫秒，默认 30000，最长 60000），任务结束立即返回，避免反复 sleep 轮询。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"后台任务 ID（如 bg-1）"},"tail":{"type":"integer","description":"返回末尾行数（默认 80）"}}}`),
-		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+		params: json.RawMessage(`{"type":"object","properties":{
+			"id":{"type":"string","description":"后台任务 ID（如 bg-1）"},
+			"tail":{"type":"integer","description":"返回末尾行数（默认 80）"},
+			"wait":{"type":"boolean","description":"为 true 时阻塞等待任务结束或超时（默认 false）"},
+			"timeout_ms":{"type":"integer","description":"阻塞等待上限（毫秒，默认 30000，最大 60000）；传入大于 0 的值等价于开启 wait"}
+		}}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			if guard == nil || guard.Tasks == nil {
 				return synth.NewToolResult("当前未启用后台任务管理器。"), nil
 			}
 			id, _ := strArg(args, "id")
 			if strings.TrimSpace(id) == "" {
 				return synth.NewToolResult(guard.Tasks.RenderSummary()), nil
+			}
+			waitNote := ""
+			timeoutMS := intArg(args, "timeout_ms", 0)
+			if boolArg(args, "wait") || timeoutMS > 0 {
+				waitMS := clampBGWaitMS(timeoutMS)
+				info, finished, werr := guard.Tasks.Wait(ctx, id, time.Duration(waitMS)*time.Millisecond)
+				if werr != nil {
+					return synth.NewToolErrorResult(werr.Error()), nil
+				}
+				if finished {
+					waitNote = fmt.Sprintf("[等待完成：任务 %s 已结束（exit=%d）]\n", info.ID, info.ExitCode)
+				} else {
+					waitNote = fmt.Sprintf("[已等待 %dms，任务 %s 仍在运行；可再次调用 task_output(id=%q, wait=true, timeout_ms=%d)，或先处理其他工作]\n", waitMS, info.ID, info.ID, bgWaitMaxMS)
+				}
 			}
 			tail := intArg(args, "tail", 80)
 			info, body, err := guard.Tasks.Output(id, tail)
@@ -712,7 +785,7 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 			if info.LogPath != "" {
 				logLine = "\n[完整日志] " + info.LogPath
 			}
-			return synth.NewToolResult(fmt.Sprintf("[%s | %s | exit=%d] %s\n%s%s", info.ID, info.Status, info.ExitCode, info.Command, body, logLine)), nil
+			return synth.NewToolResult(waitNote + fmt.Sprintf("[%s | %s | exit=%d] %s\n%s%s", info.ID, info.Status, info.ExitCode, info.Command, body, logLine)), nil
 		},
 	}
 }
