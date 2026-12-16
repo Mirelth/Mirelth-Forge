@@ -90,6 +90,7 @@ func TestRunOnceUsageSnapshotIncludesPendingTurnRecords(t *testing.T) {
 	tree.RecordUsage(100, 20, 0.01)
 	cost := synth.NewCostTracker(config.SynthPricingMap(), nil)
 	eng := &Engine{Tree: tree, Cost: cost}
+	st := newUsageSnapshotState(eng)
 	if err := cost.Record("gpt-4o-mini", "s", "forge", synth.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
@@ -99,7 +100,7 @@ func TestRunOnceUsageSnapshotIncludesPendingTurnRecords(t *testing.T) {
 		t.Fatalf("Record memory: %v", err)
 	}
 
-	live := runOnceUsageSnapshot(eng, true)
+	live := st.snapshot(eng, true)
 	if live.InputTokens != 110 || live.OutputTokens != 25 {
 		t.Fatalf("live tokens = %d/%d, want 110/25", live.InputTokens, live.OutputTokens)
 	}
@@ -107,9 +108,31 @@ func TestRunOnceUsageSnapshotIncludesPendingTurnRecords(t *testing.T) {
 		t.Fatalf("live cost = %v, want pending record cost added", live.CostUSD)
 	}
 
-	settled := runOnceUsageSnapshot(eng, false)
+	settled := st.snapshot(eng, false)
 	if settled.InputTokens != 100 || settled.OutputTokens != 20 || settled.CostUSD != 0.01 {
 		t.Fatalf("settled snapshot = %+v, want tree totals only", settled)
+	}
+
+	// Simulate recordTurnUsage folding the pending forge record into the tree
+	// before the next flush: the snapshot must not add that record twice.
+	recs := cost.Records()
+	tree.RecordUsage(recs[0].PromptTokens, recs[0].CompletionTokens, recs[0].CostUSD)
+	afterSettle := st.snapshot(eng, true)
+	if afterSettle.InputTokens != live.InputTokens || afterSettle.OutputTokens != live.OutputTokens {
+		t.Fatalf("settled live tokens = %d/%d, want %d/%d without double counting",
+			afterSettle.InputTokens, afterSettle.OutputTokens, live.InputTokens, live.OutputTokens)
+	}
+	if afterSettle.CostUSD > live.CostUSD+1e-9 {
+		t.Fatalf("settled live cost = %v, want no more than %v", afterSettle.CostUSD, live.CostUSD)
+	}
+
+	// A new in-flight record after the settle is still added on top of the tree.
+	if err := cost.Record("gpt-4o-mini", "s", "forge", synth.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	next := st.snapshot(eng, true)
+	if next.InputTokens != 114 || next.OutputTokens != 27 {
+		t.Fatalf("next live tokens = %d/%d, want 114/27", next.InputTokens, next.OutputTokens)
 	}
 }
 

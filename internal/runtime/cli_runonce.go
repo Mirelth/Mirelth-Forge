@@ -30,12 +30,34 @@ type runOnceUsage struct {
 // tool-round callbacks if no tool call happens for a while.
 var runOnceUsageFlushInterval = 500 * time.Millisecond
 
-// runOnceUsageSnapshot merges the engine's persisted turn totals with the live
-// cost records of the in-flight turn. The tree only receives per-turn usage
-// when RunTurn returns; the cost tracker already holds one record per LLM call
-// (including a mid-turn fallback), so pending records are added while the turn
-// is still running.
-func runOnceUsageSnapshot(eng *Engine, includePending bool) runOnceUsage {
+// usageSnapshotState tracks how many cost-tracker records have already been
+// folded into the engine's persisted Tree totals. The tree is only updated when
+// recordTurnUsage runs (at the end of each turn, including nested RunTurn
+// calls), while the cost tracker records every LLM call immediately, so live
+// snapshots add only the records the tree has not absorbed yet.
+type usageSnapshotState struct {
+	pendingFrom int
+	treeIn      int
+	treeOut     int
+	treeCost    float64
+}
+
+func newUsageSnapshotState(eng *Engine) usageSnapshotState {
+	st := usageSnapshotState{}
+	if eng != nil && eng.Tree != nil {
+		st.treeIn, st.treeOut, st.treeCost = eng.Tree.UsageTotals()
+	}
+	if eng != nil && eng.Cost != nil {
+		// Records present when the tracker starts are already reflected in the
+		// tree totals captured above.
+		st.pendingFrom = len(eng.Cost.Records())
+	}
+	return st
+}
+
+// snapshot merges the engine's persisted turn totals with the cost records of
+// the in-flight turn that the tree has not absorbed yet.
+func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnceUsage {
 	u := eng.UsageSnapshot()
 	payload := runOnceUsage{
 		InputTokens:         u.InputTokens,
@@ -44,15 +66,29 @@ func runOnceUsageSnapshot(eng *Engine, includePending bool) runOnceUsage {
 		CacheCreationTokens: u.CacheCreationTokens,
 		CostUSD:             u.CostUSD,
 	}
-	if includePending && eng.Cost != nil && eng.Tree != nil {
-		for _, r := range eng.Cost.Records() {
-			if r.AgentName == memoryExtractionAgent {
-				continue
-			}
-			payload.InputTokens += r.PromptTokens
-			payload.OutputTokens += r.CompletionTokens
-			payload.CostUSD += r.CostUSD
+	if !includePending || eng.Cost == nil || eng.Tree == nil {
+		return payload
+	}
+	recs := eng.Cost.Records()
+	treeIn, treeOut, treeCost := eng.Tree.UsageTotals()
+	if treeIn != st.treeIn || treeOut != st.treeOut || treeCost != st.treeCost {
+		// The tree advanced: recordTurnUsage folded the records up to its own
+		// snapshot into the persisted totals. Settle every record visible now
+		// so a persisted record is never added twice; a record appended in the
+		// narrow window between that fold and this read is picked up again on
+		// the next snapshot once it has an index past pendingFrom.
+		st.treeIn, st.treeOut, st.treeCost = treeIn, treeOut, treeCost
+		if len(recs) > st.pendingFrom {
+			st.pendingFrom = len(recs)
 		}
+	}
+	for _, r := range recs[st.pendingFrom:] {
+		if r.AgentName == memoryExtractionAgent {
+			continue
+		}
+		payload.InputTokens += r.PromptTokens
+		payload.OutputTokens += r.CompletionTokens
+		payload.CostUSD += r.CostUSD
 	}
 	return payload
 }
@@ -104,21 +140,12 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-func writeRunOnceUsage(path string, eng *Engine, runErr error) {
-	payload := runOnceUsageSnapshot(eng, false)
-	if runErr != nil {
-		payload.Error = runErr.Error()
-	}
-	if err := writeRunOnceUsageData(path, payload); err != nil {
-		fmt.Fprintf(os.Stderr, "[warn] failed to write usage file: %v\n", err)
-	}
-}
-
 // usageTracker refreshes FORGE_USAGE_JSON while RunOnce is running and turns
 // SIGTERM/SIGINT into context cancellation so the final snapshot is flushed.
 type usageTracker struct {
-	path string
-	eng  *Engine
+	path  string
+	eng   *Engine
+	state usageSnapshotState
 
 	mu       sync.Mutex
 	last     runOnceUsage
@@ -136,6 +163,7 @@ func startRunOnceUsageTracker(parent context.Context, path string, eng *Engine) 
 	t := &usageTracker{
 		path:   path,
 		eng:    eng,
+		state:  newUsageSnapshotState(eng),
 		cancel: cancel,
 		sigCh:  make(chan os.Signal, 1),
 		done:   make(chan struct{}),
@@ -158,6 +186,10 @@ func (t *usageTracker) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.sigCh:
+			// Hand subsequent SIGTERM/SIGINT back to the runtime's default
+			// disposition immediately: a follow-up signal must terminate the
+			// process even if RunTurn takes time to unwind.
+			signal.Stop(t.sigCh)
 			// Persist the latest snapshot before cancellation unwinds RunTurn.
 			t.flush(false, nil)
 			t.cancel()
@@ -171,7 +203,7 @@ func (t *usageTracker) loop(ctx context.Context) {
 func (t *usageTracker) flush(force bool, runErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	payload := runOnceUsageSnapshot(t.eng, !t.turnDone)
+	payload := t.state.snapshot(t.eng, !t.turnDone)
 	if runErr != nil {
 		payload.Error = runErr.Error()
 	}

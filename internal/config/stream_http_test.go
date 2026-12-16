@@ -180,7 +180,9 @@ func TestStreamRequestsUsageAndAcceptsRejectionFallback(t *testing.T) {
 
 func TestIdleStreamTimesOut(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
-	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	// Even with a full retry budget the idle timeout must not be retried; a
+	// second attempt would just wait through another watchdog window.
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
 	t.Setenv("FORGE_STREAM_IDLE_TIMEOUT", "1")
 	done := make(chan struct{})
 	p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
@@ -213,13 +215,55 @@ func TestIdleStreamTimesOut(t *testing.T) {
 	if !strings.Contains(streamErr, "idle timeout") {
 		t.Fatalf("stream error = %q, want an idle timeout", streamErr)
 	}
-	// The idle timeout is terminal: it must not look like an empty stream and
-	// trigger another attempt with its own backoff and watchdog window.
+	// The idle timeout is not retried: it must not look like an empty or
+	// truncated stream and trigger another attempt with its own backoff and
+	// watchdog window. The non-streaming fallback may still run (the stub base
+	// returns no content here, so the error text keeps the idle timeout cause).
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("attempts = %d, want 1", got)
 	}
 	if elapsed > 2500*time.Millisecond {
 		t.Fatalf("idle watchdog too slow: %s", elapsed)
+	}
+}
+
+func TestIdleTimeoutFallsBackToNonStreamingWithoutRetry(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	t.Setenv("FORGE_STREAM_IDLE_TIMEOUT", "1")
+	done := make(chan struct{})
+	base := &stubProvider{tools: &synth.ToolCallResponse{
+		Content: "idle fallback",
+		Usage:   synth.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
+	}}
+	p, attempts := recordingSSEWithBase(t, base, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+	defer close(done)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "idle fallback" {
+		t.Fatalf("content = %q, want idle fallback", content)
+	}
+	if usage == nil || usage.TotalTokens != 5 {
+		t.Fatalf("usage = %+v, want total 5", usage)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (idle timeout must not be retried)", attempts.Load())
+	}
+	if base.callToolsHits.Load() != 1 {
+		t.Fatalf("CallTools hits = %d, want 1", base.callToolsHits.Load())
 	}
 }
 
@@ -798,6 +842,86 @@ func TestDelegatedStreamFallsBackToComplete(t *testing.T) {
 	}
 	if usage == nil || usage.TotalTokens != 10 {
 		t.Fatalf("usage = %+v, want total 10", usage)
+	}
+	if base.completeHits.Load() != 1 {
+		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
+	}
+	if base.streamCalls.Load() != 2 {
+		t.Fatalf("stream calls = %d, want 2 (open errors use FORGE_STREAM_RETRIES)", base.streamCalls.Load())
+	}
+}
+
+func TestDelegatedTruncatedStreamRetriesThenSucceeds(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{streamResults: [][]synth.Chunk{
+		{{Content: "partial-"}}, // channel closes without a Done chunk
+		{{Content: "recovered", Done: true}},
+	}}
+	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if base.streamCalls.Load() != 2 {
+		t.Fatalf("stream calls = %d, want 2", base.streamCalls.Load())
+	}
+	if base.completeHits.Load() != 0 {
+		t.Fatalf("Complete hits = %d, want 0", base.completeHits.Load())
+	}
+}
+
+func TestDelegatedPermanentOpenErrorNotRetried(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	base := &stubProvider{streamErr: errors.New("HTTP 401: unauthorized api key")}
+	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "401") {
+		t.Fatalf("stream error = %q, want permanent 401", streamErr)
+	}
+	if base.streamCalls.Load() != 1 {
+		t.Fatalf("stream calls = %d, want 1", base.streamCalls.Load())
+	}
+	if base.completeHits.Load() != 0 {
+		t.Fatalf("Complete hits = %d, want 0", base.completeHits.Load())
+	}
+}
+
+func TestDelegatedIdleTimeoutNotRetriedFallsBackToComplete(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	base := &stubProvider{
+		streamResults: [][]synth.Chunk{
+			{{Error: "provider stream read failed: provider stream idle timeout"}},
+		},
+		completeResp: &synth.CompletionResponse{
+			Content: "idle fallback",
+			Usage:   synth.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3},
+		},
+	}
+	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "idle fallback" {
+		t.Fatalf("content = %q, want idle fallback", content)
+	}
+	if usage == nil || usage.TotalTokens != 3 {
+		t.Fatalf("usage = %+v, want total 3", usage)
+	}
+	if base.streamCalls.Load() != 1 {
+		t.Fatalf("stream calls = %d, want 1 (idle timeout must not be retried)", base.streamCalls.Load())
 	}
 	if base.completeHits.Load() != 1 {
 		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())

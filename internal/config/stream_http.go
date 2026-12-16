@@ -214,8 +214,22 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error)) (
 // errStreamIdle is surfaced when the peer stops sending data for longer than
 // the idle watchdog window. It is terminal for the response: the watchdog
 // abandons the blocked read instead of waiting for the transport to notice a
-// half-open connection.
+// half-open connection. A new stream attempt would simply wait through the
+// whole watchdog window again, so idle timeouts are not retried; they may
+// still use the non-streaming fallback.
 var errStreamIdle = errors.New("provider stream idle timeout")
+
+// isIdleStreamError recognises the idle watchdog error even after it has been
+// wrapped by a protocol scanner or provider.
+func isIdleStreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errStreamIdle) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "idle timeout")
+}
 
 // errStreamClosed is returned by a read that happens after the body was closed.
 var errStreamClosed = errors.New("provider stream body closed")
@@ -421,6 +435,7 @@ var errEmptyStream = errors.New("provider stream ended without content or tool c
 type streamFailure struct {
 	err       error
 	retryable bool
+	permanent bool
 }
 
 func (f *streamFailure) Error() string { return f.err.Error() }
@@ -445,8 +460,10 @@ func readStreamAttempt(ctx context.Context, events <-chan toolStreamEvent) ([]to
 				return nil, &streamFailure{err: errEmptyStream, retryable: true}
 			}
 			if ev.Error != "" {
-				retryable := !ev.Permanent && !permanentStreamErrorText(ev.Error)
-				return nil, &streamFailure{err: errors.New(ev.Error), retryable: retryable}
+				err := errors.New(ev.Error)
+				permanent := ev.Permanent || permanentStreamErrorText(ev.Error)
+				retryable := !permanent && !isIdleStreamError(err)
+				return nil, &streamFailure{err: err, retryable: retryable, permanent: permanent}
 			}
 			if ev.Content != "" || len(ev.Calls) > 0 {
 				hasData = true
@@ -495,7 +512,10 @@ func streamWithRetry(ctx context.Context, open func() (<-chan toolStreamEvent, e
 		}
 		lastErr = failure.err
 		if !failure.retryable {
-			return nil, &permanentStreamError{err: failure.err}
+			if failure.permanent {
+				return nil, &permanentStreamError{err: failure.err}
+			}
+			return nil, failure.err
 		}
 		if attempt == attempts-1 {
 			break
@@ -514,7 +534,8 @@ func streamWithRetry(ctx context.Context, open func() (<-chan toolStreamEvent, e
 }
 
 // readSynthAttempt buffers one provider-level stream attempt so a mid-stream
-// error chunk can be retried without replaying partial tokens.
+// error chunk or a truncated stream (channel closed after content without a
+// Done chunk) can be retried without replaying partial tokens.
 func readSynthAttempt(ctx context.Context, src <-chan synth.Chunk) ([]synth.Chunk, error) {
 	var buffered []synth.Chunk
 	hasData := false
@@ -524,16 +545,16 @@ func readSynthAttempt(ctx context.Context, src <-chan synth.Chunk) ([]synth.Chun
 			return nil, ctx.Err()
 		case c, ok := <-src:
 			if !ok {
-				if !hasData {
-					return nil, errEmptyStream
+				if hasData {
+					return nil, &streamFailure{err: fmt.Errorf("%w: missing completion marker", errStreamTruncated), retryable: true}
 				}
-				return buffered, nil
+				return nil, &streamFailure{err: errEmptyStream, retryable: true}
 			}
 			if c.Error != "" {
-				if permanentStreamErrorText(c.Error) {
-					return nil, &permanentStreamError{err: errors.New(c.Error)}
-				}
-				return nil, errors.New(c.Error)
+				err := errors.New(c.Error)
+				permanent := permanentStreamErrorText(c.Error)
+				retryable := !permanent && !isIdleStreamError(err)
+				return nil, &streamFailure{err: err, retryable: retryable, permanent: permanent}
 			}
 			if c.Content != "" {
 				hasData = true
@@ -541,7 +562,7 @@ func readSynthAttempt(ctx context.Context, src <-chan synth.Chunk) ([]synth.Chun
 			buffered = append(buffered, c)
 			if c.Done {
 				if !hasData {
-					return nil, errEmptyStream
+					return nil, &streamFailure{err: errEmptyStream, retryable: true}
 				}
 				return buffered, nil
 			}
@@ -549,8 +570,12 @@ func readSynthAttempt(ctx context.Context, src <-chan synth.Chunk) ([]synth.Chun
 	}
 }
 
-// retrySynthStream applies the mid-stream retry budget to the provider-level
-// Stream used when tool streaming is disabled or no tools are advertised.
+// retrySynthStream applies the FORGE_STREAM_RETRIES budget to the
+// provider-level Stream used when tool streaming is disabled or no tools are
+// advertised. Both Stream-open failures and mid-stream failures consume the
+// same budget with exponential backoff+jitter; permanent errors stop
+// immediately and idle timeouts are not retried (but remain eligible for the
+// non-streaming fallback).
 func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, error)) ([]synth.Chunk, error) {
 	attempts := streamRetryAttempts()
 	var lastErr error
@@ -563,10 +588,31 @@ func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, erro
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			var perm *permanentStreamError
+			if errors.As(err, &perm) {
+				return nil, perm
+			}
+			var httpErr *streamHTTPError
+			if errors.As(err, &httpErr) && !retryableStatus(httpErr.Status) {
+				return nil, &permanentStreamError{err: err}
+			}
 			if permanentStreamErrorText(err.Error()) {
 				return nil, &permanentStreamError{err: err}
 			}
-			return nil, err
+			if isIdleStreamError(err) {
+				return nil, err
+			}
+			lastErr = err
+			if attempt == attempts-1 {
+				break
+			}
+			if !sleepCtx(ctx, streamBackoff(attempt)) {
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				break
+			}
+			continue
 		}
 		buffered, rerr := readSynthAttempt(ctx, src)
 		if rerr == nil {
@@ -575,17 +621,23 @@ func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, erro
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		var perm *permanentStreamError
-		if errors.As(rerr, &perm) {
-			return nil, perm
+		var failure *streamFailure
+		if !errors.As(rerr, &failure) {
+			return nil, rerr
 		}
-		lastErr = rerr
+		lastErr = failure.err
+		if !failure.retryable {
+			if failure.permanent {
+				return nil, &permanentStreamError{err: failure.err}
+			}
+			return nil, failure.err
+		}
 		if attempt == attempts-1 {
 			break
 		}
 		if !sleepCtx(ctx, streamBackoff(attempt)) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
 			}
 			break
 		}
