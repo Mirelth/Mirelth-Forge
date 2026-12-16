@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
@@ -131,7 +132,7 @@ func computeEditResult(original, oldStr, newStr string, replaceAll bool) (update
 	}
 	fuzzy := findAllFuzzy(original, oldStr)
 	if len(fuzzy) == 0 {
-		return "", "", "未找到 old_str（精确与模糊匹配均未命中）"
+		return "", "", "未找到 old_str（精确与模糊匹配均未命中）" + diagnoseEditMiss(original, oldStr)
 	}
 	if len(fuzzy) > 1 && !replaceAll {
 		var locs []string
@@ -149,9 +150,97 @@ func computeEditResult(original, oldStr, newStr string, replaceAll bool) (update
 		upd = strings.ReplaceAll(strings.ReplaceAll(upd, "\r\n", "\n"), "\n", "\r\n")
 	}
 	if len(fuzzy) > 1 {
-		return upd, fmt.Sprintf("模糊匹配替换 %d 处", len(fuzzy)), ""
+		return upd, fmt.Sprintf("模糊匹配替换 %d 处（已忽略空白/缩进差异）", len(fuzzy)), ""
 	}
-	return upd, fmt.Sprintf("模糊匹配第 %d 行", fuzzy[0].line), ""
+	return upd, fmt.Sprintf("模糊匹配第 %d 行（已忽略空白/缩进差异）", fuzzy[0].line), ""
+}
+
+// compactWhitespace removes every whitespace rune so near-matches that differ
+// only in indentation, spacing, tabs or blank lines can be located.
+func compactWhitespace(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// diagnoseEditMiss explains why old_str missed on a read-only basis. It never
+// changes matching behavior or file content; it only points at nearby lines
+// whose whitespace differs so the model can read_file and retry.
+func diagnoseEditMiss(original, oldStr string) string {
+	origNorm := strings.ReplaceAll(original, "\r\n", "\n")
+	oldNorm := strings.ReplaceAll(oldStr, "\r\n", "\n")
+	origLines := strings.Split(origNorm, "\n")
+	oldLines := strings.Split(oldNorm, "\n")
+
+	type compactLine struct {
+		line int
+		text string
+	}
+	var needle []compactLine
+	for i, l := range oldLines {
+		if c := compactWhitespace(l); c != "" {
+			needle = append(needle, compactLine{line: i + 1, text: c})
+		}
+	}
+	if len(needle) == 0 {
+		return fmt.Sprintf("；提示：old_str 只包含空白字符。请调用 read_file 查看目标内容并复制原文（文件共 %d 行）。", len(origLines))
+	}
+	var content []compactLine
+	for i, l := range origLines {
+		if c := compactWhitespace(l); c != "" {
+			content = append(content, compactLine{line: i + 1, text: c})
+		}
+	}
+
+	// Same non-empty lines ignoring all whitespace and blank lines: usually an
+	// extra/missing blank line, trailing whitespace or indentation-only diff.
+	for i := 0; i+len(needle) <= len(content); i++ {
+		matched := true
+		for j := range needle {
+			if content[i+j].text != needle[j].text {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			startLine := content[i].line
+			endLine := content[i+len(needle)-1].line
+			if startLine == endLine {
+				return fmt.Sprintf("；提示：文件第 %d 行在忽略缩进/空白后与 old_str 完全一致，可能是行内空格/Tab 或缩进与原文不同。请先 read_file 查看第 %d 行，复制原样文本（含缩进与行内空白）后重试。", startLine, startLine)
+			}
+			return fmt.Sprintf("；提示：文件第 %d-%d 行在忽略缩进/空白/空行后与 old_str 一致，可能多了或少了空行，或每行缩进/制表符与空格不同。请先 read_file 查看第 %d 行附近，复制原样文本（含缩进、空行与行内空白）后重试。", startLine, endLine, startLine)
+		}
+	}
+
+	// Longest non-empty needle line appearing inside a file line: the model
+	// likely supplied a partial line or its block boundaries drifted.
+	longest := needle[0]
+	for _, n := range needle[1:] {
+		if len(n.text) > len(longest.text) {
+			longest = n
+		}
+	}
+	for i, l := range origLines {
+		c := compactWhitespace(l)
+		if c == "" || !strings.Contains(c, longest.text) {
+			continue
+		}
+		snippet := longest.text
+		if trunc, ok := textutil.TruncateRunes(snippet, 40); ok {
+			snippet = trunc + "…"
+		}
+		if len(needle) == 1 {
+			return fmt.Sprintf("；提示：文件第 %d 行在忽略空白后包含相同片段「%s」，但整行并不完全一致。请用 read_file 查看第 %d 行，复制完整行或精确子串作为 old_str；若只是缩进/空白不同，请按文件原样复制。", i+1, snippet, i+1)
+		}
+		return fmt.Sprintf("；提示：old_str 中的「%s」在忽略空白后出现在文件第 %d 行，但整段未能按行对齐。请用 read_file 查看第 %d 行附近，核对是否缺行/多行、空行或缩进不同，再复制原样多行文本重试。", snippet, i+1, i+1)
+	}
+
+	return fmt.Sprintf("；提示：文件共 %d 行，未发现近似片段。请调用 read_file 查看目标位置并复制原文（注意缩进、空行与换行），确认 old_str 来自当前文件内容后再重试。", len(origLines))
 }
 
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {

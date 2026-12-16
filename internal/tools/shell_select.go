@@ -121,14 +121,25 @@ func findGitBash() string {
 // shellHint is embedded in the bash tool description so the model knows which
 // dialect it is writing and that every call starts in the workspace root.
 func shellHint(spec shellSpec) string {
+	persist := shellPersistEnabled() && shellSupportsCwdPersist(spec)
+	persistTip := "每个调用都从工作目录重新开始，cd 不会保留；请用 `cd 子目录 && 命令` 或绝对路径，且尽量用 edit_file 而非 cat heredoc 整文件覆写"
+	if shellPersistEnabled() && !shellSupportsCwdPersist(spec) {
+		persistTip = "当前解释器不支持会话级 cwd 持久化（仅 Bash/POSIX 可用），每个调用都从工作目录重新开始，cd 不会保留"
+	}
 	switch spec.Kind {
 	case "bash":
-		return "当前命令解释器：Git Bash（POSIX 语法可用；每个调用都从工作目录重新开始，cd 不会保留）。"
+		if persist {
+			return "当前命令解释器：Git Bash（POSIX 语法可用；已通过 FORGE_SHELL_PERSIST 开启会话级 cwd 持久化：cd 会在工作区内保留到后续调用，初始目录为上次命令结束时的目录）。"
+		}
+		return "当前命令解释器：Git Bash（POSIX 语法可用；" + persistTip + "）。"
 	case "pwsh":
-		return "当前命令解释器：PowerShell（Windows 语法；每个调用都从工作目录重新开始，cd 不会保留）。"
+		return "当前命令解释器：PowerShell（Windows 语法；" + persistTip + "）。"
 	case "cmd":
-		return "当前命令解释器：cmd.exe（Windows 语法；POSIX 命令如 ls/grep 不可用；每个调用都从工作目录重新开始）。"
+		return "当前命令解释器：cmd.exe（Windows 语法；POSIX 命令如 ls/grep 不可用；" + persistTip + "）。"
 	default:
-		return "当前命令解释器：/bin/sh（每个调用都从工作目录重新开始，cd 不会保留）。"
+		if persist {
+			return "当前命令解释器：/bin/sh（已通过 FORGE_SHELL_PERSIST 开启会话级 cwd 持久化：cd 会在工作区内保留到后续调用）。"
+		}
+		return "当前命令解释器：/bin/sh（" + persistTip + "）。"
 	}
 }

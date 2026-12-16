@@ -88,6 +88,7 @@ type Guard struct {
 	goalBlockReason     string
 	cmdObs              []CommandObservation
 	workspaceMutations  int
+	shellCwdPath        string
 }
 
 // CommandObservation records one executed shell/script command so the goal
