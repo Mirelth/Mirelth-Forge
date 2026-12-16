@@ -806,7 +806,7 @@ func TestDelegatedStreamRetriesMidStreamError(t *testing.T) {
 		{{Content: "partial-"}, {Error: "provider stream read failed: connection reset by peer"}},
 		{{Content: "recovered", Done: true}},
 	}}
-	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	// No tool definitions advertised: Stream delegates to the wrapped provider.
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
@@ -831,7 +831,7 @@ func TestDelegatedStreamFallsBackToComplete(t *testing.T) {
 			Usage:   synth.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10},
 		},
 	}
-	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -858,7 +858,7 @@ func TestDelegatedTruncatedStreamRetriesThenSucceeds(t *testing.T) {
 		{{Content: "partial-"}}, // channel closes without a Done chunk
 		{{Content: "recovered", Done: true}},
 	}}
-	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -879,7 +879,7 @@ func TestDelegatedPermanentOpenErrorNotRetried(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
 	t.Setenv("FORGE_STREAM_RETRIES", "3")
 	base := &stubProvider{streamErr: errors.New("HTTP 401: unauthorized api key")}
-	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -908,7 +908,7 @@ func TestDelegatedIdleTimeoutNotRetriedFallsBackToComplete(t *testing.T) {
 			Usage:   synth.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3},
 		},
 	}
-	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -942,7 +942,7 @@ func TestDelegatedResilientProviderOpenAttemptsWithinBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewResilientProvider: %v", err)
 	}
-	p := newToolStreamProvider(rp, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(rp, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -973,7 +973,7 @@ func TestDelegatedStreamSourceOwnsRetryBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewResilientProvider: %v", err)
 	}
-	p := newToolStreamProvider(rp, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(rp, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
 	p.streamSource = base
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
@@ -1016,5 +1016,154 @@ func TestNativeAnthropicErrorTypeIncludedInDelegatedError(t *testing.T) {
 	}
 	if requests.Load() != 1 {
 		t.Fatalf("requests = %d, want 1 (permanent error must not be retried or fallen back)", requests.Load())
+	}
+}
+
+func realOpenAIDelegatedProvider(t *testing.T, srvURL string) *toolStreamProvider {
+	t.Helper()
+	base, err := synth.NewOpenAIProvider(synth.Config{APIKey: "sk-test", BaseURL: srvURL, Model: "gpt-test"})
+	if err != nil {
+		t.Fatalf("NewOpenAIProvider: %v", err)
+	}
+	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
+	if err != nil {
+		t.Fatalf("NewResilientProvider: %v", err)
+	}
+	p := newToolStreamProvider(rp, Config{
+		Provider: "openai", BaseURL: srvURL, APIKey: "sk-test", Model: "gpt-test",
+	}).(*toolStreamProvider)
+	p.streamSource = base
+	return p
+}
+
+// Real Synth OpenAI provider closes with Chunk{Done:true} on scanner errors and
+// missing [DONE]; delegated streams must still detect the truncation and retry.
+func TestDelegatedRealOpenAIProviderRetriesTruncatedStream(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	var attempts atomic.Int32
+	var sawTools atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), `"tools"`) {
+			sawTools.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			writeOpenAIFrame(w, "partial-")
+			return // EOF without [DONE] or finish_reason
+		}
+		writeOpenAIFrame(w, "recovered")
+		_, _ = w.Write([]byte(`data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	p := realOpenAIDelegatedProvider(t, srv.URL)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if usage == nil || usage.TotalTokens != 6 {
+		t.Fatalf("usage = %+v, want total 6", usage)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+	if sawTools.Load() {
+		t.Fatal("delegated stream must not send tool schemas")
+	}
+}
+
+func TestDelegatedRealOpenAIProviderRetriesMidStreamDisconnect(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			// Declare more bytes than sent so the client sees a read error.
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n")
+			_, _ = buf.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"partial-\"}}]}\n\n")
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeOpenAIFrame(w, "recovered")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	p := realOpenAIDelegatedProvider(t, srv.URL)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestDelegatedAnthropicProviderRetriesTruncatedStream(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = io.WriteString(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":100}}}`+"\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial-\"}}\n\n")
+			return // EOF without message_stop
+		}
+		_, _ = io.WriteString(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":7,"cache_creation_input_tokens":20,"cache_read_input_tokens":200}}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n")
+		_, _ = io.WriteString(w, `data: {"type":"message_delta","usage":{"output_tokens":4},"delta":{"stop_reason":"end_turn"}}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer srv.Close()
+	np, err := newAnthropicProvider(synth.Config{APIKey: "sk-ant-test", BaseURL: srv.URL, Model: "claude-test"})
+	if err != nil {
+		t.Fatalf("newAnthropicProvider: %v", err)
+	}
+	p := newToolStreamProvider(np, Config{
+		Provider: "anthropic", Model: "claude-test", BaseURL: srv.URL, APIKey: "sk-ant-test",
+	}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if usage == nil || usage.TotalTokens != 231 {
+		t.Fatalf("usage = %+v, want total 231", usage)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+	cs := p.CacheStats()
+	if cs.CacheCreationTokens != 20 || cs.CacheReadTokens != 200 {
+		t.Fatalf("cache stats = %+v, want creation=20 read=200", cs)
 	}
 }

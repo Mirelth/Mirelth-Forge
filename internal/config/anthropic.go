@@ -460,7 +460,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		var inputTokens int
+		var inputTokens, cacheCreate, cacheRead int
 		sawData, sawStop := false, false
 		for sc.Scan() {
 			line := sc.Text()
@@ -499,7 +499,8 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			switch evt.Type {
 			case "message_start":
 				u := evt.Message.Usage
-				p.recordCacheUsage(u.CacheCreationInputTokens, u.CacheReadInputTokens)
+				cacheCreate = u.CacheCreationInputTokens
+				cacheRead = u.CacheReadInputTokens
 				inputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
 			case "content_block_delta":
 				if evt.Delta.Type == "text_delta" && evt.Delta.Text != "" {
@@ -523,6 +524,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 				}
 			case "message_stop":
 				sawStop = true
+				p.recordCacheUsage(cacheCreate, cacheRead)
 				_ = send(synth.Chunk{Done: true})
 				return
 			case "error":
@@ -550,6 +552,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			return
 		}
 		if sawStop {
+			p.recordCacheUsage(cacheCreate, cacheRead)
 			_ = send(synth.Chunk{Done: true})
 			return
 		}

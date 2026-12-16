@@ -73,7 +73,9 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 		"messages":   msgs,
 		"max_tokens": maxTokens,
 		"stream":     true,
-		"tools":      convertAnthropicTools(tools),
+	}
+	if len(tools) > 0 {
+		payload["tools"] = convertAnthropicTools(tools)
 	}
 	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
 		payload["system"] = sysBlocks
@@ -186,13 +188,19 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				return
 			case "error":
 				msg := strings.TrimSpace(ev.Error.Message)
-				if msg == "" {
-					msg = strings.TrimSpace(ev.Error.Type)
+				typ := strings.TrimSpace(ev.Error.Type)
+				switch {
+				case typ != "" && msg != "":
+					// Keep the type in the emitted text so permanent error
+					// types (e.g. invalid_request_error) survive classification.
+					msg = typ + ": " + msg
+				case msg == "":
+					msg = typ
 				}
 				if msg == "" {
 					msg = "anthropic stream error"
 				}
-				permanent := permanentStreamErrorText(ev.Error.Type + " " + msg)
+				permanent := permanentStreamErrorText(typ + " " + msg)
 				_ = send(toolStreamEvent{Error: "anthropic: " + msg, Permanent: permanent})
 				return
 			}

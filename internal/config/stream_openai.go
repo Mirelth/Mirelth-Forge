@@ -71,8 +71,10 @@ func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools [
 	payload := map[string]any{
 		"model":    p.cfg.Model,
 		"messages": openAIMessages(req.Messages),
-		"tools":    openAIToolPayload(tools),
 		"stream":   true,
+	}
+	if len(tools) > 0 {
+		payload["tools"] = openAIToolPayload(tools)
 	}
 	if p.cfg.Temperature > 0 {
 		payload["temperature"] = p.cfg.Temperature
