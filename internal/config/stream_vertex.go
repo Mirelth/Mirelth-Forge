@@ -16,12 +16,12 @@ import (
 // streamVertexTools performs one SSE request against Vertex AI's
 // streamGenerateContent endpoint, carrying tool declarations.
 func (p *toolStreamProvider) streamVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	return p.resilientToolStream(ctx, req, tools, key, func() (<-chan toolStreamEvent, error) {
-		return p.openVertexTools(ctx, req, tools)
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openVertexTools(ctx, req, tools, budget)
 	}), nil
 }
 
-func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	endpoint, err := vertexStreamEndpoint(p.cfg)
 	if err != nil {
 		return nil, err
@@ -56,7 +56,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
-	})
+	}, budget)
 	if err != nil {
 		return nil, err
 	}

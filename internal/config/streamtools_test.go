@@ -266,7 +266,7 @@ func TestMismatchedConversationDelegatesToProvider(t *testing.T) {
 func TestStreamToolsDisabledFallsBackToProviderStream(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "0")
 	base := &stubProvider{}
-	p := newToolStreamProvider(base, Config{Provider: "gemini"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock"}).(*toolStreamProvider)
 	p.SetToolDefinitions(testTools())
 
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})

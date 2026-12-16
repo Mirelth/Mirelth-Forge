@@ -62,8 +62,8 @@ type openAIStreamChunk struct {
 
 // streamOpenAITools performs one streaming chat-completions request with tools.
 func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	return p.resilientToolStream(ctx, req, tools, key, func() (<-chan toolStreamEvent, error) {
-		return p.openOpenAITools(ctx, req, tools)
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openOpenAITools(ctx, req, tools, budget)
 	}), nil
 }
 
@@ -94,7 +94,7 @@ func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools [
 	return payload
 }
 
-func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	payload := p.openAIPayload(req, tools)
 	build := func() (*http.Request, error) {
 		body, err := json.Marshal(payload)
@@ -125,13 +125,14 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 		return httpReq, nil
 	}
 
-	resp, err := doStreamRequest(ctx, build)
+	resp, err := doStreamRequest(ctx, build, budget)
 	if err != nil {
-		// Some compatible gateways reject stream_options; retry once without it.
+		// Some compatible gateways reject stream_options; retry once without it
+		// when the shared retry budget still allows another request.
 		if herr, ok := err.(*streamHTTPError); ok && herr.Status == http.StatusBadRequest &&
-			strings.Contains(strings.ToLower(herr.Body), "stream_options") {
+			strings.Contains(strings.ToLower(herr.Body), "stream_options") && budget.remaining() {
 			delete(payload, "stream_options")
-			resp, err = doStreamRequest(ctx, build)
+			resp, err = doStreamRequest(ctx, build, budget)
 		}
 		if err != nil {
 			return nil, err

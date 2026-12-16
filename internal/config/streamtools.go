@@ -184,15 +184,18 @@ func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRe
 // fallback used by the native tool streams. OpenAI/Anthropic compatible
 // providers are streamed through Forge's own SSE parsers so a truncated
 // response (missing [DONE]/message_stop or a read error) is detected even when
-// the wrapped provider would report it as a successful short answer.
+// the wrapped provider would report it as a successful short answer. Protocols
+// without a Forge-native parser use a non-streaming Complete request replayed
+// as chunks, since Synth's streaming providers collapse scanner errors into a
+// Done chunk.
 func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan synth.Chunk, error) {
 	key := ""
 	if len(tools) > 0 {
 		key = requestFingerprint(req.Messages, tools)
 	}
 	if p.delegatedSSEProtocol() != "" {
-		events, err := streamWithRetry(ctx, func() (<-chan toolStreamEvent, error) {
-			return p.openDelegatedSSE(ctx, req)
+		events, err := streamWithRetry(ctx, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+			return p.openDelegatedSSE(ctx, req, budget)
 		})
 		if err == nil {
 			return p.forwardDelegatedEvents(ctx, events), nil
@@ -202,25 +205,55 @@ func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.Com
 		}
 		return p.fallbackStream(ctx, req, tools, key, err), nil
 	}
-	streamProvider := p.Provider
-	if p.streamSource != nil {
-		streamProvider = p.streamSource
+	if p.cfg.Provider == "demo" || p.cfg.Provider == "mock" {
+		streamProvider := p.Provider
+		if p.streamSource != nil {
+			streamProvider = p.streamSource
+		}
+		chunks, err := retrySynthStream(ctx, func() (<-chan synth.Chunk, error) {
+			return streamProvider.Stream(ctx, req)
+		})
+		if err == nil {
+			return bufferedSynthChunks(chunks), nil
+		}
+		if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+			return errorChunkStream(err), nil
+		}
+		return p.fallbackStream(ctx, req, tools, key, err), nil
 	}
-	chunks, err := retrySynthStream(ctx, func() (<-chan synth.Chunk, error) {
-		return streamProvider.Stream(ctx, req)
+	return p.streamDelegatedComplete(ctx, req, tools, key), nil
+}
+
+// streamDelegatedComplete serves a delegated turn with one non-streaming
+// Complete request (retried within FORGE_STREAM_RETRIES) and replays the
+// response as Synth chunks. A complete HTTP response cannot end in a silent
+// truncation, and transient failures are retried before surfacing an error.
+func (p *toolStreamProvider) streamDelegatedComplete(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) <-chan synth.Chunk {
+	completeProvider := p.Provider
+	if p.streamSource != nil {
+		completeProvider = p.streamSource
+	}
+	resp, err := retrySynthComplete(ctx, func() (*synth.CompletionResponse, error) {
+		return completeProvider.Complete(ctx, req)
 	})
 	if err == nil {
-		return bufferedSynthChunks(chunks), nil
+		return streamToolResponse(ctx, &synth.ToolCallResponse{Content: resp.Content, Usage: resp.Usage})
 	}
 	if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
-		return errorChunkStream(err), nil
+		return errorChunkStream(err)
 	}
-	return p.fallbackStream(ctx, req, tools, key, err), nil
+	if len(tools) > 0 {
+		// With FORGE_STREAM_TOOLS=0 and tools advertised, the legacy flow still
+		// needs the tool-enabled non-streaming request as a last resort.
+		return p.fallbackStream(ctx, req, tools, key, err)
+	}
+	return errorChunkStream(err)
 }
 
 // delegatedSSEProtocol reports whether delegated streams for this endpoint can
 // use Forge's native SSE clients. Protocols without a Forge SSE implementation
-// keep using the wrapped Synth provider.
+// use a non-streaming Complete replay (or the Synth provider stream for local
+// demo/mock providers).
 func (p *toolStreamProvider) delegatedSSEProtocol() string {
 	if p.cfg.Provider == "demo" || p.cfg.Provider == "mock" {
 		return ""
@@ -232,11 +265,11 @@ func (p *toolStreamProvider) delegatedSSEProtocol() string {
 	return ""
 }
 
-func (p *toolStreamProvider) openDelegatedSSE(ctx context.Context, req *synth.CompletionRequest) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openDelegatedSSE(ctx context.Context, req *synth.CompletionRequest, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	if p.delegatedSSEProtocol() == "anthropic" {
-		return p.openAnthropicTools(ctx, req, nil)
+		return p.openAnthropicTools(ctx, req, nil, budget)
 	}
-	return p.openOpenAITools(ctx, req, nil)
+	return p.openOpenAITools(ctx, req, nil, budget)
 }
 
 // forwardDelegatedEvents converts delegated SSE events into Synth chunks.
@@ -299,7 +332,7 @@ func (p *toolStreamProvider) resilientToolStream(
 	req *synth.CompletionRequest,
 	tools []synth.ToolDefinition,
 	key string,
-	open func() (<-chan toolStreamEvent, error),
+	open func(*streamBudget) (<-chan toolStreamEvent, error),
 ) <-chan synth.Chunk {
 	events, err := streamWithRetry(ctx, open)
 	if err == nil {

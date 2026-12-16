@@ -56,12 +56,12 @@ type anthropicStreamPayload struct {
 
 // streamAnthropicTools performs one streaming Messages API request with tools.
 func (p *toolStreamProvider) streamAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	return p.resilientToolStream(ctx, req, tools, key, func() (<-chan toolStreamEvent, error) {
-		return p.openAnthropicTools(ctx, req, tools)
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openAnthropicTools(ctx, req, tools, budget)
 	}), nil
 }
 
-func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
 	applyHistoryCacheBreakpoint(msgs)
 	maxTokens := p.cfg.MaxTokens
@@ -98,7 +98,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 		httpReq.Header.Set("anthropic-version", anthropicAPIVersionHeader)
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
-	})
+	}, budget)
 	if err != nil {
 		return nil, err
 	}

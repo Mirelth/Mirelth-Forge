@@ -149,7 +149,9 @@ func TestTruncatedStreamWithContentErrors(t *testing.T) {
 
 func TestStreamRequestsUsageAndAcceptsRejectionFallback(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
-	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	// The compatibility retry without stream_options consumes the shared
+	// FORGE_STREAM_RETRIES budget, so two attempts must fit in the budget.
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
 	p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
 		if n == 1 {
 			w.WriteHeader(http.StatusBadRequest)
@@ -806,7 +808,7 @@ func TestDelegatedStreamRetriesMidStreamError(t *testing.T) {
 		{{Content: "partial-"}, {Error: "provider stream read failed: connection reset by peer"}},
 		{{Content: "recovered", Done: true}},
 	}}
-	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock", Model: "m"}).(*toolStreamProvider)
 	// No tool definitions advertised: Stream delegates to the wrapped provider.
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
@@ -831,7 +833,7 @@ func TestDelegatedStreamFallsBackToComplete(t *testing.T) {
 			Usage:   synth.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10},
 		},
 	}
-	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -858,7 +860,7 @@ func TestDelegatedTruncatedStreamRetriesThenSucceeds(t *testing.T) {
 		{{Content: "partial-"}}, // channel closes without a Done chunk
 		{{Content: "recovered", Done: true}},
 	}}
-	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -879,7 +881,7 @@ func TestDelegatedPermanentOpenErrorNotRetried(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
 	t.Setenv("FORGE_STREAM_RETRIES", "3")
 	base := &stubProvider{streamErr: errors.New("HTTP 401: unauthorized api key")}
-	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -908,7 +910,7 @@ func TestDelegatedIdleTimeoutNotRetriedFallsBackToComplete(t *testing.T) {
 			Usage:   synth.Usage{PromptTokens: 2, CompletionTokens: 1, TotalTokens: 3},
 		},
 	}
-	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p := newToolStreamProvider(base, Config{Provider: "mock", Model: "m"}).(*toolStreamProvider)
 	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
@@ -931,44 +933,7 @@ func TestDelegatedIdleTimeoutNotRetriedFallsBackToComplete(t *testing.T) {
 func TestDelegatedResilientProviderOpenAttemptsWithinBudget(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
 	t.Setenv("FORGE_STREAM_RETRIES", "3")
-	base := &stubProvider{
-		streamErr: errors.New("HTTP 503: service unavailable"),
-		completeResp: &synth.CompletionResponse{
-			Content: "resilient fallback",
-			Usage:   synth.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
-		},
-	}
-	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
-	if err != nil {
-		t.Fatalf("NewResilientProvider: %v", err)
-	}
-	p := newToolStreamProvider(rp, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
-	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
-	if err != nil {
-		t.Fatalf("Stream: %v", err)
-	}
-	content, usage := drainChunks(t, ch)
-	if content != "resilient fallback" {
-		t.Fatalf("content = %q, want resilient fallback", content)
-	}
-	if usage == nil || usage.TotalTokens != 7 {
-		t.Fatalf("usage = %+v, want total 7", usage)
-	}
-	if got := base.streamCalls.Load(); got > 3 {
-		t.Fatalf("open attempts = %d, want <= FORGE_STREAM_RETRIES (3)", got)
-	}
-	if base.completeHits.Load() != 1 {
-		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
-	}
-}
-
-func TestDelegatedStreamSourceOwnsRetryBudget(t *testing.T) {
-	t.Setenv("FORGE_STREAM_TOOLS", "")
-	t.Setenv("FORGE_STREAM_RETRIES", "2")
-	base := &stubProvider{
-		streamErr:    errors.New("connection refused"),
-		completeResp: &synth.CompletionResponse{Content: "source fallback"},
-	}
+	base := &stubProvider{completeErr: errors.New("HTTP 503: service unavailable")}
 	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
 	if err != nil {
 		t.Fatalf("NewResilientProvider: %v", err)
@@ -979,15 +944,44 @@ func TestDelegatedStreamSourceOwnsRetryBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	content, _ := drainChunks(t, ch)
-	if content != "source fallback" {
-		t.Fatalf("content = %q, want source fallback", content)
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "503") {
+		t.Fatalf("stream error = %q, want 503", streamErr)
 	}
-	if got := base.streamCalls.Load(); got != 2 {
-		t.Fatalf("open attempts = %d, want 2 (FORGE_STREAM_RETRIES budget owned once)", got)
+	if got := base.completeHits.Load(); got != 3 {
+		t.Fatalf("Complete attempts = %d, want FORGE_STREAM_RETRIES (3)", got)
 	}
-	if base.completeHits.Load() != 1 {
-		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
+	if base.streamCalls.Load() != 0 {
+		t.Fatalf("stream calls = %d, want 0 for delegated Complete path", base.streamCalls.Load())
+	}
+	if base.callToolsHits.Load() != 0 {
+		t.Fatalf("CallTools hits = %d, want 0", base.callToolsHits.Load())
+	}
+}
+
+func TestDelegatedStreamSourceOwnsRetryBudget(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{completeErr: errors.New("connection refused")}
+	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
+	if err != nil {
+		t.Fatalf("NewResilientProvider: %v", err)
+	}
+	p := newToolStreamProvider(rp, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p.streamSource = base
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "connection refused") {
+		t.Fatalf("stream error = %q, want connection refused", streamErr)
+	}
+	if got := base.completeHits.Load(); got != 2 {
+		t.Fatalf("Complete attempts = %d, want 2 (FORGE_STREAM_RETRIES budget owned once)", got)
+	}
+	if base.streamCalls.Load() != 0 {
+		t.Fatalf("stream calls = %d, want 0", base.streamCalls.Load())
 	}
 }
 
