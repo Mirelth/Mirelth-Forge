@@ -55,9 +55,9 @@ FORGE_BIN="$(git rev-parse --path-format=absolute --git-common-dir)/../bin/forge
 - 断言“失败方式”而不只是“失败”：例如必须命中 `timeout` limit，而不是任意报错；
 - 修复前必须红，修复后必须绿；不能靠改测试或放宽断言过关。
 
-## 本次沉淀的三个回归
+## 本次沉淀的四个回归
 
-三个用例都在 `RealworldRegressionSuite()` 中，`go test ./internal/eval` 可直接离线运行。
+四个用例都在 `RealworldRegressionSuite()` 中，`go test ./internal/eval` 可直接离线运行。
 
 ### `regression-ptc-thenable-timeout`
 
@@ -77,10 +77,16 @@ FORGE_BIN="$(git rev-parse --path-format=absolute --git-common-dir)/../bin/forge
 - **回归断言**：`session.ExtractMemoriesLLM` 收到含 `sk-live-…` 的载荷后，内容条目必须变成含 `[REDACTED]` 的文本，且不得残留 `sk-live`；以密钥本身为证据的条目必须整体丢弃。
 - **对应实现**：`internal/session/memory_llm.go` 的 `redactMemorySecrets` 与 `finalizeLLMItem`。
 
+### `regression-stream-empty-retry`
+
+- **真实卡点**：provider 返回 HTTP 200 `text/event-stream`，但响应体为空（没有内容、工具调用或 `[DONE]`）。历史实现把这种空流当成空成功响应，或不再重试，导致 Agent 在没有答案也没有错误的情况下结束这一轮。
+- **回归断言**：本地 `httptest` 服务器对每个请求返回空 200 SSE。走 `config.BuildProvider` + `SetToolDefinitions` 的单请求流式工具路径后，`Stream` 返回的 channel 必须收到包含 `without content` 的错误 chunk，且服务端实际收到 2 次请求（尝试 1 次 + 重试 1 次）；`Stream` 本身不返回 error。
+- **对应实现**：`internal/config/stream_http.go` 的 `streamWithEmptyRetry` / `errEmptyStream` / `streamBackoff`，流式入口在 `internal/config/stream_openai.go` 的 `streamOpenAITools`。
+
 ## 验证命令
 
 ```bash
-# 三个离线守卫
+# 四个离线守卫
 go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v
 
 # 评测包全量（含 realworld 种子结构与脚本化基线）
@@ -92,7 +98,7 @@ go build ./...
 forge --eval --eval-suite realworld --eval-json baseline.json
 ```
 
-守卫回归不计入 `smoke`/`realworld` 的 37 个模型用例，也不产生模型分数；它验证的是 Harness 不变量。
+守卫回归不计入 `smoke`/`realworld` 的 45 个模型用例，也不产生模型分数；它验证的是 Harness 不变量。
 
 ## 沉淀检查清单
 

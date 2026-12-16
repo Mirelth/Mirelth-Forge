@@ -1,17 +1,84 @@
+import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
-
-from harbor.models.agent.context import AgentContext
 
 from eval.harbor.forge_agent import (
     ForgeAgent,
+    find_latest_forge_session,
+    forge_session_to_atif,
+    load_forge_session,
     normalize_container_arch,
+    parse_forge_log_tool_names,
+    parse_forge_version,
     resolve_base_url,
     resolve_provider_and_model,
     rewrite_localhost_url,
+    write_trajectory,
 )
+
+try:
+    from harbor.models.agent.context import AgentContext
+except ImportError:  # offline test environments without harbor
+
+    class AgentContext:  # type: ignore[no-redef]
+        def __init__(self):
+            self.n_input_tokens = None
+            self.n_output_tokens = None
+            self.n_cache_tokens = None
+            self.cost_usd = None
+
+
+def _write(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(payload, str):
+        path.write_text(payload, encoding="utf-8")
+    else:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _sample_tree() -> dict:
+    return {
+        "id": "sess-1",
+        "title": "fix bug",
+        "cwd": "/app",
+        "currentBranch": "main",
+        "headId": "n3",
+        "branches": {"main": "n3"},
+        "order": ["n1", "n2", "n3"],
+        "usageInput": 111,
+        "usageOutput": 22,
+        "costUsd": 0.001,
+        "nodes": {
+            "n1": {
+                "id": "n1",
+                "role": "user",
+                "content": "please fix it",
+                "createdAt": 1700000000000,
+            },
+            "n2": {
+                "id": "n2",
+                "parentId": "n1",
+                "role": "assistant",
+                "content": "reading files",
+                "reasoning": "think first",
+                "createdAt": 1700000005000,
+                "toolCalls": [
+                    {"id": "call-1", "name": "read_file", "arguments": '{"path": "a.go"}'},
+                ],
+                "toolResults": [{"tool_call_id": "call-1", "content": "package a"}],
+            },
+            "n3": {
+                "id": "n3",
+                "parentId": "n2",
+                "role": "assistant",
+                "content": "done",
+                "createdAt": 1700000010000,
+            },
+        },
+    }
 
 
 class ForgeAgentUnitTests(unittest.TestCase):
@@ -87,6 +154,22 @@ class ForgeAgentUnitTests(unittest.TestCase):
             self.assertEqual(env["OPENAI_API_KEY"], "sk-test")
             self.assertEqual(env["FORGE_USAGE_JSON"], "/logs/agent/forge-usage.json")
 
+    def test_default_max_turns_and_sandbox_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = ForgeAgent(logs_dir=Path(tmp))
+            args = agent.build_cli_args()
+            self.assertEqual(args[args.index("--max-turns") + 1], "128")
+            env = agent.build_container_env(host_env={})
+            self.assertEqual(env["FORGE_SANDBOX"], "0")
+
+            sandboxed = ForgeAgent(logs_dir=Path(tmp), sandbox="true")
+            env = sandboxed.build_container_env(host_env={})
+            self.assertEqual(env["FORGE_SANDBOX"], "1")
+            self.assertEqual(
+                sandboxed.build_forge_config(),
+                {"sandbox": True, "sandboxNetwork": True},
+            )
+
     def test_populate_context_post_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs_dir = Path(tmp)
@@ -130,6 +213,394 @@ class ForgeAgentUnitTests(unittest.TestCase):
                 override_agent.build_forge_config(),
                 {"sandbox": True, "sandboxNetwork": False},
             )
+
+    def test_parse_forge_version(self):
+        self.assertEqual(parse_forge_version("forge v1.0.0\n"), "v1.0.0")
+        self.assertEqual(parse_forge_version("Forge 1.1.2-dev.1 (linux/amd64)"), "1.1.2-dev.1")
+        self.assertEqual(parse_forge_version(""), "unknown")
+        self.assertEqual(parse_forge_version("dev build"), "dev build")
+
+    def test_parse_forge_log_tool_names(self):
+        log = "[tool] bash\nordinary output\n[tool] read_file\n[tool]\n"
+        self.assertEqual(parse_forge_log_tool_names(log), ["bash", "read_file"])
+        self.assertEqual(parse_forge_log_tool_names(None), [])
+
+
+class ForgeSessionToATIFTests(unittest.TestCase):
+    def test_converts_tree_to_atif(self):
+        usage = {
+            "input_tokens": 1500,
+            "output_tokens": 320,
+            "cache_read_tokens": 400,
+            "cache_creation_tokens": 50,
+            "cost_usd": 0.0123,
+        }
+        trajectory = forge_session_to_atif(
+            _sample_tree(),
+            usage,
+            model_name="openai/gpt-4o-mini",
+            agent_version="v1.0.0",
+        )
+        self.assertIsNotNone(trajectory)
+        self.assertEqual(trajectory["schema_version"], "ATIF-v1.5")
+        self.assertEqual(trajectory["agent"]["name"], "forge")
+        self.assertEqual(trajectory["agent"]["version"], "v1.0.0")
+        self.assertEqual(trajectory["agent"]["model_name"], "openai/gpt-4o-mini")
+
+        steps = trajectory["steps"]
+        self.assertEqual([s["step_id"] for s in steps], [1, 2, 3])
+        self.assertEqual([s["source"] for s in steps], ["user", "agent", "agent"])
+        self.assertEqual(steps[0]["message"], "please fix it")
+        self.assertNotIn("model_name", steps[0])
+        self.assertNotIn("tool_calls", steps[0])
+        for step in steps:
+            datetime.fromisoformat(step["timestamp"].replace("Z", "+00:00"))
+
+        self.assertEqual(steps[1]["reasoning_content"], "think first")
+        self.assertEqual(
+            steps[1]["tool_calls"],
+            [
+                {
+                    "tool_call_id": "call-1",
+                    "function_name": "read_file",
+                    "arguments": {"path": "a.go"},
+                }
+            ],
+        )
+        self.assertEqual(
+            steps[1]["observation"]["results"],
+            [{"source_call_id": "call-1", "content": "package a"}],
+        )
+
+        last_metrics = steps[-1]["metrics"]
+        self.assertEqual(last_metrics["prompt_tokens"], 1500)
+        self.assertEqual(last_metrics["completion_tokens"], 320)
+        self.assertEqual(last_metrics["cached_tokens"], 400)
+        self.assertAlmostEqual(last_metrics["cost_usd"], 0.0123)
+
+        final = trajectory["final_metrics"]
+        self.assertEqual(final["total_steps"], 3)
+        self.assertEqual(final["total_prompt_tokens"], 1500)
+        self.assertEqual(final["total_completion_tokens"], 320)
+        self.assertEqual(final["total_cached_tokens"], 400)
+        self.assertAlmostEqual(final["total_cost_usd"], 0.0123)
+        self.assertEqual(final["extra"], {"cache_creation_tokens": 50})
+
+    def test_usage_fallback_to_session_totals(self):
+        trajectory = forge_session_to_atif(_sample_tree())
+        final = trajectory["final_metrics"]
+        self.assertEqual(final["total_prompt_tokens"], 111)
+        self.assertEqual(final["total_completion_tokens"], 22)
+        self.assertAlmostEqual(final["total_cost_usd"], 0.001)
+
+    def test_tool_role_nodes_attach_to_previous_agent_step(self):
+        tree = _sample_tree()
+        tree["nodes"]["n2"].pop("toolResults", None)
+        tree["nodes"]["n2b"] = {
+            "id": "n2b",
+            "parentId": "n2",
+            "role": "tool",
+            "content": "tool output",
+            "toolCallId": "call-1",
+            "createdAt": 1700000007000,
+        }
+        tree["headId"] = "n3"
+        tree["nodes"]["n3"]["parentId"] = "n2b"
+        trajectory = forge_session_to_atif(tree)
+        steps = trajectory["steps"]
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(
+            steps[1]["observation"]["results"],
+            [{"source_call_id": "call-1", "content": "tool output"}],
+        )
+
+    def test_tool_log_synthesizes_calls_only_when_missing(self):
+        trajectory = forge_session_to_atif(
+            _sample_tree(),
+            tool_log="[tool] bash\n[tool] edit_file\n",
+        )
+        # Session already carried tool_calls, so the log must not add duplicates.
+        self.assertEqual(
+            [c["tool_call_id"] for c in trajectory["steps"][1]["tool_calls"]],
+            ["call-1"],
+        )
+
+        tree = _sample_tree()
+        for key in ("toolCalls", "toolResults"):
+            tree["nodes"]["n2"].pop(key, None)
+        trajectory = forge_session_to_atif(tree, tool_log="[tool] bash\n[tool] edit_file\n")
+        self.assertIsNone(trajectory["steps"][1].get("tool_calls"))
+        calls = trajectory["steps"][-1]["tool_calls"]
+        self.assertEqual(
+            [c["function_name"] for c in calls],
+            ["bash", "edit_file"],
+        )
+        self.assertEqual(calls[0]["arguments"], {})
+        self.assertEqual(calls[0]["tool_call_id"], "forge-log-1")
+        self.assertIn("notes", trajectory)
+
+    def test_empty_session_returns_none(self):
+        self.assertIsNone(forge_session_to_atif(None))
+        self.assertIsNone(forge_session_to_atif({}))
+        self.assertIsNone(forge_session_to_atif({"id": "x", "nodes": {}}))
+
+    def test_chain_follows_parent_links_and_branches(self):
+        tree = _sample_tree()
+        tree["nodes"]["n4"] = {
+            "id": "n4",
+            "parentId": "n3",
+            "role": "user",
+            "content": "follow up",
+            "createdAt": 1700000020000,
+        }
+        tree["branches"]["feature"] = "n4"
+        tree["currentBranch"] = "feature"
+        tree["headId"] = ""
+        trajectory = forge_session_to_atif(tree)
+        self.assertEqual([s["message"] for s in trajectory["steps"]], [
+            "please fix it",
+            "reading files",
+            "done",
+            "follow up",
+        ])
+
+    def test_events_log_reconstruction_and_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / "sessions" / "abc"
+            session_dir.mkdir(parents=True)
+            _write(
+                session_dir / "snapshot.json",
+                {
+                    "format": 2,
+                    "seq": 2,
+                    "tree": {
+                        "id": "abc",
+                        "title": "t",
+                        "currentBranch": "main",
+                        "branches": {},
+                        "nodes": {},
+                        "order": [],
+                    },
+                },
+            )
+            events = [
+                {"seq": 1, "type": "init", "data": {"id": "abc", "createdAt": 1700000000000}},
+                {
+                    "seq": 2,
+                    "type": "node",
+                    "data": {"id": "u1", "role": "user", "content": "hi", "createdAt": 1700000000000},
+                },
+                {
+                    "seq": 3,
+                    "type": "node",
+                    "data": {
+                        "id": "a1",
+                        "parentId": "u1",
+                        "role": "assistant",
+                        "content": "hello",
+                        "createdAt": 1700000001000,
+                    },
+                },
+                {"seq": 4, "type": "head", "data": {"head": "a1", "currentBranch": "main"}},
+                {"seq": 5, "type": "usage", "data": {"input": 10, "output": 5, "costUsd": 0.0001}},
+            ]
+            _write(
+                session_dir / "events.jsonl",
+                "\n".join(json.dumps(e) for e in events) + "\n{torn line",
+            )
+            loaded = load_forge_session(session_dir)
+            self.assertEqual(loaded["headId"], "a1")
+            self.assertEqual(loaded["usageInput"], 10)
+            trajectory = forge_session_to_atif(loaded)
+            self.assertEqual([s["message"] for s in trajectory["steps"]], ["hi", "hello"])
+            self.assertEqual(trajectory["final_metrics"]["total_prompt_tokens"], 10)
+            self.assertEqual(trajectory["final_metrics"]["total_completion_tokens"], 5)
+
+    def test_legacy_json_session_loading_and_find_latest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sessions = home / "sessions"
+            _write(sessions / "old.json", _sample_tree())
+            newer_dir = sessions / "newer"
+            newer_dir.mkdir(parents=True)
+            _write(
+                newer_dir / "snapshot.json",
+                {
+                    "id": "newer",
+                    "nodes": {"n1": {"id": "n1", "role": "user", "content": "newest"}},
+                    "headId": "n1",
+                },
+            )
+            legacy_dir = sessions / "older"
+            legacy_dir.mkdir(parents=True)
+            _write(
+                legacy_dir / "snapshot.json",
+                {
+                    "id": "older",
+                    "nodes": {"n1": {"id": "n1", "role": "user", "content": "older"}},
+                    "headId": "n1",
+                },
+            )
+            # Ensure deterministic mtimes independent of creation order.
+            import os
+
+            os.utime(legacy_dir / "snapshot.json", (1000, 1000))
+            os.utime(sessions / "old.json", (1500, 1500))
+            os.utime(newer_dir / "snapshot.json", (2000, 2000))
+
+            latest = find_latest_forge_session(home)
+            self.assertEqual(latest, newer_dir)
+            self.assertEqual(load_forge_session(sessions / "old.json")["id"], "sess-1")
+
+    def test_write_trajectory_is_atomic_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "trajectory.json"
+            write_trajectory(target, forge_session_to_atif(_sample_tree()))
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(payload["steps"][0]["source"], "user")
+            self.assertFalse(target.with_name("trajectory.json.tmp").exists())
+
+
+class _FakeExecResult:
+    def __init__(self, return_code: int = 0, stdout: str = "", stderr: str = ""):
+        self.return_code = return_code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class _FakeEnvironment:
+    """Environment double compatible with both stub and real Harbor agents.
+
+    The offline stub calls ``environment.exec_as_agent``; real Harbor's
+    ``BaseInstalledAgent.exec_as_agent`` routes through ``_exec`` and calls
+    ``environment.exec`` expecting ``return_code``/``stdout``/``stderr``.
+    """
+
+    def __init__(self, remote_home: Path | None):
+        self.remote_home = remote_home
+        self.commands: list[str] = []
+        self.uploads: list[tuple[str, str]] = []
+
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        self.commands.append(command)
+        return _FakeExecResult()
+
+    async def exec_as_agent(self, command, **kwargs):
+        return await self.exec(command, **kwargs)
+
+    async def upload_file(self, source_path, target_path):
+        self.uploads.append((str(source_path), str(target_path)))
+
+    async def download_dir(self, source_dir: str, target_dir: Path) -> None:
+        if self.remote_home is None:
+            raise RuntimeError("download failed")
+        import shutil
+
+        shutil.copytree(self.remote_home, Path(target_dir), dirs_exist_ok=True)
+
+
+class ForgeAgentExportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_export_trajectory_writes_atif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_home = root / "remote-home"
+            session_dir = remote_home / "sessions" / "sess-1"
+            session_dir.mkdir(parents=True)
+            _write(session_dir / "snapshot.json", _sample_tree())
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            _write(
+                logs_dir / "forge-usage.json",
+                {"input_tokens": 900, "output_tokens": 100, "cost_usd": 0.02},
+            )
+            _write(logs_dir / "forge.log", "[tool] bash\nfinal answer\n")
+
+            agent = ForgeAgent(logs_dir=logs_dir, model_name="openai/gpt-4o-mini")
+            agent._forge_version = "v1.0.0"
+            await agent._export_trajectory(_FakeEnvironment(remote_home))
+
+            target = logs_dir / "trajectory.json"
+            self.assertTrue(target.is_file())
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(payload["agent"]["version"], "v1.0.0")
+            self.assertEqual(payload["final_metrics"]["total_prompt_tokens"], 900)
+            self.assertEqual(payload["steps"][0]["message"], "please fix it")
+            self.assertFalse(target.with_name("trajectory.json.tmp").exists())
+
+    async def test_export_failure_is_swallowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "logs"
+            logs_dir.mkdir()
+            agent = ForgeAgent(logs_dir=logs_dir)
+            await agent._export_trajectory(_FakeEnvironment(None))
+            self.assertFalse((logs_dir / "trajectory.json").exists())
+
+    async def test_export_without_session_is_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_home = root / "remote-home"
+            remote_home.mkdir()
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            agent = ForgeAgent(logs_dir=logs_dir)
+            await agent._export_trajectory(_FakeEnvironment(remote_home))
+            self.assertFalse((logs_dir / "trajectory.json").exists())
+
+    async def test_run_exports_trajectory_and_populates_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_home = root / "remote-home"
+            session_dir = remote_home / "sessions" / "sess-1"
+            session_dir.mkdir(parents=True)
+            _write(session_dir / "snapshot.json", _sample_tree())
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            _write(
+                logs_dir / "forge-usage.json",
+                {"input_tokens": 12, "output_tokens": 3, "cost_usd": 0.5},
+            )
+
+            class FakeRunEnv(_FakeEnvironment):
+                def __init__(self):
+                    super().__init__(remote_home)
+
+            env = FakeRunEnv()
+            agent = ForgeAgent(logs_dir=logs_dir, model_name="openai/gpt-4o-mini")
+            ctx = AgentContext()
+            await agent.run("do the task", env, ctx)
+            self.assertEqual(ctx.n_input_tokens, 12)
+            self.assertEqual(ctx.n_output_tokens, 3)
+            self.assertTrue((logs_dir / "trajectory.json").is_file())
+            self.assertTrue(any(dst == "/tmp/forge-home/config.json" for _, dst in env.uploads))
+            self.assertTrue(env.commands)
+
+    async def test_run_exports_even_when_exec_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_home = root / "remote-home"
+            session_dir = remote_home / "sessions" / "sess-1"
+            session_dir.mkdir(parents=True)
+            _write(session_dir / "snapshot.json", _sample_tree())
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+
+            class FailingEnv(_FakeEnvironment):
+                def __init__(self):
+                    super().__init__(remote_home)
+
+                async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+                    if "mkdir" in command:
+                        return await super().exec(
+                            command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+                        )
+                    self.commands.append(command)
+                    raise RuntimeError("agent exited 1")
+
+            agent = ForgeAgent(logs_dir=logs_dir)
+            ctx = AgentContext()
+            with self.assertRaises(RuntimeError):
+                await agent.run("task", FailingEnv(), ctx)
+            self.assertTrue((logs_dir / "trajectory.json").is_file())
 
 
 if __name__ == "__main__":

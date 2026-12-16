@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -16,6 +19,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 const realworldModule = "example.com/repo"
@@ -1727,8 +1731,9 @@ type RealworldRegression struct {
 // fixed. Each case reproduces a failure that was actually observed, not a
 // hypothetical: a thenable final value that escaped the PTC watchdog, the
 // Windows MSYS launcher misclassification that crashed Git Bash under the
-// restricted token, and a credential leaking through the memory v2 admission
-// path.
+// restricted token, a credential leaking through the memory v2 admission
+// path, and an empty HTTP 200 SSE stream that was accepted as a successful
+// empty turn instead of being retried and surfaced.
 func RealworldRegressionSuite() []RealworldRegression {
 	return []RealworldRegression{
 		{
@@ -1746,6 +1751,11 @@ func RealworldRegressionSuite() []RealworldRegression {
 			ID:    "regression-memory-secret-redaction",
 			Title: "记忆抽取必须脱敏密钥并丢弃以密钥为证据的条目",
 			Run:   runMemorySecretRedactionRegression,
+		},
+		{
+			ID:    "regression-stream-empty-retry",
+			Title: "空 200 SSE 流必须重试并显式报错，而不是当成空成功响应",
+			Run:   runStreamEmptyRetryRegression,
 		},
 	}
 }
@@ -1850,6 +1860,88 @@ func runMemorySecretRedactionRegression(ctx context.Context) error {
 		return fmt.Errorf("记忆内容没有脱敏标记：%q", content)
 	}
 	return nil
+}
+
+// runStreamEmptyRetryRegression scripts an OpenAI-compatible SSE endpoint that
+// answers HTTP 200 with Content-Type text/event-stream and closes without any
+// chunk. The single-request tool streaming path used to treat that as an empty
+// successful turn (or only tried once); it must retry and surface an in-band
+// error instead of a silent empty reply.
+func runStreamEmptyRetryRegression(ctx context.Context) error {
+	for _, kv := range [][2]string{
+		{"FORGE_STREAM_TOOLS", ""},
+		{"FORGE_STREAM_RETRIES", "2"},
+		{"FORGE_STREAM_USAGE", "0"},
+	} {
+		prev, had := os.LookupEnv(kv[0])
+		defer restoreEnv(kv[0], prev, had)
+		if err := os.Setenv(kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	provider, err := config.BuildProvider(config.Config{
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "test-key",
+		Model:    "test-model",
+	})
+	if err != nil {
+		return fmt.Errorf("BuildProvider: %w", err)
+	}
+	setter, ok := provider.(interface {
+		SetToolDefinitions([]synth.ToolDefinition)
+	})
+	if !ok {
+		return fmt.Errorf("BuildProvider 返回的 provider 没有 SetToolDefinitions，无法走单请求流式工具路径：%T", provider)
+	}
+	setter.SetToolDefinitions([]synth.ToolDefinition{{
+		Type: "function",
+		Function: synth.FunctionDefinition{
+			Name:        "read_file",
+			Description: "read a file",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"path": map[string]any{"type": "string"}},
+			},
+		},
+	}})
+
+	ch, err := provider.Stream(ctx, &synth.CompletionRequest{
+		Messages: []synth.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		return fmt.Errorf("空 200 流应把错误放进 chunk 而不是直接返回 error：%w", err)
+	}
+	var streamErr string
+	for chunk := range ch {
+		if chunk.Error != "" {
+			streamErr = chunk.Error
+		}
+	}
+	if !strings.Contains(streamErr, "without content") {
+		return fmt.Errorf("期望空响应重试后报 without content 错误，实际 %q", streamErr)
+	}
+	if got := attempts.Load(); got != 2 {
+		return fmt.Errorf("空 200 流的 HTTP 尝试次数 = %d，期望重试一次共 2 次", got)
+	}
+	return nil
+}
+
+func restoreEnv(key, val string, had bool) {
+	if had {
+		_ = os.Setenv(key, val)
+		return
+	}
+	_ = os.Unsetenv(key)
 }
 
 func posixQuote(s string) string {

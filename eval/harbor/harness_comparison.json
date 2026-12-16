@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "name": "harbor-index 同模型横向 Harness 对比",
+  "description": "使用完全相同的模型与题集，对比 Forge 与 Harbor 内置 Agent（Terminus-2 / OpenCode / Claude Code / Codex CLI）的 Pass@1、Token、费用与耗时。",
+  "dataset": "harbor-index",
+  "model": "openai/openkodo/deepseek-v4.1-flash-1017",
+  "selection": {
+    "n_tasks": 12,
+    "tasks": [],
+    "note": "首次用 --dry-run 跑通后，把 harbor-index 实际选中的任务名填入 tasks（非空时优先于 n_tasks），确保每个 Harness 严格同题；也可在命令行用 --tasks a,b,c 覆盖。"
+  },
+  "n_samples": 1,
+  "n_concurrent": 4,
+  "timeout_multiplier": 1.0,
+  "metrics": [
+    "pass_at_1",
+    "input_tokens",
+    "output_tokens",
+    "cache_tokens",
+    "cost_usd",
+    "mean_cost_per_task_usd",
+    "duration_sec",
+    "mean_duration_sec",
+    "errors"
+  ],
+  "harnesses": [
+    {
+      "id": "forge",
+      "label": "Forge",
+      "agent": "eval.harbor.forge_agent:ForgeAgent",
+      "agent_kwargs": {
+        "max_turns": "128",
+        "thinking": "medium",
+        "sandbox": "false"
+      },
+      "setup": "先构建 Linux 二进制：./eval/harbor/build_linux_binary.sh（Windows: .\\eval\\harbor\\build_linux_binary.ps1），默认使用 bin/forge-linux-<arch>",
+      "notes": "ATIF trajectory.json 自动导出到各 trial 的 agent/trajectory.json"
+    },
+    {
+      "id": "terminus-2",
+      "label": "Terminus-2",
+      "agent": "terminus-2",
+      "agent_kwargs": {},
+      "setup": "Harbor 内置 Agent（tmux 终端交互），由 Harbor 在容器内安装"
+    },
+    {
+      "id": "opencode",
+      "label": "OpenCode",
+      "agent": "opencode",
+      "agent_kwargs": {},
+      "setup": "Harbor 内置 Agent，由 Harbor 在容器内安装"
+    },
+    {
+      "id": "claude-code",
+      "label": "Claude Code",
+      "agent": "claude-code",
+      "agent_kwargs": {},
+      "setup": "Harbor 内置 Agent，由 Harbor 在容器内安装"
+    },
+    {
+      "id": "codex",
+      "label": "Codex CLI",
+      "agent": "codex",
+      "agent_kwargs": {},
+      "setup": "Harbor 内置 Agent，由 Harbor 在容器内安装"
+    }
+  ],
+  "controls": [
+    "所有 Harness 使用同一 --model、同一 --dataset、同一任务子集与同一 --n-samples/--timeout-multiplier",
+    "各 Harness 使用自身默认工具与提示词；仅 Forge 显式设置 max_turns=128（与 L1/L2 口径一致）",
+    "API Key 通过同一环境变量提供（OPENAI_API_KEY 等），费用以 Harbor agent_result.cost_usd 为准",
+    "每个 Harness 写入独立 --jobs-dir：<jobs-root>/<harness-id>"
+  ]
+}

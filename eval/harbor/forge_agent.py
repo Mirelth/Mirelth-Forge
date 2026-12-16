@@ -1,17 +1,69 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shlex
 import tempfile
-from pathlib import Path
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
-from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
-from harbor.models.trial.paths import EnvironmentPaths
+logger = logging.getLogger(__name__)
+
+try:  # pragma: no cover - exercised when harbor is installed
+    from harbor.agents.capabilities import AgentCapabilities
+    from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
+    from harbor.environments.base import BaseEnvironment
+    from harbor.models.agent.context import AgentContext
+    from harbor.models.trial.paths import EnvironmentPaths
+
+    HARBOR_AVAILABLE = True
+except ImportError:  # pragma: no cover - fallback keeps unit tests runnable offline
+    HARBOR_AVAILABLE = False
+
+    class AgentCapabilities:  # type: ignore[no-redef]
+        def __init__(self, **kwargs: Any):
+            self.atif = bool(kwargs.get("atif", False))
+            self.base_url = bool(kwargs.get("base_url", False))
+
+    class BaseEnvironment:  # type: ignore[no-redef]
+        pass
+
+    class AgentContext:  # type: ignore[no-redef]
+        def __init__(self) -> None:
+            self.n_input_tokens = None
+            self.n_output_tokens = None
+            self.n_cache_tokens = None
+            self.cost_usd = None
+
+    class EnvironmentPaths:  # type: ignore[no-redef]
+        agent_dir = PurePosixPath("/logs/agent")
+
+    class BaseInstalledAgent:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            logs_dir: Path,
+            model_name: str | None = None,
+            **kwargs: Any,
+        ):
+            self.logs_dir = Path(logs_dir)
+            self.model_name = model_name
+
+        def version(self) -> str | None:
+            return None
+
+        async def exec_as_agent(self, environment, command, **kwargs: Any):
+            runner = getattr(environment, "exec_as_agent", None)
+            if runner is None:
+                raise RuntimeError("exec_as_agent requires a Harbor environment")
+            return await runner(command, **kwargs)
+
+    def with_prompt_template(func):  # type: ignore[no-redef]
+        return func
+
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -54,6 +106,10 @@ _FORWARDED_API_KEY_VARS = (
     "SILICONFLOW_API_KEY",
     "AZURE_OPENAI_API_KEY",
 )
+
+_DEFAULT_MAX_TURNS = 128
+_ATIF_SCHEMA_VERSION = "ATIF-v1.5"
+_VERSION_PATTERN = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?")
 
 
 def _coerce_bool(value: Any, default: bool = False) -> bool:
@@ -156,8 +212,643 @@ def resolve_base_url(
     return ""
 
 
+def parse_forge_version(output: str | None) -> str:
+    """Extract a semantic version from `forge --version` output."""
+    if not output:
+        return "unknown"
+    match = _VERSION_PATTERN.search(output)
+    return match.group(0) if match else output.strip().splitlines()[0][:80] or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Forge session loading and ATIF conversion
+# ---------------------------------------------------------------------------
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _replay_session_events(tree: dict[str, Any], events_path: Path) -> dict[str, Any]:
+    nodes = tree.get("nodes")
+    if not isinstance(nodes, dict):
+        nodes = {}
+        tree["nodes"] = nodes
+    branches = tree.get("branches")
+    if not isinstance(branches, dict):
+        branches = {}
+        tree["branches"] = branches
+    order = tree.get("order")
+    if not isinstance(order, list):
+        order = []
+        tree["order"] = order
+
+    try:
+        lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return tree
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("type")
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            continue
+        if kind == "init":
+            if not tree.get("id") and data.get("id"):
+                tree["id"] = data["id"]
+            for src, dst in (
+                ("title", "title"),
+                ("cwd", "cwd"),
+                ("currentBranch", "currentBranch"),
+                ("createdAt", "createdAt"),
+            ):
+                if not tree.get(dst) and data.get(src) is not None:
+                    tree[dst] = data[src]
+        elif kind == "node":
+            node = data
+            nid = node.get("id")
+            if not nid:
+                continue
+            if nid not in nodes:
+                order.append(nid)
+            nodes[nid] = node
+        elif kind == "branch":
+            name = data.get("name")
+            if name:
+                branches[name] = data.get("head", "")
+        elif kind == "head":
+            tree["headId"] = data.get("head", "")
+            if data.get("currentBranch"):
+                tree["currentBranch"] = data["currentBranch"]
+        elif kind == "title":
+            tree["title"] = data.get("title", tree.get("title", ""))
+        elif kind == "usage":
+            if data.get("input") is not None:
+                tree["usageInput"] = data["input"]
+            if data.get("output") is not None:
+                tree["usageOutput"] = data["output"]
+            if data.get("costUsd") is not None:
+                tree["costUsd"] = data["costUsd"]
+    return tree
+
+
+def load_forge_session(path: Path | str) -> dict[str, Any] | None:
+    """Load a Forge session from a session directory, snapshot, events, or legacy JSON."""
+    target = Path(path)
+    if not target.exists():
+        return None
+    tree: dict[str, Any] | None = None
+    if target.is_dir():
+        snap_path = target / "snapshot.json"
+        events_path = target / "events.jsonl"
+        snap = _read_json(snap_path) if snap_path.is_file() else None
+        if isinstance(snap, dict):
+            inner = snap.get("tree")
+            tree = inner if isinstance(inner, dict) else snap
+        if events_path.is_file():
+            if tree is None:
+                tree = {"id": target.name, "nodes": {}, "branches": {}, "order": []}
+            tree = _replay_session_events(dict(tree), events_path)
+        return tree
+    if target.is_file():
+        if target.suffix == ".jsonl":
+            tree = {"id": target.parent.name, "nodes": {}, "branches": {}, "order": []}
+            return _replay_session_events(tree, target)
+        payload = _read_json(target)
+        if isinstance(payload, dict):
+            inner = payload.get("tree")
+            if isinstance(inner, dict) and "nodes" not in payload:
+                return inner
+            return payload
+        return None
+    return None
+
+
+def find_latest_forge_session(session_root: Path | str) -> Path | None:
+    """Return the newest Forge session directory or legacy session JSON under a Forge home."""
+    root = Path(session_root)
+    if root.is_file():
+        return root
+    if not root.is_dir():
+        return None
+    base = root / "sessions" if (root / "sessions").is_dir() else root
+    if not base.is_dir():
+        return None
+
+    candidates: list[tuple[int, float, Path]] = []
+    for child in base.iterdir():
+        try:
+            if child.is_dir():
+                stamps = [
+                    p.stat().st_mtime
+                    for p in (child / "snapshot.json", child / "events.jsonl")
+                    if p.is_file()
+                ]
+                if stamps:
+                    # Prefer the directory (events log) when timestamps tie.
+                    candidates.append((2, max(stamps), child))
+            elif child.is_file() and child.suffix == ".json" and child.name != "config.json":
+                candidates.append((1, child.stat().st_mtime, child))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[1], item[0]))
+    return candidates[-1][2]
+
+
+def _session_chain(session: dict[str, Any]) -> list[dict[str, Any]]:
+    nodes_raw = session.get("nodes")
+    nodes: dict[str, dict[str, Any]] = {}
+    if isinstance(nodes_raw, dict):
+        for nid, node in nodes_raw.items():
+            if isinstance(node, dict):
+                copy = dict(node)
+                copy.setdefault("id", nid)
+                nodes[str(nid)] = copy
+    elif isinstance(nodes_raw, list):
+        for node in nodes_raw:
+            if isinstance(node, dict) and node.get("id") is not None:
+                nodes[str(node["id"])] = node
+    if not nodes:
+        return []
+
+    order = [str(x) for x in session.get("order") or [] if str(x) in nodes]
+    branches = session.get("branches") if isinstance(session.get("branches"), dict) else {}
+    head = (
+        session.get("headId")
+        or session.get("head_id")
+        or branches.get(session.get("currentBranch"))
+        or (order[-1] if order else None)
+    )
+    if not head or str(head) not in nodes:
+        if order:
+            head = order[-1]
+        else:
+            head = max(
+                nodes,
+                key=lambda nid: nodes[nid].get("createdAt") or nodes[nid].get("created_at") or 0,
+            )
+
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    current = str(head)
+    while current and current in nodes and current not in seen:
+        seen.add(current)
+        node = nodes[current]
+        chain.append(node)
+        parent = node.get("parentId") or node.get("parent_id") or ""
+        current = str(parent) if parent is not None else ""
+    chain.reverse()
+    return chain
+
+
+def _timestamp_iso(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if seconds > 1e12:  # milliseconds since epoch
+            seconds /= 1000.0
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            return None
+    return None
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+            else:
+                parts.append(_as_text(item))
+        return "\n".join(p for p in parts if p)
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _parse_arguments(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {"input": raw}
+        return parsed if isinstance(parsed, dict) else {"input": parsed}
+    return {"input": raw}
+
+
+def _normalize_tool_call(raw: Any, default_id: str) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        return {"tool_call_id": default_id, "function_name": raw, "arguments": {}}
+    if not isinstance(raw, dict):
+        return None
+    call_id = (
+        raw.get("id")
+        or raw.get("tool_call_id")
+        or raw.get("toolCallId")
+        or default_id
+    )
+    function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+    name = (
+        raw.get("name")
+        or function.get("name")
+        or raw.get("function_name")
+        or raw.get("tool")
+        or "unknown"
+    )
+    args_source = raw.get("arguments")
+    if args_source is None:
+        args_source = function.get("arguments")
+    if args_source is None:
+        args_source = raw.get("args", raw.get("input", {}))
+    return {
+        "tool_call_id": str(call_id),
+        "function_name": str(name),
+        "arguments": _parse_arguments(args_source),
+    }
+
+
+def _normalize_observation_result(raw: Any, default_call_id: str) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        call_id = (
+            raw.get("source_call_id")
+            or raw.get("tool_call_id")
+            or raw.get("toolCallId")
+            or raw.get("call_id")
+        )
+        content = None
+        for key in ("content", "output", "result", "text"):
+            if raw.get(key) is not None:
+                content = _as_text(raw[key])
+                break
+        return {
+            "source_call_id": str(call_id) if call_id else default_call_id,
+            "content": content if content is not None else "",
+        }
+    return {"source_call_id": default_call_id, "content": _as_text(raw)}
+
+
+def _extract_tool_results(node: dict[str, Any], call_ids: list[str]) -> list[dict[str, Any]]:
+    raw = node.get("toolResults")
+    if raw is None:
+        raw = node.get("tool_results")
+    if raw is None:
+        raw = node.get("observation")
+    if isinstance(raw, dict):
+        raw = raw.get("results", [raw])
+    if not isinstance(raw, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        default_id = call_ids[idx] if idx < len(call_ids) else (call_ids[0] if len(call_ids) == 1 else "")
+        results.append(_normalize_observation_result(item, default_id))
+    return results
+
+
+def _node_metrics(node: dict[str, Any]) -> dict[str, Any] | None:
+    candidates = [node.get("metrics"), node.get("usage"), node]
+    prompt = completion = cached = cost = None
+    for source in candidates:
+        if not isinstance(source, dict):
+            continue
+        if prompt is None:
+            for key in ("prompt_tokens", "promptTokens", "input_tokens", "inputTokens", "input"):
+                if source.get(key) is not None:
+                    prompt = source[key]
+                    break
+        if completion is None:
+            for key in ("completion_tokens", "completionTokens", "output_tokens", "outputTokens", "output"):
+                if source.get(key) is not None:
+                    completion = source[key]
+                    break
+        if cached is None:
+            for key in ("cached_tokens", "cachedTokens", "cache_read_tokens", "cacheReadTokens"):
+                if source.get(key) is not None:
+                    cached = source[key]
+                    break
+        if cost is None:
+            for key in ("cost_usd", "costUsd", "cost"):
+                if source.get(key) is not None:
+                    cost = source[key]
+                    break
+    metrics: dict[str, Any] = {}
+    if isinstance(prompt, (int, float)):
+        metrics["prompt_tokens"] = int(prompt)
+    if isinstance(completion, (int, float)):
+        metrics["completion_tokens"] = int(completion)
+    if isinstance(cached, (int, float)):
+        metrics["cached_tokens"] = int(cached)
+    if isinstance(cost, (int, float)):
+        metrics["cost_usd"] = float(cost)
+    return metrics or None
+
+
+def parse_forge_log_tool_names(log_text: str | None) -> list[str]:
+    """Extract tool names from Forge's one-line `[tool] <name>` log records."""
+    if not log_text:
+        return []
+    names: list[str] = []
+    for line in log_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[tool]"):
+            name = stripped[len("[tool]") :].strip()
+            if name:
+                names.append(name)
+    return names
+
+
+def _normalize_usage(usage: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(usage, dict):
+        return {}
+    out: dict[str, Any] = {}
+    mapping = {
+        "input_tokens": "prompt",
+        "prompt_tokens": "prompt",
+        "total_prompt_tokens": "prompt",
+        "output_tokens": "completion",
+        "completion_tokens": "completion",
+        "total_completion_tokens": "completion",
+        "cache_read_tokens": "cached",
+        "cached_tokens": "cached",
+        "total_cached_tokens": "cached",
+        "cache_creation_tokens": "cache_create",
+        "cost_usd": "cost",
+        "total_cost_usd": "cost",
+    }
+    for key, target in mapping.items():
+        value = usage.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and target not in out:
+            out[target] = float(value) if target == "cost" else int(value)
+    return out
+
+
+def forge_session_to_atif(
+    session: dict[str, Any] | None,
+    usage: dict[str, Any] | None = None,
+    *,
+    model_name: str | None = None,
+    agent_name: str = "forge",
+    agent_version: str | None = None,
+    session_id: str | None = None,
+    tool_log: str | None = None,
+) -> dict[str, Any] | None:
+    """Convert a Forge session tree into an ATIF trajectory dictionary.
+
+    Returns None when the session carries no messages to export.
+    """
+    if not isinstance(session, dict):
+        return None
+    chain = _session_chain(session)
+    if not chain:
+        return None
+
+    steps: list[dict[str, Any]] = []
+    step_by_node: dict[str, dict[str, Any]] = {}
+    last_agent_step: dict[str, Any] | None = None
+    found_tool_calls = False
+
+    def ensure_agent_step() -> dict[str, Any]:
+        nonlocal last_agent_step
+        if last_agent_step is None:
+            step = {"step_id": len(steps) + 1, "source": "agent", "message": ""}
+            steps.append(step)
+            last_agent_step = step
+        return last_agent_step
+
+    def add_observation(step: dict[str, Any], results: list[dict[str, Any]]) -> None:
+        if not results:
+            return
+        obs = step.get("observation")
+        if not isinstance(obs, dict):
+            obs = {"results": []}
+            step["observation"] = obs
+        obs["results"].extend(results)
+
+    for node in chain:
+        role = str(node.get("role") or "").strip().lower()
+        content = _as_text(node.get("content"))
+        timestamp = _timestamp_iso(
+            node.get("createdAt") or node.get("created_at") or node.get("timestamp")
+        )
+        node_id = str(node.get("id") or "")
+
+        if role in ("user", "system"):
+            step: dict[str, Any] = {
+                "step_id": len(steps) + 1,
+                "source": "system" if role == "system" else "user",
+                "message": content,
+            }
+            if timestamp:
+                step["timestamp"] = timestamp
+            steps.append(step)
+            if node_id:
+                step_by_node[node_id] = step
+            continue
+
+        if role == "tool":
+            parent = str(node.get("parentId") or node.get("parent_id") or "")
+            target = step_by_node.get(parent) or last_agent_step
+            if target is None or target.get("source") != "agent":
+                target = ensure_agent_step()
+            call_id = (
+                node.get("toolCallId")
+                or node.get("tool_call_id")
+                or node.get("callId")
+                or ""
+            )
+            result: dict[str, Any] = {
+                "source_call_id": str(call_id) if call_id else None,
+                "content": content,
+            }
+            add_observation(target, [result])
+            continue
+
+        # assistant / info / summary nodes map to ATIF agent steps
+        step = {
+            "step_id": len(steps) + 1,
+            "source": "agent",
+            "message": content,
+        }
+        if timestamp:
+            step["timestamp"] = timestamp
+        reasoning = node.get("reasoning")
+        if reasoning is None:
+            reasoning = node.get("reasoning_content")
+        reasoning_text = _as_text(reasoning)
+        if reasoning_text:
+            step["reasoning_content"] = reasoning_text
+
+        raw_calls = node.get("toolCalls")
+        if raw_calls is None:
+            raw_calls = node.get("tool_calls")
+        calls: list[dict[str, Any]] = []
+        if isinstance(raw_calls, list):
+            for idx, raw_call in enumerate(raw_calls):
+                normalized = _normalize_tool_call(raw_call, f"call_{len(steps) + 1}_{idx + 1}")
+                if normalized:
+                    calls.append(normalized)
+        if calls:
+            step["tool_calls"] = calls
+            found_tool_calls = True
+
+        metrics = _node_metrics(node)
+        if metrics:
+            step["metrics"] = metrics
+
+        results = _extract_tool_results(node, [c["tool_call_id"] for c in calls])
+        add_observation(step, results)
+
+        steps.append(step)
+        last_agent_step = step
+        if node_id:
+            step_by_node[node_id] = step
+
+    synthesized_tool_calls = False
+    tool_names = parse_forge_log_tool_names(tool_log)
+    if tool_names and not found_tool_calls:
+        target = last_agent_step or ensure_agent_step()
+        existing = target.get("tool_calls") or []
+        for idx, name in enumerate(tool_names, start=1):
+            existing.append(
+                {
+                    "tool_call_id": f"forge-log-{idx}",
+                    "function_name": name,
+                    "arguments": {},
+                }
+            )
+        target["tool_calls"] = existing
+        synthesized_tool_calls = True
+
+    if not steps:
+        return None
+
+    for idx, step in enumerate(steps, start=1):
+        step["step_id"] = idx
+
+    normalized_usage = _normalize_usage(usage)
+    if not normalized_usage:
+        normalized_usage = _normalize_usage(
+            {
+                "input_tokens": session.get("usageInput"),
+                "output_tokens": session.get("usageOutput"),
+                "cost_usd": session.get("costUsd"),
+            }
+        )
+
+    final_metrics: dict[str, Any] = {"total_steps": len(steps)}
+    if "prompt" in normalized_usage:
+        final_metrics["total_prompt_tokens"] = normalized_usage["prompt"]
+    if "completion" in normalized_usage:
+        final_metrics["total_completion_tokens"] = normalized_usage["completion"]
+    if "cached" in normalized_usage:
+        final_metrics["total_cached_tokens"] = normalized_usage["cached"]
+    if "cost" in normalized_usage:
+        final_metrics["total_cost_usd"] = normalized_usage["cost"]
+    if "cache_create" in normalized_usage:
+        final_metrics["extra"] = {"cache_creation_tokens": normalized_usage["cache_create"]}
+
+    # Forge only records aggregate usage, so attribute it to the final agent
+    # step; Harbor derives per-model usage from step metrics.
+    agent_steps = [s for s in steps if s.get("source") == "agent"]
+    if agent_steps and any(k in normalized_usage for k in ("prompt", "completion", "cached", "cost")):
+        step_metrics = agent_steps[-1].get("metrics")
+        if not isinstance(step_metrics, dict):
+            step_metrics = {}
+            agent_steps[-1]["metrics"] = step_metrics
+        if "prompt" in normalized_usage:
+            step_metrics.setdefault("prompt_tokens", normalized_usage["prompt"])
+        if "completion" in normalized_usage:
+            step_metrics.setdefault("completion_tokens", normalized_usage["completion"])
+        if "cached" in normalized_usage:
+            step_metrics.setdefault("cached_tokens", normalized_usage["cached"])
+        if "cost" in normalized_usage:
+            step_metrics.setdefault("cost_usd", normalized_usage["cost"])
+
+    sid = session_id or session.get("id") or "forge-session"
+    agent: dict[str, Any] = {
+        "name": agent_name,
+        "version": str(agent_version or "unknown"),
+    }
+    if model_name:
+        agent["model_name"] = model_name
+
+    trajectory: dict[str, Any] = {
+        "schema_version": _ATIF_SCHEMA_VERSION,
+        "session_id": str(sid),
+        "trajectory_id": f"trajectory-{sid}",
+        "agent": agent,
+        "steps": steps,
+        "final_metrics": final_metrics,
+    }
+    extra: dict[str, Any] = {}
+    if session.get("id"):
+        extra["forge_session_id"] = session.get("id")
+    if session.get("title"):
+        extra["forge_title"] = session.get("title")
+    if session.get("cwd"):
+        extra["forge_cwd"] = session.get("cwd")
+    if extra:
+        trajectory["extra"] = extra
+    if synthesized_tool_calls:
+        trajectory["notes"] = (
+            "Tool calls reconstructed from Forge's [tool] log lines; Forge sessions "
+            "persist messages only, so call arguments and outputs are unavailable."
+        )
+    return trajectory
+
+
+def write_trajectory(path: Path, trajectory: dict[str, Any]) -> Path:
+    """Atomically write an ATIF trajectory JSON document."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(trajectory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
 class ForgeAgent(BaseInstalledAgent):
     """Harbor adapter that installs and runs the Forge Go CLI inside task containers."""
+
+    capabilities = AgentCapabilities(atif=True)
 
     def __init__(
         self,
@@ -166,7 +857,7 @@ class ForgeAgent(BaseInstalledAgent):
         provider: str | None = None,
         base_url: str | None = None,
         rewrite_localhost: bool | str = True,
-        max_turns: int | str = 64,
+        max_turns: int | str = _DEFAULT_MAX_TURNS,
         thinking: str = "medium",
         run_code: bool | str = False,
         defer_tools: bool | str = False,
@@ -179,16 +870,20 @@ class ForgeAgent(BaseInstalledAgent):
         self._explicit_provider = provider
         self._explicit_base_url = base_url
         self._rewrite_localhost = _coerce_bool(rewrite_localhost, default=True)
-        self._max_turns = _coerce_int(max_turns, default=64)
+        self._max_turns = _coerce_int(max_turns, default=_DEFAULT_MAX_TURNS)
         self._thinking = (thinking or "medium").strip().lower()
         self._run_code = _coerce_bool(run_code, default=False)
         self._defer_tools = _coerce_bool(defer_tools, default=False)
         self._sandbox = _coerce_bool(sandbox, default=False)
         self._sandbox_network = _coerce_bool(sandbox_network, default=True)
+        self._forge_version = "unknown"
 
     @staticmethod
     def name() -> str:
         return "forge"
+
+    def version(self) -> str | None:
+        return getattr(self, "_forge_version", None) or "unknown"
 
     def _resolve_local_binary(self, arch: str) -> Path:
         if self._binary_path is not None:
@@ -210,7 +905,8 @@ class ForgeAgent(BaseInstalledAgent):
 
         await environment.upload_file(local_bin, "/usr/local/bin/forge")
         await self.exec_as_root(environment, "chmod 0755 /usr/local/bin/forge")
-        await self.exec_as_agent(environment, "/usr/local/bin/forge --version")
+        version_res = await self.exec_as_agent(environment, "/usr/local/bin/forge --version")
+        self._forge_version = parse_forge_version(getattr(version_res, "stdout", None))
 
     def build_cli_args(self) -> list[str]:
         args = [
@@ -247,6 +943,7 @@ class ForgeAgent(BaseInstalledAgent):
             "FORGE_PROVIDER": provider,
             "FORGE_HOME": "/tmp/forge-home",
             "FORGE_USAGE_JSON": (EnvironmentPaths.agent_dir / "forge-usage.json").as_posix(),
+            "FORGE_SANDBOX": "1" if self._sandbox else "0",
         }
         if model:
             container_env["FORGE_MODEL"] = model
@@ -267,13 +964,19 @@ class ForgeAgent(BaseInstalledAgent):
 
         return container_env
 
-    def populate_context_post_run(self, context: AgentContext) -> None:
+    def _load_usage(self) -> dict[str, Any] | None:
         usage_file = self.logs_dir / "forge-usage.json"
         if not usage_file.is_file():
-            return
+            return None
         try:
             data = json.loads(usage_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        data = self._load_usage()
+        if data is None:
             return
 
         input_tokens = int(data.get("input_tokens") or 0)
@@ -287,6 +990,39 @@ class ForgeAgent(BaseInstalledAgent):
         context.n_cache_tokens = cache_read + cache_create
         if cost_usd is not None:
             context.cost_usd = float(cost_usd)
+
+    async def _export_trajectory(self, environment: BaseEnvironment) -> None:
+        """Download the Forge session and export Harbor-standard ATIF trajectory.json."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="harbor-forge-session-") as tmp_dir:
+                tmp_home = Path(tmp_dir) / "forge-home"
+                tmp_home.mkdir(parents=True, exist_ok=True)
+                await environment.download_dir("/tmp/forge-home", tmp_home)
+                session_path = find_latest_forge_session(tmp_home)
+                if session_path is None:
+                    return
+                session = load_forge_session(session_path)
+                if not session:
+                    return
+                tool_log = None
+                log_file = self.logs_dir / "forge.log"
+                if log_file.is_file():
+                    try:
+                        tool_log = log_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        tool_log = None
+                trajectory = forge_session_to_atif(
+                    session,
+                    self._load_usage(),
+                    model_name=self.model_name,
+                    agent_version=self._forge_version,
+                    tool_log=tool_log,
+                )
+                if trajectory is None:
+                    return
+                write_trajectory(self.logs_dir / "trajectory.json", trajectory)
+        except Exception as exc:  # export must never mask the trial outcome
+            logger.warning("Forge ATIF trajectory export failed: %s", exc)
 
     @with_prompt_template
     async def run(
@@ -321,3 +1057,4 @@ class ForgeAgent(BaseInstalledAgent):
             )
         finally:
             self.populate_context_post_run(context)
+            await self._export_trajectory(environment)

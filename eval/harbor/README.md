@@ -54,8 +54,9 @@ harbor run `
   --agent eval.harbor.forge_agent:ForgeAgent `
   --model openai/gpt-4o-mini `
   --n-concurrent 4 `
-  --ak max_turns=64 `
-  --ak thinking=medium
+  --ak max_turns=128 `
+  --ak thinking=medium `
+  --ak sandbox=false
 
 # 开启 run_code 对照
 harbor run `
@@ -63,9 +64,13 @@ harbor run `
   --agent eval.harbor.forge_agent:ForgeAgent `
   --model openai/gpt-4o-mini `
   --n-concurrent 4 `
+  --ak max_turns=128 `
+  --ak sandbox=false `
   --ak run_code=true `
   --ak defer_tools=true
 ```
+
+`--ak sandbox=false` 是默认值；ForgeAgent 现在始终显式向容器注入 `FORGE_SANDBOX=0` 或 `FORGE_SANDBOX=1`，同时仍写 `/tmp/forge-home/config.json` 兼容旧版二进制。Harbor Docker 容器已提供隔离，内层 Linux 沙箱保持关闭，避免 `/var/lib/apt` 等系统目录被锁为只读。
 
 ## 支持的 `--ak` 参数
 
@@ -75,13 +80,65 @@ harbor run `
 | `provider` | 自动从 `model` 前缀或 `FORGE_PROVIDER` 推断 | 显式指定 Forge provider |
 | `base_url` | 自动读取 `FORGE_BASE_URL` / `OPENAI_BASE_URL` 等 | 显式覆盖接口地址 |
 | `rewrite_localhost` | `true` | 自动将 `127.0.0.1` / `localhost` 改写为 `host.docker.internal` 供容器访问宿主机网关 |
-| `max_turns` | `64` | 透传给 `--max-turns` |
+| `max_turns` | `128` | 透传给 `--max-turns`（与 L1/L2 发版口径一致） |
 | `thinking` | `medium` | 透传给 `--thinking`（`off`/`low`/`medium`/`high`） |
 | `run_code` | `false` | 是否启用 `--run-code` |
 | `defer_tools` | `false` | 是否启用 `--defer-tools` |
-| `sandbox` | `false` | 是否启用 Forge 内层 Linux 沙箱（默认关闭，避免与 Harbor Docker 容器叠加导致 `/var/lib/apt` 等系统目录只读） |
+| `sandbox` | `false` | 是否启用 Forge 内层 Linux 沙箱（默认关闭，避免与 Harbor Docker 容器叠加导致 `/var/lib/apt` 等系统目录只读）；始终注入 `FORGE_SANDBOX=0/1` 并同步写容器内 `config.json` |
 | `sandbox_network` | `true` | 若启用内层沙箱，是否允许沙箱内联网 |
 
 ## Token 与费用统计
 
 容器内 Forge 运行时会自动设置 `FORGE_USAGE_JSON=/logs/agent/forge-usage.json`，结束后由 `ForgeAgent.populate_context_post_run` 回填到 Harbor 的 `AgentContext`（包含输入/输出/缓存 Token 与 USD 费用），完整执行日志保存在各 trial 目录的 `agent/forge.log`。
+
+## ATIF 轨迹导出
+
+`ForgeAgent.capabilities` 声明 `AgentCapabilities(atif=True)`。每次 trial 结束后，适配器会：
+
+1. 将容器内 `FORGE_HOME=/tmp/forge-home` 会话目录下载到宿主机临时目录；
+2. 用 `find_latest_forge_session` 选出 mtime 最新的会话（优先 `<home>/sessions/<id>/` 目录，兼容旧版 `*.json`）；
+3. `load_forge_session` 读取 `snapshot.json` 并回放 `events.jsonl`（容忍末尾半行，还原节点、分支、head、标题与 usage）；
+4. `forge_session_to_atif` 按 `ATIF-v1.5` 转换为 `agent/steps`：user / agent 步骤、`reasoning_content`、`tool_calls` 与 `observation.results`，`step_id` 连续重排；usage 写入根 `final_metrics`（tokens / cost / steps，缓存创建 token 放 `extra.cache_creation_tokens`）并同步到最后一个 agent step 的 `metrics`；
+5. 原子写入宿主机 trial 目录的 `logs/agent/trajectory.json`。
+
+轨迹中的 tool call 优先取自会话里的 `toolCalls`/`tool_calls` 字段；旧会话没有结构化工具调用时，若 `forge.log` 中存在 `[tool] name` 行，会合成 `forge-log-N`（`arguments: {}`）挂到最后一个 agent step 并在轨迹 `notes` 中标注。导出过程整体包在 `except Exception` 中，失败只记录 warning，不影响 trial 的 reward 与 `forge-usage.json`。导出逻辑有离线单测：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（无 Harbor 时用内置 stub 运行）。
+
+## 失败聚类与三级回归
+
+Harbor 跑完后可用离线聚类脚本把 trial 归类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `verifier_failed` / `environment_error` / `other`），并可选接入 OpenAI 兼容模型做 LLM Judge：
+
+```bash
+python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md
+python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge --judge-model gpt-4o-mini
+```
+
+三级分层回归脚本（共享模块 `scripts/harbor_eval_common.py`，默认数据集 `terminal-bench@2.0`，基线 `docs/eval-baselines/terminal-bench-2.0-v1.0.0.json`）：
+
+| 层级 | 脚本 | 触发时机 | 内容 | 目标 |
+| --- | --- | --- | --- | --- |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（25+33）、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval` 约 66.5s（发版前使用） |
+| L1 错题集 | `python scripts/eval_l1_errorset.py` | 每次优化引擎/工具/Prompt | 从 v1.0.0 基线提取 27 道非 PASS 错题，按类别轮询采样或显式任务运行 Harbor，结束后自动聚类 | 15–30 分钟；`--list` 查看题目，`--select 12 --dry-run --model openai/x` 预览命令 |
+| L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md` | 4–5 小时；产出发版 Pass@1 |
+
+```bash
+# L0：默认 fast 模式（PR 门禁）；默认复用 bin/forge[.exe]，缺失时临时 go build
+python scripts/eval_l0_gate.py
+# 发版前全量门禁（完整 go test ./internal/eval）
+python scripts/eval_l0_gate.py --full
+# L1：列出 / 预览 / 用显式任务子集运行
+python scripts/eval_l1_errorset.py --list
+python scripts/eval_l1_errorset.py --select 12 --dry-run --model openai/gpt-4o-mini --agent-timeout-multiplier 1.5
+python scripts/eval_l1_errorset.py --tasks caffe-cifar-10,compile-compcert --model openai/gpt-4o-mini --manifest-out eval-reports/l1.json
+# L2：只打印命令或真实运行
+python scripts/eval_l2_release.py --dry-run --model openai/gpt-4o-mini --tag v1.1.0
+```
+
+同模型横向 Harness 对比（Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI，配置见 `eval/harbor/harness_comparison.json`，每个 Harness 写入独立 `--jobs-dir <jobs-root>/<id>`）：
+
+```bash
+python scripts/compare_harbor_harnesses.py --dry-run --model openai/gpt-4o-mini
+python scripts/compare_harbor_harnesses.py --run --model openai/gpt-4o-mini --continue-on-error
+python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare --json-out eval-reports/harness-compare.json --md-out eval-reports/harness-compare.md
+```
+
+设计、指标口径、真实结果表模板与限制见 [docs/eval-baselines/harbor-harness-comparison.md](../../docs/eval-baselines/harbor-harness-comparison.md)；上游 PR 差异定位与提交流程见 [docs/eval-baselines/harbor-upstream-pr.md](../../docs/eval-baselines/harbor-upstream-pr.md)。截至 2026-12-16，这些脚本与离线测试已落地，但真实 Harbor L1/L2 与横向对比尚未在本机执行（需要 Docker 与可用模型 API Key）。
