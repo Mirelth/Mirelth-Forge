@@ -198,6 +198,60 @@ class L0GateTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("missing", errors[0])
 
+    def test_default_mode_is_fast_and_full_flag_runs_full_go_test(self):
+        parser = l0.build_parser()
+        default_args = parser.parse_args([])
+        self.assertFalse(default_args.full)
+        steps = l0.build_steps(default_args)
+        go_steps = [s for s in steps if s["name"].startswith("go:")]
+        self.assertEqual(len(go_steps), 1)
+        cmd = go_steps[0]["cmd"]
+        self.assertIn("-run", cmd)
+        self.assertIn(
+            "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline",
+            cmd[cmd.index("-run") + 1],
+        )
+
+        full_args = parser.parse_args(["--full"])
+        self.assertTrue(full_args.full)
+        full_go = [s for s in l0.build_steps(full_args) if s["name"].startswith("go:")][0]
+        self.assertNotIn("-run", full_go["cmd"])
+
+        # --fast remains accepted as a backwards-compatible alias for the default.
+        fast_args = parser.parse_args(["--fast"])
+        fast_go = [s for s in l0.build_steps(fast_args) if s["name"].startswith("go:")][0]
+        self.assertIn("-run", fast_go["cmd"])
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--fast", "--full"])
+
+
+class HarborCommonTests(unittest.TestCase):
+    def test_latest_job_dir_resolves_relative_against_base(self):
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "repo"
+            jobs = base / "jobs"
+            older = jobs / "2026-12-15__10-00-00"
+            newer = jobs / "2026-12-16__10-00-00"
+            for job in (older, newer):
+                job.mkdir(parents=True)
+                (job / "result.json").write_text("{}", encoding="utf-8")
+            import os
+
+            os.utime(older / "result.json", (1000, 1000))
+            os.utime(newer / "result.json", (2000, 2000))
+            found = common.latest_job_dir(Path("jobs"), base=base)
+            self.assertEqual(found, newer.resolve())
+            self.assertIsNone(common.latest_job_dir(Path("missing"), base=base))
+            self.assertIsNone(
+                common.latest_job_dir(
+                    Path("jobs"), since=datetime.now(timezone.utc).timestamp() + 60, base=base
+                )
+            )
+
 
 class HarnessComparisonTests(unittest.TestCase):
     def test_default_config_is_valid(self):
@@ -310,6 +364,41 @@ class HarnessComparisonTests(unittest.TestCase):
             data = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertEqual(len(data["harnesses"]), 2)
             self.assertIn("Pass@1", md_out.read_text(encoding="utf-8"))
+
+    def test_aggregate_empty_root_and_skips_incomplete_trials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = Path(tmp) / "empty"
+            empty_root.mkdir()
+            empty = compare.aggregate_root(empty_root)
+            self.assertEqual(empty["harnesses"], [])
+            md = compare.render_markdown(empty)
+            self.assertIn("无结果", md)
+
+            root = Path(tmp) / "harness-compare"
+            job = root / "forge" / "2026-12-16__01-00-00"
+            complete = job / "task-a__abc"
+            complete.mkdir(parents=True)
+            (complete / "result.json").write_text(
+                json.dumps(
+                    {
+                        "task_name": "task-a",
+                        "verifier_result": {"rewards": {"reward": 1.0}},
+                        "agent_result": {"n_input_tokens": 10, "n_output_tokens": 2, "cost_usd": 0.1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            phantom = job / "task-b__def"
+            (phantom / "agent").mkdir(parents=True)
+            (phantom / "exception.txt").write_text(
+                "Traceback (most recent call last):\nRuntimeError: boom\n", encoding="utf-8"
+            )
+            result = compare.aggregate_root(root)
+            forge = result["harnesses"][0]
+            self.assertEqual(forge["n_trials"], 1)
+            self.assertEqual(forge["passed"], 1)
+            self.assertEqual(forge["pass_at_1"], 100.0)
+            self.assertEqual(forge["input_tokens"], 10)
 
 
 if __name__ == "__main__":

@@ -199,16 +199,16 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
             if not trial_dir.is_dir() or trial_dir.name.startswith("."):
                 continue
             result_path = trial_dir / "result.json"
-            result: dict[str, Any] = {}
-            if result_path.is_file():
-                try:
-                    loaded = json.loads(result_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        result = loaded
-                except (OSError, json.JSONDecodeError):
-                    result = {}
-            if not result and not (trial_dir / "agent").is_dir():
+            if not result_path.is_file():
+                # Incomplete trial dirs (no result.json) are excluded from metrics.
                 continue
+            result: dict[str, Any] = {}
+            try:
+                loaded = json.loads(result_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    result = loaded
+            except (OSError, json.JSONDecodeError):
+                result = {}
             reward = None
             verifier = result.get("verifier_result")
             if isinstance(verifier, dict):

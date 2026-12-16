@@ -116,13 +116,15 @@ python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge 
 
 | 层级 | 脚本 | 触发时机 | 内容 | 目标 |
 | --- | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval` | 离线、$0；本机实测全量 70.0s 超出 60s 目标，`--fast` 28.2s 达标（建议 PR 用 `--fast`） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（25+33）、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval` 约 66.5s（发版前使用） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 每次优化引擎/工具/Prompt | 从 v1.0.0 基线提取 27 道非 PASS 错题，按类别轮询采样或显式任务运行 Harbor，结束后自动聚类 | 15–30 分钟；`--list` 查看题目，`--select 12 --dry-run --model openai/x` 预览命令 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md` | 4–5 小时；产出发版 Pass@1 |
 
 ```bash
-# L0：默认复用 bin/forge[.exe]，缺失时临时 go build；只核对命令可用
-python scripts/eval_l0_gate.py --forge-bin bin/forge-linux-amd64
+# L0：默认 fast 模式（PR 门禁）；默认复用 bin/forge[.exe]，缺失时临时 go build
+python scripts/eval_l0_gate.py
+# 发版前全量门禁（完整 go test ./internal/eval）
+python scripts/eval_l0_gate.py --full
 # L1：列出 / 预览 / 用显式任务子集运行
 python scripts/eval_l1_errorset.py --list
 python scripts/eval_l1_errorset.py --select 12 --dry-run --model openai/gpt-4o-mini --agent-timeout-multiplier 1.5

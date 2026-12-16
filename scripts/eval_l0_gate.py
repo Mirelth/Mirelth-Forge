@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""L0 门禁：离线快速回归（目标 < 1 分钟，零 API 成本）。
+"""L0 门禁：离线快速回归（PR 默认 < 1 分钟，零 API 成本）。
 
-步骤：
-1. Harbor 适配器 + 失败聚类脚本的离线单元测试；
+默认（fast 模式）：
+1. Harbor 适配器 + 失败聚类/分层脚本的离线单元测试；
 2. ``forge --eval --eval-suite realworld --eval-scripted`` 管线自检
    （脚本化 provider 固定 11/18 通过，零工具错误、零截断）；
-3. ``go test ./internal/eval -count=1``（含离线守卫回归与 realworld 种子/脚本基线）。
+3. ``go test ./internal/eval -count=1 -run 'TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline'``
+   （离线守卫回归 + 脚本化 realworld 基线，约 13s）。
+
+加 ``--full`` 时第 3 步改为完整 ``go test ./internal/eval -count=1``（约 50s，
+含全部 realworld 种子结构与验证测试），用于发版前全量门禁。``--fast`` 保留为
+兼容别名（与默认等价）。
 
 示例::
 
-    python scripts/eval_l0_gate.py
-    python scripts/eval_l0_gate.py --fast          # 仅跑离线守卫 + 脚本基线测试
+    python scripts/eval_l0_gate.py                 # PR 默认门禁（fast，< 1 分钟）
+    python scripts/eval_l0_gate.py --full          # 完整 internal/eval 测试（约 70s）
     python scripts/eval_l0_gate.py --skip-go-test
 """
 
@@ -158,7 +163,7 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
         )
     if not args.skip_go_test:
         go_cmd = ["go", "test", "./internal/eval", "-count=1"]
-        if args.fast:
+        if not getattr(args, "full", False):
             go_cmd.extend(
                 [
                     "-run",
@@ -169,17 +174,33 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
     return steps
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="L0 离线快速门禁")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="L0 离线快速门禁（默认 fast < 1 分钟）")
     parser.add_argument("--forge-bin", default=None, help="forge 可执行文件路径（默认 bin/forge[.exe] 或临时 go build）")
     parser.add_argument("--eval-workers", type=int, default=4)
     parser.add_argument("--skip-forge", action="store_true")
     parser.add_argument("--skip-go-test", action="store_true")
-    parser.add_argument("--fast", action="store_true", help="go test 只跑离线守卫与脚本基线")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--full",
+        action="store_true",
+        help="跑完整 go test ./internal/eval（约 50s；不适用于 1 分钟 PR 门禁目标）",
+    )
+    mode.add_argument(
+        "--fast",
+        action="store_true",
+        help="兼容别名：PR 默认 already fast",
+    )
     parser.add_argument("--forge-timeout", type=float, default=90.0)
     parser.add_argument("--go-test-timeout", type=float, default=240.0)
     parser.add_argument("--json-out", default="", help="写入 L0 运行摘要 JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
+    mode_name = "full" if args.full else "fast"
 
     cleaned_dirs: list[Path] = []
     forge_bin: Path | None = None
@@ -264,18 +285,25 @@ def main(argv: list[str] | None = None) -> int:
     total_elapsed = time.monotonic() - started_all
     summary = {
         "tier": "L0",
+        "mode": mode_name,
         "ok": not failed,
         "elapsed_sec": round(total_elapsed, 2),
-        "target_sec": TARGET_SECONDS,
-        "within_target": total_elapsed <= TARGET_SECONDS,
+        "target_sec": TARGET_SECONDS if mode_name == "fast" else None,
+        "within_target": total_elapsed <= TARGET_SECONDS if mode_name == "fast" else None,
         "steps": results,
     }
     print("\n== L0 summary")
     for row in results:
         print(f"- [{'OK' if row['ok'] else 'FAIL'}] {row['name']}: {row['elapsed_sec']:.1f}s")
-    print(f"Total: {total_elapsed:.1f}s (target < {TARGET_SECONDS:.0f}s)")
-    if total_elapsed > TARGET_SECONDS:
-        print("warning: L0 exceeded the 60s target; use --fast or run on warm Go build cache")
+    if mode_name == "fast":
+        print(f"Total: {total_elapsed:.1f}s (fast mode, target < {TARGET_SECONDS:.0f}s)")
+        if total_elapsed > TARGET_SECONDS:
+            print("warning: L0 fast mode exceeded the 60s target; check slow steps or run on warm Go build cache")
+    else:
+        print(
+            f"Total: {total_elapsed:.1f}s (full mode; PR gate target < {TARGET_SECONDS:.0f}s "
+            "applies to default fast mode)"
+        )
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)

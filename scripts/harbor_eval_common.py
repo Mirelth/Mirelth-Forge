@@ -157,12 +157,25 @@ def run_command(
     return proc.returncode
 
 
-def latest_job_dir(jobs_root: Path, since: float | None = None) -> Path | None:
-    """Return the newest job directory (a child holding result.json or trial dirs)."""
-    if not jobs_root.is_dir():
+def latest_job_dir(
+    jobs_root: Path | str,
+    since: float | None = None,
+    *,
+    base: Path | None = None,
+) -> Path | None:
+    """Return the newest job directory (a child holding result.json).
+
+    Relative paths are resolved against ``base`` (the repository root by
+    default) because Harbor subprocesses run with cwd=REPO_ROOT; resolving
+    against the caller's cwd would miss new jobs when invoked from elsewhere.
+    """
+    root = Path(jobs_root).expanduser()
+    if not root.is_absolute():
+        root = ((base or REPO_ROOT) / root).resolve()
+    if not root.is_dir():
         return None
     candidates: list[tuple[float, Path]] = []
-    for child in jobs_root.iterdir():
+    for child in root.iterdir():
         if not child.is_dir() or child.name.startswith("."):
             continue
         result = child / "result.json"

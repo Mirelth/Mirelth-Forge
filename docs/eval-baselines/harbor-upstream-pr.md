@@ -32,8 +32,8 @@
 
 ### 2.3 测试要求
 
-- 上游 CI 环境下运行：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（需 25 tests 全绿）；
-- 在真实 Harbor 安装依赖的 Python 环境中至少跑通一次条件导入（不落入 stub 分支）与 `harbor run --dataset terminal-bench@2.0 --agent eval.harbor.forge_agent:ForgeAgent --n-tasks 1` 冒烟；
+- 上游 CI 环境下运行：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（需 25 tests 全绿）；本仓库已在真实 Harbor 0.28.0 安装环境（`C:\Users\23803\AppData\Roaming\uv\tools\harbor\Lib\site-packages`）复跑：`PYTHONPATH="<repo>;<harbor-site-packages>" <harbor-python> -m unittest eval.harbor.test_forge_agent` → **25 tests OK**，走真实 `BaseInstalledAgent`（`exec_as_agent` → `_exec` → `environment.exec`），测试 fake 环境同时实现 `exec` 与 `exec_as_agent` 以覆盖 stub 与真实 Harbor；
+- 在真实 Harbor 安装依赖的 Python 环境中至少跑通一次条件导入（不落入 stub 分支）与 `harbor run --dataset terminal-bench@2.0 --agent eval.harbor.forge_agent:ForgeAgent --n-tasks 1` 冒烟；ATIF 输出需通过真实 Harbor `TrajectoryValidator`（当前离线样本与合成工具调用会话已验证通过）；
 - 生成的 `trajectory.json` 通过 `harbor view jobs` 或 ATIF schema 校验，确认 `final_metrics` 与 step `metrics` 字段位于允许命名空间内；
 - 附上 `eval/harbor/README.md` 中的 `--dry-run` 或单题冒烟命令输出。
 

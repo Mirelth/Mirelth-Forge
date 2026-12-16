@@ -461,9 +461,35 @@ class ForgeSessionToATIFTests(unittest.TestCase):
             self.assertFalse(target.with_name("trajectory.json.tmp").exists())
 
 
+class _FakeExecResult:
+    def __init__(self, return_code: int = 0, stdout: str = "", stderr: str = ""):
+        self.return_code = return_code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 class _FakeEnvironment:
+    """Environment double compatible with both stub and real Harbor agents.
+
+    The offline stub calls ``environment.exec_as_agent``; real Harbor's
+    ``BaseInstalledAgent.exec_as_agent`` routes through ``_exec`` and calls
+    ``environment.exec`` expecting ``return_code``/``stdout``/``stderr``.
+    """
+
     def __init__(self, remote_home: Path | None):
         self.remote_home = remote_home
+        self.commands: list[str] = []
+        self.uploads: list[tuple[str, str]] = []
+
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        self.commands.append(command)
+        return _FakeExecResult()
+
+    async def exec_as_agent(self, command, **kwargs):
+        return await self.exec(command, **kwargs)
+
+    async def upload_file(self, source_path, target_path):
+        self.uploads.append((str(source_path), str(target_path)))
 
     async def download_dir(self, source_dir: str, target_dir: Path) -> None:
         if self.remote_home is None:
@@ -537,15 +563,6 @@ class ForgeAgentExportTests(unittest.IsolatedAsyncioTestCase):
             class FakeRunEnv(_FakeEnvironment):
                 def __init__(self):
                     super().__init__(remote_home)
-                    self.commands = []
-                    self.uploads = []
-
-                async def exec_as_agent(self, command, **kwargs):
-                    self.commands.append(command)
-                    return type("Result", (), {"stdout": "", "stderr": ""})()
-
-                async def upload_file(self, src, dst):
-                    self.uploads.append((str(src), dst))
 
             env = FakeRunEnv()
             agent = ForgeAgent(logs_dir=logs_dir, model_name="openai/gpt-4o-mini")
@@ -555,6 +572,7 @@ class ForgeAgentExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.n_output_tokens, 3)
             self.assertTrue((logs_dir / "trajectory.json").is_file())
             self.assertTrue(any(dst == "/tmp/forge-home/config.json" for _, dst in env.uploads))
+            self.assertTrue(env.commands)
 
     async def test_run_exports_even_when_exec_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -570,13 +588,13 @@ class ForgeAgentExportTests(unittest.IsolatedAsyncioTestCase):
                 def __init__(self):
                     super().__init__(remote_home)
 
-                async def exec_as_agent(self, command, **kwargs):
-                    if command.startswith("mkdir"):
-                        return type("Result", (), {"stdout": "", "stderr": ""})()
+                async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+                    if "mkdir" in command:
+                        return await super().exec(
+                            command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+                        )
+                    self.commands.append(command)
                     raise RuntimeError("agent exited 1")
-
-                async def upload_file(self, src, dst):
-                    return None
 
             agent = ForgeAgent(logs_dir=logs_dir)
             ctx = AgentContext()

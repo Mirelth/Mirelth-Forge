@@ -158,19 +158,73 @@ def _extract_duration_sec(result: dict[str, Any]) -> float | None:
 
 
 def _find_trial_dirs(job_dir: Path) -> list[Path]:
+    """Return complete trial directories; directories without result.json are skipped."""
     trials: list[Path] = []
     if not job_dir.is_dir():
         return trials
     for child in sorted(job_dir.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
             continue
-        if (
-            (child / "result.json").is_file()
-            or (child / "exception.txt").is_file()
-            or (child / "agent").is_dir()
-        ):
+        if (child / "result.json").is_file():
             trials.append(child)
     return trials
+
+
+def find_incomplete_trial_dirs(job_dir: Path) -> list[Path]:
+    """Return trial-like directories missing result.json (crashed/interrupted runs).
+
+    They are reported separately and excluded from the pass@1 denominator.
+    """
+    incomplete: list[Path] = []
+    if not job_dir.is_dir():
+        return incomplete
+    for child in sorted(job_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if (child / "result.json").is_file():
+            continue
+        if (child / "exception.txt").is_file() or (child / "agent").is_dir():
+            incomplete.append(child)
+    return incomplete
+
+
+_EXCEPTION_LINE_RE = re.compile(
+    r"^(?P<type>[A-Za-z_][\w.]*(?:Error|Exception|Timeout|Interrupt|Exit|Failed|Warning))"
+    r"(?::\s*(?P<message>.*))?$"
+)
+
+
+def parse_exception_text(exception_text: str) -> tuple[str, str]:
+    """Extract (exception_type, message) from a Harbor exception.txt traceback.
+
+    Python tracebacks end with the raised exception at column 0 (often module
+    qualified, e.g. ``harbor.trial.errors.AgentTimeoutError: ...``). Traceback
+    headers and chained-exception lines are skipped so the real exception type
+    is reported instead of the literal ``Traceback (most recent call last)``.
+    """
+    raw_lines = [ln.rstrip() for ln in (exception_text or "").splitlines() if ln.strip()]
+    for line in reversed(raw_lines):
+        if line[0].isspace():
+            continue
+        if line.startswith(
+            (
+                "Traceback (most recent call last)",
+                "During handling of the above exception",
+                "The above exception was the direct cause",
+            )
+        ):
+            continue
+        match = _EXCEPTION_LINE_RE.match(line.strip())
+        if match:
+            etype = match.group("type").split(".")[-1]
+            message = (match.group("message") or "").strip()
+            return etype, message[:MAX_EXCERPT_CHARS]
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith(("Traceback (most recent call last)", "File ", "...", "^")):
+            continue
+        return "", stripped[:MAX_EXCERPT_CHARS]
+    return "", (raw_lines[0].strip()[:MAX_EXCERPT_CHARS] if raw_lines else "")
 
 
 def _is_job_dir(path: Path) -> bool:
@@ -221,10 +275,7 @@ def extract_trial(trial_dir: Path, job_dir: Path | None = None) -> dict[str, Any
     exception_type = str(exception_info.get("exception_type") or "")
     exception_message = str(exception_info.get("exception_message") or "")
     if not exception_type and not exception_message and exception_text.strip():
-        first_line = exception_text.strip().splitlines()[0]
-        exception_message = first_line[:MAX_EXCERPT_CHARS]
-        if ":" in first_line:
-            exception_type = first_line.split(":", 1)[0].strip()
+        exception_type, exception_message = parse_exception_text(exception_text)
 
     usage = _read_json(trial_dir / "agent" / "forge-usage.json")
     if not isinstance(usage, dict):
@@ -382,7 +433,11 @@ def collect_records(jobs_dirs: Iterable[Path | str]) -> tuple[list[dict[str, Any
     return records, job_paths
 
 
-def summarize(records: list[dict[str, Any]], job_paths: list[str] | None = None) -> dict[str, Any]:
+def summarize(
+    records: list[dict[str, Any]],
+    job_paths: list[str] | None = None,
+    incomplete_dirs: Iterable[str] | None = None,
+) -> dict[str, Any]:
     total = len(records)
     passed = sum(1 for r in records if r["category"] == "passed")
     scored = sum(1 for r in records if r.get("reward") is not None)
@@ -399,9 +454,11 @@ def summarize(records: list[dict[str, Any]], job_paths: list[str] | None = None)
         bucket["trials"].append(record["trial"])
 
     failures = [r for r in records if r["category"] != "passed"]
+    incomplete = sorted(str(d) for d in (incomplete_dirs or []))
     return {
         "schema_version": 1,
         "jobs": job_paths or [],
+        "incomplete_dirs": {"count": len(incomplete), "dirs": incomplete},
         "totals": {
             "trials": total,
             "passed": passed,
@@ -437,6 +494,11 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("# Harbor 失败归因聚类报告")
     lines.append("")
     lines.append(f"- 任务轮次：{totals['trials']}，通过：{totals['passed']}，失败：{totals['failed']}")
+    incomplete = report.get("incomplete_dirs") or {}
+    if incomplete.get("count"):
+        lines.append(
+            f"- 已跳过不完整 trial 目录（缺少 result.json，不计入 Pass@1 分母）：{incomplete['count']}"
+        )
     lines.append(
         f"- Pass@1：{totals['pass_at_1']}%（有分样本通过率 {totals['scored_pass_rate']}%，"
         f"计分样本 {totals['scored']}）"
@@ -663,7 +725,10 @@ def main(argv: list[str] | None = None) -> int:
         targets.extend(jobs)
 
     records, job_paths = collect_records(targets)
-    report = summarize(records, job_paths)
+    incomplete_dirs: list[str] = []
+    for job_dir in targets:
+        incomplete_dirs.extend(str(d) for d in find_incomplete_trial_dirs(job_dir))
+    report = summarize(records, job_paths, incomplete_dirs=incomplete_dirs)
 
     judge_fn: JudgeFn | None = None
     if args.llm_judge:

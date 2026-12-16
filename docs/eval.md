@@ -32,13 +32,15 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 | 层级 | 脚本 | 触发时机 | 内容与目标 |
 | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（25）、失败聚类与分层脚本单测、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`；离线、$0，本机实测全量 70.0s、`--fast` 28.2s（目标 < 1 分钟，日常 PR 用 `--fast`，发版前跑全量；`--skip-go-test`/`--skip-forge` 可裁剪） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（25）、失败聚类与分层脚本单测（33）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`；离线、$0，默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 66.5s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 优化引擎/工具/Prompt 后 | 从 v1.0.0 基线提取 27 道非 PASS 错题（11 撞 `max_turns`、5 流式/Agent 异常、8 正常退出未过 Verifier、3 超时未出分），按类别轮询 `--select N` 抽样或 `--tasks` 指定，Harbor 运行后自动失败聚类；15–30 分钟 / $2–4 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md`；4–5 小时 / $10–20 |
 
 ```bash
-# L0：默认复用 bin/forge[.exe]，缺失时临时 go build
+# L0：默认 fast 模式（< 1 分钟）；默认复用 bin/forge[.exe]，缺失时临时 go build
 python scripts/eval_l0_gate.py
+# 发版前全量门禁（完整 go test ./internal/eval，约 70s）
+python scripts/eval_l0_gate.py --full
 # L1：列出错题 / 预览命令 / 指定子集运行
 python scripts/eval_l1_errorset.py --list
 python scripts/eval_l1_errorset.py --select 12 --dry-run --model openai/gpt-4o-mini --agent-timeout-multiplier 1.5

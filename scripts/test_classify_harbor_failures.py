@@ -201,6 +201,98 @@ class ClassifyTrialTests(unittest.TestCase):
             self.assertEqual(jobs, [job_a, job_b])
             self.assertEqual(classify.find_job_dirs(job_a), [job_a])
 
+    def test_trial_dirs_require_result_json_and_report_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "jobs"
+            job = make_job(root)
+            make_trial(job, "complete-pass", reward=1.0)
+            make_trial(job, "complete-fail", reward=0.0)
+            phantom = job / "phantom__abc"
+            (phantom / "agent").mkdir(parents=True)
+            (phantom / "exception.txt").write_text(
+                "Traceback (most recent call last):\n"
+                '  File "x.py", line 1, in <module>\n'
+                "harbor.trial.errors.AgentTimeoutError: Agent execution timed out after 900.0 seconds\n",
+                encoding="utf-8",
+            )
+            (job / "empty-agent-only__def" / "agent").mkdir(parents=True)
+
+            records, _ = classify.collect_records([job])
+            self.assertEqual(
+                sorted(r["task"] for r in records), ["complete-fail", "complete-pass"]
+            )
+            report = classify.summarize(
+                records,
+                incomplete_dirs=[str(d) for d in classify.find_incomplete_trial_dirs(job)],
+            )
+            self.assertEqual(report["totals"]["trials"], 2)
+            self.assertEqual(report["totals"]["passed"], 1)
+            self.assertEqual(report["totals"]["pass_at_1"], 50.0)
+            self.assertEqual(report["incomplete_dirs"]["count"], 2)
+            self.assertTrue(
+                any(d.endswith("phantom__abc") for d in report["incomplete_dirs"]["dirs"])
+            )
+            md = classify.render_markdown(report)
+            self.assertIn("已跳过不完整 trial 目录", md)
+
+            json_out = Path(tmp) / "out.json"
+            classify.main(["--jobs-dir", str(root), "--json-out", str(json_out)])
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["totals"]["trials"], 2)
+            self.assertEqual(data["incomplete_dirs"]["count"], 2)
+
+    def test_parse_exception_text_skips_traceback_headers(self):
+        text = (
+            "Traceback (most recent call last):\n"
+            '  File "C:\\harbor\\agents\\installed\\base.py", line 1093, in _exec\n'
+            "    raise self._classify_exec_error(command, result)\n"
+            "harbor.agents.installed.base.NonZeroAgentExitCodeError: Command failed (exit 1): forge\n"
+            "stdout: None\n"
+            "stderr: None\n"
+        )
+        etype, message = classify.parse_exception_text(text)
+        self.assertEqual(etype, "NonZeroAgentExitCodeError")
+        self.assertIn("Command failed (exit 1)", message)
+
+        chained = (
+            "Traceback (most recent call last):\n"
+            '  File "a.py", line 1, in <module>\n'
+            "ValueError: inner\n"
+            "\nDuring handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "b.py", line 2, in <module>\n'
+            "ValueError: outer\n"
+            "harbor.trial.errors.AgentTimeoutError: Agent execution timed out after 900.0 seconds\n"
+        )
+        etype, message = classify.parse_exception_text(chained)
+        self.assertEqual(etype, "AgentTimeoutError")
+        self.assertIn("timed out after 900.0 seconds", message)
+
+        etype, message = classify.parse_exception_text("Command failed with exit code: 1.\n")
+        self.assertEqual(etype, "")
+        self.assertIn("Command failed with exit code", message)
+
+    def test_exception_txt_fallback_uses_real_exception_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "jobs"
+            job = make_job(root)
+            trial = make_trial(job, "crashed", reward=None, exception_text=None)
+            result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
+            result["exception_info"] = None
+            result["verifier_result"] = {"rewards": {"reward": None}}
+            write_json(trial / "result.json", result)
+            (trial / "exception.txt").write_text(
+                "Traceback (most recent call last):\n"
+                '  File "x.py", line 1, in <module>\n'
+                "harbor.trial.errors.AgentTimeoutError: Agent execution timed out after 900.0 seconds\n",
+                encoding="utf-8",
+            )
+            rec = classify.collect_records([job])[0][0]
+            self.assertEqual(rec["exception_type"], "AgentTimeoutError")
+            self.assertNotIn("Traceback", rec["exception_type"])
+            self.assertNotIn("Traceback", rec["exception_message"])
+            self.assertEqual(rec["category"], "runtime_timeout")
+
     def test_main_writes_json_and_markdown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "jobs"

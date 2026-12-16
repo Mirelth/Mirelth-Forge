@@ -64,7 +64,7 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
 | `tool_calls` / `mean_tool_calls` | 优先统计 `agent/trajectory.json` 中 agent step 的 `tool_calls` 数，回退 `agent/forge.log` 的 `[tool]` 行；非 Forge Harness 无此数据时为 0 |
 | `trials[]` | 每个 trial 的 task、reward、异常类型、token、cost、duration |
 
-Markdown 报告输出对比表与每个 Harness 的明细；原始 JSON 保留逐 trial 记录便于复核。`scripts/test_eval_tiers.py` 覆盖 `aggregate_harness` 的 reward/token/cost/duration/tool-call 统计、异常计数与空目录场景。
+Markdown 报告输出汇总对比表（标题、口径说明与每个 Harness 一行的汇总指标）；原始 JSON 保留每个 Harness 与逐 trial 明细便于复核。缺少 `result.json` 的不完整 trial 目录会被跳过，不计入任何指标。`scripts/test_eval_tiers.py` 覆盖 `aggregate_harness` 的 reward/token/cost/duration/tool-call 统计、异常计数、空目录（输出“无结果”）与不完整目录跳过场景。
 
 ## 4. 结果表模板（待真实运行回填）
 
