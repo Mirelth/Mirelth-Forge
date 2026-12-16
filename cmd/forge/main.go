@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,6 +43,29 @@ func cliDataDir(ov config.Overrides) string {
 		return ".forge"
 	}
 	return filepath.Join(home, ".forge")
+}
+
+// maybeWarnContainerSandbox prints the container sandbox advisory once when the
+// sandbox stays enabled inside a container and the user did not opt out via
+// --no-sandbox or FORGE_SANDBOX=0. It reports whether a warning was written.
+func maybeWarnContainerSandbox(w io.Writer, opts cliOptions, cfg *config.Config, info security.ContainerInfo) bool {
+	if !info.InContainer || cfg == nil || !cfg.Sandbox {
+		return false
+	}
+	if opts.ov.NoSandbox || sandboxDisabledByEnv() {
+		return false
+	}
+	fmt.Fprintln(w, security.ContainerSandboxAdvisory(info))
+	return true
+}
+
+// sandboxDisabledByEnv mirrors the config-level FORGE_SANDBOX=0 switches.
+func sandboxDisabledByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_SANDBOX"))) {
+	case "0", "off", "false", "no":
+		return true
+	}
+	return false
 }
 
 func run(args []string) int {
@@ -117,6 +141,7 @@ func run(args []string) int {
 
 	cfg := config.Load(ov)
 	i18n.Init(cfg.DataDir)
+	maybeWarnContainerSandbox(os.Stderr, opts, &cfg, security.DetectContainer())
 
 	if len(opts.positional) >= 2 && opts.positional[0] == "mcp" {
 		return runMCP(ctx, cfg, opts.positional, ov.Yes)

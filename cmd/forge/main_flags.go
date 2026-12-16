@@ -46,7 +46,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --limit <数量>           forge models 显示的条数（默认 50；0 表示全部）
   --base-url <URL>         接口地址
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
-  --max-turns <数量>        单回合最大 LLM 轮数（默认 32，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
+  --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
@@ -59,6 +59,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --agent <预设>       default（默认）| explore（只读）| worker | verifier
   --approval <模式>    all | writes（默认）| never
   --sandbox-egress-allow <主机>  沙箱出口白名单（逗号分隔的 host[:port]，支持 *.example.com；空=全部拒绝；亦可 FORGE_SANDBOX_EGRESS_ALLOW）
+  --no-sandbox             关闭文件系统沙箱（亦可 FORGE_SANDBOX=0 或 config.json sandbox:false；managed policy 强制沙箱时仍开启）
   --computer-use       启用桌面控制工具（截屏 / 鼠标 / 键盘；首次使用需本会话授权）
   --browser            启用无头浏览器工具（公网 http/https，内网地址自动拦截）
   --computer-use-scope <范围>      capture（仅截屏/枚举）| control（+鼠标）| full（默认，+键盘）
@@ -476,6 +477,8 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.Approval, i = config.ApprovalMode(v), ni
+		case "--no-sandbox":
+			opts.ov.NoSandbox = true
 		case "--sandbox-egress-allow":
 			v, ni, err := take(i, arg)
 			if err != nil {
