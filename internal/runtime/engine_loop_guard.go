@@ -1,0 +1,328 @@
+package runtime
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+// Soft-wrap reminder thresholds and doom-loop detection limits.
+const (
+	softWrapRemainingPct = 15
+	loopErrRepeatLimit   = 3
+	loopCallWindow       = 10
+	loopRepeatLimit      = 4
+)
+
+const (
+	budgetReminderTag         = "<budget-reminder>"
+	reflectionInterruptionTag = "<reflection-interruption>"
+)
+
+// promptGuardState tracks the progress of a single RunTurn and decides when
+// to append reminder system messages to the next model request. Requests that
+// repeat the exact same conversation (Stream followed by CallTools/Complete
+// for one reasoning round, or provider retries) reuse the previous result so
+// message prefixes stay byte-stable and provider fingerprints still match.
+type promptGuardState struct {
+	mu         sync.Mutex
+	maxTurns   int
+	rounds     int
+	lastKey    string
+	lastOut    []synth.ChatMessage
+	budgetSent bool
+	loopSig    string
+}
+
+func newPromptGuardState(maxTurns int) *promptGuardState {
+	s := &promptGuardState{}
+	s.setMaxTurns(maxTurns)
+	return s
+}
+
+func (s *promptGuardState) setMaxTurns(maxTurns int) {
+	if s == nil {
+		return
+	}
+	if maxTurns <= 0 {
+		maxTurns = config.DefaultMaxTurns
+	}
+	s.mu.Lock()
+	s.maxTurns = maxTurns
+	s.mu.Unlock()
+}
+
+// reset clears per-turn progress. Called at the start of every RunTurn (and
+// never on mid-turn agent rebuilds).
+func (s *promptGuardState) reset(maxTurns int) {
+	if s == nil {
+		return
+	}
+	if maxTurns <= 0 {
+		maxTurns = config.DefaultMaxTurns
+	}
+	s.mu.Lock()
+	s.maxTurns = maxTurns
+	s.rounds = 0
+	s.lastKey = ""
+	s.lastOut = nil
+	s.budgetSent = false
+	s.loopSig = ""
+	s.mu.Unlock()
+}
+
+func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMessage {
+	if s == nil {
+		return messages
+	}
+	key := promptGuardRequestKey(messages)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == s.lastKey && s.lastOut != nil {
+		return s.lastOut
+	}
+	s.lastKey = key
+	s.rounds++
+
+	remaining := s.maxTurns - s.rounds + 1
+	var notes []string
+	if !s.budgetSent && remaining > 0 && remaining*100 <= s.maxTurns*softWrapRemainingPct {
+		s.budgetSent = true
+		notes = append(notes, fmt.Sprintf("%s\n轮次预算即将耗尽（剩余约 %d 轮，共 %d 轮）。请立即停止发散探索与重复试错：优先完成当前最关键修改，运行最终验证，并尽快输出完整结论。\n%s",
+			budgetReminderTag, remaining, s.maxTurns, budgetReminderTag))
+	}
+	if sig, detail := detectDoomLoop(messages); sig != "" {
+		if sig != s.loopSig {
+			s.loopSig = sig
+			notes = append(notes, fmt.Sprintf("%s\n检测到重复试错循环（%s）。请暂停机械重试，先重新归纳根因：核对报错信息、路径/权限/环境差异以及当前假设是否成立；然后改用明显不同的方案或直接修复根因，避免再次重复相同调用。\n%s",
+				reflectionInterruptionTag, detail, reflectionInterruptionTag))
+		}
+	} else {
+		s.loopSig = ""
+	}
+
+	out := make([]synth.ChatMessage, 0, len(messages)+len(notes))
+	out = append(out, messages...)
+	for _, note := range notes {
+		// Append at the tail so the existing system prompt and conversation
+		// prefix stay byte-identical for prompt caching.
+		out = append(out, synth.ChatMessage{Role: "system", Content: note})
+	}
+	s.lastOut = out
+	return out
+}
+
+// promptGuardProvider is the provider middleware that injects fence/reflection
+// reminders right before each model request.
+type promptGuardProvider struct {
+	synth.Provider
+	state *promptGuardState
+}
+
+func (p *promptGuardProvider) guard(messages []synth.ChatMessage) []synth.ChatMessage {
+	if p == nil || p.state == nil {
+		return messages
+	}
+	return p.state.prepare(messages)
+}
+
+func (p *promptGuardProvider) Complete(ctx context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	if req != nil {
+		cp := *req
+		cp.Messages = p.guard(req.Messages)
+		req = &cp
+	}
+	return p.Provider.Complete(ctx, req)
+}
+
+func (p *promptGuardProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	if req != nil {
+		cp := *req
+		cp.Messages = p.guard(req.Messages)
+		req = &cp
+	}
+	return p.Provider.Stream(ctx, req)
+}
+
+func (p *promptGuardProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	if req != nil {
+		cp := *req
+		cp.Messages = p.guard(req.Messages)
+		req = &cp
+	}
+	return p.Provider.CallTools(ctx, req)
+}
+
+func promptGuardRequestKey(messages []synth.ChatMessage) string {
+	h := sha256.New()
+	write := func(v string) {
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	for _, m := range messages {
+		write(m.Role)
+		write(m.Content)
+		write(m.ToolCallID)
+		if m.IsToolError {
+			write("err")
+		}
+		for _, tc := range m.ToolCalls {
+			write(tc.ID)
+			write(tc.Name)
+			write(tc.Arguments)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type guardToolCall struct {
+	id   string
+	name string
+	key  string
+}
+
+type guardToolResult struct {
+	name    string
+	content string
+	isErr   bool
+}
+
+// detectDoomLoop scans the conversation for two mechanical looping patterns:
+//   - the last 3+ tool results are consecutive errors from the same tool
+//     (whether or not the error text is byte-identical)
+//   - one file/command target recurs 4+ times in the last 10 tool calls
+//
+// It returns a stable signature for the detected pattern plus a short,
+// deliberately data-free description (tool outputs are untrusted data).
+func detectDoomLoop(messages []synth.ChatMessage) (string, string) {
+	var calls []guardToolCall
+	var results []guardToolResult
+	byID := map[string]guardToolCall{}
+	for _, m := range messages {
+		switch strings.ToLower(strings.TrimSpace(m.Role)) {
+		case "assistant":
+			for _, tc := range m.ToolCalls {
+				c := guardToolCall{
+					id:   tc.ID,
+					name: strings.ToLower(strings.TrimSpace(tc.Name)),
+					key:  guardToolCallKey(tc.Name, tc.Arguments),
+				}
+				calls = append(calls, c)
+				if c.id != "" {
+					byID[c.id] = c
+				}
+			}
+		case "tool":
+			name := ""
+			if c, ok := byID[m.ToolCallID]; ok {
+				name = c.name
+			}
+			results = append(results, guardToolResult{
+				name:    name,
+				content: normalizeGuardText(m.Content),
+				isErr:   m.IsToolError,
+			})
+		}
+	}
+
+	if len(results) >= loopErrRepeatLimit {
+		tail := results[len(results)-1]
+		if tail.isErr && tail.name != "" {
+			count := 0
+			sameContent := 0
+			for i := len(results) - 1; i >= 0; i-- {
+				r := results[i]
+				if r.isErr && r.name == tail.name {
+					count++
+					if r.content == tail.content {
+						sameContent++
+					}
+					continue
+				}
+				break
+			}
+			if count >= loopErrRepeatLimit {
+				detail := fmt.Sprintf("工具 %s 连续 %d 次报错", tail.name, count)
+				if sameContent >= loopErrRepeatLimit {
+					detail = fmt.Sprintf("工具 %s 连续 %d 次相同报错", tail.name, sameContent)
+				}
+				return "tool-error:" + tail.name, detail
+			}
+		}
+	}
+
+	window := calls
+	if len(window) > loopCallWindow {
+		window = window[len(window)-loopCallWindow:]
+	}
+	counts := map[string]int{}
+	bestKey := ""
+	bestCount := 0
+	for _, c := range window {
+		if c.key == "" {
+			continue
+		}
+		counts[c.key]++
+		if counts[c.key] > bestCount {
+			bestCount = counts[c.key]
+			bestKey = c.key
+		}
+	}
+	if bestCount >= loopRepeatLimit && bestKey != "" {
+		target := "工具调用"
+		if idx := strings.Index(bestKey, ":"); idx > 0 {
+			target = bestKey[:idx]
+		}
+		return "repeat:" + shortGuardHash(bestKey), fmt.Sprintf("最近 %d 次工具调用中 %s 对同一文件/命令重复 %d 次", len(window), target, bestCount)
+	}
+	return "", ""
+}
+
+func guardToolCallKey(rawName, rawArgs string) string {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if name == "" {
+		return ""
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(rawArgs), &parsed) == nil {
+		switch name {
+		case "bash", "shell", "run_command", "exec", "terminal":
+			for _, k := range []string{"command", "cmd", "script"} {
+				if v, ok := parsed[k].(string); ok {
+					if cmd := normalizeGuardText(v); cmd != "" {
+						return name + ":cmd:" + cmd
+					}
+				}
+			}
+		}
+		for _, k := range []string{"path", "file_path", "filePath", "file", "target_file"} {
+			if v, ok := parsed[k].(string); ok {
+				if p := normalizeGuardText(v); p != "" {
+					return name + ":path:" + p
+				}
+			}
+		}
+	}
+	args := normalizeGuardText(rawArgs)
+	if args == "" {
+		return name
+	}
+	return name + ":args:" + args
+}
+
+func normalizeGuardText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func shortGuardHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:6])
+}

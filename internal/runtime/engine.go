@@ -27,7 +27,7 @@ import (
 )
 
 // PromptVersion tracks the versioned modular system prompt for eval regression tracking.
-const PromptVersion = "v2.1"
+const PromptVersion = "v2.2"
 
 // basePrompt is defined in prompts.go, which embeds prompts/base.md.
 
@@ -65,6 +65,7 @@ type Engine struct {
 	goalTurnSig      string
 	advertisedMu     sync.Mutex
 	advertised       *synth.ToolRegistry
+	promptGuard      *promptGuardState
 	bgCtx            context.Context
 	bgCancel         context.CancelFunc
 	memoryRunnerOnce sync.Once

@@ -127,6 +127,17 @@ func (p *dynamicToolProvider) CallTools(ctx context.Context, req *synth.ToolCall
 	return p.Provider.CallTools(ctx, req)
 }
 
+func (e *Engine) promptGuardState(maxTurns int) *promptGuardState {
+	e.metaMu.Lock()
+	defer e.metaMu.Unlock()
+	if e.promptGuard == nil {
+		e.promptGuard = newPromptGuardState(maxTurns)
+	} else {
+		e.promptGuard.setMaxTurns(maxTurns)
+	}
+	return e.promptGuard
+}
+
 func (e *Engine) RebuildAgent() error {
 	reg, err := tools.RegisterAll(&e.Cfg, e.Guard, e.MCP, e.WASM.Tools)
 	if err != nil {
@@ -163,6 +174,9 @@ func (e *Engine) RebuildAgent() error {
 		// this turn are advertised on the very next model request.
 		agentProvider = &dynamicToolProvider{Provider: e.Provider, refresh: e.currentToolDefinitions}
 	}
+	// Budget-awareness and doom-loop reminders are injected at request time so
+	// the static system prompt prefix stays byte-stable for prompt caching.
+	agentProvider = &promptGuardProvider{Provider: agentProvider, state: e.promptGuardState(e.Cfg.MaxTurns)}
 	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
 	if err != nil {
 		return err
@@ -200,6 +214,7 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	e.promptGuardState(e.Cfg.MaxTurns).reset(e.Cfg.MaxTurns)
 	turnMode := e.Cfg.Mode
 	if e.goalDepth == 0 {
 		e.goalTurnSig = ""
