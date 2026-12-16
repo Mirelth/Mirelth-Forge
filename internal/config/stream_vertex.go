@@ -16,16 +16,12 @@ import (
 // streamVertexTools performs one SSE request against Vertex AI's
 // streamGenerateContent endpoint, carrying tool declarations.
 func (p *toolStreamProvider) streamVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
-		return p.openVertexTools(ctx, req, tools)
-	})
-	if err != nil {
-		return errorChunkStream(err), nil
-	}
-	return p.forwardEvents(ctx, events, key), nil
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openVertexTools(ctx, req, tools, budget)
+	}), nil
 }
 
-func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	endpoint, err := vertexStreamEndpoint(p.cfg)
 	if err != nil {
 		return nil, err
@@ -60,7 +56,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
-	})
+	}, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +78,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 			}
 		}
 		sawData := false
+		sawFinish := false
 		callIdx := 0
 		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -99,11 +96,14 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 				continue
 			}
 			if parsed.Error != nil && parsed.Error.Message != "" {
-				_ = send(toolStreamEvent{Error: "vertex: " + parsed.Error.Message})
+				_ = send(toolStreamEvent{Error: "vertex: " + parsed.Error.Message, Permanent: permanentStreamErrorText(parsed.Error.Message)})
 				return
 			}
 			ev := toolStreamEvent{}
 			if len(parsed.Candidates) > 0 {
+				if parsed.Candidates[0].FinishReason != "" {
+					sawFinish = true
+				}
 				for _, part := range parsed.Candidates[0].Content.Parts {
 					if part.Text != "" {
 						ev.Content += part.Text
@@ -136,6 +136,12 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		}
 		if err := sc.Err(); err != nil {
 			_ = send(toolStreamEvent{Error: "provider stream read failed: " + err.Error()})
+			return
+		}
+		if sawData && !sawFinish {
+			// Clean EOF without a finishReason chunk: the response may be cut
+			// short, so surface it as retryable truncation.
+			_ = send(streamAbortError("missing finishReason"))
 			return
 		}
 		if sawData {

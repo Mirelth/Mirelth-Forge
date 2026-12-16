@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,9 @@ type toolStreamEvent struct {
 	Usage   *synth.Usage
 	Done    bool
 	Error   string
+	// Permanent marks an in-stream error that retrying or a non-streaming
+	// fallback cannot fix (bad request, auth failure, content policy...).
+	Permanent bool
 }
 
 // toolCallAccumulator merges deltas by index, mirroring the OpenAI streaming
@@ -93,6 +97,11 @@ type cachedToolResult struct {
 type toolStreamProvider struct {
 	synth.Provider
 	cfg Config
+	// streamSource is the unwrapped provider used for delegated Stream calls
+	// when available. ResilientProvider.Stream has its own fixed stream retry
+	// loop; calling the raw provider lets Forge's retrySynthStream own the
+	// single FORGE_STREAM_RETRIES budget.
+	streamSource synth.Provider
 
 	mu     sync.Mutex
 	tools  []synth.ToolDefinition
@@ -150,12 +159,12 @@ func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
 // for the CallTools call that follows.
 func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
 	tools := p.currentTools()
-	if len(tools) == 0 || !p.streamToolsEnabled() {
-		return p.Provider.Stream(ctx, req)
-	}
 	p.mu.Lock()
 	p.cached = nil
 	p.mu.Unlock()
+	if len(tools) == 0 || !p.streamToolsEnabled() {
+		return p.streamDelegated(ctx, req, tools)
+	}
 
 	key := requestFingerprint(req.Messages, tools)
 	switch streamToolsProtocol(p.cfg) {
@@ -168,6 +177,247 @@ func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRe
 	default:
 		return p.streamSyntheticTools(ctx, req, tools, key)
 	}
+}
+
+// streamDelegated wraps the provider-level Stream path (no tools or tool
+// streaming disabled) with the same mid-stream retry and non-streaming
+// fallback used by the native tool streams. OpenAI/Anthropic compatible
+// providers are streamed through Forge's own SSE parsers so a truncated
+// response (missing [DONE]/message_stop or a read error) is detected even when
+// the wrapped provider would report it as a successful short answer. Protocols
+// without a Forge-native parser use a non-streaming Complete request replayed
+// as chunks, since Synth's streaming providers collapse scanner errors into a
+// Done chunk.
+func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan synth.Chunk, error) {
+	key := ""
+	if len(tools) > 0 {
+		key = requestFingerprint(req.Messages, tools)
+	}
+	if p.delegatedSSEProtocol() != "" {
+		events, err := streamWithRetry(ctx, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+			return p.openDelegatedSSE(ctx, req, budget)
+		})
+		if err == nil {
+			return p.forwardDelegatedEvents(ctx, events), nil
+		}
+		if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+			return errorChunkStream(err), nil
+		}
+		return p.fallbackStream(ctx, req, tools, key, err), nil
+	}
+	if p.cfg.Provider == "demo" || p.cfg.Provider == "mock" {
+		streamProvider := p.Provider
+		if p.streamSource != nil {
+			streamProvider = p.streamSource
+		}
+		chunks, err := retrySynthStream(ctx, func() (<-chan synth.Chunk, error) {
+			return streamProvider.Stream(ctx, req)
+		})
+		if err == nil {
+			return bufferedSynthChunks(chunks), nil
+		}
+		if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+			return errorChunkStream(err), nil
+		}
+		return p.fallbackStream(ctx, req, tools, key, err), nil
+	}
+	return p.streamDelegatedComplete(ctx, req, tools, key), nil
+}
+
+// streamDelegatedComplete serves a delegated turn with one non-streaming
+// Complete request (retried within FORGE_STREAM_RETRIES) and replays the
+// response as Synth chunks. A complete HTTP response cannot end in a silent
+// truncation, and transient failures are retried before surfacing an error.
+func (p *toolStreamProvider) streamDelegatedComplete(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) <-chan synth.Chunk {
+	completeProvider := p.Provider
+	if p.streamSource != nil {
+		completeProvider = p.streamSource
+	}
+	resp, err := retrySynthComplete(ctx, func() (*synth.CompletionResponse, error) {
+		return completeProvider.Complete(ctx, req)
+	})
+	if err == nil {
+		return streamToolResponse(ctx, &synth.ToolCallResponse{Content: resp.Content, Usage: resp.Usage})
+	}
+	if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+		return errorChunkStream(err)
+	}
+	if len(tools) > 0 {
+		// With FORGE_STREAM_TOOLS=0 and tools advertised, the legacy flow still
+		// needs the tool-enabled non-streaming request as a last resort.
+		return p.fallbackStream(ctx, req, tools, key, err)
+	}
+	return errorChunkStream(err)
+}
+
+// delegatedSSEProtocol reports whether delegated streams for this endpoint can
+// use Forge's native SSE clients. Protocols without a Forge SSE implementation
+// use a non-streaming Complete replay (or the Synth provider stream for local
+// demo/mock providers).
+func (p *toolStreamProvider) delegatedSSEProtocol() string {
+	if p.cfg.Provider == "demo" || p.cfg.Provider == "mock" {
+		return ""
+	}
+	switch proto := streamToolsProtocol(p.cfg); proto {
+	case "openai", "azure", "anthropic":
+		return proto
+	}
+	return ""
+}
+
+func (p *toolStreamProvider) openDelegatedSSE(ctx context.Context, req *synth.CompletionRequest, budget *streamBudget) (<-chan toolStreamEvent, error) {
+	if p.delegatedSSEProtocol() == "anthropic" {
+		return p.openAnthropicTools(ctx, req, nil, budget)
+	}
+	return p.openOpenAITools(ctx, req, nil, budget)
+}
+
+// forwardDelegatedEvents converts delegated SSE events into Synth chunks.
+// Delegated calls carry no tool schemas, so nothing is cached for CallTools.
+func (p *toolStreamProvider) forwardDelegatedEvents(ctx context.Context, events []toolStreamEvent) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, 64)
+	go func() {
+		defer close(ch)
+		var usage synth.Usage
+		gotUsage := false
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for _, ev := range events {
+			if ev.Content != "" {
+				if !send(synth.Chunk{Content: ev.Content}) {
+					return
+				}
+			}
+			if ev.Usage != nil {
+				usage = *ev.Usage
+				gotUsage = true
+			}
+			if ev.Error != "" {
+				_ = send(synth.Chunk{Error: ev.Error})
+				return
+			}
+			if ev.Done {
+				var usagePtr *synth.Usage
+				if gotUsage {
+					usagePtr = &usage
+				}
+				_ = send(synth.Chunk{Done: true, Usage: usagePtr})
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+func bufferedSynthChunks(chunks []synth.Chunk) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, len(chunks))
+	for _, c := range chunks {
+		ch <- c
+	}
+	close(ch)
+	return ch
+}
+
+// resilientToolStream runs a native SSE tool stream with mid-stream retries
+// and falls back to a single non-streaming Complete/CallTools request when the
+// streaming turn still fails transiently.
+func (p *toolStreamProvider) resilientToolStream(
+	ctx context.Context,
+	req *synth.CompletionRequest,
+	tools []synth.ToolDefinition,
+	key string,
+	open func(*streamBudget) (<-chan toolStreamEvent, error),
+) <-chan synth.Chunk {
+	events, err := streamWithRetry(ctx, open)
+	if err == nil {
+		return p.forwardEvents(ctx, events, key)
+	}
+	if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+		return errorChunkStream(err)
+	}
+	return p.fallbackStream(ctx, req, tools, key, err)
+}
+
+// fallbackStream completes the current turn with one non-streaming request.
+// It caches the result under the same conversation fingerprint so the Agent's
+// subsequent CallTools call is served from cache instead of issuing a second
+// request, and emits clean full content so partial stream output is never
+// duplicated.
+func (p *toolStreamProvider) fallbackStream(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string, cause error) <-chan synth.Chunk {
+	resp, err := p.callNonStreaming(ctx, req, tools)
+	if err != nil {
+		if ctx.Err() != nil {
+			return errorChunkStream(ctx.Err())
+		}
+		return errorChunkStream(fmt.Errorf("%w; non-streaming fallback failed: %v", cause, err))
+	}
+	if resp == nil || (resp.Content == "" && len(resp.ToolCalls) == 0) {
+		return errorChunkStream(fmt.Errorf("%w; non-streaming fallback ended without content or tool calls", cause))
+	}
+	if len(tools) > 0 {
+		p.storeCached(key, resp)
+	}
+	return streamToolResponse(ctx, resp)
+}
+
+func (p *toolStreamProvider) callNonStreaming(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (*synth.ToolCallResponse, error) {
+	if len(tools) > 0 {
+		return p.Provider.CallTools(ctx, &synth.ToolCallRequest{
+			Model:    req.Model,
+			Messages: req.Messages,
+			Tools:    tools,
+		})
+	}
+	out, err := p.Provider.Complete(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	return &synth.ToolCallResponse{Content: out.Content, Usage: out.Usage}, nil
+}
+
+// streamToolResponse replays a non-streaming response as Synth chunks. The
+// final chunk carries Usage (when reported); the cached CallTools copy has its
+// usage zeroed by storeCached to avoid double counting.
+func streamToolResponse(ctx context.Context, resp *synth.ToolCallResponse) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, 16)
+	go func() {
+		defer close(ch)
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		runes := []rune(resp.Content)
+		for len(runes) > 0 {
+			n := 120
+			if len(runes) < n {
+				n = len(runes)
+			}
+			if !send(synth.Chunk{Content: string(runes[:n])}) {
+				return
+			}
+			runes = runes[n:]
+		}
+		var usagePtr *synth.Usage
+		if resp.Usage != (synth.Usage{}) {
+			usage := resp.Usage
+			usagePtr = &usage
+		}
+		send(synth.Chunk{Done: true, Usage: usagePtr})
+	}()
+	return ch
 }
 
 // CallTools answers from the captured stream when the conversation matches,
@@ -277,7 +527,7 @@ func (p *toolStreamProvider) streamSyntheticTools(ctx context.Context, req *synt
 
 // forwardEvents converts protocol events into Synth chunks, caching the final
 // result so the following CallTools is free.
-func (p *toolStreamProvider) forwardEvents(ctx context.Context, events <-chan toolStreamEvent, key string) <-chan synth.Chunk {
+func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStreamEvent, key string) <-chan synth.Chunk {
 	ch := make(chan synth.Chunk, 64)
 	go func() {
 		defer close(ch)
@@ -293,7 +543,7 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events <-chan to
 				return false
 			}
 		}
-		for ev := range events {
+		for _, ev := range events {
 			if ev.Content != "" {
 				content.WriteString(ev.Content)
 				if !send(synth.Chunk{Content: ev.Content}) {

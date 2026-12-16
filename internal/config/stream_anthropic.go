@@ -56,16 +56,12 @@ type anthropicStreamPayload struct {
 
 // streamAnthropicTools performs one streaming Messages API request with tools.
 func (p *toolStreamProvider) streamAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
-		return p.openAnthropicTools(ctx, req, tools)
-	})
-	if err != nil {
-		return errorChunkStream(err), nil
-	}
-	return p.forwardEvents(ctx, events, key), nil
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openAnthropicTools(ctx, req, tools, budget)
+	}), nil
 }
 
-func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
+func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
 	applyHistoryCacheBreakpoint(msgs)
 	maxTokens := p.cfg.MaxTokens
@@ -77,7 +73,9 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 		"messages":   msgs,
 		"max_tokens": maxTokens,
 		"stream":     true,
-		"tools":      convertAnthropicTools(tools),
+	}
+	if len(tools) > 0 {
+		payload["tools"] = convertAnthropicTools(tools)
 	}
 	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
 		payload["system"] = sysBlocks
@@ -100,7 +98,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 		httpReq.Header.Set("anthropic-version", anthropicAPIVersionHeader)
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
-	})
+	}, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +188,20 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				return
 			case "error":
 				msg := strings.TrimSpace(ev.Error.Message)
-				if msg == "" {
-					msg = strings.TrimSpace(ev.Error.Type)
+				typ := strings.TrimSpace(ev.Error.Type)
+				switch {
+				case typ != "" && msg != "":
+					// Keep the type in the emitted text so permanent error
+					// types (e.g. invalid_request_error) survive classification.
+					msg = typ + ": " + msg
+				case msg == "":
+					msg = typ
 				}
 				if msg == "" {
 					msg = "anthropic stream error"
 				}
-				_ = send(toolStreamEvent{Error: "anthropic: " + msg})
+				permanent := permanentStreamErrorText(typ + " " + msg)
+				_ = send(toolStreamEvent{Error: "anthropic: " + msg, Permanent: permanent})
 				return
 			}
 		}

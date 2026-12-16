@@ -190,7 +190,7 @@ func TestBedrockAndVertexMergeParallelToolResults(t *testing.T) {
 func TestVertexStreamAssignsToolCallIDs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.go\"}}},{\"functionCall\":{\"name\":\"grep\",\"args\":{\"pattern\":\"x\"}}}]}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.go\"}}},{\"functionCall\":{\"name\":\"grep\",\"args\":{\"pattern\":\"x\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"))
 	}))
 	defer srv.Close()
 	p := newToolStreamProvider(&stubProvider{}, Config{Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test"}).(*toolStreamProvider)

@@ -460,7 +460,8 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		var inputTokens int
+		var inputTokens, cacheCreate, cacheRead int
+		sawData, sawStop := false, false
 		for sc.Scan() {
 			line := sc.Text()
 			if !strings.HasPrefix(line, "data:") {
@@ -480,13 +481,15 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 					} `json:"usage"`
 				} `json:"message"`
 				Delta struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type       string `json:"type"`
+					Text       string `json:"text"`
+					StopReason string `json:"stop_reason"`
 				} `json:"delta"`
 				Usage struct {
 					OutputTokens int `json:"output_tokens"`
 				} `json:"usage"`
 				Error struct {
+					Type    string `json:"type"`
 					Message string `json:"message"`
 				} `json:"error"`
 			}
@@ -496,15 +499,20 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			switch evt.Type {
 			case "message_start":
 				u := evt.Message.Usage
-				p.recordCacheUsage(u.CacheCreationInputTokens, u.CacheReadInputTokens)
+				cacheCreate = u.CacheCreationInputTokens
+				cacheRead = u.CacheReadInputTokens
 				inputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
 			case "content_block_delta":
 				if evt.Delta.Type == "text_delta" && evt.Delta.Text != "" {
+					sawData = true
 					if !send(synth.Chunk{Content: evt.Delta.Text}) {
 						return
 					}
 				}
 			case "message_delta":
+				if evt.Delta.StopReason != "" {
+					sawStop = true
+				}
 				if evt.Usage.OutputTokens > 0 || inputTokens > 0 {
 					if !send(synth.Chunk{Usage: &synth.Usage{
 						PromptTokens:     inputTokens,
@@ -515,10 +523,20 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 					}
 				}
 			case "message_stop":
+				sawStop = true
+				p.recordCacheUsage(cacheCreate, cacheRead)
 				_ = send(synth.Chunk{Done: true})
 				return
 			case "error":
 				msg := evt.Error.Message
+				switch {
+				case evt.Error.Type != "" && msg != "":
+					// Keep the type in the emitted text so permanent error
+					// types (e.g. invalid_request_error) survive classification.
+					msg = evt.Error.Type + ": " + msg
+				case msg == "":
+					msg = evt.Error.Type
+				}
 				if msg == "" {
 					msg = "anthropic stream error"
 				}
@@ -526,11 +544,21 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 				return
 			}
 		}
-		if err := sc.Err(); err != nil && ctx.Err() == nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := sc.Err(); err != nil {
 			_ = send(synth.Chunk{Error: err.Error(), Done: true})
 			return
 		}
-		_ = send(synth.Chunk{Done: true})
+		if sawStop {
+			p.recordCacheUsage(cacheCreate, cacheRead)
+			_ = send(synth.Chunk{Done: true})
+			return
+		}
+		if sawData {
+			_ = send(synth.Chunk{Error: "provider stream truncated: missing message_stop", Done: true})
+		}
 	}()
 
 	return ch, nil

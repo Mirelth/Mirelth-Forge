@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -119,5 +120,88 @@ func TestAnthropicNativePromptCachingAndStats(t *testing.T) {
 	sc := sp.(CacheStatsProvider).CacheStats()
 	if sc.CacheReadTokens != 400 || sc.CacheCreationTokens != 10 {
 		t.Fatalf("unexpected stream cache stats: %+v", sc)
+	}
+}
+
+func TestNativeAnthropicStreamCacheStatsBookedOnlyOnSuccess(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch n {
+		case 1:
+			_, _ = w.Write([]byte(strings.Join([]string{
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":10,"cache_read_input_tokens":400}}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}`,
+				`data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`,
+			}, "\n\n") + "\n\n"))
+		case 2:
+			_, _ = w.Write([]byte(strings.Join([]string{
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":15,"cache_read_input_tokens":450}}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}`,
+			}, "\n\n") + "\n\n"))
+		default:
+			_, _ = w.Write([]byte(strings.Join([]string{
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":30,"cache_read_input_tokens":500}}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}`,
+				`data: {"type":"message_delta","usage":{"output_tokens":5},"delta":{"stop_reason":"end_turn"}}`,
+				`data: {"type":"message_stop"}`,
+			}, "\n\n") + "\n\n"))
+		}
+	}))
+	defer srv.Close()
+
+	sp, err := newAnthropicProvider(synth.Config{APIKey: "sk-ant-test", BaseURL: srv.URL, Model: "claude-sonnet-4-20250514"})
+	if err != nil {
+		t.Fatalf("newAnthropicProvider: %v", err)
+	}
+	csp := sp.(CacheStatsProvider)
+	stream := func() []synth.Chunk {
+		ch, err := sp.Stream(context.Background(), &synth.CompletionRequest{
+			Messages: []synth.ChatMessage{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var chunks []synth.Chunk
+		for c := range ch {
+			chunks = append(chunks, c)
+		}
+		return chunks
+	}
+	hasError := func(chunks []synth.Chunk) bool {
+		for _, c := range chunks {
+			if c.Error != "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Attempt 1: in-stream error after message_start must not book cache stats.
+	if chunks := stream(); !hasError(chunks) {
+		t.Fatalf("attempt 1 chunks = %+v, want error chunk", chunks)
+	}
+	if cs := csp.CacheStats(); cs != (CacheStats{}) {
+		t.Fatalf("failed error attempt booked cache stats: %+v", cs)
+	}
+	// Attempt 2: truncated stream (no message_stop) must not book cache stats.
+	if chunks := stream(); !hasError(chunks) {
+		t.Fatalf("attempt 2 chunks = %+v, want error chunk", chunks)
+	}
+	if cs := csp.CacheStats(); cs != (CacheStats{}) {
+		t.Fatalf("truncated attempt booked cache stats: %+v", cs)
+	}
+	// Attempt 3: completed stream books its cache stats exactly once.
+	chunks := stream()
+	if hasError(chunks) {
+		t.Fatalf("success attempt returned error: %+v", chunks)
+	}
+	if !chunks[len(chunks)-1].Done {
+		t.Fatalf("success attempt did not end with Done: %+v", chunks)
+	}
+	cs := csp.CacheStats()
+	if cs.CacheCreationTokens != 30 || cs.CacheReadTokens != 500 {
+		t.Fatalf("cache stats = %+v, want creation=30 read=500", cs)
 	}
 }

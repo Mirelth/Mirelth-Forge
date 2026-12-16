@@ -91,6 +91,7 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	raw := p
 	direct, hasCacheStats := p.(CacheStatsProvider)
 	if rp, rerr := synth.NewResilientProvider(p, synth.DefaultResilientConfig()); rerr == nil {
 		p = rp
@@ -102,7 +103,12 @@ func BuildProvider(cfg Config) (synth.Provider, error) {
 	}
 	// Single-request tool calls: stream with tool schemas and answer the
 	// following CallTools from the captured result (see streamtools.go).
-	return newToolStreamProvider(p, cfg), nil
+	tsp := newToolStreamProvider(p, cfg).(*toolStreamProvider)
+	// Delegated Stream calls use the raw provider so the wrapper's
+	// FORGE_STREAM_RETRIES retry budget is not stacked on ResilientProvider's
+	// own stream retry loop.
+	tsp.streamSource = raw
+	return tsp, nil
 }
 
 type cacheAwareProvider struct {
