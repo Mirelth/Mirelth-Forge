@@ -80,8 +80,8 @@ FORGE_BIN="$(git rev-parse --path-format=absolute --git-common-dir)/../bin/forge
 ### `regression-stream-empty-retry`
 
 - **真实卡点**：provider 返回 HTTP 200 `text/event-stream`，但响应体为空（没有内容、工具调用或 `[DONE]`）。历史实现把这种空流当成空成功响应，或不再重试，导致 Agent 在没有答案也没有错误的情况下结束这一轮。
-- **回归断言**：本地 `httptest` 服务器对每个请求返回空 200 SSE。走 `config.BuildProvider` + `SetToolDefinitions` 的单请求流式工具路径后，`Stream` 返回的 channel 必须收到包含 `without content` 的错误 chunk，且服务端实际收到 2 次请求（尝试 1 次 + 重试 1 次）；`Stream` 本身不返回 error。
-- **对应实现**：`internal/config/stream_http.go` 的 `streamWithEmptyRetry` / `errEmptyStream` / `streamBackoff`，流式入口在 `internal/config/stream_openai.go` 的 `streamOpenAITools`。
+- **回归断言**：本地 `httptest` 服务器对每个请求返回空 200 SSE。走 `config.BuildProvider` + `SetToolDefinitions` 的单请求流式工具路径后，服务端按请求体形状分类统计：带 `"stream": true` 的流式请求必须恰好 2 次（受 `FORGE_STREAM_RETRIES=2` 约束），耗尽后必须出现至少 1 次非流式回退请求（`CallTools`），总 HTTP 请求数因此会超过流式预算；`Stream` 返回的 channel 必须收到包含 `without content` 的错误 chunk，`Stream` 本身不返回 error。
+- **对应实现**：`internal/config/stream_http.go` 的 `streamWithRetry` / `errEmptyStream` / `streamBackoff`，流式入口在 `internal/config/stream_openai.go` 的 `streamOpenAITools`，失败后的非流式回退在 `internal/config/streamtools.go` 的 `resilientToolStream` / `fallbackStream`（经 `ResilientProvider` 重试）。
 
 ## 验证命令
 

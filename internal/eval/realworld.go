@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1864,9 +1865,13 @@ func runMemorySecretRedactionRegression(ctx context.Context) error {
 
 // runStreamEmptyRetryRegression scripts an OpenAI-compatible SSE endpoint that
 // answers HTTP 200 with Content-Type text/event-stream and closes without any
-// chunk. The single-request tool streaming path used to treat that as an empty
-// successful turn (or only tried once); it must retry and surface an in-band
-// error instead of a silent empty reply.
+// chunk. The single-request tool streaming path retries the empty stream within
+// FORGE_STREAM_RETRIES, then falls back to a non-streaming CallTools request
+// through ResilientProvider and surfaces an in-band error instead of a silent
+// empty reply. Requests are classified by payload shape ("stream": true or
+// not) rather than by a total attempt count: the non-streaming fallback runs
+// through ResilientProvider with its own retry budget, so total HTTP requests
+// legitimately exceed the stream budget.
 func runStreamEmptyRetryRegression(ctx context.Context) error {
 	for _, kv := range [][2]string{
 		{"FORGE_STREAM_TOOLS", ""},
@@ -1880,9 +1885,21 @@ func runStreamEmptyRetryRegression(ctx context.Context) error {
 		}
 	}
 
-	var attempts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		attempts.Add(1)
+	var streamAttempts, nonStreamAttempts, malformed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			malformed.Add(1)
+		} else {
+			var payload map[string]any
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				malformed.Add(1)
+			} else if stream, _ := payload["stream"].(bool); stream {
+				streamAttempts.Add(1)
+			} else {
+				nonStreamAttempts.Add(1)
+			}
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -1930,8 +1947,14 @@ func runStreamEmptyRetryRegression(ctx context.Context) error {
 	if !strings.Contains(streamErr, "without content") {
 		return fmt.Errorf("期望空响应重试后报 without content 错误，实际 %q", streamErr)
 	}
-	if got := attempts.Load(); got != 2 {
-		return fmt.Errorf("空 200 流的 HTTP 尝试次数 = %d，期望重试一次共 2 次", got)
+	if got := malformed.Load(); got != 0 {
+		return fmt.Errorf("测试服务器收到 %d 个无法解析 JSON 的请求体", got)
+	}
+	if got := streamAttempts.Load(); got != 2 {
+		return fmt.Errorf("空 200 流的流式请求数 = %d，期望按 FORGE_STREAM_RETRIES=2 尝试 2 次", got)
+	}
+	if got := nonStreamAttempts.Load(); got == 0 {
+		return fmt.Errorf("空 200 流在耗尽流式重试后没有回退到非流式 CallTools")
 	}
 	return nil
 }
