@@ -448,3 +448,59 @@ func TestSaveNonSensitiveAndLoadPreserveThemeAndStatusline(t *testing.T) {
 		t.Fatalf("SaveNonSensitive dropped theme/statuslineCompact: theme=%q compact=%v", reloaded.Theme, reloaded.StatuslineCompact)
 	}
 }
+
+func TestSandboxCanBeDisabledByEnvAndOverride(t *testing.T) {
+	useManagedRoot(t, nil)
+	dir := t.TempDir()
+	base := Overrides{Provider: "demo", Cwd: dir, DataDir: dir}
+
+	t.Setenv("FORGE_SANDBOX", "")
+	if cfg := Load(base); !cfg.Sandbox {
+		t.Fatal("sandbox must default to enabled")
+	}
+	for _, v := range []string{"0", "off", "false", "no", "OFF", " False "} {
+		t.Setenv("FORGE_SANDBOX", v)
+		if cfg := Load(base); cfg.Sandbox {
+			t.Fatalf("FORGE_SANDBOX=%q should disable sandbox", v)
+		}
+	}
+
+	t.Setenv("FORGE_SANDBOX", "0")
+	ov := base
+	ov.NoSandbox = true
+	if cfg := Load(ov); cfg.Sandbox {
+		t.Fatal("Overrides.NoSandbox should disable sandbox")
+	}
+	t.Setenv("FORGE_SANDBOX", "1")
+	if cfg := Load(ov); cfg.Sandbox {
+		t.Fatal("Overrides.NoSandbox should win over FORGE_SANDBOX=1")
+	}
+	if cfg := Load(base); !cfg.Sandbox {
+		t.Fatal("FORGE_SANDBOX=1 should keep sandbox enabled")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"sandbox":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FORGE_SANDBOX", "1")
+	if cfg := Load(base); !cfg.Sandbox {
+		t.Fatal("FORGE_SANDBOX=1 should override config.json sandbox=false")
+	}
+}
+
+func TestManagedPolicyStillForcesSandboxWithNoSandbox(t *testing.T) {
+	root := t.TempDir()
+	useManagedRoot(t, map[string]string{
+		managedPolicyFile: `{"forceSandbox": true}`,
+	})
+	t.Setenv("FORGE_SANDBOX", "0")
+	cfg := Load(Overrides{Provider: "demo", Cwd: root, DataDir: root, NoSandbox: true})
+	if !cfg.Sandbox {
+		t.Fatal("forceSandbox managed policy must override FORGE_SANDBOX=0 and --no-sandbox")
+	}
+	useManagedRoot(t, map[string]string{managedPolicyFile: `not json`})
+	cfg = Load(Overrides{Provider: "demo", Cwd: root, DataDir: root, NoSandbox: true})
+	if !cfg.Sandbox {
+		t.Fatal("fail-closed managed policy must keep sandbox enabled")
+	}
+}

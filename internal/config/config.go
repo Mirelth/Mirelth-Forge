@@ -142,6 +142,11 @@ func FormatContextLength(n int) string {
 	return strconv.Itoa(n)
 }
 
+// DefaultMaxTurns is the default per-turn model-iteration budget. Non-interactive
+// and evaluation runs rely on this default; config.json, FORGE_MAX_TURNS and
+// Overrides.MaxTurns still take precedence.
+const DefaultMaxTurns = 128
+
 // Compaction defaults. TriggerRatio is the fraction of the context window at
 // which a turn proactively compacts; KeepRecentTokens is the verbatim tail
 // budget that replaces the old fixed "keep the last 2 messages" rule.
@@ -511,6 +516,7 @@ type Overrides struct {
 	DataDir            string
 	MemoryPath         string
 	Yes                bool
+	NoSandbox          bool
 	ComputerUse        bool
 	BrowserUse         bool
 	ComputerUseScope   string
@@ -851,7 +857,7 @@ func Load(ov Overrides) Config {
 		thinking = t
 	}
 
-	maxTurns := 32
+	maxTurns := DefaultMaxTurns
 	if fc.MaxTurns > 0 {
 		maxTurns = fc.MaxTurns
 	}
@@ -916,6 +922,15 @@ func Load(ov Overrides) Config {
 	sandbox := true
 	if fc.Sandbox != nil {
 		sandbox = *fc.Sandbox
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_SANDBOX"))) {
+	case "0", "off", "false", "no":
+		sandbox = false
+	case "1", "on", "true", "yes":
+		sandbox = true
+	}
+	if ov.NoSandbox {
+		sandbox = false
 	}
 	sandboxNet := false
 	if fc.SandboxNetwork != nil {
