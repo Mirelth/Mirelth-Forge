@@ -927,3 +927,94 @@ func TestDelegatedIdleTimeoutNotRetriedFallsBackToComplete(t *testing.T) {
 		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
 	}
 }
+
+func TestDelegatedResilientProviderOpenAttemptsWithinBudget(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	base := &stubProvider{
+		streamErr: errors.New("HTTP 503: service unavailable"),
+		completeResp: &synth.CompletionResponse{
+			Content: "resilient fallback",
+			Usage:   synth.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
+		},
+	}
+	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
+	if err != nil {
+		t.Fatalf("NewResilientProvider: %v", err)
+	}
+	p := newToolStreamProvider(rp, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "resilient fallback" {
+		t.Fatalf("content = %q, want resilient fallback", content)
+	}
+	if usage == nil || usage.TotalTokens != 7 {
+		t.Fatalf("usage = %+v, want total 7", usage)
+	}
+	if got := base.streamCalls.Load(); got > 3 {
+		t.Fatalf("open attempts = %d, want <= FORGE_STREAM_RETRIES (3)", got)
+	}
+	if base.completeHits.Load() != 1 {
+		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
+	}
+}
+
+func TestDelegatedStreamSourceOwnsRetryBudget(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{
+		streamErr:    errors.New("connection refused"),
+		completeResp: &synth.CompletionResponse{Content: "source fallback"},
+	}
+	rp, err := synth.NewResilientProvider(base, synth.DefaultResilientConfig())
+	if err != nil {
+		t.Fatalf("NewResilientProvider: %v", err)
+	}
+	p := newToolStreamProvider(rp, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	p.streamSource = base
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "source fallback" {
+		t.Fatalf("content = %q, want source fallback", content)
+	}
+	if got := base.streamCalls.Load(); got != 2 {
+		t.Fatalf("open attempts = %d, want 2 (FORGE_STREAM_RETRIES budget owned once)", got)
+	}
+	if base.completeHits.Load() != 1 {
+		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
+	}
+}
+
+func TestNativeAnthropicErrorTypeIncludedInDelegatedError(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad field\"}}\n\n")
+	}))
+	defer srv.Close()
+	np, err := newAnthropicProvider(synth.Config{APIKey: "sk-ant-test", BaseURL: srv.URL, Model: "claude-test"})
+	if err != nil {
+		t.Fatalf("newAnthropicProvider: %v", err)
+	}
+	p := newToolStreamProvider(np, Config{Provider: "anthropic", Model: "claude-test", BaseURL: srv.URL}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "invalid_request_error") || !strings.Contains(streamErr, "bad field") {
+		t.Fatalf("stream error = %q, want type and message preserved", streamErr)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1 (permanent error must not be retried or fallen back)", requests.Load())
+	}
+}

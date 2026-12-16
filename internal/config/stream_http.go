@@ -602,6 +602,13 @@ func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, erro
 			if isIdleStreamError(err) {
 				return nil, err
 			}
+			// ResilientProvider.Stream already retried its primary and returns
+			// ErrFallbackFailed (losing the typed error); retrying it here would
+			// stack two budgets and multiply provider load. Circuit-open errors
+			// are likewise already decided by the inner wrapper.
+			if errors.Is(err, synth.ErrFallbackFailed) || errors.Is(err, synth.ErrCircuitOpen) {
+				return nil, err
+			}
 			lastErr = err
 			if attempt == attempts-1 {
 				break

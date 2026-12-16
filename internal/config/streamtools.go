@@ -97,6 +97,11 @@ type cachedToolResult struct {
 type toolStreamProvider struct {
 	synth.Provider
 	cfg Config
+	// streamSource is the unwrapped provider used for delegated Stream calls
+	// when available. ResilientProvider.Stream has its own fixed stream retry
+	// loop; calling the raw provider lets Forge's retrySynthStream own the
+	// single FORGE_STREAM_RETRIES budget.
+	streamSource synth.Provider
 
 	mu     sync.Mutex
 	tools  []synth.ToolDefinition
@@ -182,8 +187,12 @@ func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.Com
 	if len(tools) > 0 {
 		key = requestFingerprint(req.Messages, tools)
 	}
+	streamProvider := p.Provider
+	if p.streamSource != nil {
+		streamProvider = p.streamSource
+	}
 	chunks, err := retrySynthStream(ctx, func() (<-chan synth.Chunk, error) {
-		return p.Provider.Stream(ctx, req)
+		return streamProvider.Stream(ctx, req)
 	})
 	if err == nil {
 		return bufferedSynthChunks(chunks), nil

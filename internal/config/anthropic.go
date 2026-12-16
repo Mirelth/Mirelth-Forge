@@ -527,7 +527,12 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 				return
 			case "error":
 				msg := evt.Error.Message
-				if msg == "" {
+				switch {
+				case evt.Error.Type != "" && msg != "":
+					// Keep the type in the emitted text so permanent error
+					// types (e.g. invalid_request_error) survive classification.
+					msg = evt.Error.Type + ": " + msg
+				case msg == "":
 					msg = evt.Error.Type
 				}
 				if msg == "" {

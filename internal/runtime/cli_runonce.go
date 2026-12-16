@@ -30,33 +30,46 @@ type runOnceUsage struct {
 // tool-round callbacks if no tool call happens for a while.
 var runOnceUsageFlushInterval = 500 * time.Millisecond
 
-// usageSnapshotState tracks how many cost-tracker records have already been
-// folded into the engine's persisted Tree totals. The tree is only updated when
+// usageSnapshotState tracks which cost-tracker records are already reflected in
+// the engine's persisted Tree totals. The tree is only updated when
 // recordTurnUsage runs (at the end of each turn, including nested RunTurn
-// calls), while the cost tracker records every LLM call immediately, so live
-// snapshots add only the records the tree has not absorbed yet.
+// calls) or when memory extraction is booked directly; the cost tracker records
+// every LLM call immediately. Live snapshots add only the non-memory records
+// that have not been folded into the tree yet.
 type usageSnapshotState struct {
 	pendingFrom int
 	treeIn      int
 	treeOut     int
-	treeCost    float64
+	memIn       int
+	memOut      int
 }
 
 func newUsageSnapshotState(eng *Engine) usageSnapshotState {
 	st := usageSnapshotState{}
 	if eng != nil && eng.Tree != nil {
-		st.treeIn, st.treeOut, st.treeCost = eng.Tree.UsageTotals()
+		st.treeIn, st.treeOut, _ = eng.Tree.UsageTotals()
 	}
 	if eng != nil && eng.Cost != nil {
+		recs := eng.Cost.Records()
 		// Records present when the tracker starts are already reflected in the
 		// tree totals captured above.
-		st.pendingFrom = len(eng.Cost.Records())
+		st.pendingFrom = len(recs)
+		for _, r := range recs {
+			if r.AgentName == memoryExtractionAgent {
+				st.memIn += r.PromptTokens
+				st.memOut += r.CompletionTokens
+			}
+		}
 	}
 	return st
 }
 
 // snapshot merges the engine's persisted turn totals with the cost records of
-// the in-flight turn that the tree has not absorbed yet.
+// the in-flight turn that the tree has not absorbed yet. Tree growth is split
+// into memory-extraction bookings (booked directly, with a matching tagged cost
+// record) and recordTurnUsage folds, which always consume a prefix of the
+// non-memory records; matching that prefix on token totals means records
+// appended after the fold are kept pending instead of being settled too early.
 func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnceUsage {
 	u := eng.UsageSnapshot()
 	payload := runOnceUsage{
@@ -69,19 +82,39 @@ func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnce
 	if !includePending || eng.Cost == nil || eng.Tree == nil {
 		return payload
 	}
+	// UsageSnapshot read the tree before Cost.Records below, so every record
+	// involved in the tree delta is visible; records appended afterwards stay
+	// pending and are picked up on the next snapshot.
 	recs := eng.Cost.Records()
-	treeIn, treeOut, treeCost := eng.Tree.UsageTotals()
-	if treeIn != st.treeIn || treeOut != st.treeOut || treeCost != st.treeCost {
-		// The tree advanced: recordTurnUsage folded the records up to its own
-		// snapshot into the persisted totals. Settle every record visible now
-		// so a persisted record is never added twice; a record appended in the
-		// narrow window between that fold and this read is picked up again on
-		// the next snapshot once it has an index past pendingFrom.
-		st.treeIn, st.treeOut, st.treeCost = treeIn, treeOut, treeCost
-		if len(recs) > st.pendingFrom {
-			st.pendingFrom = len(recs)
+	var memIn, memOut int
+	for _, r := range recs {
+		if r.AgentName == memoryExtractionAgent {
+			memIn += r.PromptTokens
+			memOut += r.CompletionTokens
 		}
 	}
+	nonMemDeltaIn := (u.InputTokens - st.treeIn) - (memIn - st.memIn)
+	nonMemDeltaOut := (u.OutputTokens - st.treeOut) - (memOut - st.memOut)
+	if nonMemDeltaIn > 0 || nonMemDeltaOut > 0 {
+		accIn, accOut := 0, 0
+		for i := st.pendingFrom; i < len(recs); i++ {
+			r := recs[i]
+			if r.AgentName == memoryExtractionAgent {
+				continue
+			}
+			accIn += r.PromptTokens
+			accOut += r.CompletionTokens
+			if accIn == nonMemDeltaIn && accOut == nonMemDeltaOut {
+				st.pendingFrom = i + 1
+				break
+			}
+			if accIn > nonMemDeltaIn || accOut > nonMemDeltaOut {
+				break
+			}
+		}
+	}
+	st.treeIn, st.treeOut = u.InputTokens, u.OutputTokens
+	st.memIn, st.memOut = memIn, memOut
 	for _, r := range recs[st.pendingFrom:] {
 		if r.AgentName == memoryExtractionAgent {
 			continue

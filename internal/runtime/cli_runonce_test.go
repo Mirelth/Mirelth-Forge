@@ -113,26 +113,88 @@ func TestRunOnceUsageSnapshotIncludesPendingTurnRecords(t *testing.T) {
 		t.Fatalf("settled snapshot = %+v, want tree totals only", settled)
 	}
 
-	// Simulate recordTurnUsage folding the pending forge record into the tree
-	// before the next flush: the snapshot must not add that record twice.
+	// Simulate recordTurnUsage folding the pending forge record into the tree,
+	// then a new record (e.g. the first LLM call of a nested goal turn) arrives
+	// before the next flush. The snapshot must include the new record and must
+	// not re-add the folded one.
 	recs := cost.Records()
 	tree.RecordUsage(recs[0].PromptTokens, recs[0].CompletionTokens, recs[0].CostUSD)
-	afterSettle := st.snapshot(eng, true)
-	if afterSettle.InputTokens != live.InputTokens || afterSettle.OutputTokens != live.OutputTokens {
-		t.Fatalf("settled live tokens = %d/%d, want %d/%d without double counting",
-			afterSettle.InputTokens, afterSettle.OutputTokens, live.InputTokens, live.OutputTokens)
-	}
-	if afterSettle.CostUSD > live.CostUSD+1e-9 {
-		t.Fatalf("settled live cost = %v, want no more than %v", afterSettle.CostUSD, live.CostUSD)
-	}
-
-	// A new in-flight record after the settle is still added on top of the tree.
 	if err := cost.Record("gpt-4o-mini", "s", "forge", synth.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}); err != nil {
-		t.Fatalf("Record: %v", err)
+		t.Fatalf("Record nested: %v", err)
 	}
+	recsAfter := cost.Records()
+	nestedRec := recsAfter[len(recsAfter)-1]
 	next := st.snapshot(eng, true)
 	if next.InputTokens != 114 || next.OutputTokens != 27 {
-		t.Fatalf("next live tokens = %d/%d, want 114/27", next.InputTokens, next.OutputTokens)
+		t.Fatalf("next live tokens = %d/%d, want 114/27 (record appended before snapshot must not be lost)",
+			next.InputTokens, next.OutputTokens)
+	}
+	wantCost := live.CostUSD + nestedRec.CostUSD
+	if diff := next.CostUSD - wantCost; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("next live cost = %v, want %v without double counting", next.CostUSD, wantCost)
+	}
+
+	// Folding the nested record settles the remaining prefix cleanly.
+	tree.RecordUsage(nestedRec.PromptTokens, nestedRec.CompletionTokens, nestedRec.CostUSD)
+	final := st.snapshot(eng, true)
+	if final.InputTokens != 114 || final.OutputTokens != 27 {
+		t.Fatalf("final live tokens = %d/%d, want 114/27", final.InputTokens, final.OutputTokens)
+	}
+	if diff := final.CostUSD - next.CostUSD; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("final live cost = %v, want %v", final.CostUSD, next.CostUSD)
+	}
+}
+
+func TestRunOnceUsageSnapshotKeepsPendingAcrossMemoryExtraction(t *testing.T) {
+	tree := session.NewTree(t.TempDir())
+	cost := synth.NewCostTracker(config.SynthPricingMap(), nil)
+	eng := &Engine{Tree: tree, Cost: cost}
+	st := newUsageSnapshotState(eng)
+	if err := cost.Record("gpt-4o-mini", "s", "forge", synth.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	// Background memory extraction books its usage directly into the tree and
+	// then records a tagged cost entry; the forge record is still unfolded.
+	tree.RecordUsage(30, 10, 0.02)
+	if err := cost.Record("gpt-4o-mini", "s", memoryExtractionAgent, synth.Usage{PromptTokens: 30, CompletionTokens: 10, TotalTokens: 40}); err != nil {
+		t.Fatalf("Record memory: %v", err)
+	}
+
+	live := st.snapshot(eng, true)
+	if live.InputTokens != 40 || live.OutputTokens != 15 {
+		t.Fatalf("live tokens = %d/%d, want 40/15 (memory once + pending forge)", live.InputTokens, live.OutputTokens)
+	}
+	if live.CostUSD <= 0.02 {
+		t.Fatalf("live cost = %v, want pending forge cost on top of tree", live.CostUSD)
+	}
+
+	// A record appended before the next snapshot is kept alongside the pending one.
+	if err := cost.Record("gpt-4o-mini", "s", "forge", synth.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}); err != nil {
+		t.Fatalf("Record nested: %v", err)
+	}
+	next := st.snapshot(eng, true)
+	if next.InputTokens != 44 || next.OutputTokens != 17 {
+		t.Fatalf("next live tokens = %d/%d, want 44/17", next.InputTokens, next.OutputTokens)
+	}
+
+	// Folding the forge records settles the prefix and leaves no double count.
+	recs := cost.Records()
+	var in, out int
+	var foldCost float64
+	for _, r := range recs {
+		if r.AgentName != memoryExtractionAgent {
+			in += r.PromptTokens
+			out += r.CompletionTokens
+			foldCost += r.CostUSD
+		}
+	}
+	tree.RecordUsage(in, out, foldCost)
+	final := st.snapshot(eng, true)
+	if final.InputTokens != 44 || final.OutputTokens != 17 {
+		t.Fatalf("final live tokens = %d/%d, want 44/17", final.InputTokens, final.OutputTokens)
+	}
+	if final.CostUSD > next.CostUSD+1e-9 {
+		t.Fatalf("final live cost = %v, want no more than %v", final.CostUSD, next.CostUSD)
 	}
 }
 
