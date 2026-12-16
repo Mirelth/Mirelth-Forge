@@ -2,6 +2,19 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 2026-12-16
+
+### 评测（Harbor P2 能力与离线回归）
+
+- **ATIF 轨迹导出（P2-1）**：`eval/harbor/forge_agent.py` 声明 `AgentCapabilities(atif=True)`，每次 trial 结束后下载容器内 `/tmp/forge-home` 会话，读取最新 `snapshot.json` + `events.jsonl` 转换为 `ATIF-v1.5` 并原子写入 trial 的 `agent/trajectory.json`；usage 写入 `final_metrics`（tokens / cost / steps，缓存创建 token 记入 `extra.cache_creation_tokens`）并同步到最后一个 agent step 的 `metrics`；旧会话无结构化工具调用时从 `forge.log` 的 `[tool]` 行合成 `forge-log-N` 并加 `notes`；导出失败仅 warning，不影响 trial 结果。`eval/harbor/test_forge_agent.py` 扩到 25 个离线单测（含无 Harbor 依赖的 stub 路径）。
+- **`max_turns` 默认 128 与 `FORGE_SANDBOX`（P0-2/P0-3 适配器部分）**：`ForgeAgent` 默认 `max_turns` 由 64 提至 128；`build_container_env` 始终显式注入 `FORGE_SANDBOX=0/1`，同时保留容器内 `config.json` 兼容旧版二进制；`install()` 解析 `forge --version` 供轨迹 `agent.version` 使用。
+- **失败聚类与 LLM Judge hook（P2-1）**：新增 `scripts/classify_harbor_failures.py`（12 个单测），对 Harbor `jobs` 的 trial 按 `passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `verifier_failed` / `environment_error` / `other` 聚类，输出 JSON 与中文 Markdown 报告；`--llm-judge` 可选接入 OpenAI 兼容模型做根因归类（默认关闭）。已在主仓库历史批次（117 trials）上验证分类与基线一致。
+- **三级分层回归（P2-3）**：新增共享模块 `scripts/harbor_eval_common.py` 与 `scripts/eval_l0_gate.py`（L0 离线门禁：适配器/脚本单测、`forge --eval --eval-scripted` 校验 18 题 11 通过、`go test ./internal/eval`，`--fast` 可裁剪）、`scripts/eval_l1_errorset.py`（L1 自动提取 v1.0.0 基线 27 道非 PASS 错题，支持 `--list`/`--category`/`--select`/`--tasks`/`--dry-run` 并自动聚类）、`scripts/eval_l2_release.py`（L2 全量 89 题发版基线）；配置/对比/聚合脚本 `scripts/compare_harbor_harnesses.py` 与 `eval/harbor/harness_comparison.json`（Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI 同模型同题对比，独立 jobs 目录与 Markdown/JSON 聚合）；15 个脚本单测覆盖命令构造、错题集映射、聚合统计与 dry-run。
+- **离线守卫回归**：`internal/eval` 新增第 4 个 `RealworldRegression` — `regression-stream-empty-retry`，用本地 `httptest` 脚本空 200 `text/event-stream` 响应，断言单请求流式路径重试 1 次（服务端共 2 次请求）并通过 channel 返回含 `without content` 的错误 chunk，而不是当成空成功响应；`docs/self-bootstrap.md` 与 `docs/eval.md` 同步为四个守卫。
+- **文档（P2-2/P2-4）**：新增 `docs/eval-baselines/harbor-harness-comparison.md`（同模型横向对比方案、指标口径、结果表模板与限制）与 `docs/eval-baselines/harbor-upstream-pr.md`（零 CGO 单二进制差异化定位、上游 PR 文件/ATIF capabilities/测试/许可证/安全审计清单与提交维护步骤）；更新 `eval/harbor/README.md`（ATIF 导出、三级回归、失败聚类、横向对比、`max_turns=128` 与 `FORGE_SANDBOX`）、`docs/eval.md`、`docs/self-bootstrap.md` 与 `docs/eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md`（第六节 P2 实施状态、验收命令与未闭环项）。
+
+> 未执行项（2026-12-16）：真实 Harbor L1（27 题）/ L2（89 题）批次、`harbor-index` 同模型横向对比、LLM Judge 真实调用与真实 Harbor 安装环境下的 ATIF 回放均需 Docker 与模型 API Key，本机未运行；基线仍沿用 v1.0.0（62/89，69.7%）。`internal/eval` 全量测试（`go test ./internal/eval -count=1`，约 52s）与新增 Python 单测均通过。
+
 ## [1.0.0] — 2026-12-15
 
 ### 源码全面审计修复与收口

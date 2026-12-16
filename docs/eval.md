@@ -26,15 +26,48 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 `--eval-judge` 使用当前模型对输出做 1–5 分 Rubric 评分。评测本身不需要网络：`--provider demo` 可离线跑结构，单测通过注入 EngineFactory + 脚本化 provider 做确定性验证。
 
+## 外部基准 Harbor 三级回归
+
+`terminal-bench@2.0` 等外部基准通过 Harbor 适配器 `eval.harbor.forge_agent:ForgeAgent` 离线/在线评测（接入步骤与参数见 [eval/harbor/README.md](../eval/harbor/README.md)，v1.0.0 全量 89 题基线与路线图见 [eval-baselines/terminal-bench-2.0-v1.0.0.md](eval-baselines/terminal-bench-2.0-v1.0.0.md) 与 [eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md](eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md)）。固定三级漏斗避免每次改动都跑 4–5 小时全量题：
+
+| 层级 | 脚本 | 触发时机 | 内容与目标 |
+| --- | --- | --- | --- |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（25）、失败聚类与分层脚本单测、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`；离线、$0，本机实测全量 70.0s、`--fast` 28.2s（目标 < 1 分钟，日常 PR 用 `--fast`，发版前跑全量；`--skip-go-test`/`--skip-forge` 可裁剪） |
+| L1 错题集 | `python scripts/eval_l1_errorset.py` | 优化引擎/工具/Prompt 后 | 从 v1.0.0 基线提取 27 道非 PASS 错题（11 撞 `max_turns`、5 流式/Agent 异常、8 正常退出未过 Verifier、3 超时未出分），按类别轮询 `--select N` 抽样或 `--tasks` 指定，Harbor 运行后自动失败聚类；15–30 分钟 / $2–4 |
+| L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md`；4–5 小时 / $10–20 |
+
+```bash
+# L0：默认复用 bin/forge[.exe]，缺失时临时 go build
+python scripts/eval_l0_gate.py
+# L1：列出错题 / 预览命令 / 指定子集运行
+python scripts/eval_l1_errorset.py --list
+python scripts/eval_l1_errorset.py --select 12 --dry-run --model openai/gpt-4o-mini --agent-timeout-multiplier 1.5
+python scripts/eval_l1_errorset.py --tasks caffe-cifar-10,compile-compcert --model openai/gpt-4o-mini --manifest-out eval-reports/l1.json
+# L2：只打印命令 / 真实运行
+python scripts/eval_l2_release.py --dry-run --model openai/gpt-4o-mini --tag v1.1.0
+```
+
+Harbor 批次跑完后可用离线脚本对失败 trial 聚类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `verifier_failed` / `environment_error` / `other`），可选接入 OpenAI 兼容模型做 LLM Judge 根因归类：
+
+```bash
+python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md
+python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge --judge-model gpt-4o-mini
+```
+
+同模型横向 Harness 对比（Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI）使用 `scripts/compare_harbor_harnesses.py` 与配置 `eval/harbor/harness_comparison.json`：`--dry-run` 生成同题命令计划，`--run` 顺序执行，`--aggregate <jobs-root>` 汇总 Pass@1、Token、费用、耗时与异常。方案、指标口径与结果模板见 [eval-baselines/harbor-harness-comparison.md](eval-baselines/harbor-harness-comparison.md)；适配器上游 PR 清单见 [eval-baselines/harbor-upstream-pr.md](eval-baselines/harbor-upstream-pr.md)。
+
+> 截至 2026-12-16：上述脚本、配置与离线单测已落地并通过；真实 Harbor L1/L2 与横向对比尚未在本机执行（需要 Docker 与可用模型 API Key），基线继续沿用 v1.0.0 数据。
+
 ## 离线守卫回归
 
-除了 45 个模型用例（27 个 smoke + 18 个 realworld），`internal/eval` 还有 3 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
+除了 45 个模型用例（27 个 smoke + 18 个 realworld），`internal/eval` 还有 4 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
 
 | ID | 复现的真实卡点 |
 | --- | --- |
 | `regression-ptc-thenable-timeout` | thenable 最终值死循环；必须被墙钟超时中断 |
 | `regression-windows-msys-launcher` | Git Bash 启动器被误判为 native；必须按 MSYS 降级 |
 | `regression-memory-secret-redaction` | 记忆抽取泄漏密钥；内容必须脱敏、密钥证据条目必须丢弃 |
+| `regression-stream-empty-retry` | 空 200 SSE 被当空成功响应；必须重试并显式报错 |
 
 ```bash
 go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v

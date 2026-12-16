@@ -1,0 +1,316 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import compare_harbor_harnesses as compare  # noqa: E402
+import eval_l0_gate as l0  # noqa: E402
+import eval_l1_errorset as l1  # noqa: E402
+import eval_l2_release as l2  # noqa: E402
+import harbor_eval_common as common  # noqa: E402
+
+
+class ErrorSetTests(unittest.TestCase):
+    def test_load_errorset_27_tasks_grouped(self):
+        entries = l1.load_errorset(common.DEFAULT_BASELINE)
+        self.assertEqual(len(entries), 27)
+        counts = {}
+        for entry in entries:
+            counts[entry["category"]] = counts.get(entry["category"], 0) + 1
+        self.assertEqual(
+            counts,
+            {
+                "max_turns": 11,
+                "stream_or_agent_error": 5,
+                "verifier_failed": 8,
+                "timeout_unscored": 3,
+            },
+        )
+        names = [e["task"] for e in entries]
+        self.assertEqual(len(set(names)), 27)
+        self.assertIn("caffe-cifar-10", names)
+        self.assertIn("regex-chess", names)
+        self.assertIn("nginx-request-logging", names)
+        for entry in entries:
+            self.assertTrue(entry["task"])
+            self.assertTrue(entry["label"])
+        unscored = [e for e in entries if e["category"] == "timeout_unscored"]
+        self.assertTrue(all(e["baseline_group"] == "unscored_timeout_errors" for e in unscored))
+
+    def test_select_tasks_round_robin_and_filters(self):
+        entries = l1.load_errorset(common.DEFAULT_BASELINE)
+        self.assertEqual(len(l1.select_tasks(entries)), 27)
+
+        picked = [e["task"] for e in l1.select_tasks(entries, limit=6)]
+        self.assertEqual(len(picked), 6)
+        categories = {e["category"] for e in l1.select_tasks(entries, limit=6)}
+        self.assertEqual(
+            categories,
+            {"max_turns", "stream_or_agent_error", "verifier_failed", "timeout_unscored"},
+        )
+        # deterministic + preserves baseline order
+        again = [e["task"] for e in l1.select_tasks(entries, limit=6)]
+        self.assertEqual(picked, again)
+        order = {e["task"]: i for i, e in enumerate(entries)}
+        self.assertEqual(picked, sorted(picked, key=lambda t: order[t]))
+
+        only_verifier = l1.select_tasks(entries, categories=["verifier_failed"])
+        self.assertEqual(len(only_verifier), 8)
+        self.assertTrue(all(e["category"] == "verifier_failed" for e in only_verifier))
+
+        explicit = l1.select_tasks(entries, tasks=["mailman", "caffe-cifar-10"])
+        self.assertEqual([e["task"] for e in explicit], ["mailman", "caffe-cifar-10"])
+
+        with self.assertRaises(ValueError):
+            l1.select_tasks(entries, tasks=["not-a-task"])
+        with self.assertRaises(ValueError):
+            l1.select_tasks(entries, limit=0)
+
+    def test_l1_cli_list_and_dry_run(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = l1.main(["--list", "--select", "4"])
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("| 1 |", out)
+        self.assertIn("`caffe-cifar-10`", out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = l1.main(
+                    [
+                        "--dry-run",
+                        "--model",
+                        "openai/test-model",
+                        "--select",
+                        "5",
+                        "--agent-timeout-multiplier",
+                        "1.5",
+                        "--timeout-multiplier",
+                        "2.0",
+                        "--manifest-out",
+                        str(manifest),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            text = buf.getvalue()
+            self.assertIn("--include-task-name", text)
+            self.assertIn("--ak max_turns=128", text)
+            self.assertIn("--ak sandbox=false", text)
+            self.assertIn("--agent-timeout-multiplier 1.5", text)
+            self.assertIn("--timeout-multiplier 2", text)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["tier"], "L1")
+            self.assertEqual(data["count"], 5)
+            self.assertEqual(len(data["tasks"]), 5)
+            self.assertIn("eval.harbor.forge_agent:ForgeAgent", data["command"])
+
+    def test_l1_requires_model_for_real_run(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = l1.main(["--select", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("--model", err.getvalue())
+
+    def test_build_l1_command_contains_all_tasks_in_order(self):
+        entries = l1.load_errorset(common.DEFAULT_BASELINE)[:3]
+        cmd = l1.build_l1_command(model="openai/m", entries=entries, max_turns=128)
+        names = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--include-task-name"]
+        self.assertEqual(names, [e["task"] for e in entries])
+        self.assertIn("--agent", cmd)
+        self.assertEqual(cmd[cmd.index("--agent") + 1], "eval.harbor.forge_agent:ForgeAgent")
+
+
+class L2Tests(unittest.TestCase):
+    def test_expected_task_count(self):
+        self.assertEqual(l2.expected_task_count(), 89)
+
+    def test_l2_dry_run_command(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = l2.main(["--dry-run", "--model", "openai/m", "--tag", "v1.1.0"])
+        self.assertEqual(code, 0)
+        text = buf.getvalue()
+        self.assertIn("terminal-bench@2.0", text)
+        self.assertIn("89 tasks", text)
+        self.assertIn("--ak max_turns=128", text)
+        self.assertIn("--timeout-multiplier 1", text)
+        self.assertIn("--agent-timeout-multiplier 1", text)
+        self.assertIn("--job-name release-v1.1.0", text)
+        self.assertNotIn("--include-task-name", text)
+
+    def test_l2_requires_model(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = l2.main([])
+        self.assertEqual(code, 2)
+
+
+class L0GateTests(unittest.TestCase):
+    def _report(self, **overrides):
+        results = [
+            {"id": f"realworld-{i}", "passed": i < 11, "toolCalls": 1} for i in range(18)
+        ]
+        report = {
+            "suiteName": "realworld",
+            "total": 18,
+            "passed": 11,
+            "toolErrorRate": 0,
+            "truncationRate": 0,
+            "results": results,
+        }
+        report.update(overrides)
+        return report
+
+    def test_verify_scripted_report_accepts_expected_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_text(json.dumps(self._report()), encoding="utf-8")
+            self.assertEqual(l0.verify_scripted_report(path), [])
+
+    def test_verify_scripted_report_rejects_regressions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_text(json.dumps(self._report(passed=10)), encoding="utf-8")
+            errors = l0.verify_scripted_report(path)
+            self.assertTrue(any("passed=10" in e for e in errors))
+
+            path.write_text(json.dumps(self._report(truncationRate=5.0)), encoding="utf-8")
+            errors = l0.verify_scripted_report(path)
+            self.assertTrue(any("truncationRate" in e for e in errors))
+
+            path.write_text(json.dumps(self._report(total=17)), encoding="utf-8")
+            errors = l0.verify_scripted_report(path)
+            self.assertTrue(any("total=17" in e for e in errors))
+
+    def test_verify_scripted_report_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = l0.verify_scripted_report(Path(tmp) / "missing.json")
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing", errors[0])
+
+
+class HarnessComparisonTests(unittest.TestCase):
+    def test_default_config_is_valid(self):
+        cfg = compare.load_config(compare.DEFAULT_CONFIG)
+        ids = [h["id"] for h in cfg["harnesses"]]
+        self.assertEqual(ids, ["forge", "terminus-2", "opencode", "claude-code", "codex"])
+        self.assertEqual(cfg["dataset"], "harbor-index")
+        self.assertTrue(cfg["model"])
+
+    def test_build_plan_same_model_and_tasks(self):
+        cfg = compare.load_config(compare.DEFAULT_CONFIG)
+        plan = compare.build_plan(cfg, model="openai/same-model", n_tasks_override=8)
+        self.assertEqual(len(plan["harnesses"]), 5)
+        for entry in plan["harnesses"]:
+            cmd = entry["command"]
+            self.assertEqual(cmd[cmd.index("--model") + 1], "openai/same-model")
+            self.assertEqual(cmd[cmd.index("--dataset") + 1], "harbor-index")
+            self.assertEqual(cmd[cmd.index("--n-tasks") + 1], "8")
+        forge = plan["harnesses"][0]
+        self.assertIn("max_turns=128", forge["command"])
+        self.assertEqual(
+            forge["command"][forge["command"].index("--agent") + 1],
+            "eval.harbor.forge_agent:ForgeAgent",
+        )
+        terminus = plan["harnesses"][1]
+        self.assertEqual(terminus["command"][terminus["command"].index("--agent") + 1], "terminus-2")
+        self.assertNotIn("--ak", terminus["command"])
+        dirs = [h["jobs_dir"] for h in plan["harnesses"]]
+        self.assertEqual(len(set(dirs)), 5)
+
+        pinned = compare.build_plan(cfg, tasks_override=["task-a", "task-b"])
+        for entry in pinned["harnesses"]:
+            cmd = entry["command"]
+            self.assertNotIn("--n-tasks", cmd)
+            names = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--include-task-name"]
+            self.assertEqual(names, ["task-a", "task-b"])
+
+    def test_compare_dry_run(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = compare.main(
+                ["--dry-run", "--model", "openai/same-model", "--tasks", "task-a,task-b"]
+            )
+        self.assertEqual(code, 0)
+        text = buf.getvalue()
+        for agent in ("eval.harbor.forge_agent:ForgeAgent", "terminus-2", "opencode", "claude-code", "codex"):
+            self.assertIn(agent, text)
+        self.assertIn("--include-task-name task-a", text)
+
+    def test_aggregate_root_computes_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "harness-compare"
+
+            def add_trial(harness, job, task, reward, in_tok, out_tok, cost, seconds, exception=None):
+                from datetime import datetime, timedelta
+
+                trial = root / harness / job / f"{task}__abc"
+                (trial / "agent").mkdir(parents=True)
+                start = datetime(2026, 12, 16, 0, 0, 0)
+                result = {
+                    "task_name": task,
+                    "trial_name": f"{task}__abc",
+                    "verifier_result": {"rewards": {"reward": reward}},
+                    "agent_result": {
+                        "n_input_tokens": in_tok,
+                        "n_output_tokens": out_tok,
+                        "n_cache_tokens": 0,
+                        "cost_usd": cost,
+                    },
+                    "started_at": start.isoformat() + "Z",
+                    "finished_at": (start + timedelta(seconds=seconds)).isoformat() + "Z",
+                    "exception_info": {"exception_type": exception} if exception else None,
+                }
+                (trial / "result.json").write_text(json.dumps(result), encoding="utf-8")
+                (trial / "agent" / "trajectory.json").write_text(
+                    json.dumps({"steps": [{"tool_calls": [{"tool_call_id": "1"}]}]}),
+                    encoding="utf-8",
+                )
+
+            add_trial("forge", "2026-12-16__01-00-00", "task-a", 1.0, 100, 10, 0.5, 30)
+            add_trial("forge", "2026-12-16__01-00-00", "task-b", 0.0, 200, 20, 1.0, 60, "AgentTimeoutError")
+            add_trial("terminus-2", "2026-12-16__01-00-00", "task-a", 0.0, 500, 50, 2.0, 120)
+
+            result = compare.aggregate_root(root, harness_specs=[{"id": "forge", "label": "Forge"}])
+            by_id = {h["id"]: h for h in result["harnesses"]}
+            forge = by_id["forge"]
+            self.assertEqual(forge["label"], "Forge")
+            self.assertEqual(forge["n_trials"], 2)
+            self.assertEqual(forge["passed"], 1)
+            self.assertEqual(forge["pass_at_1"], 50.0)
+            self.assertEqual(forge["input_tokens"], 300)
+            self.assertEqual(forge["output_tokens"], 30)
+            self.assertAlmostEqual(forge["cost_usd"], 1.5)
+            self.assertEqual(forge["duration_sec"], 90.0)
+            self.assertEqual(forge["errors"], 1)
+            self.assertEqual(forge["tool_calls"], 2)
+            self.assertEqual(by_id["terminus-2"]["pass_at_1"], 0.0)
+
+            md = compare.render_markdown(result)
+            self.assertIn("| Forge | 2 | 1 | 50.0%", md)
+            self.assertIn("terminus-2", md)
+
+            json_out = Path(tmp) / "cmp.json"
+            md_out = Path(tmp) / "cmp.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = compare.main(
+                    ["--aggregate", str(root), "--json-out", str(json_out), "--md-out", str(md_out)]
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["harnesses"]), 2)
+            self.assertIn("Pass@1", md_out.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

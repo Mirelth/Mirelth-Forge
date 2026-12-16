@@ -12,8 +12,8 @@ import (
 
 func TestRealworldRegressionSuite(t *testing.T) {
 	cases := RealworldRegressionSuite()
-	if len(cases) < 2 || len(cases) > 3 {
-		t.Fatalf("expected 2-3 offline regressions, got %d", len(cases))
+	if len(cases) < 3 || len(cases) > 4 {
+		t.Fatalf("expected 3-4 offline regressions, got %d", len(cases))
 	}
 	docs := readSelfBootstrapDoc(t)
 	seen := map[string]bool{}
