@@ -17,20 +17,39 @@ import (
 type stubProvider struct {
 	streamCalls   atomic.Int32
 	callToolsHits atomic.Int32
+	completeHits  atomic.Int32
 	streamErr     error
+	streamResults [][]synth.Chunk
 	tools         *synth.ToolCallResponse
+	toolsErr      error
+	completeResp  *synth.CompletionResponse
+	completeErr   error
 }
 
 func (s *stubProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	s.completeHits.Add(1)
+	if s.completeErr != nil {
+		return nil, s.completeErr
+	}
+	if s.completeResp != nil {
+		return s.completeResp, nil
+	}
 	return &synth.CompletionResponse{}, nil
 }
 
 func (s *stubProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
-	s.streamCalls.Add(1)
+	n := int(s.streamCalls.Add(1))
 	if s.streamErr != nil {
 		return nil, s.streamErr
 	}
-	ch := make(chan synth.Chunk, 1)
+	ch := make(chan synth.Chunk, 4)
+	if n <= len(s.streamResults) {
+		for _, c := range s.streamResults[n-1] {
+			ch <- c
+		}
+		close(ch)
+		return ch, nil
+	}
 	ch <- synth.Chunk{Content: "fallback", Done: true}
 	close(ch)
 	return ch, nil
@@ -38,6 +57,9 @@ func (s *stubProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan
 
 func (s *stubProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
 	s.callToolsHits.Add(1)
+	if s.toolsErr != nil {
+		return nil, s.toolsErr
+	}
 	if s.tools != nil {
 		return s.tools, nil
 	}

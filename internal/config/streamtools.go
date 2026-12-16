@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,9 @@ type toolStreamEvent struct {
 	Usage   *synth.Usage
 	Done    bool
 	Error   string
+	// Permanent marks an in-stream error that retrying or a non-streaming
+	// fallback cannot fix (bad request, auth failure, content policy...).
+	Permanent bool
 }
 
 // toolCallAccumulator merges deltas by index, mirroring the OpenAI streaming
@@ -150,12 +154,12 @@ func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
 // for the CallTools call that follows.
 func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
 	tools := p.currentTools()
-	if len(tools) == 0 || !p.streamToolsEnabled() {
-		return p.Provider.Stream(ctx, req)
-	}
 	p.mu.Lock()
 	p.cached = nil
 	p.mu.Unlock()
+	if len(tools) == 0 || !p.streamToolsEnabled() {
+		return p.streamDelegated(ctx, req, tools)
+	}
 
 	key := requestFingerprint(req.Messages, tools)
 	switch streamToolsProtocol(p.cfg) {
@@ -168,6 +172,131 @@ func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRe
 	default:
 		return p.streamSyntheticTools(ctx, req, tools, key)
 	}
+}
+
+// streamDelegated wraps the provider-level Stream path (no tools or tool
+// streaming disabled) with the same mid-stream retry and non-streaming
+// fallback used by the native tool streams.
+func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan synth.Chunk, error) {
+	key := ""
+	if len(tools) > 0 {
+		key = requestFingerprint(req.Messages, tools)
+	}
+	chunks, err := retrySynthStream(ctx, func() (<-chan synth.Chunk, error) {
+		return p.Provider.Stream(ctx, req)
+	})
+	if err == nil {
+		return bufferedSynthChunks(chunks), nil
+	}
+	if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+		return errorChunkStream(err), nil
+	}
+	return p.fallbackStream(ctx, req, tools, key, err), nil
+}
+
+func bufferedSynthChunks(chunks []synth.Chunk) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, len(chunks))
+	for _, c := range chunks {
+		ch <- c
+	}
+	close(ch)
+	return ch
+}
+
+// resilientToolStream runs a native SSE tool stream with mid-stream retries
+// and falls back to a single non-streaming Complete/CallTools request when the
+// streaming turn still fails transiently.
+func (p *toolStreamProvider) resilientToolStream(
+	ctx context.Context,
+	req *synth.CompletionRequest,
+	tools []synth.ToolDefinition,
+	key string,
+	open func() (<-chan toolStreamEvent, error),
+) <-chan synth.Chunk {
+	events, err := streamWithRetry(ctx, open)
+	if err == nil {
+		return p.forwardEvents(ctx, events, key)
+	}
+	if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+		return errorChunkStream(err)
+	}
+	return p.fallbackStream(ctx, req, tools, key, err)
+}
+
+// fallbackStream completes the current turn with one non-streaming request.
+// It caches the result under the same conversation fingerprint so the Agent's
+// subsequent CallTools call is served from cache instead of issuing a second
+// request, and emits clean full content so partial stream output is never
+// duplicated.
+func (p *toolStreamProvider) fallbackStream(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string, cause error) <-chan synth.Chunk {
+	resp, err := p.callNonStreaming(ctx, req, tools)
+	if err != nil {
+		if ctx.Err() != nil {
+			return errorChunkStream(ctx.Err())
+		}
+		return errorChunkStream(fmt.Errorf("%w; non-streaming fallback failed: %v", cause, err))
+	}
+	if resp == nil || (resp.Content == "" && len(resp.ToolCalls) == 0) {
+		return errorChunkStream(fmt.Errorf("%w; non-streaming fallback ended without content or tool calls", cause))
+	}
+	if len(tools) > 0 {
+		p.storeCached(key, resp)
+	}
+	return streamToolResponse(ctx, resp)
+}
+
+func (p *toolStreamProvider) callNonStreaming(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (*synth.ToolCallResponse, error) {
+	if len(tools) > 0 {
+		return p.Provider.CallTools(ctx, &synth.ToolCallRequest{
+			Model:    req.Model,
+			Messages: req.Messages,
+			Tools:    tools,
+		})
+	}
+	out, err := p.Provider.Complete(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	return &synth.ToolCallResponse{Content: out.Content, Usage: out.Usage}, nil
+}
+
+// streamToolResponse replays a non-streaming response as Synth chunks. The
+// final chunk carries Usage (when reported); the cached CallTools copy has its
+// usage zeroed by storeCached to avoid double counting.
+func streamToolResponse(ctx context.Context, resp *synth.ToolCallResponse) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, 16)
+	go func() {
+		defer close(ch)
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		runes := []rune(resp.Content)
+		for len(runes) > 0 {
+			n := 120
+			if len(runes) < n {
+				n = len(runes)
+			}
+			if !send(synth.Chunk{Content: string(runes[:n])}) {
+				return
+			}
+			runes = runes[n:]
+		}
+		var usagePtr *synth.Usage
+		if resp.Usage != (synth.Usage{}) {
+			usage := resp.Usage
+			usagePtr = &usage
+		}
+		send(synth.Chunk{Done: true, Usage: usagePtr})
+	}()
+	return ch
 }
 
 // CallTools answers from the captured stream when the conversation matches,
@@ -277,7 +406,7 @@ func (p *toolStreamProvider) streamSyntheticTools(ctx context.Context, req *synt
 
 // forwardEvents converts protocol events into Synth chunks, caching the final
 // result so the following CallTools is free.
-func (p *toolStreamProvider) forwardEvents(ctx context.Context, events <-chan toolStreamEvent, key string) <-chan synth.Chunk {
+func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStreamEvent, key string) <-chan synth.Chunk {
 	ch := make(chan synth.Chunk, 64)
 	go func() {
 		defer close(ch)
@@ -293,7 +422,7 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events <-chan to
 				return false
 			}
 		}
-		for ev := range events {
+		for _, ev := range events {
 			if ev.Content != "" {
 				content.WriteString(ev.Content)
 				if !send(synth.Chunk{Content: ev.Content}) {

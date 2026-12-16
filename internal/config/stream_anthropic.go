@@ -56,13 +56,9 @@ type anthropicStreamPayload struct {
 
 // streamAnthropicTools performs one streaming Messages API request with tools.
 func (p *toolStreamProvider) streamAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
+	return p.resilientToolStream(ctx, req, tools, key, func() (<-chan toolStreamEvent, error) {
 		return p.openAnthropicTools(ctx, req, tools)
-	})
-	if err != nil {
-		return errorChunkStream(err), nil
-	}
-	return p.forwardEvents(ctx, events, key), nil
+	}), nil
 }
 
 func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (<-chan toolStreamEvent, error) {
@@ -196,7 +192,8 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				if msg == "" {
 					msg = "anthropic stream error"
 				}
-				_ = send(toolStreamEvent{Error: "anthropic: " + msg})
+				permanent := permanentStreamErrorText(ev.Error.Type + " " + msg)
+				_ = send(toolStreamEvent{Error: "anthropic: " + msg, Permanent: permanent})
 				return
 			}
 		}

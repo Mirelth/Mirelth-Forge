@@ -54,19 +54,17 @@ type openAIStreamChunk struct {
 		TotalTokens      int `json:"total_tokens"`
 	} `json:"usage"`
 	Error *struct {
+		Type    string `json:"type"`
+		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
 // streamOpenAITools performs one streaming chat-completions request with tools.
 func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	events, err := streamWithEmptyRetry(ctx, func() (<-chan toolStreamEvent, error) {
+	return p.resilientToolStream(ctx, req, tools, key, func() (<-chan toolStreamEvent, error) {
 		return p.openOpenAITools(ctx, req, tools)
-	})
-	if err != nil {
-		return errorChunkStream(err), nil
-	}
-	return p.forwardEvents(ctx, events, key), nil
+	}), nil
 }
 
 func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools []synth.ToolDefinition) map[string]any {
@@ -179,8 +177,19 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
 			}
-			if chunk.Error != nil && chunk.Error.Message != "" {
-				_ = send(toolStreamEvent{Error: chunk.Error.Message})
+			if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Type != "" || chunk.Error.Code != "") {
+				msg := strings.TrimSpace(chunk.Error.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(chunk.Error.Type)
+				}
+				if msg == "" {
+					msg = strings.TrimSpace(chunk.Error.Code)
+				}
+				if msg == "" {
+					msg = "openai stream error"
+				}
+				permanent := permanentStreamErrorText(chunk.Error.Type + " " + chunk.Error.Code + " " + msg)
+				_ = send(toolStreamEvent{Error: msg, Permanent: permanent})
 				return
 			}
 			ev := toolStreamEvent{}
@@ -226,7 +235,8 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			_ = send(streamAbortError("missing completion marker"))
 			return
 		}
-		// Nothing at all: close silently so streamWithEmptyRetry can retry.
+		// Nothing at all: close silently so streamWithRetry treats it as an
+		// empty stream and retries with backoff.
 	}()
 	return events, nil
 }

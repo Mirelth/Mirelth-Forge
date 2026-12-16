@@ -17,14 +17,34 @@ import (
 // recordingSSE returns a provider bound to a scripted SSE endpoint.
 func recordingSSE(t *testing.T, handler func(w http.ResponseWriter, attempt int)) (*toolStreamProvider, *atomic.Int32) {
 	t.Helper()
+	return recordingSSEWithBase(t, &stubProvider{}, handler)
+}
+
+func recordingSSEWithBase(t *testing.T, base *stubProvider, handler func(w http.ResponseWriter, attempt int)) (*toolStreamProvider, *atomic.Int32) {
+	t.Helper()
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := int(attempts.Add(1))
 		handler(w, n)
 	}))
 	t.Cleanup(srv.Close)
-	p := newToolStreamProvider(&stubProvider{}, Config{
+	p := newToolStreamProvider(base, Config{
 		Provider: "openai", BaseURL: srv.URL + "/v1", APIKey: "k", Model: "m",
+	}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	return p, &attempts
+}
+
+func recordingAnthropicSSEWithBase(t *testing.T, base *stubProvider, handler func(w http.ResponseWriter, attempt int)) (*toolStreamProvider, *atomic.Int32) {
+	t.Helper()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(attempts.Add(1))
+		handler(w, n)
+	}))
+	t.Cleanup(srv.Close)
+	p := newToolStreamProvider(base, Config{
+		Provider: "anthropic", BaseURL: srv.URL, APIKey: "sk-ant", Model: "claude-test",
 	}).(*toolStreamProvider)
 	p.SetToolDefinitions(testTools())
 	return p, &attempts
@@ -430,5 +450,356 @@ func TestVertexStreamParsesFunctionCalls(t *testing.T) {
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "read_file" {
 		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+}
+
+func TestStreamInBandErrorRetriesWithoutDuplicatingPartialContent(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"partial-"}}]}` + "\n\n"))
+			_, _ = w.Write([]byte(`data: {"error":{"message":"upstream stream reset","type":"server_error"}}` + "\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"complete"}}]}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+	}
+	if got.String() != "complete" {
+		t.Fatalf("content = %q, want the retried turn without duplicated partial output", got.String())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestTruncatedStreamRetriesThenSucceeds(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			writeOpenAIFrame(w, "broken-")
+			return
+		}
+		writeOpenAIFrame(w, "recovered")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+	}
+	if got.String() != "recovered" {
+		t.Fatalf("content = %q, want recovered", got.String())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestConnectionResetMidStreamRetriesThenSucceeds(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
+		if n == 1 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("response writer does not support hijacking")
+				return
+			}
+			conn, bufrw, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack: %v", err)
+				return
+			}
+			body := `data: {"choices":[{"delta":{"content":"cut"}}]}` + "\n\n"
+			// Declare more bytes than are sent, then drop the connection so the
+			// client observes an unexpected EOF while reading the stream.
+			_, _ = bufrw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n" + body)
+			_ = bufrw.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeOpenAIFrame(w, "reconnected")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+	}
+	if got.String() != "reconnected" {
+		t.Fatalf("content = %q, want reconnected", got.String())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestAnthropicMidStreamErrorRetriesCleanly(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	p, attempts := recordingAnthropicSSEWithBase(t, &stubProvider{}, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = w.Write([]byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n"))
+		_, _ = w.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\n"))
+		_, _ = w.Write([]byte("data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n"))
+		_, _ = w.Write([]byte("data: {\"type\":\"message_stop\"}\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	var usage *synth.Usage
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+		if c.Usage != nil {
+			u := *c.Usage
+			usage = &u
+		}
+	}
+	if got.String() != "full" {
+		t.Fatalf("content = %q, want full", got.String())
+	}
+	if usage == nil || usage.PromptTokens != 7 || usage.CompletionTokens != 4 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestStreamFallsBackToCallToolsAfterRetriesExhausted(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{tools: &synth.ToolCallResponse{
+		Content:   "fallback answer",
+		ToolCalls: []synth.FunctionCall{{ID: "call_fb", Name: "read_file", Arguments: `{"path":"x.go"}`}},
+		Usage:     synth.Usage{PromptTokens: 10, CompletionTokens: 4, TotalTokens: 14},
+	}}
+	p, attempts := recordingSSEWithBase(t, base, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			writeOpenAIFrame(w, "partial")
+			return
+		}
+		_, _ = w.Write([]byte(`data: {"error":{"message":"temporary backend failure","type":"server_error"}}` + "\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	var usage *synth.Usage
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+		if c.Usage != nil {
+			u := *c.Usage
+			usage = &u
+		}
+	}
+	if got.String() != "fallback answer" {
+		t.Fatalf("content = %q, want fallback answer", got.String())
+	}
+	if usage == nil || usage.TotalTokens != 14 {
+		t.Fatalf("usage = %+v, want total 14", usage)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("stream attempts = %d, want 2", attempts.Load())
+	}
+	if base.callToolsHits.Load() != 1 {
+		t.Fatalf("fallback CallTools hits = %d, want 1", base.callToolsHits.Load())
+	}
+
+	resp, err := p.CallTools(context.Background(), &synth.ToolCallRequest{Messages: testMessages(), Tools: testTools()})
+	if err != nil {
+		t.Fatalf("CallTools: %v", err)
+	}
+	if resp.Content != "fallback answer" || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "call_fb" {
+		t.Fatalf("cached fallback response = %+v", resp)
+	}
+	if resp.Usage.TotalTokens != 0 {
+		t.Fatalf("cached fallback usage must be zero, got %+v", resp.Usage)
+	}
+	if base.callToolsHits.Load() != 1 {
+		t.Fatalf("CallTools delegated again after fallback: hits = %d", base.callToolsHits.Load())
+	}
+}
+
+func TestStream5xxExhaustionFallsBackToNonStreaming(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{tools: &synth.ToolCallResponse{
+		Content: "recovered via calltools",
+		Usage:   synth.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
+	}}
+	p, attempts := recordingSSEWithBase(t, base, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream unavailable"}}`))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got strings.Builder
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("stream error: %s", c.Error)
+		}
+		got.WriteString(c.Content)
+	}
+	if got.String() != "recovered via calltools" {
+		t.Fatalf("content = %q", got.String())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+	if base.callToolsHits.Load() != 1 {
+		t.Fatalf("fallback CallTools hits = %d, want 1", base.callToolsHits.Load())
+	}
+}
+
+func TestPermanentStatusErrorNotRetriedOrFallenBack(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "4")
+	base := &stubProvider{tools: &synth.ToolCallResponse{Content: "should not be used"}}
+	p, attempts := recordingSSEWithBase(t, base, func(w http.ResponseWriter, n int) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key"}}`))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "401") {
+		t.Fatalf("stream error = %q, want HTTP 401", streamErr)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (permanent error must not retry)", attempts.Load())
+	}
+	if base.callToolsHits.Load() != 0 {
+		t.Fatalf("fallback CallTools hits = %d, want 0 for a permanent error", base.callToolsHits.Load())
+	}
+}
+
+func TestPermanentInBandErrorNotRetriedOrFallenBack(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "4")
+	base := &stubProvider{tools: &synth.ToolCallResponse{Content: "should not be used"}}
+	p, attempts := recordingSSEWithBase(t, base, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"error":{"type":"invalid_request_error","code":"invalid_request_error","message":"bad tool schema"}}` + "\n\n"))
+	})
+
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "bad tool schema") {
+		t.Fatalf("stream error = %q", streamErr)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (permanent in-band error must not retry)", attempts.Load())
+	}
+	if base.callToolsHits.Load() != 0 {
+		t.Fatalf("fallback CallTools hits = %d, want 0 for a permanent error", base.callToolsHits.Load())
+	}
+}
+
+func TestDelegatedStreamRetriesMidStreamError(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{streamResults: [][]synth.Chunk{
+		{{Content: "partial-"}, {Error: "provider stream read failed: connection reset by peer"}},
+		{{Content: "recovered", Done: true}},
+	}}
+	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	// No tool definitions advertised: Stream delegates to the wrapped provider.
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if base.streamCalls.Load() != 2 {
+		t.Fatalf("stream calls = %d, want 2", base.streamCalls.Load())
+	}
+}
+
+func TestDelegatedStreamFallsBackToComplete(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{
+		streamErr: errors.New("connection refused"),
+		completeResp: &synth.CompletionResponse{
+			Content: "complete fallback",
+			Usage:   synth.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10},
+		},
+	}
+	p := newToolStreamProvider(base, Config{Provider: "openai", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "complete fallback" {
+		t.Fatalf("content = %q, want complete fallback", content)
+	}
+	if usage == nil || usage.TotalTokens != 10 {
+		t.Fatalf("usage = %+v, want total 10", usage)
+	}
+	if base.completeHits.Load() != 1 {
+		t.Fatalf("Complete hits = %d, want 1", base.completeHits.Load())
 	}
 }

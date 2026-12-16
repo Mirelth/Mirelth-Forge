@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -94,12 +95,19 @@ func parseRetryAfter(raw string) time.Duration {
 }
 
 func streamBackoff(attempt int) time.Duration {
-	// 400ms, 900ms, 1.9s (plus up to 250ms jitter), capped at 5s.
-	base := 400 * time.Millisecond * time.Duration(1<<uint(attempt))
+	// 400ms, 800ms, 1.6s ... capped at 5s, plus up to 250ms of random jitter.
+	if attempt < 0 {
+		attempt = 0
+	}
+	shift := uint(attempt)
+	if shift > 4 {
+		shift = 4
+	}
+	base := 400 * time.Millisecond * time.Duration(1<<shift)
 	if base > 5*time.Second {
 		base = 5 * time.Second
 	}
-	jitter := time.Duration(time.Now().UnixNano()%250) * time.Millisecond
+	jitter := time.Duration(rand.Int64N(250)) * time.Millisecond
 	return base + jitter
 }
 
@@ -328,95 +336,58 @@ func (b *idleBody) Close() error {
 	return b.closeBody()
 }
 
-// streamPeek is the buffered prefix produced while waiting for the first
-// meaningful event of a stream.
-type streamPeek struct {
-	events []toolStreamEvent
-	empty  bool
+// permanentStreamError marks a failure that retrying or falling back to a
+// non-streaming request cannot fix (e.g. an in-stream invalid_request_error).
+type permanentStreamError struct {
+	err error
 }
 
-// peekStream consumes events until the first content, tool call, error or
-// completion. A stream that ends without any of those is treated as empty.
-func peekStream(ctx context.Context, events <-chan toolStreamEvent) (streamPeek, bool) {
-	var peek streamPeek
-	for {
-		select {
-		case <-ctx.Done():
-			return peek, false
-		case ev, ok := <-events:
-			if !ok {
-				peek.empty = true
-				return peek, true
-			}
-			peek.events = append(peek.events, ev)
-			if ev.Error != "" {
-				return peek, true
-			}
-			if ev.Content != "" || len(ev.Calls) > 0 {
-				return peek, true
-			}
-			if ev.Done {
-				// Usage-only completion with no text and no tool call.
-				peek.empty = true
-				return peek, true
-			}
+func (e *permanentStreamError) Error() string { return e.err.Error() }
+func (e *permanentStreamError) Unwrap() error { return e.err }
+
+// permanentStreamErrorText recognises provider errors that describe a
+// deterministic request/configuration problem rather than a transient outage.
+func permanentStreamErrorText(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"http 400", "http 401", "http 403", "http 404", "http 422",
+		"invalid_request", "invalid request", "invalid_argument", "invalid argument",
+		"authentication", "unauthenticated", "unauthorized",
+		"permission", "forbidden", "not_found", "not found",
+		"request_too_large", "context_length", "context length", "maximum context",
+		"too many tokens", "invalid api key", "invalid x-api-key", "api key not valid", "x-api-key",
+		"insufficient_quota", "insufficient quota", "billing",
+		"content_policy", "content policy", "safety",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
 		}
 	}
+	return false
 }
 
-func replayEvents(ctx context.Context, peek streamPeek, src <-chan toolStreamEvent) <-chan toolStreamEvent {
-	out := make(chan toolStreamEvent, len(peek.events)+8)
-	go func() {
-		defer close(out)
-		send := func(ev toolStreamEvent) bool {
-			select {
-			case out <- ev:
-				return true
-			case <-ctx.Done():
-				return false
-			}
-		}
-		for _, ev := range peek.events {
-			if !send(ev) {
-				return
-			}
-		}
-		for ev := range src {
-			if !send(ev) {
-				return
-			}
-		}
-	}()
-	return out
-}
-
-// emptyStreamError is returned when the provider answered 2xx but produced no
-// content and no tool call. Retrying is safe because nothing was consumed.
-var errEmptyStream = errors.New("provider stream ended without content or tool calls")
-
-// streamWithEmptyRetry opens a stream and retries once or twice when the
-// provider returns an empty 200 (a common gateway/proxy failure mode).
-func streamWithEmptyRetry(ctx context.Context, open func() (<-chan toolStreamEvent, error)) (<-chan toolStreamEvent, error) {
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		events, err := open()
-		if err != nil {
-			// Transport/status retries already happened inside doStreamRequest.
-			return nil, err
-		}
-		peek, ok := peekStream(ctx, events)
-		if !ok {
-			return nil, ctx.Err()
-		}
-		if !peek.empty {
-			return replayEvents(ctx, peek, events), nil
-		}
-		lastErr = errEmptyStream
-		if attempt == 0 && !sleepCtx(ctx, streamBackoff(0)) {
-			return nil, lastErr
-		}
+// streamErrorFallbackAllowed reports whether a failed streaming attempt should
+// be retried with a non-streaming Complete/CallTools request. Cancellation and
+// permanent client errors are surfaced as-is.
+func streamErrorFallbackAllowed(err error) bool {
+	if err == nil {
+		return false
 	}
-	return nil, lastErr
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var perm *permanentStreamError
+	if errors.As(err, &perm) {
+		return false
+	}
+	var httpErr *streamHTTPError
+	if errors.As(err, &httpErr) {
+		return retryableStatus(httpErr.Status)
+	}
+	return !permanentStreamErrorText(err.Error())
 }
 
 // streamAbortError is sent by protocol scanners that reached EOF without a
@@ -426,9 +397,10 @@ func streamAbortError(reason string) toolStreamEvent {
 	return toolStreamEvent{Error: "provider stream truncated: " + reason}
 }
 
-// errorChunkStream surfaces a stream failure as an error chunk. Synth treats a
-// top-level Stream error as "try the non-streaming CallTools path", which would
-// double every failure; an in-band error stops the turn with one clear message.
+// errorChunkStream surfaces a stream failure after the wrapper's retry and
+// non-streaming fallback budget is exhausted. Synth treats a top-level Stream
+// error as an invitation to call CallTools, which would double every failure;
+// an in-band chunk stops the turn with one clear message.
 func errorChunkStream(err error) <-chan synth.Chunk {
 	ch := make(chan synth.Chunk, 1)
 	if err != nil {
@@ -436,4 +408,190 @@ func errorChunkStream(err error) <-chan synth.Chunk {
 	}
 	close(ch)
 	return ch
+}
+
+// errStreamTruncated marks an EOF that arrived before the protocol completion
+// marker. It is retryable because the peer may have dropped the connection.
+var errStreamTruncated = errors.New("provider stream truncated")
+
+// emptyStreamError is returned when the provider answered 2xx but produced no
+// content and no tool call. Retrying is safe because nothing was consumed.
+var errEmptyStream = errors.New("provider stream ended without content or tool calls")
+
+type streamFailure struct {
+	err       error
+	retryable bool
+}
+
+func (f *streamFailure) Error() string { return f.err.Error() }
+func (f *streamFailure) Unwrap() error { return f.err }
+
+// readStreamAttempt buffers a complete stream attempt. Mid-stream error events,
+// connection resets and truncated EOFs discard the buffered events so a retry
+// cannot duplicate partial content, and in-band errors are classified as
+// retryable or permanent.
+func readStreamAttempt(ctx context.Context, events <-chan toolStreamEvent) ([]toolStreamEvent, error) {
+	var buffered []toolStreamEvent
+	hasData := false
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case ev, ok := <-events:
+			if !ok {
+				if hasData {
+					return nil, &streamFailure{err: fmt.Errorf("%w: missing completion marker", errStreamTruncated), retryable: true}
+				}
+				return nil, &streamFailure{err: errEmptyStream, retryable: true}
+			}
+			if ev.Error != "" {
+				retryable := !ev.Permanent && !permanentStreamErrorText(ev.Error)
+				return nil, &streamFailure{err: errors.New(ev.Error), retryable: retryable}
+			}
+			if ev.Content != "" || len(ev.Calls) > 0 {
+				hasData = true
+			}
+			buffered = append(buffered, ev)
+			if ev.Done {
+				if !hasData {
+					return nil, &streamFailure{err: errEmptyStream, retryable: true}
+				}
+				return buffered, nil
+			}
+		}
+	}
+}
+
+// streamWithRetry opens a protocol event stream and retries after a mid-stream
+// failure (error event, truncated EOF, connection reset) using the same
+// FORGE_STREAM_RETRIES budget and exponential backoff+jitter as connection
+// setup. Connection/status retries still happen inside doStreamRequest; an
+// error returned from open() is therefore returned directly so the attempt
+// budget is not spent twice.
+func streamWithRetry(ctx context.Context, open func() (<-chan toolStreamEvent, error)) ([]toolStreamEvent, error) {
+	attempts := streamRetryAttempts()
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		events, err := open()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		buffered, rerr := readStreamAttempt(ctx, events)
+		if rerr == nil {
+			return buffered, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var failure *streamFailure
+		if !errors.As(rerr, &failure) {
+			return nil, rerr
+		}
+		lastErr = failure.err
+		if !failure.retryable {
+			return nil, &permanentStreamError{err: failure.err}
+		}
+		if attempt == attempts-1 {
+			break
+		}
+		if !sleepCtx(ctx, streamBackoff(attempt)) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = errEmptyStream
+	}
+	return nil, lastErr
+}
+
+// readSynthAttempt buffers one provider-level stream attempt so a mid-stream
+// error chunk can be retried without replaying partial tokens.
+func readSynthAttempt(ctx context.Context, src <-chan synth.Chunk) ([]synth.Chunk, error) {
+	var buffered []synth.Chunk
+	hasData := false
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case c, ok := <-src:
+			if !ok {
+				if !hasData {
+					return nil, errEmptyStream
+				}
+				return buffered, nil
+			}
+			if c.Error != "" {
+				if permanentStreamErrorText(c.Error) {
+					return nil, &permanentStreamError{err: errors.New(c.Error)}
+				}
+				return nil, errors.New(c.Error)
+			}
+			if c.Content != "" {
+				hasData = true
+			}
+			buffered = append(buffered, c)
+			if c.Done {
+				if !hasData {
+					return nil, errEmptyStream
+				}
+				return buffered, nil
+			}
+		}
+	}
+}
+
+// retrySynthStream applies the mid-stream retry budget to the provider-level
+// Stream used when tool streaming is disabled or no tools are advertised.
+func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, error)) ([]synth.Chunk, error) {
+	attempts := streamRetryAttempts()
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src, err := open()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if permanentStreamErrorText(err.Error()) {
+				return nil, &permanentStreamError{err: err}
+			}
+			return nil, err
+		}
+		buffered, rerr := readSynthAttempt(ctx, src)
+		if rerr == nil {
+			return buffered, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var perm *permanentStreamError
+		if errors.As(rerr, &perm) {
+			return nil, perm
+		}
+		lastErr = rerr
+		if attempt == attempts-1 {
+			break
+		}
+		if !sleepCtx(ctx, streamBackoff(attempt)) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = errEmptyStream
+	}
+	return nil, lastErr
 }
