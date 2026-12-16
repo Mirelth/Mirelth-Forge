@@ -455,7 +455,7 @@ func TestVertexStreamParsesFunctionCalls(t *testing.T) {
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Let me "}]}}]}` + "\n\n"))
-		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"check."},{"functionCall":{"name":"read_file","args":{"path":"a.txt"}}}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"check."},{"functionCall":{"name":"read_file","args":{"path":"a.txt"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n"))
 	}))
 	defer srv.Close()
 	p := newToolStreamProvider(&stubProvider{}, Config{
@@ -1159,5 +1159,134 @@ func TestDelegatedAnthropicProviderRetriesTruncatedStream(t *testing.T) {
 	cs := p.CacheStats()
 	if cs.CacheCreationTokens != 20 || cs.CacheReadTokens != 200 {
 		t.Fatalf("cache stats = %+v, want creation=20 read=200", cs)
+	}
+}
+
+func TestVertexTruncatedStreamRetriesThenSucceeds(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Partial frame without finishReason, then a clean EOF.
+			_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial-"}]}}]}` + "\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}` + "\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{
+		Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test",
+	}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if usage == nil || usage.TotalTokens != 7 {
+		t.Fatalf("usage = %+v, want total 7", usage)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestVertexTruncatedStreamWithContentErrors(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}` + "\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{
+		Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test",
+	}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "finishReason") {
+		t.Fatalf("stream error = %q, want missing finishReason truncation error", streamErr)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts.Load())
+	}
+}
+
+func TestDelegatedCompleteEmptyResponseRetriesThenSucceeds(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{completeResults: []*synth.CompletionResponse{
+		{Content: ""},
+		{Content: "recovered", Usage: synth.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5}},
+	}}
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, usage := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if usage == nil || usage.TotalTokens != 5 {
+		t.Fatalf("usage = %+v, want total 5", usage)
+	}
+	if base.completeHits.Load() != 2 {
+		t.Fatalf("Complete attempts = %d, want 2 (empty 200 must retry)", base.completeHits.Load())
+	}
+}
+
+func TestDelegatedCompleteEmptyResponseErrorsAfterRetries(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{}
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	streamErr := drainError(t, ch)
+	if !strings.Contains(streamErr, "without content") {
+		t.Fatalf("stream error = %q, want empty stream error", streamErr)
+	}
+	if base.completeHits.Load() != 2 {
+		t.Fatalf("Complete attempts = %d, want 2", base.completeHits.Load())
+	}
+}
+
+func TestDelegatedCompleteEmptyResponseFallsBackToCallTools(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "0")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	base := &stubProvider{tools: &synth.ToolCallResponse{
+		Content: "tool fallback",
+		Usage:   synth.Usage{PromptTokens: 4, CompletionTokens: 1, TotalTokens: 5},
+	}}
+	p := newToolStreamProvider(base, Config{Provider: "gemini", Model: "m"}).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "tool fallback" {
+		t.Fatalf("content = %q, want tool fallback", content)
+	}
+	if base.completeHits.Load() != 2 {
+		t.Fatalf("Complete attempts = %d, want 2", base.completeHits.Load())
+	}
+	if base.callToolsHits.Load() != 1 {
+		t.Fatalf("CallTools hits = %d, want 1", base.callToolsHits.Load())
 	}
 }

@@ -543,10 +543,6 @@ func streamWithRetry(ctx context.Context, open func(*streamBudget) (<-chan toolS
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			var perm *permanentStreamError
-			if errors.As(err, &perm) {
-				return nil, err
-			}
 			return nil, err
 		}
 		buffered, rerr := readStreamAttempt(ctx, events)
@@ -711,7 +707,8 @@ func retrySynthStream(ctx context.Context, open func() (<-chan synth.Chunk, erro
 // SSE/NDJSON parser. A buffered HTTP response cannot be silently truncated the
 // way Synth's stream providers collapse scanner errors into Chunk{Done:true};
 // transient transport, HTTP or response-parse failures are retried with the
-// same backoff+jitter and permanent errors stop immediately.
+// same backoff+jitter, an empty 200 response is treated like an empty stream,
+// and permanent errors stop immediately.
 func retrySynthComplete(ctx context.Context, complete func() (*synth.CompletionResponse, error)) (*synth.CompletionResponse, error) {
 	attempts := streamRetryAttempts()
 	var lastErr error
@@ -738,7 +735,9 @@ func retrySynthComplete(ctx context.Context, complete func() (*synth.CompletionR
 				return nil, err
 			}
 			lastErr = err
-		} else if resp == nil {
+		} else if resp == nil || resp.Content == "" {
+			// A 200 with no content carries nothing to replay; treat it like an
+			// empty stream so it is retried and can fall back to CallTools.
 			lastErr = errEmptyStream
 		} else {
 			return resp, nil

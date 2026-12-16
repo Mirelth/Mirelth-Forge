@@ -15,21 +15,25 @@ import (
 
 // stubProvider implements synth.Provider and counts delegated calls.
 type stubProvider struct {
-	streamCalls   atomic.Int32
-	callToolsHits atomic.Int32
-	completeHits  atomic.Int32
-	streamErr     error
-	streamResults [][]synth.Chunk
-	tools         *synth.ToolCallResponse
-	toolsErr      error
-	completeResp  *synth.CompletionResponse
-	completeErr   error
+	streamCalls     atomic.Int32
+	callToolsHits   atomic.Int32
+	completeHits    atomic.Int32
+	streamErr       error
+	streamResults   [][]synth.Chunk
+	tools           *synth.ToolCallResponse
+	toolsErr        error
+	completeResp    *synth.CompletionResponse
+	completeResults []*synth.CompletionResponse
+	completeErr     error
 }
 
 func (s *stubProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
-	s.completeHits.Add(1)
+	n := int(s.completeHits.Add(1))
 	if s.completeErr != nil {
 		return nil, s.completeErr
+	}
+	if n <= len(s.completeResults) && s.completeResults[n-1] != nil {
+		return s.completeResults[n-1], nil
 	}
 	if s.completeResp != nil {
 		return s.completeResp, nil

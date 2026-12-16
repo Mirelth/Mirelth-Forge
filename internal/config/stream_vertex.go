@@ -78,6 +78,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 			}
 		}
 		sawData := false
+		sawFinish := false
 		callIdx := 0
 		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -100,6 +101,9 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 			}
 			ev := toolStreamEvent{}
 			if len(parsed.Candidates) > 0 {
+				if parsed.Candidates[0].FinishReason != "" {
+					sawFinish = true
+				}
 				for _, part := range parsed.Candidates[0].Content.Parts {
 					if part.Text != "" {
 						ev.Content += part.Text
@@ -132,6 +136,12 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		}
 		if err := sc.Err(); err != nil {
 			_ = send(toolStreamEvent{Error: "provider stream read failed: " + err.Error()})
+			return
+		}
+		if sawData && !sawFinish {
+			// Clean EOF without a finishReason chunk: the response may be cut
+			// short, so surface it as retryable truncation.
+			_ = send(streamAbortError("missing finishReason"))
 			return
 		}
 		if sawData {
