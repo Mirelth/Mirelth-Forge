@@ -19,3 +19,5 @@ forge-selftest.txt
 legacy-ts/node_modules/
 legacy-ts/dist/
 dist-docs/
+jobs/
+**/__pycache__/
