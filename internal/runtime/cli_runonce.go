@@ -280,7 +280,6 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 			fmt.Fprintf(os.Stderr, i18n.T("[denied] 非交互模式拒绝 %s %s（自动授权请加 --yes）\n"), req.ToolName, req.Detail)
 			return tools.ChoiceNo
 		},
-		OnThought: printThought,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[error] %v\n", err)
@@ -295,7 +294,6 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		runCtx, tracker = startRunOnceUsageTracker(ctx, usagePath, eng)
 	}
 
-	eng.ResetProviderReasoning()
 	out, err := eng.RunTurn(runCtx, prompt, images,
 		func(tok string) { fmt.Print(tok) },
 		printThought,
@@ -310,13 +308,6 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 	)
 	fmt.Println()
 	if out != nil {
-		if pr := eng.TakeProviderReasoning(); strings.TrimSpace(pr) != "" && !strings.Contains(out.Reasoning, pr) {
-			if strings.TrimSpace(out.Reasoning) == "" {
-				out.Reasoning = pr
-			} else {
-				out.Reasoning += "\n" + pr
-			}
-		}
 		for _, w := range out.Warnings {
 			fmt.Fprintf(os.Stderr, "[warn] %s\n", w)
 		}
