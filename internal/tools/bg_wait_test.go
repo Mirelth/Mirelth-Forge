@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -239,7 +241,7 @@ func TestTaskOutputConsecutiveWaitBackoffGuidance(t *testing.T) {
 	if second.IsError || !strings.Contains(second.Content, "仍在运行") {
 		t.Fatalf("second wait failed: %s", second.Content)
 	}
-	for _, want := range []string{"连续第 2 次等待", "输出变化", "新增输出", "退避", "timeout_ms"} {
+	for _, want := range []string{"连续第 2 次等待", "输出变化", "自上次等待超时后新增输出", "退避", "timeout_ms"} {
 		if !strings.Contains(second.Content, want) {
 			t.Fatalf("second consecutive wait missing %q:\n%s", want, second.Content)
 		}
@@ -250,9 +252,51 @@ func TestTaskOutputConsecutiveWaitBackoffGuidance(t *testing.T) {
 	if third.IsError {
 		t.Fatalf("third wait failed: %s", third.Content)
 	}
-	for _, want := range []string{"连续第 3 次等待", "无新增输出", "kill_task"} {
+	for _, want := range []string{"连续第 3 次等待", "自上次等待超时后无新增输出", "kill_task"} {
 		if !strings.Contains(third.Content, want) {
 			t.Fatalf("third consecutive wait missing %q:\n%s", want, third.Content)
 		}
+	}
+}
+
+func TestTaskOutputConsecutiveWaitCapSaturationGuidance(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: dir, DataDir: t.TempDir(), Mode: config.ModeBuild, Yes: true})
+	tm := newTestTaskManager(t)
+	tm.logMaxBytes = 256
+	guard := &Guard{Cfg: &cfg, Tasks: tm, Outputs: NewOutputStore(t.TempDir())}
+	tool := newTaskOutputTool(guard)
+
+	path := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(path, []byte(strings.Repeat("输出", 700)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := shellSequential(shellReadCommand(path), shellSleepCommand(5))
+	info, err := tm.Start(&cfg, cmd, false, nil)
+	if err != nil {
+		t.Fatalf("start capped task: %v", err)
+	}
+	first := runSimpleTool(t, tool, map[string]any{"id": info.ID, "timeout_ms": 250})
+	if first.IsError || !strings.Contains(first.Content, "仍在运行") {
+		t.Fatalf("first wait failed: %s", first.Content)
+	}
+	time.Sleep(200 * time.Millisecond)
+	second := runSimpleTool(t, tool, map[string]any{"id": info.ID, "timeout_ms": 250})
+	if second.IsError || !strings.Contains(second.Content, "仍在运行") {
+		t.Fatalf("second wait failed: %s", second.Content)
+	}
+	for _, want := range []string{"连续第 2 次等待", "上限", "截断", "不能仅凭无增量判定卡死"} {
+		if !strings.Contains(second.Content, want) {
+			t.Fatalf("capped wait guidance missing %q:\n%s", want, second.Content)
+		}
+	}
+}
+
+func TestBGTaskInMemoryCapDetected(t *testing.T) {
+	task := &bgTask{}
+	task.appendOutput([]byte(strings.Repeat("x", maxBGOutputBytes+16)))
+	size, capped, capBytes := task.outputProgressLocked()
+	if size != maxBGOutputBytes || !capped || capBytes != maxBGOutputBytes {
+		t.Fatalf("in-memory cap progress = (size=%d capped=%v cap=%d), want (%d,true,%d)", size, capped, capBytes, maxBGOutputBytes, maxBGOutputBytes)
 	}
 }

@@ -129,7 +129,7 @@ func shellHint(spec shellSpec) string {
 	switch spec.Kind {
 	case "bash":
 		if persist {
-			return "当前命令解释器：Git Bash（POSIX 语法可用；已通过 FORGE_SHELL_PERSIST 开启会话级 cwd 持久化：cd 会在工作区内保留到后续调用，初始目录为上次命令结束时的目录）。"
+			return "当前命令解释器：Git Bash（POSIX 语法可用；已开启会话级 cwd 持久化（headless/非交互模式默认开启，也可通过 FORGE_SHELL_PERSIST=1 显式开启，FORGE_SHELL_PERSIST=0 关闭）：cd 会在工作区内保留到后续调用，初始目录为上次命令结束时的目录）。"
 		}
 		return "当前命令解释器：Git Bash（POSIX 语法可用；" + persistTip + "）。"
 	case "pwsh":
@@ -138,7 +138,7 @@ func shellHint(spec shellSpec) string {
 		return "当前命令解释器：cmd.exe（Windows 语法；POSIX 命令如 ls/grep 不可用；" + persistTip + "）。"
 	default:
 		if persist {
-			return "当前命令解释器：/bin/sh（已通过 FORGE_SHELL_PERSIST 开启会话级 cwd 持久化：cd 会在工作区内保留到后续调用）。"
+			return "当前命令解释器：/bin/sh（已开启会话级 cwd 持久化（headless/非交互模式默认开启，也可通过 FORGE_SHELL_PERSIST=1 显式开启，FORGE_SHELL_PERSIST=0 关闭）：cd 会在工作区内保留到后续调用）。"
 		}
 		return "当前命令解释器：/bin/sh（" + persistTip + "）。"
 	}

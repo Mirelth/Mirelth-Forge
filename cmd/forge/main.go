@@ -73,6 +73,7 @@ func run(args []string) int {
 	if done {
 		return exitCode
 	}
+	markHeadlessMode(opts)
 	ov := opts.ov
 	// The sandbox egress allowlist is process-wide: the TUI badge, the tool
 	// descriptions and every sandbox plan read the same value.

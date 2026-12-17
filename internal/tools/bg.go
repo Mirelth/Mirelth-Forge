@@ -89,6 +89,7 @@ type bgTask struct {
 	logSize int64
 	logFull bool
 	buf     []byte
+	bufCap  bool
 	notify  bool
 	done    chan struct{}
 	// waitStreak counts consecutive blocking waits that timed out while the
@@ -134,6 +135,7 @@ func (t *bgTask) appendOutput(chunk []byte) {
 	t.buf = append(t.buf, chunk...)
 	if len(t.buf) > maxBGOutputBytes {
 		t.buf = append([]byte(nil), t.buf[len(t.buf)-maxBGOutputBytes:]...)
+		t.bufCap = true
 	}
 }
 
@@ -191,10 +193,23 @@ func (t *bgTask) closeLogLocked() {
 }
 
 func (t *bgTask) outputSizeLocked() int64 {
+	size, _, _ := t.outputProgressLocked()
+	return size
+}
+
+// outputProgressLocked reports the tracked output byte count plus whether the
+// backing store has hit its cap and stopped growing (log truncation or the
+// in-memory rolling buffer), so wait guidance can avoid reading a capped 0
+// delta as "no progress".
+func (t *bgTask) outputProgressLocked() (size int64, capped bool, capBytes int64) {
 	if t.logPath != "" {
-		return t.logSize
+		limit := t.logMax
+		if limit <= 0 {
+			limit = bgLogMaxBytes
+		}
+		return t.logSize, t.logFull, limit
 	}
-	return int64(len(t.buf))
+	return int64(len(t.buf)), t.bufCap, maxBGOutputBytes
 }
 
 // ForegroundResult reports how a foreground command finished. Handoff marks the
@@ -563,6 +578,8 @@ type bgWaitProgress struct {
 	Streak     int
 	DeltaBytes int64
 	TotalBytes int64
+	Capped     bool
+	CapBytes   int64
 }
 
 func (m *TaskManager) waitProgress(id string) bgWaitProgress {
@@ -577,10 +594,13 @@ func (m *TaskManager) waitProgress(id string) bgWaitProgress {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	total, capped, capBytes := t.outputProgressLocked()
 	return bgWaitProgress{
 		Streak:     t.waitStreak,
 		DeltaBytes: t.waitDelta,
-		TotalBytes: t.outputSizeLocked(),
+		TotalBytes: total,
+		Capped:     capped,
+		CapBytes:   capBytes,
 	}
 }
 
@@ -830,13 +850,17 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 				} else {
 					prog := guard.Tasks.waitProgress(id)
 					if prog.Streak >= 2 {
-						change := "本次等待无新增输出（0 字节）"
+						change := "自上次等待超时后无新增输出（0 字节）"
 						if prog.DeltaBytes > 0 {
-							change = fmt.Sprintf("本次等待新增输出 %d 字节", prog.DeltaBytes)
+							change = fmt.Sprintf("自上次等待超时后新增输出 %d 字节", prog.DeltaBytes)
+						}
+						capNote := ""
+						if prog.Capped {
+							capNote = fmt.Sprintf("；注意：任务输出已达 %d 字节上限并被截断，增量与累计字节可能停滞，不能仅凭无增量判定卡死", prog.CapBytes)
 						}
 						waitNote = fmt.Sprintf(
-							"[已等待 %dms，任务 %s 仍在运行（连续第 %d 次等待未结束）]\n[等待建议] 输出变化：%s（累计 %d 字节）。请对比两次等待的输出增量：若有新增输出说明任务仍在推进，可按退避策略延长 timeout_ms（建议 2 倍退避，上限 %dms）后再次等待；若无新增输出，检查命令是否卡在交互提示或死锁，必要时 kill_task 并调整命令，或先处理其他工作，避免持续空转轮询。\n",
-							waitMS, info.ID, prog.Streak, change, prog.TotalBytes, bgWaitMaxMS,
+							"[已等待 %dms，任务 %s 仍在运行（连续第 %d 次等待未结束）]\n[等待建议] 输出变化：%s（累计 %d 字节，增量为距上次等待超时以来的变化%s）。请对比两次等待的输出增量：若有新增输出说明任务仍在推进，可按退避策略延长 timeout_ms（建议 2 倍退避，上限 %dms）后再次等待；若无新增输出，检查命令是否卡在交互提示或死锁，必要时 kill_task 并调整命令，或先处理其他工作，避免持续空转轮询。\n",
+							waitMS, info.ID, prog.Streak, change, prog.TotalBytes, capNote, bgWaitMaxMS,
 						)
 					} else {
 						waitNote = fmt.Sprintf("[已等待 %dms，任务 %s 仍在运行；可再次调用 task_output(id=%q, timeout_ms=%d)，或先处理其他工作]\n", waitMS, info.ID, info.ID, bgWaitMaxMS)
