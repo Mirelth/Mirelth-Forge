@@ -15,7 +15,7 @@
 
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
-| [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) | 计划 + 状态 | v1.1 深度演进路线图（6 主线 × 3 阶段 20 项）；第七节为 2026-12-18 实施状态与验收附录（离线完成项、live-blocked 项与发版前剩余步骤） |
+| [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) | 计划 + 状态 | v1.1 深度演进路线图（6 主线 × 3 阶段 19 项）；第七节为 2026-12-18 实施状态与验收附录（离线完成项、live-blocked 项与发版前剩余步骤） |
 | [v1.1.0-offline-verification.md](v1.1.0-offline-verification.md) | 待补（并行任务） | v1.1 离线验证汇总，由并行任务产出；若合并时尚未落地则待补 |
 
 ## Terminal-Bench 2.0（Harbor）
