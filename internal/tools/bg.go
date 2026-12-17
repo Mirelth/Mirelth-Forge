@@ -91,6 +91,12 @@ type bgTask struct {
 	buf     []byte
 	notify  bool
 	done    chan struct{}
+	// waitStreak counts consecutive blocking waits that timed out while the
+	// task kept running; waitBaseline is the output size observed at the
+	// previous timed-out wait so waitDelta reports growth between waits.
+	waitStreak   int
+	waitBaseline int64
+	waitDelta    int64
 }
 
 func (t *bgTask) appendOutput(chunk []byte) {
@@ -182,6 +188,13 @@ func (t *bgTask) closeLogLocked() {
 		_ = t.logFile.Close()
 		t.logFile = nil
 	}
+}
+
+func (t *bgTask) outputSizeLocked() int64 {
+	if t.logPath != "" {
+		return t.logSize
+	}
+	return int64(len(t.buf))
 }
 
 // ForegroundResult reports how a foreground command finished. Handoff marks the
@@ -521,13 +534,54 @@ func (m *TaskManager) Wait(ctx context.Context, id string, timeout time.Duration
 	defer timer.Stop()
 	select {
 	case <-t.done:
-		info, _ := t.snapshot()
+		t.mu.Lock()
+		info := t.info
+		t.waitStreak = 0
+		t.mu.Unlock()
 		return info, true, nil
 	case <-timer.C:
 	case <-ctx.Done():
 	}
-	info, _ := t.snapshot()
-	return info, info.Status != BGStatusRunning, nil
+	t.mu.Lock()
+	info := t.info
+	if info.Status == BGStatusRunning {
+		t.waitStreak++
+		size := t.outputSizeLocked()
+		t.waitDelta = size - t.waitBaseline
+		t.waitBaseline = size
+		t.mu.Unlock()
+		return info, false, nil
+	}
+	t.waitStreak = 0
+	t.mu.Unlock()
+	return info, true, nil
+}
+
+// bgWaitProgress exposes how many consecutive waits timed out for a task and
+// how much output arrived since the previous timed-out wait.
+type bgWaitProgress struct {
+	Streak     int
+	DeltaBytes int64
+	TotalBytes int64
+}
+
+func (m *TaskManager) waitProgress(id string) bgWaitProgress {
+	if m == nil {
+		return bgWaitProgress{}
+	}
+	m.mu.Lock()
+	t := m.tasks[strings.TrimSpace(id)]
+	m.mu.Unlock()
+	if t == nil {
+		return bgWaitProgress{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return bgWaitProgress{
+		Streak:     t.waitStreak,
+		DeltaBytes: t.waitDelta,
+		TotalBytes: t.outputSizeLocked(),
+	}
 }
 
 func (m *TaskManager) List() []BGTaskInfo {
@@ -721,8 +775,8 @@ func readFileTail(path string, maxBytes int) string {
 }
 
 const (
-	bgWaitDefaultMS = 30_000
-	bgWaitMaxMS     = 60_000
+	bgWaitDefaultMS = 60_000
+	bgWaitMaxMS     = 180_000
 	bgWaitMinMS     = 50
 )
 
@@ -743,13 +797,13 @@ func clampBGWaitMS(ms int) int {
 func newTaskOutputTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "task_output",
-		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。长任务可传 wait=true 阻塞等待完成（timeout_ms 毫秒，默认 30000，最长 60000），任务结束立即返回，避免反复 sleep 轮询。",
+		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。传入 id 时默认阻塞等待任务结束（timeout_ms 毫秒，默认 60000，最长 180000），任务结束立即返回；显式传 wait=false 可立即查看当前输出；连续等待仍未结束时会给出输出增量与退避建议，避免反复 sleep 轮询。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"id":{"type":"string","description":"后台任务 ID（如 bg-1）"},
 			"tail":{"type":"integer","description":"返回末尾行数（默认 80）"},
-			"wait":{"type":"boolean","description":"为 true 时阻塞等待任务结束或超时（默认 false）"},
-			"timeout_ms":{"type":"integer","description":"阻塞等待上限（毫秒，默认 30000，最大 60000）；传入大于 0 的值等价于开启 wait"}
+			"wait":{"type":"boolean","description":"传 id 时默认 true（阻塞等待任务结束或超时）；显式传 false 立即返回当前状态与输出"},
+			"timeout_ms":{"type":"integer","description":"阻塞等待上限（毫秒，默认 60000，最大 180000）"}
 		}}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			if guard == nil || guard.Tasks == nil {
@@ -759,9 +813,13 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 			if strings.TrimSpace(id) == "" {
 				return synth.NewToolResult(guard.Tasks.RenderSummary()), nil
 			}
+			wait := true
+			if _, ok := args["wait"]; ok {
+				wait = boolArg(args, "wait")
+			}
 			waitNote := ""
-			timeoutMS := intArg(args, "timeout_ms", 0)
-			if boolArg(args, "wait") || timeoutMS > 0 {
+			if wait {
+				timeoutMS := intArg(args, "timeout_ms", 0)
 				waitMS := clampBGWaitMS(timeoutMS)
 				info, finished, werr := guard.Tasks.Wait(ctx, id, time.Duration(waitMS)*time.Millisecond)
 				if werr != nil {
@@ -770,7 +828,19 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 				if finished {
 					waitNote = fmt.Sprintf("[等待完成：任务 %s 已结束（exit=%d）]\n", info.ID, info.ExitCode)
 				} else {
-					waitNote = fmt.Sprintf("[已等待 %dms，任务 %s 仍在运行；可再次调用 task_output(id=%q, wait=true, timeout_ms=%d)，或先处理其他工作]\n", waitMS, info.ID, info.ID, bgWaitMaxMS)
+					prog := guard.Tasks.waitProgress(id)
+					if prog.Streak >= 2 {
+						change := "本次等待无新增输出（0 字节）"
+						if prog.DeltaBytes > 0 {
+							change = fmt.Sprintf("本次等待新增输出 %d 字节", prog.DeltaBytes)
+						}
+						waitNote = fmt.Sprintf(
+							"[已等待 %dms，任务 %s 仍在运行（连续第 %d 次等待未结束）]\n[等待建议] 输出变化：%s（累计 %d 字节）。请对比两次等待的输出增量：若有新增输出说明任务仍在推进，可按退避策略延长 timeout_ms（建议 2 倍退避，上限 %dms）后再次等待；若无新增输出，检查命令是否卡在交互提示或死锁，必要时 kill_task 并调整命令，或先处理其他工作，避免持续空转轮询。\n",
+							waitMS, info.ID, prog.Streak, change, prog.TotalBytes, bgWaitMaxMS,
+						)
+					} else {
+						waitNote = fmt.Sprintf("[已等待 %dms，任务 %s 仍在运行；可再次调用 task_output(id=%q, timeout_ms=%d)，或先处理其他工作]\n", waitMS, info.ID, info.ID, bgWaitMaxMS)
+					}
 				}
 			}
 			tail := intArg(args, "tail", 80)

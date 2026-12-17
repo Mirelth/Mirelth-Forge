@@ -9,17 +9,41 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
-// shellPersistEnv opts into session-level shell working-directory persistence.
-// It is off by default so every bash call stays stateless unless the user (or
-// an evaluation harness) explicitly enables it.
+// shellPersistEnv overrides session-level shell working-directory persistence.
+// Headless/non-interactive runs (Harbor/eval harnesses, piped prompts, RPC/ACP
+// servers) enable it by default to avoid `cd ... &&` fragmented calls; an
+// interactive terminal keeps the stateless default. 1/true/yes/on and
+// 0/false/no/off always win over the mode default.
 const shellPersistEnv = "FORGE_SHELL_PERSIST"
 
+// shellPersistHeadlessMarkerEnv is exported into Harbor's container
+// environment (eval/harbor/forge_agent.py), so its presence identifies an
+// evaluation run even when stdin happens to look interactive.
+const shellPersistHeadlessMarkerEnv = "FORGE_USAGE_JSON"
+
 func shellPersistEnabled() bool {
+	return shellPersistEnabledFor(shellPersistHeadlessProcess())
+}
+
+func shellPersistEnabledFor(headless bool) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(shellPersistEnv))) {
 	case "1", "true", "yes", "on":
 		return true
+	case "0", "false", "no", "off":
+		return false
 	}
-	return false
+	return headless
+}
+
+func shellPersistHeadlessProcess() bool {
+	if strings.TrimSpace(os.Getenv(shellPersistHeadlessMarkerEnv)) != "" {
+		return true
+	}
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return true
+	}
+	return fi.Mode()&os.ModeCharDevice == 0
 }
 
 func shellSupportsCwdPersist(spec shellSpec) bool {
