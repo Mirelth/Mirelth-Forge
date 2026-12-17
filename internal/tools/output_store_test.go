@@ -115,6 +115,35 @@ func TestGovernToolOutputKeepsTailError(t *testing.T) {
 	}
 }
 
+func TestEnsureSavedReusesInlineIDAndSavesNew(t *testing.T) {
+	store := NewOutputStore(t.TempDir())
+	if got := InlineOutputID("plain output"); got != "" {
+		t.Fatalf("InlineOutputID on plain text = %q, want empty", got)
+	}
+	inline := `[提示：完整输出已落盘 id="out-7"]`
+	if got := InlineOutputID(inline); got != "out-7" {
+		t.Fatalf("InlineOutputID = %q, want out-7", got)
+	}
+	if got := store.EnsureSaved("bash", inline); got != "out-7" {
+		t.Fatalf("EnsureSaved reused inline id = %q, want out-7", got)
+	}
+	if len(store.SnapshotFiles()) != 0 {
+		t.Fatal("EnsureSaved should not spill again when an inline id exists")
+	}
+	id := store.EnsureSaved("bash", "full output body")
+	if id != "out-1" {
+		t.Fatalf("EnsureSaved new id = %q, want out-1", id)
+	}
+	page, err := store.Read(id, 1, 10, "")
+	if err != nil || !strings.Contains(page, "full output body") {
+		t.Fatalf("saved output not readable: err=%v page=%q", err, page)
+	}
+	var nilStore *OutputStore
+	if got := nilStore.EnsureSaved("bash", "x"); got != "" {
+		t.Fatalf("nil store EnsureSaved = %q, want empty", got)
+	}
+}
+
 func bigBashOutputCommand() string {
 	const padding = "0123456789012345678901234567890123456789"
 	switch currentShell().Kind {

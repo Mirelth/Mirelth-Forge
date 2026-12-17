@@ -82,6 +82,33 @@ func (s *OutputStore) RestoreFiles(files map[string]string) {
 	}
 }
 
+var inlineOutputIDRe = regexp.MustCompile(`id="(out-[A-Za-z0-9_-]+)"`)
+
+// InlineOutputID returns the OutputStore id referenced by a tool preview, if any.
+func InlineOutputID(text string) string {
+	if m := inlineOutputIDRe.FindStringSubmatch(text); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// EnsureSaved returns the id already embedded in text, or stores text in the
+// OutputStore and returns the newly assigned id. It returns "" when the store
+// is unavailable or the write fails.
+func (s *OutputStore) EnsureSaved(toolName, text string) string {
+	if id := InlineOutputID(text); id != "" {
+		return id
+	}
+	if s == nil {
+		return ""
+	}
+	id, _, err := s.Save(toolName, text)
+	if err != nil {
+		return ""
+	}
+	return id
+}
+
 func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 	if s == nil {
 		return "", len(fullText), fmt.Errorf("未启用工具输出存储")
