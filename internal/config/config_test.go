@@ -618,3 +618,77 @@ func TestSaveNonSensitiveDoesNotPinDefaultProfile(t *testing.T) {
 		t.Fatalf("explicit profile should round-trip, got %q", got)
 	}
 }
+
+func TestAutoVerifyConfigResolutionAndPersistence(t *testing.T) {
+	t.Setenv("FORGE_VERIFY", "")
+	t.Setenv("FORGE_AUTO_VERIFY", "")
+	dir := t.TempDir()
+
+	if got := NormalizeVerifyMode("OFF"); got != VerifyOff {
+		t.Fatalf("NormalizeVerifyMode(OFF) = %q", got)
+	}
+	if got := NormalizeVerifyMode("always"); got != VerifyAlways {
+		t.Fatalf("NormalizeVerifyMode(always) = %q", got)
+	}
+	if got := NormalizeVerifyMode("bogus"); got != "" {
+		t.Fatalf("NormalizeVerifyMode(bogus) = %q, want empty", got)
+	}
+
+	// Default is the conservative "auto" mode.
+	cfg := Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if cfg.AutoVerify != VerifyAuto {
+		t.Fatalf("default AutoVerify = %q, want %q", cfg.AutoVerify, VerifyAuto)
+	}
+
+	// config.json autoVerify is honored (snake_case alias also accepted).
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"autoVerify":"always"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if cfg.AutoVerify != VerifyAlways {
+		t.Fatalf("file AutoVerify = %q, want always", cfg.AutoVerify)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"auto_verify":"off"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if cfg.AutoVerify != VerifyOff {
+		t.Fatalf("snake_case file AutoVerify = %q, want off", cfg.AutoVerify)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"autoVerify":"always"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Environment overrides config.json, and CLI override wins over env.
+	t.Setenv("FORGE_VERIFY", "off")
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if cfg.AutoVerify != VerifyOff {
+		t.Fatalf("env AutoVerify = %q, want off", cfg.AutoVerify)
+	}
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir, AutoVerify: "always"})
+	if cfg.AutoVerify != VerifyAlways {
+		t.Fatalf("override AutoVerify = %q, want always", cfg.AutoVerify)
+	}
+	// Invalid overrides are ignored rather than clearing the mode.
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir, AutoVerify: "bogus"})
+	if cfg.AutoVerify != VerifyOff {
+		t.Fatalf("invalid override AutoVerify = %q, want env value off", cfg.AutoVerify)
+	}
+
+	// SaveNonSensitive persists normalized autoVerify.
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"autoVerify": "off"`) {
+		t.Fatalf("config.json missing autoVerify:\n%s", raw)
+	}
+	t.Setenv("FORGE_VERIFY", "")
+	cfg = Load(Overrides{Provider: "demo", DataDir: dir, Cwd: dir})
+	if cfg.AutoVerify != VerifyOff {
+		t.Fatalf("reloaded AutoVerify = %q, want off", cfg.AutoVerify)
+	}
+}

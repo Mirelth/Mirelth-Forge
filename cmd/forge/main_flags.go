@@ -51,6 +51,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --tool-profile <档位>    full（默认）| coding | headless | desktop；headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
+  --verify <模式>          交卷前独立验收：off | auto（默认，仅文件修改且工具调用≥5）| always（亦可 FORGE_AUTO_VERIFY）
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
   --setup                  启动全屏 TUI 并立即打开环境配置向导
   --cwd <目录>             工作目录（文件沙箱根目录）
@@ -412,6 +413,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.GoalContinuations, i = n, ni
+		case "--verify":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			mode := config.NormalizeVerifyMode(v)
+			if mode == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --verify: %s（支持 off / auto / always）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.AutoVerify, i = mode, ni
 		case "--max-turns":
 			v, ni, err := take(i, arg)
 			if err != nil {

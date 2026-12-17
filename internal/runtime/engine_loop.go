@@ -217,6 +217,9 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	if verifyStateFromContext(ctx) == nil {
+		ctx = withVerifyState(ctx, &verifyLoopState{})
+	}
 	e.promptGuardState(e.Cfg.MaxTurns).reset(e.Cfg.MaxTurns)
 	turnMode := e.Cfg.Mode
 	if e.goalDepth == 0 {
@@ -560,6 +563,9 @@ func (e *Engine) RunTurn(
 		out.SnapshotID = cont.SnapshotID
 		out.Truncated = cont.Truncated
 		out.Reason = cont.Reason
+	}
+	if st := verifyStateFromContext(ctx); st != nil && e.goalDepth == 0 && st.reworkDepth == 0 {
+		out = e.maybeRunIndependentVerifier(ctx, userInput, out, onToken, onThought, onTool)
 	}
 	return out, nil
 }
