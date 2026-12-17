@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"regexp"
 	"strings"
@@ -422,10 +423,16 @@ func handoffPatchPaths(patch string) []string {
 }
 
 var (
-	handoffRunCodeWriteDqRe = regexp.MustCompile(`(?s)tools\.(write_file|edit_file)\s*\(\s*\{[^}]*?\b(path|file_path|filePath)\s*:\s*"([^"\n]+)"`)
-	handoffRunCodeWriteSqRe = regexp.MustCompile(`(?s)tools\.(write_file|edit_file)\s*\(\s*\{[^}]*?\b(path|file_path|filePath)\s*:\s*'([^'\n]+)'`)
-	handoffRunCodeBashDqRe  = regexp.MustCompile(`(?s)tools\.bash\s*\(\s*\{[^}]*?\bcommand\s*:\s*"((\\.|[^"\\\n])*)"`)
-	handoffRunCodeBashSqRe  = regexp.MustCompile(`(?s)tools\.bash\s*\(\s*\{[^}]*?\bcommand\s*:\s*'([^'\n]*)'`)
+	handoffRunCodeWriteDqRe  = regexp.MustCompile(`(?s)tools\.(write_file|edit_file)\s*\(\s*\{[^}]*?\b(path|file_path|filePath)\s*:\s*"([^"\n]+)"`)
+	handoffRunCodeWriteSqRe  = regexp.MustCompile(`(?s)tools\.(write_file|edit_file)\s*\(\s*\{[^}]*?\b(path|file_path|filePath)\s*:\s*'([^'\n]+)'`)
+	handoffRunCodeBashDqRe   = regexp.MustCompile(`(?s)tools\.bash\s*\(\s*\{[^}]*?\bcommand\s*:\s*"((\\.|[^"\\\n])*)"`)
+	handoffRunCodeBashSqRe   = regexp.MustCompile(`(?s)tools\.bash\s*\(\s*\{[^}]*?\bcommand\s*:\s*'([^'\n]*)'`)
+	handoffPythonOpenDqRe    = regexp.MustCompile(`(?s)\bopen\s*\(\s*"([^"\n]+)"\s*,\s*"[^"]*[wax+][^"]*"`)
+	handoffPythonOpenSqRe    = regexp.MustCompile(`(?s)\bopen\s*\(\s*'([^'\n]+)'\s*,\s*'[^']*[wax+][^']*'`)
+	handoffPythonOpenModeRe  = regexp.MustCompile(`(?s)\bopen\s*\(\s*["']([^"'\n]+)["']\s*,\s*mode\s*=\s*["'][^"']*[wax+][^"']*["']`)
+	handoffPythonPathWriteRe = regexp.MustCompile(`(?s)\bPath\s*\(\s*["']([^"'\n]+)["']\s*\)\s*\.\s*write_(text|bytes)\s*\(`)
+	handoffNodeWriteRe       = regexp.MustCompile(`(?s)\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink)\s*\(\s*["']([^"'\n]+)["']`)
+	handoffNodeTransferRe    = regexp.MustCompile(`(?s)\b(renameSync|rename|copyFileSync|copyFile)\s*\(\s*["'][^"'\n]+["']\s*,\s*["']([^"'\n]+)["']`)
 )
 
 func handoffUnescapeJS(s string) string {
@@ -437,27 +444,43 @@ func handoffUnescapeJS(s string) string {
 	return s
 }
 
+func handoffAppendMatches(dst []string, re *regexp.Regexp, src string, group int) []string {
+	for _, m := range re.FindAllStringSubmatch(src, -1) {
+		if group < len(m) && strings.TrimSpace(m[group]) != "" {
+			dst = append(dst, m[group])
+		}
+	}
+	return dst
+}
+
 func handoffRunCodeModifiedTargets(lang, code string) []string {
+	return handoffRunCodeModifiedTargetsIn("", lang, code)
+}
+
+func handoffRunCodeModifiedTargetsIn(cwd, lang, code string) []string {
 	if strings.TrimSpace(code) == "" {
 		return nil
 	}
 	var out []string
 	switch strings.ToLower(strings.TrimSpace(lang)) {
-	case "", "javascript", "js", "typescript", "ts":
-		for _, m := range handoffRunCodeWriteDqRe.FindAllStringSubmatch(code, -1) {
-			out = append(out, m[3])
-		}
-		for _, m := range handoffRunCodeWriteSqRe.FindAllStringSubmatch(code, -1) {
-			out = append(out, m[3])
-		}
+	case "", "javascript", "js", "typescript", "ts", "node", "nodejs":
+		out = handoffAppendMatches(out, handoffRunCodeWriteDqRe, code, 3)
+		out = handoffAppendMatches(out, handoffRunCodeWriteSqRe, code, 3)
+		out = handoffAppendMatches(out, handoffNodeWriteRe, code, 2)
+		out = handoffAppendMatches(out, handoffNodeTransferRe, code, 2)
 		for _, m := range handoffRunCodeBashDqRe.FindAllStringSubmatch(code, -1) {
-			out = append(out, handoffBashModifiedTargets(handoffUnescapeJS(m[1]))...)
+			out = append(out, handoffBashModifiedTargetsIn(cwd, handoffUnescapeJS(m[1]))...)
 		}
 		for _, m := range handoffRunCodeBashSqRe.FindAllStringSubmatch(code, -1) {
-			out = append(out, handoffBashModifiedTargets(m[1])...)
+			out = append(out, handoffBashModifiedTargetsIn(cwd, m[1])...)
 		}
+	case "python", "py", "python3":
+		out = handoffAppendMatches(out, handoffPythonOpenDqRe, code, 1)
+		out = handoffAppendMatches(out, handoffPythonOpenSqRe, code, 1)
+		out = handoffAppendMatches(out, handoffPythonOpenModeRe, code, 1)
+		out = handoffAppendMatches(out, handoffPythonPathWriteRe, code, 1)
 	case "bash", "sh", "shell":
-		out = append(out, handoffBashModifiedTargets(code)...)
+		out = append(out, handoffBashModifiedTargetsIn(cwd, code)...)
 	}
 	return out
 }
@@ -663,20 +686,179 @@ func handoffBaseCommand(tok string) string {
 	return strings.TrimSuffix(tok, ".exe")
 }
 
-func handoffNonOptionTokens(toks []string) []string {
+// handoffCommandArgs returns positional arguments while skipping options and
+// the separate values consumed by options listed in valueOpts (for example
+// `truncate -s 0 file` or `touch -d <date> file`).
+func handoffCommandArgs(toks []string, valueOpts map[string]bool) []string {
 	var out []string
 	afterDash := false
-	for _, t := range toks {
-		if !afterDash && t == "--" {
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if afterDash {
+			out = append(out, t)
+			continue
+		}
+		if t == "--" {
 			afterDash = true
 			continue
 		}
-		if !afterDash && strings.HasPrefix(t, "-") && t != "-" {
+		if strings.HasPrefix(t, "-") && t != "-" {
+			if valueOpts != nil && valueOpts[t] {
+				i++
+			}
 			continue
 		}
 		out = append(out, t)
 	}
 	return out
+}
+
+func handoffHasShortFlag(args []string, flag byte) bool {
+	for _, tok := range args {
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "--") || !strings.HasPrefix(tok, "-") || len(tok) < 2 {
+			continue
+		}
+		for i := 1; i < len(tok); i++ {
+			if tok[i] == flag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func handoffPatchFilePaths(cwd, patchPath string) []string {
+	if strings.TrimSpace(cwd) == "" || strings.TrimSpace(patchPath) == "" || patchPath == "-" {
+		return nil
+	}
+	abs, err := security.ResolveWithin(cwd, patchPath)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() || info.Size() > 256*1024 {
+		return nil
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return nil
+	}
+	return handoffPatchPaths(string(data))
+}
+
+func handoffGitSubcommand(args []string) (string, []string, bool) {
+	for i := 0; i < len(args); i++ {
+		t := args[i]
+		if t == "--" {
+			continue
+		}
+		if strings.HasPrefix(t, "-") {
+			switch t {
+			case "-C", "-c", "--git-dir", "--work-tree", "--namespace":
+				i++
+			}
+			continue
+		}
+		return t, args[i+1:], true
+	}
+	return "", nil, false
+}
+
+func handoffGitApplyTargets(cwd string, args []string) []string {
+	for _, t := range args {
+		switch t {
+		case "--check", "--stat", "--numstat", "--summary", "--name-only", "--name-status", "--shortstat", "--verify":
+			return nil
+		}
+	}
+	valueOpts := map[string]bool{
+		"-p": true, "--strip": true, "--directory": true, "--exclude": true, "--include": true, "--whitespace": true,
+	}
+	files := handoffCommandArgs(args, valueOpts)
+	var out []string
+	for _, f := range files {
+		out = append(out, handoffPatchFilePaths(cwd, f)...)
+	}
+	return out
+}
+
+func handoffGoModifiedTargets(toks []string) []string {
+	for i := 1; i < len(toks); i++ {
+		if toks[i] == "mod" && i+1 < len(toks) && toks[i+1] == "tidy" {
+			return []string{"go.mod", "go.sum"}
+		}
+		if toks[i] == "get" {
+			return []string{"go.mod", "go.sum"}
+		}
+		if toks[i] == "work" && i+1 < len(toks) && toks[i+1] == "sync" {
+			return []string{"go.work", "go.work.sum"}
+		}
+	}
+	return nil
+}
+
+func handoffContactSedTargets(args []string) []string {
+	return handoffSedTargets(args)
+}
+
+func handoffPerlTargets(args []string) []string {
+	inPlace := false
+	scriptNext := false
+	scriptConsumed := false
+	var files []string
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "" {
+			continue
+		}
+		if tok == "--" {
+			files = append(files, args[i+1:]...)
+			break
+		}
+		if scriptNext {
+			scriptNext = false
+			scriptConsumed = true
+			continue
+		}
+		if tok == "-e" || tok == "-E" {
+			scriptNext = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			if strings.HasPrefix(tok, "--in-place") {
+				inPlace = true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			flags := tok[1:]
+			for idx := 0; idx < len(flags); idx++ {
+				switch flags[idx] {
+				case 'i':
+					inPlace = true
+				case 'e', 'E':
+					scriptNext = true
+				case 'I', 'M', 'm':
+					if idx == len(flags)-1 {
+						i++
+					}
+				}
+			}
+			continue
+		}
+		if !scriptConsumed {
+			scriptConsumed = true
+			continue
+		}
+		files = append(files, tok)
+	}
+	if !inPlace {
+		return nil
+	}
+	return files
 }
 
 func handoffSedTargets(args []string) []string {
@@ -730,8 +912,13 @@ func handoffSedTargets(args []string) []string {
 }
 
 // handoffBashModifiedTargets extracts file paths that common mutating shell
-// commands touch (redirections, sed -i, tee, cp/mv/install, touch/rm/truncate).
+// commands touch (redirections, sed/perl -i, gofmt/goimports -w, git apply, go
+// mod tidy/get, tee, cp/mv/install, touch/rm/truncate).
 func handoffBashModifiedTargets(cmd string) []string {
+	return handoffBashModifiedTargetsIn("", cmd)
+}
+
+func handoffBashModifiedTargetsIn(cwd, cmd string) []string {
 	if strings.TrimSpace(cmd) == "" {
 		return nil
 	}
@@ -763,18 +950,50 @@ func handoffBashModifiedTargets(cmd string) []string {
 			for _, f := range handoffSedTargets(toks[1:]) {
 				add(f)
 			}
+		case "perl":
+			for _, f := range handoffPerlTargets(toks[1:]) {
+				add(f)
+			}
+		case "gofmt", "goimports":
+			if handoffHasShortFlag(toks[1:], 'w') {
+				valueOpts := map[string]bool{"-r": true, "--rewrite": true, "-local": true, "-srcdir": true}
+				for _, t := range handoffCommandArgs(toks[1:], valueOpts) {
+					add(t)
+				}
+			}
 		case "tee":
-			for _, t := range handoffNonOptionTokens(toks[1:]) {
+			for _, t := range handoffCommandArgs(toks[1:], nil) {
 				add(t)
 			}
 		case "cp", "mv", "install":
-			args := handoffNonOptionTokens(toks[1:])
+			valueOpts := map[string]bool{"-t": true, "--target-directory": true, "-S": true, "--suffix": true}
+			args := handoffCommandArgs(toks[1:], valueOpts)
 			if len(args) >= 1 {
 				add(args[len(args)-1])
 			}
-		case "touch", "rm", "truncate":
-			for _, t := range handoffNonOptionTokens(toks[1:]) {
+		case "touch":
+			valueOpts := map[string]bool{"-d": true, "--date": true, "-r": true, "--reference": true, "-t": true}
+			for _, t := range handoffCommandArgs(toks[1:], valueOpts) {
 				add(t)
+			}
+		case "truncate":
+			valueOpts := map[string]bool{"-s": true, "--size": true, "-r": true, "--reference": true}
+			for _, t := range handoffCommandArgs(toks[1:], valueOpts) {
+				add(t)
+			}
+		case "rm":
+			for _, t := range handoffCommandArgs(toks[1:], nil) {
+				add(t)
+			}
+		case "git":
+			if sub, rest, ok := handoffGitSubcommand(toks[1:]); ok && sub == "apply" {
+				for _, p := range handoffGitApplyTargets(cwd, rest) {
+					add(p)
+				}
+			}
+		case "go":
+			for _, p := range handoffGoModifiedTargets(toks) {
+				add(p)
 			}
 		}
 	}
@@ -782,6 +1001,10 @@ func handoffBashModifiedTargets(cmd string) []string {
 }
 
 func handoffModifiedTargets(name, rawArgs string) []string {
+	return handoffModifiedTargetsIn("", name, rawArgs)
+}
+
+func handoffModifiedTargetsIn(cwd, name, rawArgs string) []string {
 	var out []string
 	var args map[string]any
 	if json.Unmarshal([]byte(rawArgs), &args) != nil {
@@ -790,12 +1013,12 @@ func handoffModifiedTargets(name, rawArgs string) []string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "bash":
 		if cmd, _ := args["command"].(string); strings.TrimSpace(cmd) != "" {
-			out = append(out, handoffBashModifiedTargets(cmd)...)
+			out = append(out, handoffBashModifiedTargetsIn(cwd, cmd)...)
 		}
 	case "run_code":
 		code, _ := args["code"].(string)
 		lang, _ := args["language"].(string)
-		out = append(out, handoffRunCodeModifiedTargets(lang, code)...)
+		out = append(out, handoffRunCodeModifiedTargetsIn(cwd, lang, code)...)
 	}
 	for _, key := range []string{"path", "file_path", "filePath", "file", "target_file", "from", "to"} {
 		if v, ok := args[key].(string); ok && strings.TrimSpace(v) != "" {
@@ -962,15 +1185,54 @@ func handoffGoalBody(targetGoal, sessionGoal string, maxBytes int) string {
 	return handoffTruncateBytes(handoffRedact(body), maxBytes)
 }
 
-func handoffFilesBody(files []string, maxBytes int) string {
+func handoffFilesBody(files []string, mutatingSuccess, unresolved, maxBytes int) string {
 	if len(files) == 0 {
+		if unresolved > 0 || mutatingSuccess > 0 {
+			n := unresolved
+			if n <= 0 {
+				n = mutatingSuccess
+			}
+			msg := fmt.Sprintf("- 本回合有 %d 次 write/bash/run_code 成功调用但未能从参数解析出文件路径，请先核对工作区现状/已修改文件", n)
+			return handoffTruncateBytes(msg, maxBytes)
+		}
 		return handoffTruncateBytes("- （本回合尚未记录到成功的文件修改）", maxBytes)
 	}
 	lines := make([]string, 0, len(files))
 	for _, f := range files {
 		lines = append(lines, "- `"+f+"`")
 	}
-	return fitHandoffLines(lines, maxBytes, "- 另有 %d 个文件未列出（摘要字节上限）")
+	caveat := ""
+	if unresolved > 0 {
+		caveat = fmt.Sprintf("- 本回合另有 %d 次 write/bash/run_code 成功调用未能从参数解析出文件路径，请先核对工作区现状/已修改文件", unresolved)
+	}
+	bodyMax := maxBytes
+	if caveat != "" {
+		caveat = handoffTruncateBytes(caveat, maxBytes)
+		bodyMax = maxBytes - len(caveat) - 1
+		if bodyMax < 120 {
+			bodyMax = maxBytes / 3
+			caveatBudget := maxBytes - bodyMax - 1
+			if caveatBudget < 0 {
+				caveatBudget = 0
+			}
+			caveat = handoffTruncateBytes(caveat, caveatBudget)
+			bodyMax = maxBytes - len(caveat) - 1
+			if bodyMax < 0 {
+				bodyMax = 0
+			}
+		}
+	}
+	body := fitHandoffLines(lines, bodyMax, "- 另有 %d 个文件未列出（摘要字节上限）")
+	if caveat != "" {
+		if body != "" {
+			body += "\n"
+		}
+		body += caveat
+	}
+	if len(body) > maxBytes {
+		body = handoffTruncateBytes(body, maxBytes)
+	}
+	return body
 }
 
 func buildHandoffFactsBody(observations []turnToolObservation, narration string, budget int) string {
@@ -1044,24 +1306,38 @@ func (e *Engine) buildTurnHandoffSummary(goal string, hs *turnHandoffState, hand
 		targetGoal = "继续完成当前任务"
 	}
 
+	cwd := ""
+	if e != nil {
+		cwd = strings.TrimSpace(e.Cfg.Cwd)
+	}
 	var files []string
 	seenFiles := map[string]bool{}
+	mutatingSuccess, unresolvedMutations := 0, 0
 	for _, o := range observations {
 		if !o.Completed || o.IsError || !handoffCanMutateWorkspace(o.Name) {
 			continue
 		}
-		for _, target := range handoffModifiedTargets(o.Name, o.Args) {
-			if target == "" || seenFiles[target] {
+		mutatingSuccess++
+		resolved := false
+		for _, target := range handoffModifiedTargetsIn(cwd, o.Name, o.Args) {
+			if target == "" {
+				continue
+			}
+			resolved = true
+			if seenFiles[target] {
 				continue
 			}
 			seenFiles[target] = true
 			files = append(files, target)
 		}
+		if !resolved {
+			unresolvedMutations++
+		}
 	}
 
 	title := fmt.Sprintf("回合检查点交接摘要（handoff %d/%d）", handoffIndex, maxTurnHandoffs)
 	goalBody := handoffGoalBody(targetGoal, sessionGoal, handoffGoalMaxBytes)
-	filesBody := handoffRedact(handoffFilesBody(files, handoffFilesMaxBytes))
+	filesBody := handoffRedact(handoffFilesBody(files, mutatingSuccess, unresolvedMutations, handoffFilesMaxBytes))
 	stepsBody := handoffRedact(fitHandoffLines(handoffRemainingSteps(e.handoffTodos()), handoffStepsMaxBytes, "- 另有 %d 条剩余步骤未列出（摘要字节上限）"))
 	if strings.TrimSpace(stepsBody) == "" {
 		stepsBody = "- 继续完成原始目标。"

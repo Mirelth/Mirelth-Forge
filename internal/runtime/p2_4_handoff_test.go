@@ -561,6 +561,148 @@ func TestHandoffModifiedFilesIncludeBashRunCodeAndNoSpacePatch(t *testing.T) {
 	}
 }
 
+// TestHandoffModifiedFilesRunCodePythonGofmtAndCaveat covers review r2: run_code
+// python/node writes, gofmt/goimports -w, perl -i, git apply, go mod tidy, no
+// bogus option values as paths, and the honest caveat when a successful
+// mutating call yields no parsed path (instead of the false "no modifications").
+func TestHandoffModifiedFilesRunCodePythonGofmtAndCaveat(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    string
+		want    []string
+		notWant []string
+	}{
+		{
+			name: "run_code",
+			args: `{"language":"python","code":"with open(\"py-edited.txt\", \"w\") as f:\n    f.write(\"x\")\nPath(\"py-path.txt\").write_text(\"y\")"}`,
+			want: []string{"py-edited.txt", "py-path.txt"},
+		},
+		{
+			name: "run_code",
+			args: `{"language":"python","code":"open('py-mode.txt', mode='a').write('z')"}`,
+			want: []string{"py-mode.txt"},
+		},
+		{
+			name: "run_code",
+			args: `{"language":"node","code":"const fs = require('fs'); fs.writeFileSync('node-edited.txt', 'x'); fs.renameSync('a.txt', 'node-renamed.txt');"}`,
+			want: []string{"node-edited.txt", "node-renamed.txt"},
+		},
+		{
+			name: "bash",
+			args: `{"command":"gofmt -w main.go pkg/util.go && goimports -w imp.go && perl -pi -e 's/a/b/' perl-edited.txt"}`,
+			want: []string{"main.go", "pkg/util.go", "imp.go", "perl-edited.txt"},
+		},
+		{
+			name:    "bash",
+			args:    `{"command":"truncate -s 0 trunc.txt && touch -d '2020-01-01' dated.txt"}`,
+			want:    []string{"trunc.txt", "dated.txt"},
+			notWant: []string{"0", "2020-01-01"},
+		},
+		{
+			name: "bash",
+			args: `{"command":"go mod tidy"}`,
+			want: []string{"go.mod", "go.sum"},
+		},
+	}
+	for _, tc := range cases {
+		got := handoffModifiedTargets(tc.name, tc.args)
+		set := map[string]bool{}
+		for _, p := range got {
+			set[p] = true
+		}
+		for _, want := range tc.want {
+			if !set[want] {
+				t.Fatalf("%s targets = %v, missing %q", tc.name, got, want)
+			}
+		}
+		for _, bad := range tc.notWant {
+			if set[bad] {
+				t.Fatalf("%s targets = %v, must not contain option value %q", tc.name, got, bad)
+			}
+		}
+	}
+
+	cwd := t.TempDir()
+	patch := "--- a/git-applied.txt\n+++ b/git-applied.txt\n@@ -1 +1 @@\n-a\n+b\n"
+	if err := os.WriteFile(filepath.Join(cwd, "changes.diff"), []byte(patch), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotApply := handoffModifiedTargetsIn(cwd, "bash", `{"command":"git apply changes.diff"}`)
+	foundApply := false
+	for _, p := range gotApply {
+		if p == "git-applied.txt" {
+			foundApply = true
+		}
+	}
+	if !foundApply {
+		t.Fatalf("git apply targets = %v, want git-applied.txt", gotApply)
+	}
+	if got := handoffModifiedTargetsIn(cwd, "bash", `{"command":"git apply --check changes.diff"}`); len(got) != 0 {
+		t.Fatalf("git apply --check targets = %v, want none", got)
+	}
+
+	hs := newTurnHandoffState()
+	addObs := func(name, args, result string) {
+		hs.observeToolCall(synth.StreamEvent{
+			Type:    synth.StreamEventToolCall,
+			Content: name,
+			Data:    &synth.ToolCall{ID: name, Name: name, Args: args},
+		})
+		hs.observeToolResult(synth.StreamEvent{Type: synth.StreamEventToolResult, Content: result})
+	}
+	addObs("run_code", `{"language":"python","code":"with open(\"py-edited.txt\", \"w\") as f:\n    f.write(\"x\")"}`, "ok")
+	addObs("bash", `{"command":"gofmt -w main.go"}`, "ok")
+	summary := (&Engine{}).buildTurnHandoffSummary("python 与 gofmt 修改", hs, 1)
+	for _, want := range []string{"py-edited.txt", "main.go"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q:\n%s", want, summary)
+		}
+	}
+	for _, bad := range []string{"本回合尚未记录到成功的文件修改", "未能从参数解析出文件路径"} {
+		if strings.Contains(summary, bad) {
+			t.Fatalf("summary unexpectedly contains %q:\n%s", bad, summary)
+		}
+	}
+
+	// A successful mutating call with no parseable target must produce the
+	// honest caveat, never the false "no modifications" placeholder.
+	hsUnknown := newTurnHandoffState()
+	hsUnknown.observeToolCall(synth.StreamEvent{
+		Type:    synth.StreamEventToolCall,
+		Content: "bash",
+		Data:    &synth.ToolCall{ID: "u1", Name: "bash", Args: `{"command":"python migrate.py"}`},
+	})
+	hsUnknown.observeToolResult(synth.StreamEvent{Type: synth.StreamEventToolResult, Content: "ok"})
+	caveatSummary := (&Engine{}).buildTurnHandoffSummary("未知脚本修改", hsUnknown, 1)
+	if strings.Contains(caveatSummary, "本回合尚未记录到成功的文件修改") {
+		t.Fatalf("summary falsely claims no modifications:\n%s", caveatSummary)
+	}
+	for _, want := range []string{"本回合有 1 次 write/bash/run_code 成功调用但未能从参数解析出文件路径", "核对工作区现状"} {
+		if !strings.Contains(caveatSummary, want) {
+			t.Fatalf("caveat summary missing %q:\n%s", want, caveatSummary)
+		}
+	}
+
+	// Mixed resolved + unresolved mutations: list known files and caveat remainder.
+	hsMixed := newTurnHandoffState()
+	addMixed := func(name, args, result string) {
+		hsMixed.observeToolCall(synth.StreamEvent{
+			Type:    synth.StreamEventToolCall,
+			Content: name,
+			Data:    &synth.ToolCall{ID: name, Name: name, Args: args},
+		})
+		hsMixed.observeToolResult(synth.StreamEvent{Type: synth.StreamEventToolResult, Content: result})
+	}
+	addMixed("write_file", `{"path":"known.txt","content":"x"}`, "ok")
+	addMixed("bash", `{"command":"go generate ./..."}`, "ok")
+	mixedSummary := (&Engine{}).buildTurnHandoffSummary("混合修改", hsMixed, 1)
+	for _, want := range []string{"known.txt", "另有 1 次 write/bash/run_code 成功调用未能从参数解析出文件路径"} {
+		if !strings.Contains(mixedSummary, want) {
+			t.Fatalf("mixed summary missing %q:\n%s", want, mixedSummary)
+		}
+	}
+}
+
 type redlineProbeProvider struct {
 	mu    sync.Mutex
 	calls int
