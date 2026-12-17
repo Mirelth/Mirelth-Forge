@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -32,10 +33,11 @@ type guardProgress struct {
 }
 
 type guardCallClass struct {
-	mutating       bool
-	verify         bool
-	editsWorkspace bool
-	modifiedPaths  []string
+	mutating        bool
+	verify          bool
+	editsWorkspace  bool
+	verifyAfterEdit bool
+	modifiedPaths   []string
 }
 
 var guardFileEditTools = map[string]bool{
@@ -117,7 +119,7 @@ var guardVerifyCommandPrefixes = []string{
 	"gradle test", "./gradlew test", "gradle build", "./gradlew build",
 	"dotnet test", "dotnet build", "tsc", "npx tsc", "eslint", "golangci-lint",
 	"ruff", "mypy", "jest", "vitest", "rspec", "tox",
-	"test", "verify", "lint", "build", "check", "compile",
+	"verify", "lint", "build", "check", "compile",
 }
 
 func scanGuardProgress(messages []synth.ChatMessage, cwd string) guardProgress {
@@ -149,9 +151,6 @@ func scanGuardProgress(messages []synth.ChatMessage, cwd string) guardProgress {
 				}
 				args := parseGuardArgs(tc.Arguments)
 				cls := classifyGuardCall(name, args, cwd)
-				if cls.verify && lastEditSeq >= 0 {
-					lastVerifySeq = callSeq
-				}
 				if cls.mutating {
 					p.hasMutatingCall = true
 					roundMutating = true
@@ -164,6 +163,9 @@ func scanGuardProgress(messages []synth.ChatMessage, cwd string) guardProgress {
 							}
 						}
 					}
+				}
+				if cls.verify && (cls.verifyAfterEdit || !cls.editsWorkspace) {
+					lastVerifySeq = callSeq
 				}
 			}
 			if roundMutating {
@@ -180,7 +182,7 @@ func scanGuardProgress(messages []synth.ChatMessage, cwd string) guardProgress {
 		}
 	}
 	if lastEditSeq >= 0 {
-		p.hasVerifyAfterEdit = lastVerifySeq > lastEditSeq
+		p.hasVerifyAfterEdit = lastVerifySeq >= lastEditSeq
 	}
 	return p
 }
@@ -218,16 +220,7 @@ func classifyGuardCall(name string, args map[string]any, cwd string) guardCallCl
 	}
 	if guardShellTools[name] {
 		cmd := guardArgString(args, "command", "cmd", "script")
-		if guardCommandIsVerify(cmd) {
-			return guardCallClass{verify: true}
-		}
-		if cwd == "" {
-			cwd = "."
-		}
-		if security.BashReadOnlyInCwd(cmd, cwd) {
-			return guardCallClass{}
-		}
-		return guardCallClass{mutating: true, editsWorkspace: true}
+		return classifyGuardShellCommand(cmd, cwd)
 	}
 	if name == "run_code" || name == "global_mutator" {
 		return guardCallClass{mutating: true, editsWorkspace: true}
@@ -264,7 +257,7 @@ func classifyGuardCall(name string, args map[string]any, cwd string) guardCallCl
 	lower := strings.ToLower(name)
 	for _, hint := range []string{"verify", "test", "lint", "build", "check"} {
 		if strings.Contains(lower, hint) {
-			return guardCallClass{verify: true}
+			return guardCallClass{verify: true, verifyAfterEdit: true}
 		}
 	}
 	// Mutating utility tools that do not edit workspace files.
@@ -275,6 +268,520 @@ func classifyGuardCall(name string, args map[string]any, cwd string) guardCallCl
 		return guardCallClass{mutating: true}
 	}
 	return guardCallClass{}
+}
+
+// shellSegment is one simple command extracted from a shell string with
+// redirections and heredoc bodies removed.
+type shellSegment struct {
+	text         string
+	writeTargets []string
+}
+
+type shellHeredoc struct {
+	delim     string
+	stripTabs bool
+}
+
+func classifyGuardShellCommand(cmd, cwd string) guardCallClass {
+	if cwd == "" {
+		cwd = "."
+	}
+	segs := splitShellSegments(cmd)
+	var cls guardCallClass
+	lastEditSeg := -1
+	lastVerifySeg := -1
+	for idx, seg := range segs {
+		tokens := guardSegmentTokens(seg.text)
+		if len(tokens) == 0 {
+			if len(seg.writeTargets) > 0 {
+				cls.mutating = true
+				cls.editsWorkspace = true
+				lastEditSeg = idx
+				cls.modifiedPaths = append(cls.modifiedPaths, seg.writeTargets...)
+			}
+			continue
+		}
+		if guardTokensAreVerify(tokens) {
+			cls.verify = true
+			lastVerifySeg = idx
+			continue
+		}
+		readOnly := guardSegmentIsReadOnly(tokens, cwd)
+		if readOnly && len(seg.writeTargets) == 0 {
+			continue
+		}
+		cls.mutating = true
+		cls.editsWorkspace = true
+		lastEditSeg = idx
+		cls.modifiedPaths = append(cls.modifiedPaths, seg.writeTargets...)
+		cls.modifiedPaths = append(cls.modifiedPaths, inferGuardSegmentEditPaths(tokens)...)
+	}
+	if cls.verify {
+		if lastEditSeg < 0 || lastVerifySeg > lastEditSeg {
+			cls.verifyAfterEdit = true
+		}
+	}
+	return cls
+}
+
+// splitShellSegments tokenizes a shell command into simple command segments,
+// honoring single/double quotes, backslash escapes, backticks, $(...) command
+// substitutions and heredoc bodies. Redirection targets that write files are
+// recorded on the segment; fd duplications (2>&1) and null-device redirects
+// are ignored.
+func splitShellSegments(cmd string) []shellSegment {
+	var segs []shellSegment
+	var cur []byte
+	var writes []string
+	var pending []shellHeredoc
+	flush := func() {
+		text := strings.TrimSpace(string(cur))
+		cur = cur[:0]
+		if text != "" || len(writes) > 0 {
+			segs = append(segs, shellSegment{
+				text:         text,
+				writeTargets: append([]string(nil), writes...),
+			})
+		}
+		writes = nil
+	}
+	stripTrailingFD := func() {
+		j := len(cur)
+		for j > 0 && cur[j-1] >= '0' && cur[j-1] <= '9' {
+			j--
+		}
+		if j == len(cur) {
+			return
+		}
+		if j == 0 || cur[j-1] == ' ' || cur[j-1] == '\t' {
+			cur = cur[:j]
+		}
+	}
+	addWriteTarget := func(target string) {
+		if isNullShellDevice(target) {
+			return
+		}
+		if target = strings.TrimSpace(target); target != "" {
+			writes = append(writes, target)
+		}
+	}
+	i := 0
+	n := len(cmd)
+	for i < n {
+		c := cmd[i]
+		if c == '\'' {
+			cur = append(cur, c)
+			i++
+			for i < n {
+				cur = append(cur, cmd[i])
+				if cmd[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '"' {
+			cur = append(cur, c)
+			i++
+			for i < n {
+				ch := cmd[i]
+				if ch == '\\' && i+1 < n {
+					cur = append(cur, ch, cmd[i+1])
+					i += 2
+					continue
+				}
+				cur = append(cur, ch)
+				i++
+				if ch == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if c == '\\' && i+1 < n {
+			if cmd[i+1] == '\n' || cmd[i+1] == '\r' {
+				i += 2
+				if cmd[i-1] == '\r' && i < n && cmd[i] == '\n' {
+					i++
+				}
+				continue
+			}
+			cur = append(cur, c, cmd[i+1])
+			i += 2
+			continue
+		}
+		if c == '`' {
+			cur = append(cur, c)
+			i++
+			for i < n {
+				cur = append(cur, cmd[i])
+				if cmd[i] == '\\' && i+1 < n {
+					cur = append(cur, cmd[i+1])
+					i += 2
+					continue
+				}
+				if cmd[i] == '`' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '$' && i+1 < n && cmd[i+1] == '(' {
+			start := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				ch := cmd[i]
+				switch ch {
+				case '\'':
+					i++
+					for i < n && cmd[i] != '\'' {
+						i++
+					}
+					if i < n {
+						i++
+					}
+				case '"':
+					i++
+					for i < n {
+						if cmd[i] == '\\' && i+1 < n {
+							i += 2
+							continue
+						}
+						if cmd[i] == '"' {
+							i++
+							break
+						}
+						i++
+					}
+				case '(':
+					depth++
+					i++
+				case ')':
+					depth--
+					i++
+				default:
+					i++
+				}
+			}
+			cur = append(cur, cmd[start:i]...)
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			flush()
+			if c == '\r' && i+1 < n && cmd[i+1] == '\n' {
+				i++
+			}
+			i++
+			for _, hd := range pending {
+				for i < n {
+					lineStart := i
+					for i < n && cmd[i] != '\n' {
+						i++
+					}
+					line := strings.TrimSuffix(cmd[lineStart:i], "\r")
+					if i < n {
+						i++
+					}
+					if hd.stripTabs {
+						line = strings.TrimLeft(line, "\t")
+					}
+					if line == hd.delim {
+						break
+					}
+				}
+			}
+			pending = nil
+			continue
+		}
+		if c == '<' {
+			if strings.HasPrefix(cmd[i:], "<<<") {
+				i += 3
+				_, next := readShellWord(cmd, i)
+				i = next
+				continue
+			}
+			if strings.HasPrefix(cmd[i:], "<<") {
+				i += 2
+				stripTabs := false
+				if i < n && cmd[i] == '-' {
+					stripTabs = true
+					i++
+				}
+				delim, next := readShellWord(cmd, i)
+				i = next
+				if delim != "" {
+					pending = append(pending, shellHeredoc{delim: delim, stripTabs: stripTabs})
+				}
+				continue
+			}
+			stripTrailingFD()
+			i++
+			_, next := readShellWord(cmd, i)
+			i = next
+			continue
+		}
+		if c == '>' {
+			stripTrailingFD()
+			if strings.HasPrefix(cmd[i:], ">&") {
+				i += 2
+				if i < n && (cmd[i] == '-' || (cmd[i] >= '0' && cmd[i] <= '9')) {
+					i++
+					continue
+				}
+				target, next := readShellWord(cmd, i)
+				addWriteTarget(target)
+				i = next
+				continue
+			}
+			if strings.HasPrefix(cmd[i:], ">>") {
+				i += 2
+			} else {
+				i++
+			}
+			if i < n && cmd[i] == '|' {
+				i++
+			}
+			target, next := readShellWord(cmd, i)
+			addWriteTarget(target)
+			i = next
+			continue
+		}
+		if c == '&' {
+			if i+1 < n && cmd[i+1] == '>' {
+				i += 2
+				if i < n && cmd[i] == '>' {
+					i++
+				}
+				target, next := readShellWord(cmd, i)
+				addWriteTarget(target)
+				i = next
+				continue
+			}
+			flush()
+			if i+1 < n && cmd[i+1] == '&' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if c == '|' || c == ';' {
+			flush()
+			if c == '|' && i+1 < n && (cmd[i+1] == '|' || cmd[i+1] == '&') {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		cur = append(cur, c)
+		i++
+	}
+	flush()
+	return segs
+}
+
+// readShellWord consumes one shell word starting at i (skipping leading
+// horizontal whitespace) and returns it unquoted/unescaped plus the next index.
+func readShellWord(cmd string, i int) (string, int) {
+	n := len(cmd)
+	for i < n && (cmd[i] == ' ' || cmd[i] == '\t') {
+		i++
+	}
+	var b strings.Builder
+	var quote byte
+	for i < n {
+		c := cmd[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				i++
+				continue
+			}
+			if c == '\\' && quote == '"' && i+1 < n {
+				b.WriteByte(cmd[i+1])
+				i += 2
+				continue
+			}
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i++
+			continue
+		}
+		if c == '\\' && i+1 < n {
+			b.WriteByte(cmd[i+1])
+			i += 2
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' {
+			break
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String(), i
+}
+
+func isNullShellDevice(target string) bool {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "nul", "$null":
+		return true
+	}
+	return false
+}
+
+func guardSegmentTokens(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	tokens := security.AnalyzeCommand(text, runtime.GOOS).Tokens
+	for len(tokens) > 0 && looksLikeGuardEnvAssignment(tokens[0]) {
+		tokens = tokens[1:]
+	}
+	return tokens
+}
+
+func looksLikeGuardEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func guardTokensAreVerify(tokens []string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.Join(tokens, " "))
+	joined = strings.TrimSpace(joined)
+	for _, prefix := range guardVerifyCommandPrefixes {
+		if joined == prefix || strings.HasPrefix(joined, prefix+" ") || strings.HasPrefix(joined, prefix+"\t") {
+			return true
+		}
+	}
+	return false
+}
+
+// guardCommandIsVerify reports whether any segment of a shell command runs a
+// test/build/lint verification command.
+func guardCommandIsVerify(cmd string) bool {
+	for _, seg := range splitShellSegments(cmd) {
+		if guardTokensAreVerify(guardSegmentTokens(seg.text)) {
+			return true
+		}
+	}
+	return false
+}
+
+func guardSegmentIsReadOnly(tokens []string, cwd string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	first := strings.ToLower(tokens[0])
+	switch first {
+	case "cd", "pushd", "popd", "export", "set", "unset", "true", "false", ":", "alias", "shopt":
+		return true
+	}
+	if cwd == "" {
+		cwd = "."
+	}
+	return security.ReadOnlyCommandInCwd(tokens, cwd)
+}
+
+// inferGuardSegmentEditPaths extracts likely modified file paths from a
+// mutating shell segment for critical-frame preservation.
+func inferGuardSegmentEditPaths(tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	cmd := strings.ToLower(cleanShellWord(tokens[0]))
+	var out []string
+	switch cmd {
+	case "sed", "perl":
+		inPlace := false
+		hasScriptFlag := false
+		skipNext := false
+		var args []string
+		for _, raw := range tokens[1:] {
+			t := cleanShellWord(raw)
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if t == "-e" || t == "--expression" || t == "-f" || t == "--file" {
+				hasScriptFlag = true
+				skipNext = true
+				continue
+			}
+			if cmd == "sed" && (t == "-i" || strings.HasPrefix(t, "-i.") || strings.HasPrefix(t, "--in-place")) {
+				inPlace = true
+				continue
+			}
+			if cmd == "perl" && (t == "-i" || strings.HasPrefix(t, "-i.") || strings.HasPrefix(t, "-pi")) {
+				inPlace = true
+				continue
+			}
+			if strings.HasPrefix(t, "-") {
+				continue
+			}
+			args = append(args, t)
+		}
+		if inPlace {
+			if !hasScriptFlag && len(args) > 0 {
+				args = args[1:]
+			}
+			out = append(out, args...)
+		}
+	case "tee", "touch", "mkdir", "rm", "rmdir", "truncate", "unlink", "mv", "cp", "install", "ln":
+		for _, raw := range tokens[1:] {
+			t := cleanShellWord(raw)
+			if strings.HasPrefix(t, "-") || t == "" {
+				continue
+			}
+			out = append(out, t)
+		}
+	default:
+		// Best-effort fallback: record path-like non-flag arguments from
+		// otherwise unrecognised mutating segments (e.g. python patch.py).
+		for _, raw := range tokens[1:] {
+			t := cleanShellWord(raw)
+			if t == "" || strings.HasPrefix(t, "-") {
+				continue
+			}
+			if strings.ContainsAny(t, `/\`) || strings.Contains(t, ".") {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func cleanShellWord(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if (s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"') {
+			s = s[1 : len(s)-1]
+		}
+	}
+	return s
 }
 
 func extractGuardModifiedPaths(name string, args map[string]any) []string {
@@ -327,37 +834,4 @@ func normalizeGuardPath(p, cwd string) string {
 		}
 	}
 	return strings.TrimPrefix(p, "./")
-}
-
-func guardCommandIsVerify(cmd string) bool {
-	c := strings.ToLower(strings.TrimSpace(cmd))
-	if c == "" {
-		return false
-	}
-	for _, seg := range splitGuardCommandSegments(c) {
-		seg = strings.TrimSpace(seg)
-		if seg == "" {
-			continue
-		}
-		seg = stripGuardEnvAssignments(seg)
-		for _, prefix := range guardVerifyCommandPrefixes {
-			if seg == prefix || strings.HasPrefix(seg, prefix+" ") || strings.HasPrefix(seg, prefix+"\t") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func splitGuardCommandSegments(cmd string) []string {
-	repl := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n", "&", "\n")
-	return strings.Split(repl.Replace(cmd), "\n")
-}
-
-func stripGuardEnvAssignments(seg string) string {
-	fields := strings.Fields(seg)
-	for len(fields) > 0 && strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "=") && !strings.Contains(fields[0], "/") {
-		fields = fields[1:]
-	}
-	return strings.Join(fields, " ")
 }

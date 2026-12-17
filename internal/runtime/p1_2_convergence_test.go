@@ -223,3 +223,128 @@ func TestGuardKeepsSystemPrefixStableWithMaskingAndReminders(t *testing.T) {
 		t.Fatal("expected verify-before-finish reminder to appear at least once")
 	}
 }
+
+func TestBashPhaseClassificationReadOnlyCompounds(t *testing.T) {
+	cwd := t.TempDir()
+	cases := []string{
+		"cd src && ls",
+		"rg foo | head",
+		"ls 2>&1",
+		"find . -name '*.go' | head",
+		"git diff | head",
+		"ls >/dev/null 2>&1",
+		"FOO=bar cat file",
+		"cd src && rg foo | head",
+	}
+	for _, cmd := range cases {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if cls.mutating || cls.editsWorkspace || cls.verify {
+			t.Errorf("command %q classified mutating=%v edits=%v verify=%v, want read-only",
+				cmd, cls.mutating, cls.editsWorkspace, cls.verify)
+		}
+		prog := scanGuardProgress([]synth.ChatMessage{
+			obsTestCall("c1", "bash", map[string]any{"command": cmd}),
+			obsTestResult("c1", "ok", false),
+		}, cwd)
+		if prog.hasMutatingCall || prog.editsCount != 0 || prog.readOnlyStreak != 1 || prog.hasVerifyAfterEdit {
+			t.Errorf("command %q progress mutating=%v edits=%d streak=%d verify=%v",
+				cmd, prog.hasMutatingCall, prog.editsCount, prog.readOnlyStreak, prog.hasVerifyAfterEdit)
+		}
+	}
+}
+
+func TestBashPhaseClassificationCompoundEditAndVerify(t *testing.T) {
+	cwd := t.TempDir()
+	cases := []struct {
+		name     string
+		cmd      string
+		wantPath string
+	}{
+		{"sed then test", "sed -i 's/a/b/' src/calc.go && go test ./...", "src/calc.go"},
+		{"python then test", "python patch.py && go test ./...", "patch.py"},
+		{"heredoc then test", "cat > src/calc.go <<'EOF'\npackage calc\n// sed -i inside heredoc is data\nexit 1\nEOF\ngo test ./...\n", "src/calc.go"},
+		{"chained heredoc", "cat <<'EOF' > src/calc.go && go test ./...\npackage calc\nEOF\n", "src/calc.go"},
+	}
+	for _, tc := range cases {
+		cls := classifyGuardCall("bash", map[string]any{"command": tc.cmd}, cwd)
+		if !cls.mutating || !cls.editsWorkspace || !cls.verify || !cls.verifyAfterEdit {
+			t.Errorf("%s: class = mutating:%v edits:%v verify:%v verifyAfter:%v",
+				tc.name, cls.mutating, cls.editsWorkspace, cls.verify, cls.verifyAfterEdit)
+		}
+		foundPath := false
+		for _, p := range cls.modifiedPaths {
+			if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), tc.wantPath) {
+				foundPath = true
+			}
+		}
+		if !foundPath {
+			t.Errorf("%s: modifiedPaths = %v, want %q", tc.name, cls.modifiedPaths, tc.wantPath)
+		}
+		prog := scanGuardProgress([]synth.ChatMessage{
+			obsTestCall("c1", "bash", map[string]any{"command": tc.cmd}),
+			obsTestResult("c1", "ok", false),
+		}, cwd)
+		if !prog.hasMutatingCall || prog.editsCount != 1 || !prog.hasVerifyAfterEdit || prog.readOnlyStreak != 0 {
+			t.Errorf("%s: progress mutating=%v edits=%d verify=%v streak=%d",
+				tc.name, prog.hasMutatingCall, prog.editsCount, prog.hasVerifyAfterEdit, prog.readOnlyStreak)
+		}
+		norm := normalizeGuardPath(tc.wantPath, cwd)
+		if _, ok := prog.modifiedFiles[norm]; !ok {
+			t.Errorf("%s: modifiedFiles = %v, want %q", tc.name, prog.modifiedFiles, norm)
+		}
+	}
+
+	// Verify-before-edit order must not count as verification after the edit.
+	cmd := "go test ./... && sed -i 's/a/b/' src/calc.go"
+	cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+	if !cls.mutating || !cls.verify || cls.verifyAfterEdit {
+		t.Fatalf("verify-before-edit class = mutating:%v verify:%v verifyAfter:%v", cls.mutating, cls.verify, cls.verifyAfterEdit)
+	}
+	prog := scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("c1", "bash", map[string]any{"command": cmd}),
+		obsTestResult("c1", "ok", false),
+	}, cwd)
+	if prog.hasVerifyAfterEdit {
+		t.Fatal("verify before edit must leave hasVerifyAfterLastEdit false")
+	}
+}
+
+func TestBashReadOnlyCompoundsKeepCheckpointAndAvoidVerifyReminder(t *testing.T) {
+	state := newPromptGuardState(128)
+	state.reset(128)
+	msgs := p2BaseMessages()
+	readOnlyCmds := []string{"cd src && ls", "rg foo | head", "ls 2>&1", "cd src && ls", "rg foo | head", "ls 2>&1"}
+	for round := 1; round <= 6; round++ {
+		if out := state.prepare(msgs); hasTag(out, editCheckpointTag) != 0 || hasTag(out, verifyBeforeFinishTag) != 0 {
+			t.Fatalf("round %d: read-only compound exploration triggered a reminder", round)
+		}
+		id := fmt.Sprintf("ro-%d", round)
+		msgs = append(msgs,
+			obsTestCall(id, "bash", map[string]any{"command": readOnlyCmds[round-1]}),
+			obsTestResult(id, "ok", false),
+		)
+	}
+	out := state.prepare(msgs)
+	if hasTag(out, editCheckpointTag) != 1 {
+		t.Fatalf("read-only compound exploration should trigger edit-checkpoint, got %d", hasTag(out, editCheckpointTag))
+	}
+	if hasTag(out, verifyBeforeFinishTag) != 0 {
+		t.Fatal("read-only compound exploration must not trigger verify-before-finish")
+	}
+	// Compound edit+verify implements the edit and verification in one call.
+	msgs = append(msgs,
+		obsTestCall("edit-1", "bash", map[string]any{"command": "sed -i 's/a/b/' src/calc.go && go test ./..."}),
+		obsTestResult("edit-1", "ok", false),
+	)
+	out = state.prepare(msgs)
+	if hasTag(out, editCheckpointTag) != 0 {
+		t.Fatal("edit-checkpoint repeated after compound edit")
+	}
+	if hasTag(out, verifyBeforeFinishTag) != 0 {
+		t.Fatal("compound edit+verify should satisfy verify-before-finish")
+	}
+	if state.editsCount != 1 || !state.hasMutatingCall || !state.hasVerifyAfterLastEdit {
+		t.Fatalf("state after compound edit+verify = edits:%d mutating:%v verify:%v",
+			state.editsCount, state.hasMutatingCall, state.hasVerifyAfterLastEdit)
+	}
+}

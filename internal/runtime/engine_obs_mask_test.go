@@ -154,7 +154,7 @@ func TestObservationMasking20RoundsCutsRequestCharsAndKeepsRecent(t *testing.T) 
 }
 
 func TestObservationMaskingPreservesCriticalFrameForModifiedFile(t *testing.T) {
-	state, _ := newObsMaskTestState(t, 64)
+	state, store := newObsMaskTestState(t, 64)
 	msgs := []synth.ChatMessage{
 		{Role: "system", Content: "static system prefix"},
 		{Role: "user", Content: "fix calc"},
@@ -165,6 +165,10 @@ func TestObservationMaskingPreservesCriticalFrameForModifiedFile(t *testing.T) {
 			call := obsTestCall(id, "bash", map[string]any{"command": "go build ./..."})
 			var b strings.Builder
 			b.WriteString("src/calc.go:7:2: error: cannot find symbol add\n")
+			for i := 0; i < 8; i++ {
+				b.WriteString("nearby context line 0123456789 abcdefghijklmnopqrstuvwxyz\n")
+			}
+			b.WriteString("FAR_MIDDLE_FILLER_MARKER not part of the critical frame\n")
 			for b.Len() < 4000 {
 				b.WriteString("build log filler line 0123456789 abcdefghijklmnopqrstuvwxyz\n")
 			}
@@ -190,8 +194,27 @@ func TestObservationMaskingPreservesCriticalFrameForModifiedFile(t *testing.T) {
 	if len(toolContents) != 20 {
 		t.Fatalf("tool messages = %d, want 20", len(toolContents))
 	}
-	if !strings.Contains(toolContents[1], "src/calc.go:7:2: error") || strings.Contains(toolContents[1], obsMaskTag) {
-		t.Fatalf("critical error frame for recently modified file was folded: %q", toolContents[1])
+	if !strings.Contains(toolContents[1], "src/calc.go:7:2: error") {
+		t.Fatalf("critical error frame for recently modified file was lost: %q", toolContents[1])
+	}
+	if !strings.Contains(toolContents[1], obsMaskCriticalTag) {
+		t.Fatalf("critical frame should be folded into a bounded excerpt: %q", toolContents[1])
+	}
+	if strings.Contains(toolContents[1], "FAR_MIDDLE_FILLER_MARKER") {
+		t.Fatal("critical excerpt retained unbounded middle filler")
+	}
+	if len(toolContents[1]) >= 1500 {
+		t.Fatalf("critical excerpt not bounded: %d chars", len(toolContents[1]))
+	}
+	if !strings.Contains(toolContents[1], "nearby context line") {
+		t.Fatalf("critical excerpt lost bounded context: %q", toolContents[1])
+	}
+	id := tools.InlineOutputID(toolContents[1])
+	if id == "" {
+		t.Fatalf("critical excerpt missing output_store id: %q", toolContents[1])
+	}
+	if page, err := store.Read(id, 1, 1000, "FAR_MIDDLE_FILLER_MARKER"); err != nil || !strings.Contains(page, "FAR_MIDDLE_FILLER_MARKER") {
+		t.Fatalf("full critical output not retrievable: err=%v page=%q", err, page)
 	}
 	if !strings.Contains(toolContents[0], obsMaskTag) {
 		t.Fatalf("old non-critical output should still fold: %q", toolContents[0])
@@ -293,5 +316,63 @@ func TestObservationMaskingKeepRecentEnvOverride(t *testing.T) {
 	}
 	if !strings.Contains(toolContents[17], obsMaskTag) {
 		t.Fatalf("round 18 should be folded with keep recent=2, got %q", toolContents[17])
+	}
+}
+
+func TestObservationMaskingExtractsTaskOutputExitEquals(t *testing.T) {
+	content := "[bg-1 | exited | exit=7] go test ./...\nok  \tgithub.com/example/pkg\t0.1s\n"
+	for strings.Count(content, "\n") < 60 {
+		content += "background task output padding line 0123456789 abcdefghijklmnopqrstuvwxyz\n"
+	}
+	if got := obsExtractExitCode(content, false); got != "7" {
+		t.Fatalf("obsExtractExitCode(task_output exit=7) = %q, want 7", got)
+	}
+	state, _ := newObsMaskTestState(t, 128)
+	msgs := []synth.ChatMessage{{Role: "system", Content: "p"}, {Role: "user", Content: "u"}}
+	for round := 1; round <= 15; round++ {
+		id := fmt.Sprintf("call-%02d", round)
+		if round == 1 {
+			msgs = append(msgs,
+				obsTestCall(id, "task_output", map[string]any{"id": "bg-1"}),
+				obsTestResult(id, content, false),
+			)
+			continue
+		}
+		call, result := obsTestReadRound(round)
+		msgs = append(msgs, call, result)
+	}
+	out := state.prepare(msgs)
+	var firstTool string
+	for _, m := range out {
+		if m.Role == "tool" {
+			firstTool = m.Content
+			break
+		}
+	}
+	if !strings.Contains(firstTool, obsMaskTag) || !strings.Contains(firstTool, "exit=7") {
+		t.Fatalf("task_output summary missing exit=7: %q", firstTool)
+	}
+}
+
+func TestObservationMaskingSkipsFoldWithoutOutputStore(t *testing.T) {
+	t.Setenv("FORGE_OBS_MASK", "1")
+	t.Setenv("FORGE_OBS_KEEP_RECENT", "5")
+	t.Setenv("FORGE_OBS_MASK_BATCH", "8")
+	t.Setenv("FORGE_OBS_FOLD_CHARS", "1500")
+	state := newPromptGuardState(128)
+	state.reset(128)
+	msgs := []synth.ChatMessage{{Role: "system", Content: "p"}, {Role: "user", Content: "u"}}
+	for round := 1; round <= 20; round++ {
+		call, result := obsTestReadRound(round)
+		msgs = append(msgs, call, result)
+	}
+	out := state.prepare(msgs)
+	if !sameMessages(out[:len(msgs)], msgs) {
+		t.Fatal("without an OutputStore, masking must keep original observations")
+	}
+	for _, m := range out {
+		if strings.Contains(m.Content, "output_id=none") {
+			t.Fatalf("unexpected output_id=none emitted: %q", m.Content)
+		}
 	}
 }

@@ -20,6 +20,13 @@ const (
 	obsSummaryErrorRunes    = 160
 
 	obsMaskTag = "[obs-masked]"
+
+	obsMaskCriticalTag       = "[obs-masked-critical]"
+	obsCriticalContextLines  = 2
+	obsCriticalMaxLines      = 12
+	obsCriticalMaxChars      = 1500
+	obsCriticalLineRunes     = 180
+	obsCriticalHeaderComment = "--- critical frames (matching lines +/-2 context; full log via read_tool_output) ---"
 )
 
 type obsMaskConfig struct {
@@ -121,25 +128,31 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 		if utf8.RuneCountInString(m.Content) <= s.obsCfg.foldThreshold {
 			continue
 		}
-		if s.preserveCriticalFrame(m.Content, prog) {
-			continue
-		}
 		toolName := prog.toolNameByCallID[m.ToolCallID]
 		if toolName == "" {
 			toolName = "tool"
 		}
 		cacheKey := m.ToolCallID + "|" + shortGuardHash(m.Content)
-		summary, ok := s.obsMaskCache[cacheKey]
+		replacement, ok := s.obsMaskCache[cacheKey]
 		if !ok {
 			id := s.obsOutputs.EnsureSaved(toolName, m.Content)
-			summary = buildObsMaskedSummary(toolName, m.Content, m.IsToolError, id)
-			s.obsMaskCache[cacheKey] = summary
+			if id == "" {
+				// Without an OutputStore id there is no retrieval path for the
+				// full output, so keep the original observation intact.
+				continue
+			}
+			if excerpt, matched := s.criticalFrameExcerpt(m.Content, prog); matched {
+				replacement = buildObsMaskedCriticalExcerpt(toolName, m.Content, m.IsToolError, id, excerpt)
+			} else {
+				replacement = buildObsMaskedSummary(toolName, m.Content, m.IsToolError, id)
+			}
+			s.obsMaskCache[cacheKey] = replacement
 		}
 		if out == nil {
 			out = make([]synth.ChatMessage, len(messages))
 			copy(out, messages)
 		}
-		out[i].Content = summary
+		out[i].Content = replacement
 	}
 	if out == nil {
 		return messages
@@ -147,43 +160,104 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 	return out
 }
 
-// preserveCriticalFrame keeps historical compile/test errors that
-// reference a file the agent edited recently, so the exact error frame is
-// not lost while folding older observations.
-func (s *promptGuardState) preserveCriticalFrame(content string, prog guardProgress) bool {
+func criticalLineReferencesModifiedFile(line string, prog guardProgress) bool {
 	if len(prog.modifiedFiles) == 0 {
 		return false
 	}
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" || !isCriticalErrorLine(line) {
+	lowerLine := strings.ToLower(filepath.ToSlash(line))
+	for path, editRound := range prog.modifiedFiles {
+		if prog.totalToolRounds-editRound > obsRecentEditWindow {
 			continue
 		}
-		lowerLine := strings.ToLower(filepath.ToSlash(line))
-		for path, editRound := range prog.modifiedFiles {
-			if prog.totalToolRounds-editRound > obsRecentEditWindow {
-				continue
-			}
-			lowerPath := strings.ToLower(path)
-			if lowerPath == "" {
-				continue
-			}
-			if strings.Contains(lowerLine, lowerPath) {
-				return true
-			}
-			base := strings.ToLower(filepath.Base(lowerPath))
-			if len(base) >= 3 && strings.Contains(lowerLine, base) {
-				return true
-			}
+		lowerPath := strings.ToLower(path)
+		if lowerPath == "" {
+			continue
+		}
+		if strings.Contains(lowerLine, lowerPath) {
+			return true
+		}
+		base := strings.ToLower(filepath.Base(lowerPath))
+		if len(base) >= 3 && strings.Contains(lowerLine, base) {
+			return true
 		}
 	}
 	return false
 }
 
+// criticalFrameExcerpt keeps matching critical lines that reference a
+// recently edited file plus a bounded window of surrounding context, instead
+// of retaining the entire historical tool output.
+func (s *promptGuardState) criticalFrameExcerpt(content string, prog guardProgress) (string, bool) {
+	if len(prog.modifiedFiles) == 0 {
+		return "", false
+	}
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	var matches []int
+	matchSet := map[int]bool{}
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || !isCriticalErrorLine(line) {
+			continue
+		}
+		if criticalLineReferencesModifiedFile(line, prog) {
+			matches = append(matches, i)
+			matchSet[i] = true
+		}
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	selected := map[int]bool{}
+	for _, idx := range matches {
+		start := idx - obsCriticalContextLines
+		if start < 0 {
+			start = 0
+		}
+		end := idx + obsCriticalContextLines
+		if end >= len(lines) {
+			end = len(lines) - 1
+		}
+		for j := start; j <= end; j++ {
+			if len(selected) >= obsCriticalMaxLines && !matchSet[j] {
+				continue
+			}
+			selected[j] = true
+		}
+	}
+	var b strings.Builder
+	chars := 0
+	last := -2
+	for i := 0; i < len(lines); i++ {
+		if !selected[i] {
+			continue
+		}
+		if last >= 0 && i > last+1 && b.Len() > 0 {
+			b.WriteString("  ...\n")
+		}
+		line := truncateGuardRunes(strings.TrimRight(lines[i], "\r"), obsCriticalLineRunes)
+		entry := fmt.Sprintf("%4d | %s\n", i+1, line)
+		if !matchSet[i] && chars+len(entry) > obsCriticalMaxChars {
+			continue
+		}
+		b.WriteString(entry)
+		chars += len(entry)
+		last = i
+	}
+	return strings.TrimRight(b.String(), "\n"), true
+}
+
+func buildObsMaskedCriticalExcerpt(toolName, content string, isErr bool, id, excerpt string) string {
+	header := strings.Replace(buildObsMaskedSummary(toolName, content, isErr, id), obsMaskTag, obsMaskCriticalTag, 1)
+	if excerpt == "" {
+		return header
+	}
+	return header + "\n" + obsCriticalHeaderComment + "\n" + excerpt
+}
+
 var (
 	obsExitStatusRe  = regexp.MustCompile(`(?i)(?:exit\s+status|exit\s+code|exited\s+with(?:\s+(?:status|code))?|return\s*code|returncode)\s*[=:]?\s*(-?\d+)`)
 	obsBracketExitRe = regexp.MustCompile(`(?i)\[exit(?:\s*code)?\s*[=:]?\s*(-?\d+)\]`)
+	obsExitEqualsRe  = regexp.MustCompile(`(?i)\bexit\s*=\s*(-?\d+)`)
 	obsExitWordRe    = regexp.MustCompile(`(?i)(?:exit\s+status|exit\s+code|returncode)\s*[=:]?\s*([a-z_]+)`)
 )
 
@@ -192,6 +266,9 @@ func obsExtractExitCode(content string, isErr bool) string {
 		return m[1]
 	}
 	if m := obsBracketExitRe.FindStringSubmatch(content); len(m) == 2 {
+		return m[1]
+	}
+	if m := obsExitEqualsRe.FindStringSubmatch(content); len(m) == 2 {
 		return m[1]
 	}
 	if m := obsExitWordRe.FindStringSubmatch(content); len(m) == 2 {
@@ -250,9 +327,7 @@ func buildObsMaskedSummary(toolName, content string, isErr bool, id string) stri
 	if errLine != "" {
 		fmt.Fprintf(&b, " first_error=%q", errLine)
 	}
-	if id == "" {
-		b.WriteString(" output_id=none")
-	} else {
+	if id != "" {
 		fmt.Fprintf(&b, " output_id=%s (use read_tool_output id=%q for full log)", id, id)
 	}
 	return b.String()
