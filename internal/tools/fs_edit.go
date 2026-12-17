@@ -243,7 +243,7 @@ func diagnoseEditMiss(original, oldStr string) string {
 			if needle[j].text == aligned[j].text {
 				continue
 			}
-			detail := fmt.Sprintf("old_str 第 %d 行与文件第 %d 行内容不完全一致", j+1, aligned[j].line)
+			detail := fmt.Sprintf("old_str 第 %d 行与文件第 %d 行内容不完全一致", needle[j].line, aligned[j].line)
 			if hint := describeIndentDiff(aligned[j].raw, needle[j].raw); hint != "" {
 				detail += "（" + hint + "）"
 			}
@@ -315,31 +315,48 @@ type editBlockLine struct {
 	raw  string
 }
 
-func bigramDice(a, b string) float64 {
-	na := normalizeLine(a)
-	nb := normalizeLine(b)
-	if na == nb {
+// lineBigrams holds the normalized text and rune-bigram counts of one line so
+// closestCodeBlock can reuse them across every aligned pair instead of
+// allocating maps inside the sliding window.
+type lineBigrams struct {
+	text  string
+	grams map[string]int
+	total int
+}
+
+func newLineBigrams(raw string) lineBigrams {
+	normalized := normalizeLine(raw)
+	lb := lineBigrams{text: normalized}
+	if normalized == "" {
+		return lb
+	}
+	runes := []rune(normalized)
+	if len(runes) == 1 {
+		lb.grams = map[string]int{string(runes): 1}
+		lb.total = 1
+		return lb
+	}
+	lb.grams = make(map[string]int, len(runes)-1)
+	for i := 0; i+1 < len(runes); i++ {
+		lb.grams[string(runes[i:i+2])]++
+	}
+	lb.total = len(runes) - 1
+	return lb
+}
+
+func bigramDice(a, b lineBigrams) float64 {
+	if a.text == b.text {
 		return 1
 	}
-	if na == "" || nb == "" {
+	if a.text == "" || b.text == "" {
 		return 0
 	}
-	grams := func(s string) map[string]int {
-		runes := []rune(s)
-		m := make(map[string]int)
-		if len(runes) == 1 {
-			m[string(runes)] = 1
-			return m
-		}
-		for i := 0; i+1 < len(runes); i++ {
-			m[string(runes[i:i+2])]++
-		}
-		return m
+	if len(a.grams) > len(b.grams) {
+		a, b = b, a
 	}
-	ga, gb := grams(na), grams(nb)
 	shared := 0
-	for g, ca := range ga {
-		if cb := gb[g]; cb > 0 {
+	for g, ca := range a.grams {
+		if cb := b.grams[g]; cb > 0 {
 			if cb < ca {
 				shared += cb
 			} else {
@@ -347,32 +364,35 @@ func bigramDice(a, b string) float64 {
 			}
 		}
 	}
-	totalA, totalB := 0, 0
-	for _, c := range ga {
-		totalA += c
-	}
-	for _, c := range gb {
-		totalB += c
-	}
-	if totalA+totalB == 0 {
+	if a.total+b.total == 0 {
 		return 0
 	}
-	return 2 * float64(shared) / float64(totalA+totalB)
+	return 2 * float64(shared) / float64(a.total+b.total)
 }
 
 // closestCodeBlock slides a window the size of needle over content and returns
 // the best-aligned block when its mean line similarity clears the threshold.
+// Per-line bigrams are computed once up front so large-file misses spend no
+// per-pair allocation in the window loop.
 func closestCodeBlock(needle, content []editBlockLine) (int, float64, bool) {
 	const threshold = 0.45
 	if len(needle) == 0 || len(content) < len(needle) {
 		return 0, 0, false
 	}
+	needleGrams := make([]lineBigrams, len(needle))
+	for j := range needle {
+		needleGrams[j] = newLineBigrams(needle[j].raw)
+	}
+	contentGrams := make([]lineBigrams, len(content))
+	for i := range content {
+		contentGrams[i] = newLineBigrams(content[i].raw)
+	}
 	bestIdx := -1
 	bestScore := 0.0
 	for i := 0; i+len(needle) <= len(content); i++ {
 		score := 0.0
-		for j := range needle {
-			score += bigramDice(needle[j].raw, content[i+j].raw)
+		for j := range needleGrams {
+			score += bigramDice(needleGrams[j], contentGrams[i+j])
 		}
 		score /= float64(len(needle))
 		if score > bestScore {

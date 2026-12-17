@@ -79,7 +79,7 @@ func validateToolArguments(toolName string, schemaRaw json.RawMessage, args map[
 	if schema.Type != "" && schema.Type != "object" {
 		return ""
 	}
-	if schema.Type == "" && len(schema.Properties) == 0 && len(schema.Required) == 0 {
+	if schema.Type == "" && len(schema.Properties) == 0 && len(schema.Required) == 0 && len(schema.OneOf) == 0 {
 		return ""
 	}
 	issues := validateSchemaValue("", args, schema, true)
@@ -158,6 +158,31 @@ func validateSchemaValue(path string, value any, schema toolParamSchema, root bo
 			issues = append(issues, validateSchemaValue(joinFieldPath(path, k), v, schema.Properties[k], false)...)
 		}
 		return issues
+	}
+
+	if schema.Type == "" && len(schema.OneOf) > 0 {
+		var matched *toolParamSchema
+		for i := range schema.OneOf {
+			if matchesSchemaType(value, expectedTypeLabel(schema.OneOf[i])) {
+				matched = &schema.OneOf[i]
+				break
+			}
+		}
+		if matched == nil {
+			field := pathOrRoot(path)
+			exampleSchema := schema.OneOf[0]
+			issues = append(issues, argSchemaIssue{
+				field:    field,
+				expected: expectedTypeLabel(schema),
+				actual:   describeValue(value),
+				example:  exampleForSchema(fieldName(field), exampleSchema),
+				message:  "type",
+			})
+			return issues
+		}
+		// Recurse into the matching alternative so nested enums/objects/arrays
+		// under oneOf still get validated.
+		return append(issues, validateSchemaValue(pathOrRoot(path), value, *matched, false)...)
 	}
 
 	if !matchesSchemaType(value, schema.Type) {
@@ -251,8 +276,17 @@ func pathOrRoot(path string) string {
 }
 
 func fieldName(path string) string {
-	path = strings.TrimRight(path, "]")
-	if idx := strings.LastIndexAny(path, ".["); idx >= 0 {
+	// Strip trailing array indices so "tags[1]" reports the root field "tags"
+	// and nested paths like "rows[0].tags[2]" report "tags".
+	for strings.HasSuffix(path, "]") {
+		idx := strings.LastIndexByte(path, '[')
+		if idx < 0 {
+			path = strings.TrimSuffix(path, "]")
+			continue
+		}
+		path = path[:idx]
+	}
+	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
 		return path[idx+1:]
 	}
 	return path

@@ -180,6 +180,33 @@ func TestEditFileMissDiagnoseClosestSingleLineRange(t *testing.T) {
 	mustUnchanged(t, path, orig)
 }
 
+func TestEditFileMissDiagnoseBlankLinesUseOriginalOldStrLineNumber(t *testing.T) {
+	dir := t.TempDir()
+	orig := "func calc() int {\n    total := a + b\n\n    extra := 2\n    return total\n}\n"
+	path := filepath.Join(dir, "blank.go")
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := newEditFileTool(dir, nil)
+	res := runSimpleTool(t, tool, map[string]any{
+		"path":    "blank.go",
+		"old_str": "func calc() int {\n    total := a + b\n\n    extra := 3\n    return total\n}",
+		"new_str": "func calc() int {\n    total := a + b\n\n    extra := 2 + 1\n    return total\n}",
+	})
+	if !res.IsError {
+		t.Fatalf("expected miss for changed value, got %+v", res)
+	}
+	for _, want := range []string{"最接近 old_str 的代码块", "文件第 1-6 行", "old_str 第 4 行与文件第 4 行内容不完全一致", "read_file"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("hint missing %q:\n%s", want, res.Content)
+		}
+	}
+	if strings.Contains(res.Content, "old_str 第 3 行") {
+		t.Fatalf("blank old_str line must not shift reported line number:\n%s", res.Content)
+	}
+	mustUnchanged(t, path, orig)
+}
+
 func TestEditFileMissDiagnoseClosestBlockWithoutIndentHintsStillReportsRange(t *testing.T) {
 	dir := t.TempDir()
 	orig := "func first() int {\n\treturn 100\n}\n\nfunc second() int {\n\tcount := 0\n\tfor i := 0; i < 10; i++ {\n\t\tcount += i\n\t}\n\treturn count\n}\n"

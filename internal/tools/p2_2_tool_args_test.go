@@ -113,13 +113,49 @@ func TestP22SchemaValidationArrayItemAndNestedTypes(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("expected array item type error, got %+v", res)
 	}
-	for _, want := range []string{`"tags[1]"`, "期望 string", "integer"} {
+	for _, want := range []string{`"tags[1]"`, "期望 string", "integer", `{"tags":"example"}`} {
 		if !strings.Contains(res.Content, want) {
 			t.Fatalf("missing %q in:\n%s", want, res.Content)
 		}
 	}
+	if strings.Contains(res.Content, `"1":"example"`) {
+		t.Fatalf("array-item example must use root field name, got:\n%s", res.Content)
+	}
 	if got := atomic.LoadInt32(&runs); got != 0 {
 		t.Fatalf("invalid array item must not run inner tool, ran %d times", got)
+	}
+}
+
+func TestP22SchemaValidationSpawnAgentTasksOneOf(t *testing.T) {
+	guard := newP18Guard(t)
+	schema := newSpawnAgentTool(guard).Parameters()
+	if msg := validateToolArguments("spawn_agent", schema, map[string]any{"tasks": []any{123}}); msg == "" {
+		t.Fatal("spawn_agent.tasks oneOf should reject numeric item")
+	} else {
+		for _, want := range []string{`"tasks[0]"`, "类型错误", "string | object", "integer", `{"tasks":"example"}`} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("missing %q in:\n%s", want, msg)
+			}
+		}
+	}
+	if msg := validateToolArguments("spawn_agent", schema, map[string]any{
+		"tasks": []any{"inspect auth flow", map[string]any{"task": "trace config loading", "role": "explorer"}},
+	}); msg != "" {
+		t.Fatalf("valid tasks should pass oneOf validation, got:\n%s", msg)
+	}
+
+	var runnerCalls int32
+	guard.SubagentRunner = func(context.Context, []string) ([]string, error) {
+		atomic.AddInt32(&runnerCalls, 1)
+		return []string{"ok"}, nil
+	}
+	tool := &guardedTool{inner: newSpawnAgentTool(guard), readOnly: true, guard: guard}
+	res := execP22Tool(t, tool, map[string]any{"tasks": []any{123}})
+	if !res.IsError || !strings.Contains(res.Content, `"tasks[0]"`) || !strings.Contains(res.Content, "string | object") {
+		t.Fatalf("guarded spawn_agent should reject wrong-typed task item, got %+v", res)
+	}
+	if got := atomic.LoadInt32(&runnerCalls); got != 0 {
+		t.Fatalf("invalid spawn_agent args must not dispatch subagents, ran %d times", got)
 	}
 }
 
