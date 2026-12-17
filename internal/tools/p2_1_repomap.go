@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,20 +75,30 @@ func repoMapLangForPath(path string) repoMapLang {
 // One combined matcher per language keeps the 10k-file scan to a single regex
 // evaluation per top-level line.
 var (
-	goDeclRe     = regexp.MustCompile(`^(?:func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*)\b|(?:const|var)\s+([A-Za-z_]\w*)\b)`)
-	tsDeclRe     = regexp.MustCompile(`^(?:async\s+)?(?:function\s*\*?\s*([A-Za-z_$][\w$]*)|(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)|interface\s+([A-Za-z_$][\w$]*)|type\s+([A-Za-z_$][\w$]*)|(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)|namespace\s+([A-Za-z_$][\w$]*))`)
-	rustDeclRe   = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?(?:const\s+)?(?:fn\s+([A-Za-z_]\w*)|(struct|enum|trait|union|mod|type|const|static)\s+([A-Za-z_]\w*)|macro_rules!\s+([A-Za-z_]\w*)|impl(?:<[^>]*>)?\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s+for\s+)?([A-Za-z_]\w*))`)
-	pyDeclRe     = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(|^class\s+([A-Za-z_]\w*)\b`)
-	javaDeclRe   = regexp.MustCompile(`^(?:class|interface|record|enum)\s+([A-Za-z_$][\w$]*)\b`)
-	cTypeDeclRe  = regexp.MustCompile(`^(?:typedef\s+)?(?:class|struct|union)\s+([A-Za-z_]\w*)\b|^enum\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)\b`)
-	cNamespaceRe = regexp.MustCompile(`^namespace\s+([A-Za-z_]\w*)?`)
-	cUsingRe     = regexp.MustCompile(`^using\s+([A-Za-z_]\w*)\s*=`)
-	ponyTypeRe   = regexp.MustCompile(`^(actor|class|primitive|struct|trait|interface)\s+([A-Za-z_]\w*)|^type\s+([A-Za-z_]\w*)\s+is\b`)
-	ponyMemberRe = regexp.MustCompile(`^(fun|be|new)\s+(?:(?:iso|trn|ref|val|box|tag|bare|recover)\s+)?([A-Za-z_]\w*)`)
-	javaAnnRe    = regexp.MustCompile(`^@[A-Za-z_$][\w$.]*(?:\([^)]*\))?\s*`)
-	cTemplateRe  = regexp.MustCompile(`^template\s*<`)
-	cFuncNameRe  = regexp.MustCompile(`([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?::.*)?\{`)
+	goDeclRe       = regexp.MustCompile(`^(?:func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*)\b|(const|var)\s+([A-Za-z_]\w*)\b)`)
+	goGroupStartRe = regexp.MustCompile(`^(const|var|type)\s*\(`)
+	goIdentRe      = regexp.MustCompile(`^([A-Za-z_]\w*)\b`)
+	tsDeclRe       = regexp.MustCompile(`^(?:async\s+)?(?:function\s*\*?\s*([A-Za-z_$][\w$]*)|(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)|interface\s+([A-Za-z_$][\w$]*)|type\s+([A-Za-z_$][\w$]*)|(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)|namespace\s+([A-Za-z_$][\w$]*))`)
+	rustDeclRe     = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?(?:const\s+)?(?:fn\s+([A-Za-z_]\w*)|(struct|enum|trait|union|mod|type|const|static)\s+([A-Za-z_]\w*)|macro_rules!\s+([A-Za-z_]\w*)|impl(?:<[^>]*>)?\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s+for\s+)?([A-Za-z_]\w*))`)
+	pyDeclRe       = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(|^class\s+([A-Za-z_]\w*)\b`)
+	javaDeclRe     = regexp.MustCompile(`^(?:class|interface|record|enum)\s+([A-Za-z_$][\w$]*)\b`)
+	cTypeDeclRe    = regexp.MustCompile(`^(?:typedef\s+)?(?:class|struct|union)\s+([A-Za-z_]\w*)\b|^enum\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)\b`)
+	cNamespaceRe   = regexp.MustCompile(`^namespace\s+([A-Za-z_]\w*)?`)
+	cUsingRe       = regexp.MustCompile(`^using\s+([A-Za-z_]\w*)\s*=`)
+	ponyTypeRe     = regexp.MustCompile(`^(actor|class|primitive|struct|trait|interface)\s+([A-Za-z_]\w*)|^type\s+([A-Za-z_]\w*)\s+is\b`)
+	ponyMemberRe   = regexp.MustCompile(`^(fun|be|new)\s+(?:(?:iso|trn|ref|val|box|tag|bare|recover)\s+)?([A-Za-z_]\w*)`)
+	javaAnnRe      = regexp.MustCompile(`^@[A-Za-z_$][\w$.]*(?:\([^)]*\))?\s*`)
+	cTemplateRe    = regexp.MustCompile(`^template\s*<`)
+	externCRe      = regexp.MustCompile(`^extern\s+"C"`)
+	cFuncNameRe    = regexp.MustCompile(`([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?::.*)?\{`)
 )
+
+func leadingGoIdent(line string) string {
+	if m := goIdentRe.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 var cControlKeywords = map[string]bool{
 	"if": true, "for": true, "while": true, "switch": true, "return": true,
@@ -183,23 +194,27 @@ func charLiteralEnd(line string, start int) (int, bool) {
 	return start, false
 }
 
-func braceDepthBefore(lines []string) []int {
+func braceDepthBefore(lines []string) ([]int, []bool) {
 	depths := make([]int, len(lines))
+	opaque := make([]bool, len(lines))
 	st := braceScanState{}
 	depth := 0
 	for i, line := range lines {
 		depths[i] = depth
+		opaque[i] = st.blockComment || st.rawString
 		depth += braceDelta(line, &st)
 		if depth < 0 {
 			depth = 0
 		}
 	}
-	return depths
+	return depths, opaque
 }
 
 // findDeclEnd locates the last line of a declaration by brace matching. It
-// returns braceStartLine when the declaration has no block (or the block is
-// never opened within a few lines).
+// returns braceStartLine when the declaration has no block or no block opens
+// within a short grace window (multi-line signatures); once a block opens, the
+// scan runs until the brace balance returns to zero or EOF, so long
+// declarations keep their real end line.
 func findDeclEnd(lines []string, braceStartLine int) int {
 	if braceStartLine >= len(lines) {
 		return len(lines) - 1
@@ -207,10 +222,10 @@ func findDeclEnd(lines []string, braceStartLine int) int {
 	st := braceScanState{}
 	balance := 0
 	opened := false
-	limit := braceStartLine + 16
+	openGraceLimit := braceStartLine + 16
 	for i := braceStartLine; i < len(lines); i++ {
-		if i > limit {
-			break
+		if !opened && i > openGraceLimit {
+			return braceStartLine
 		}
 		d := braceDelta(lines[i], &st)
 		if !opened {
@@ -233,10 +248,7 @@ func findDeclEnd(lines []string, braceStartLine int) int {
 		}
 	}
 	if opened {
-		// Unbalanced braces: bound the range to the scanned window.
-		if end := limit; end < len(lines) {
-			return end
-		}
+		// Unbalanced braces: clamp to the end of the file.
 		return len(lines) - 1
 	}
 	return braceStartLine
@@ -266,14 +278,13 @@ func clipEnd(lines []string, start, end int) int {
 }
 
 func extractBraceSymbols(lines []string, lang repoMapLang) []repoMapSymbol {
-	depths := braceDepthBefore(lines)
+	depths, opaque := braceDepthBefore(lines)
 	var cAllowed []bool
 	if lang == langC {
 		cAllowed = cNamespaceScope(lines)
 	}
 	var syms []repoMapSymbol
 	seen := map[string]bool{}
-	// Pony members (fun/be) live one level inside the enclosing type.
 	add := func(name, kind string, startLine, braceLine int) {
 		key := name + "\x00" + kind
 		if name == "" || seen[key] || len(syms) >= repoMapMaxSymbolsPerFile {
@@ -283,15 +294,35 @@ func extractBraceSymbols(lines []string, lang repoMapLang) []repoMapSymbol {
 		end := findDeclEnd(lines, braceLine)
 		syms = append(syms, repoMapSymbol{Name: name, Kind: kind, StartLine: startLine + 1, EndLine: clipEnd(lines, startLine, end) + 1})
 	}
+	goGroupKind := "" // active Go `const (` / `var (` / `type (` group
 	for i, raw := range lines {
 		trimmed := strings.TrimSpace(raw)
+		if opaque[i] {
+			continue
+		}
 		if trimmed == "" {
 			continue
 		}
 		depth := depths[i]
+		if lang == langGo && i > 0 && goGroupKind != "" {
+			if strings.HasPrefix(trimmed, ")") {
+				goGroupKind = ""
+				continue
+			}
+			if depth == 0 && !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "/*") {
+				if name := leadingGoIdent(trimmed); name != "" {
+					add(name, goGroupKind, i, i)
+				}
+			}
+			continue
+		}
 		switch lang {
 		case langGo:
 			if depth != 0 {
+				continue
+			}
+			if m := goGroupStartRe.FindStringSubmatch(trimmed); m != nil {
+				goGroupKind = m[1]
 				continue
 			}
 			if m := goDeclRe.FindStringSubmatch(trimmed); m != nil {
@@ -300,8 +331,8 @@ func extractBraceSymbols(lines []string, lang repoMapLang) []repoMapSymbol {
 					add(m[1], "func", i, i)
 				case m[2] != "":
 					add(m[2], "type", i, i)
-				case m[3] != "":
-					add(m[3], "var", i, i)
+				case m[4] != "":
+					add(m[4], m[3], i, i)
 				}
 			}
 		case langTSJS:
@@ -556,7 +587,10 @@ func cTemplateTail(line string) string {
 func cNamespaceScope(lines []string) []bool {
 	allowed := make([]bool, len(lines))
 	stack := make([]byte, 0, 8)
+	st := braceScanState{}
+	pendingLabel := byte(0)
 	for i, line := range lines {
+		opaque := st.blockComment || st.rawString
 		ok := true
 		for _, b := range stack {
 			if b != 'n' {
@@ -566,19 +600,42 @@ func cNamespaceScope(lines []string) []bool {
 		}
 		allowed[i] = ok
 		trimmed := strings.TrimSpace(stripLineComment(line))
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		label := byte('o')
-		if _, kind, isDecl := matchCDeclaration(trimmed); isDecl {
-			label = 't'
-			if kind == "namespace" {
-				label = 'n'
+		label := byte(0)
+		if !opaque && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			if pendingLabel != 0 {
+				if strings.HasPrefix(trimmed, "{") {
+					label = pendingLabel
+				}
+				pendingLabel = 0
 			}
-		} else if _, isFn := matchCFunction(trimmed); isFn {
-			label = 'f'
+			if loc := externCRe.FindStringIndex(trimmed); loc != nil {
+				rest := strings.TrimSpace(trimmed[loc[1]:])
+				switch {
+				case rest == "":
+					pendingLabel = 'n'
+				case strings.HasPrefix(rest, "{"):
+					label = 'n'
+				default:
+					if _, kind, isDecl := matchCDeclaration(rest); isDecl {
+						label = 't'
+						if kind == "namespace" {
+							label = 'n'
+						}
+					} else if _, isFn := matchCFunction(rest); isFn {
+						label = 'f'
+					}
+				}
+			} else if label == 0 {
+				if _, kind, isDecl := matchCDeclaration(trimmed); isDecl {
+					label = 't'
+					if kind == "namespace" {
+						label = 'n'
+					}
+				} else if _, isFn := matchCFunction(trimmed); isFn {
+					label = 'f'
+				}
+			}
 		}
-		st := braceScanState{}
 		labelUsed := false
 		for j := 0; j < len(line); j++ {
 			c := line[j]
@@ -611,7 +668,7 @@ func cNamespaceScope(lines []string) []bool {
 				}
 			case '{':
 				push := byte('o')
-				if !labelUsed {
+				if !labelUsed && label != 0 {
 					push = label
 					labelUsed = true
 				}
@@ -628,6 +685,11 @@ func cNamespaceScope(lines []string) []bool {
 
 func stripCModifiers(line string) string {
 	for {
+		line = strings.TrimSpace(line)
+		if loc := externCRe.FindStringIndex(line); loc != nil && loc[0] == 0 {
+			line = strings.TrimSpace(line[loc[1]:])
+			continue
+		}
 		idx := strings.IndexAny(line, " \t")
 		if idx <= 0 {
 			break
@@ -786,8 +848,19 @@ func scanRepoMap(cwd, start string, opts repoMapOptions) (files []repoMapFile, s
 		abs string
 		rel string // relative to start
 	}
-	walkRepo(start, func(abs, rel string) {
+	var pruneDir func(rel string) bool
+	if opts.depth > 0 {
+		pruneDir = func(rel string) bool {
+			// Directory rel contains files one slash deeper; prune directories
+			// whose files would all exceed the requested depth.
+			return strings.Count(rel, "/") >= opts.depth-1
+		}
+	}
+	walkRepoPruned(start, pruneDir, func(abs, rel string) {
 		if opts.depth > 0 && strings.Count(rel, "/") >= opts.depth {
+			return
+		}
+		if repoMapLangForPath(abs) == langUnknown {
 			return
 		}
 		paths = append(paths, struct {
@@ -824,10 +897,19 @@ func scanRepoMap(cwd, start string, opts repoMapOptions) (files []repoMapFile, s
 			defer wg.Done()
 			for idx := range jobs {
 				p := paths[idx]
-				// os.ReadFile performs open+fstat+read in one call, avoiding a
-				// separate stat syscall per file on large repositories.
-				raw, err := os.ReadFile(p.abs)
-				if err != nil || len(raw) > repoMapMaxFileBytes || security.IsBinary(raw) {
+				f, err := os.Open(p.abs)
+				if err != nil {
+					continue
+				}
+				info, serr := f.Stat()
+				if serr != nil || info.IsDir() || info.Size() > repoMapMaxFileBytes {
+					f.Close()
+					continue
+				}
+				// Bound the read even if the file grows between stat and read.
+				raw, rerr := io.ReadAll(io.LimitReader(f, repoMapMaxFileBytes+1))
+				f.Close()
+				if rerr != nil || len(raw) > repoMapMaxFileBytes || security.IsBinary(raw) {
 					continue
 				}
 				disp := security.RelativeDisplay(cwd, p.abs)
@@ -876,9 +958,6 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 			if pathMatch {
 				// Path match keeps the file's declarations; symbol-only matches
 				// are narrowed to the declarations that matched.
-				if len(filtered) > 0 && len(filtered) < len(syms) && len(syms) > 0 {
-					syms = filtered
-				}
 			} else if len(filtered) > 0 {
 				syms = filtered
 			} else {
@@ -943,7 +1022,7 @@ func newRepoMapTool(cwd string) *simpleTool {
 			"query":{"type":"string","description":"按路径或符号名（不区分大小写）过滤"},
 			"max_lines":{"type":"integer","description":"输出最大行数，默认 200，上限 600"},
 			"depth":{"type":"integer","description":"最大目录深度：1 只含当前目录文件，2 含一层子目录，0 为不限"},
-			"limit":{"type":"integer","description":"最多扫描文件数，默认 600，上限 2000"}
+			"limit":{"type":"integer","description":"结果最多列出的文件数，默认 600，上限 2000（扫描统计仍覆盖整个目录）"}
 		}}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			opts := repoMapOptions{

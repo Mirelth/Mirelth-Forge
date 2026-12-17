@@ -100,6 +100,12 @@ func globToRe(pat string) (*regexp.Regexp, error) {
 }
 
 func walkRepo(start string, fn func(abs, rel string)) {
+	walkRepoPruned(start, nil, fn)
+}
+
+// walkRepoPruned walks start like walkRepo, pruning directories for which
+// pruneDir(relSlash) reports true (used to stop descending past depth limits).
+func walkRepoPruned(start string, pruneDir func(relSlash string) bool, fn func(abs, rel string)) {
 	ig := newGitIgnoreMatcher(start)
 	count := 0
 	_ = filepath.WalkDir(start, func(p string, d os.DirEntry, err error) error {
@@ -113,7 +119,7 @@ func walkRepo(start string, fn func(abs, rel string)) {
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
 			if p != start {
-				if skipWalkDirs[d.Name()] || ig.Match(relSlash, true) {
+				if skipWalkDirs[d.Name()] || ig.Match(relSlash, true) || (pruneDir != nil && pruneDir(relSlash)) {
 					return filepath.SkipDir
 				}
 				ig.LoadDir(p)

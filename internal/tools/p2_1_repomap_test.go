@@ -12,14 +12,6 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 )
 
-func symbolsByKey(syms []repoMapSymbol) map[string]repoMapSymbol {
-	out := make(map[string]repoMapSymbol, len(syms))
-	for _, s := range syms {
-		out[s.Name] = s
-	}
-	return out
-}
-
 func TestP21SymbolExtractionSevenLanguages(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -203,34 +195,152 @@ primitive None
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			syms := extractSymbols(tc.file, []byte(tc.src))
-			byName := symbolsByKey(syms)
 			for name, want := range tc.expected {
 				var got repoMapSymbol
 				found := false
 				for _, s := range syms {
-					if s.Name == name && (s.Kind == want.kind || tc.name == "rust") {
+					if s.Name == name && s.Kind == want.kind {
 						got, found = s, true
 						break
 					}
 				}
 				if !found {
-					if s, ok := byName[name]; ok {
-						got, found = s, true
-					}
-				}
-				if !found {
-					t.Fatalf("%s: missing symbol %q; got %+v", tc.file, name, syms)
+					t.Fatalf("%s: missing symbol %q (kind %q); got %+v", tc.file, name, want.kind, syms)
 				}
 				if got.StartLine != want.start || got.EndLine != want.end {
 					t.Fatalf("%s symbol %s range = %d-%d, want %d-%d (all: %+v)",
 						tc.file, name, got.StartLine, got.EndLine, want.start, want.end, syms)
 				}
-				if tc.name != "rust" && tc.name != "java" && tc.name != "cpp" && tc.name != "pony" && got.Kind != want.kind {
-					t.Fatalf("%s symbol %s kind = %q, want %q", tc.file, name, got.Kind, want.kind)
-				}
 			}
 		})
 	}
+}
+
+func TestP21LongDeclarationRange(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("package long\n\nfunc LongFunction(a int) int {\n")
+	for i := 0; i < 25; i++ {
+		sb.WriteString("\t_ = a\n")
+	}
+	sb.WriteString("\treturn a\n}\n\ntype LongType struct {\n")
+	for i := 0; i < 22; i++ {
+		fmt.Fprintf(&sb, "\tField%d int\n", i)
+	}
+	sb.WriteString("}\n")
+	syms := extractSymbols("long.go", []byte(sb.String()))
+	byKey := map[string]repoMapSymbol{}
+	for _, s := range syms {
+		byKey[s.Kind+":"+s.Name] = s
+	}
+	fn, ok := byKey["func:LongFunction"]
+	if !ok {
+		t.Fatalf("missing LongFunction: %+v", syms)
+	}
+	// Lines 3..30: 25 body lines plus the closing brace must not be truncated
+	// at the old 16-line grace window.
+	if fn.StartLine != 3 || fn.EndLine != 30 {
+		t.Fatalf("LongFunction range = %d-%d, want 3-30", fn.StartLine, fn.EndLine)
+	}
+	typ, ok := byKey["type:LongType"]
+	if !ok {
+		t.Fatalf("missing LongType: %+v", syms)
+	}
+	if typ.StartLine != 32 || typ.EndLine != 55 {
+		t.Fatalf("LongType range = %d-%d, want 32-55", typ.StartLine, typ.EndLine)
+	}
+}
+
+func TestP21ExtractorEdgeCases(t *testing.T) {
+	t.Run("go grouped and block comment", func(t *testing.T) {
+		src := `package x
+
+const (
+	MaxSize = 10
+	MinSize = 1
+)
+
+var (
+	Global = 2
+)
+
+type (
+	Reader struct {
+		n int
+	}
+	Writer interface {
+		Write() error
+	}
+)
+
+/*
+func Commented() {
+}
+*/
+
+func Real() {
+}
+`
+		syms := extractSymbols("x.go", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Name+":"+s.Kind] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		for _, want := range []string{"MaxSize:const", "MinSize:const", "Global:var", "Reader:type", "Writer:type", "Real:func"} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("missing %s in %v (all: %+v)", want, got, syms)
+			}
+		}
+		if _, ok := got["Commented:func"]; ok {
+			t.Fatalf("declaration inside block comment should not be emitted: %+v", syms)
+		}
+		if got["Reader:type"] != "13-15" {
+			t.Fatalf("Reader range = %s, want 13-15", got["Reader:type"])
+		}
+	})
+
+	t.Run("c extern block and block comment", func(t *testing.T) {
+		src := `#ifdef __cplusplus
+extern "C" {
+#endif
+
+int exported(int x) {
+    return x;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+extern "C" int inlineFunc(int x) {
+    return x;
+}
+
+/*
+struct Fake {
+};
+*/
+
+struct Real {
+    int x;
+};
+`
+		syms := extractSymbols("api.h", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Name+":"+s.Kind] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		for _, want := range []string{"exported:func", "inlineFunc:func", "Real:struct"} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("missing %s in %v (all: %+v)", want, got, syms)
+			}
+		}
+		if _, ok := got["Fake:struct"]; ok {
+			t.Fatalf("struct inside block comment should not be emitted: %+v", syms)
+		}
+		if got["exported:func"] != "5-7" {
+			t.Fatalf("exported range = %s, want 5-7", got["exported:func"])
+		}
+	})
 }
 
 func TestP21RustImplSymbol(t *testing.T) {
@@ -383,6 +493,84 @@ func TestP21BatchReadFragmentsAndLocations(t *testing.T) {
 	empty := mustExec(t, exec, "batch_read", map[string]any{"requests": []any{}})
 	if !empty.IsError {
 		t.Fatalf("batch_read empty requests should error: %+v", empty)
+	}
+}
+
+func TestP21BatchReadRecordsReadsForWriteAndStaleGuard(t *testing.T) {
+	exec, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Files = NewFileReadTracker()
+
+	if err := os.WriteFile(filepath.Join(cwd, "existing.txt"), []byte("original one\noriginal two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "existing.txt", "offset": 1, "limit": 2}},
+	})
+	if res.IsError || !strings.Contains(res.Content, "original one") {
+		t.Fatalf("batch_read failed: %+v", res)
+	}
+	// write_file must accept the file read via batch_read (no "never read").
+	w := mustExec(t, exec, "write_file", map[string]any{"path": "existing.txt", "content": "updated\n"})
+	if w.IsError || !strings.Contains(w.Content, "已覆盖") {
+		t.Fatalf("write_file after batch_read should succeed: %+v", w)
+	}
+
+	// Stale-read guard: externally modify a file after batch_read and expect
+	// write_file to refuse with the external-modification error.
+	stalePath := filepath.Join(cwd, "stale.txt")
+	if err := os.WriteFile(stalePath, []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "stale.txt"}},
+	})
+	if res.IsError {
+		t.Fatalf("batch_read stale.txt failed: %+v", res)
+	}
+	if err := os.WriteFile(stalePath, []byte("external change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleWrite := mustExec(t, exec, "write_file", map[string]any{"path": "stale.txt", "content": "mine\n"})
+	if !staleWrite.IsError || !strings.Contains(staleWrite.Content, "已被外部修改") {
+		t.Fatalf("write_file after external change should trigger stale guard: %+v", staleWrite)
+	}
+
+	// Repeated-range loop guard applies to batch_read as well.
+	loopPath := filepath.Join(cwd, "loop.txt")
+	if err := os.WriteFile(loopPath, []byte("loop line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	for i := 0; i < repeatedReadBlockAt; i++ {
+		r := mustExec(t, exec, "batch_read", map[string]any{
+			"requests": []any{map[string]any{"path": "loop.txt", "offset": 1, "limit": 1}},
+		})
+		last = r.Content
+	}
+	if !strings.Contains(last, "已阻止本次 batch_read") {
+		t.Fatalf("repeated batch_read range should be blocked: %s", last)
+	}
+}
+
+func TestP21BatchReadStrictBudget(t *testing.T) {
+	exec, _, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	lines := make([]string, 0, 300)
+	for i := 1; i <= 300; i++ {
+		lines = append(lines, fmt.Sprintf("line %d 这是一段用于测试预算的较长中文内容", i))
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "big.txt"), []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reqs := make([]any, 0, 24)
+	for i := 0; i < 24; i++ {
+		reqs = append(reqs, map[string]any{"path": "big.txt", "offset": 1, "limit": 50})
+	}
+	res := mustExec(t, exec, "batch_read", map[string]any{"requests": reqs, "max_chars": 1000})
+	if res.IsError {
+		t.Fatalf("batch_read budget test failed: %+v", res)
+	}
+	if got := len([]rune(res.Content)); got > 1000 {
+		t.Fatalf("batch_read output %d runes exceeds max_chars=1000", got)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
@@ -93,21 +94,28 @@ func renderBatchReadPattern(cwd string, req batchReadRequest, text string, maxCh
 		return fmt.Sprintf("=== %s ===\n[error] 无效正则：%s", req.path, err.Error())
 	}
 	lines := strings.Split(text, "\n")
+	matches := make([]int, 0, 8)
+	for i, line := range lines {
+		if re.MatchString(strings.TrimSuffix(line, "\r")) {
+			matches = append(matches, i)
+		}
+	}
+	if len(matches) == 0 {
+		return fmt.Sprintf("=== %s ===\n（未匹配 %q）", req.path, req.pattern)
+	}
+	shown := matches
+	clipped := false
+	if len(shown) > batchReadMaxMatches {
+		shown = shown[:batchReadMaxMatches]
+		clipped = true
+	}
 	type hit struct {
 		line int
 		text string
 		ctx  bool
 	}
 	var hits []hit
-	matched := 0
-	for i, line := range lines {
-		if !re.MatchString(strings.TrimSuffix(line, "\r")) {
-			continue
-		}
-		matched++
-		if matched > batchReadMaxMatches {
-			break
-		}
+	for _, i := range shown {
 		from := i - req.context
 		if from < 0 {
 			from = 0
@@ -120,11 +128,12 @@ func renderBatchReadPattern(cwd string, req batchReadRequest, text string, maxCh
 			hits = append(hits, hit{line: j + 1, text: strings.TrimSuffix(lines[j], "\r"), ctx: j != i})
 		}
 	}
-	if len(hits) == 0 {
-		return fmt.Sprintf("=== %s ===\n（未匹配 %q）", req.path, req.pattern)
-	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "=== %s（匹配 %q，共 %d 处%s）===\n", req.path, req.pattern, matched, map[bool]string{true: "+", false: ""}[matched > batchReadMaxMatches])
+	if clipped {
+		fmt.Fprintf(&sb, "=== %s（匹配 %q，共 %d 处，仅显示前 %d 处）===\n", req.path, req.pattern, len(matches), batchReadMaxMatches)
+	} else {
+		fmt.Fprintf(&sb, "=== %s（匹配 %q，共 %d 处）===\n", req.path, req.pattern, len(matches))
+	}
 	used := 0
 	for _, h := range hits {
 		rendered := renderReadLine(h.line, h.text)
@@ -144,7 +153,32 @@ func renderBatchReadPattern(cwd string, req batchReadRequest, text string, maxCh
 	return sb.String()
 }
 
-func renderBatchReadItem(cwd string, req batchReadRequest, maxChars int) string {
+// clipRunesStrict returns s truncated to at most maxRunes Unicode code points,
+// appending an ellipsis inside the budget when truncation happens.
+func clipRunesStrict(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			if maxRunes == 1 {
+				return "…"
+			}
+			head, _ := textutil.TruncateRunes(s, maxRunes-1)
+			return head + "…"
+		}
+		_ = i
+		count++
+	}
+	return s
+}
+
+func renderBatchReadItem(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
+	return clipRunesStrict(renderBatchReadItemRaw(guard, cwd, req, maxChars), maxChars)
+}
+
+func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
 	abs, err := security.ResolveWithin(cwd, req.path)
 	if err != nil {
 		return fmt.Sprintf("=== %s ===\n[error] %s", req.path, err.Error())
@@ -159,6 +193,25 @@ func renderBatchReadItem(cwd string, req batchReadRequest, maxChars int) string 
 	disp := security.RelativeDisplay(cwd, abs)
 	head := fmt.Sprintf("=== %s ===", disp)
 
+	var guardNote string
+	if guard != nil && guard.Files != nil {
+		off, lim := req.offset, req.limit
+		if req.pattern != "" {
+			off, lim = 0, 0
+		}
+		n := guard.Files.NoteReadRange(abs, off, lim)
+		if n >= repeatedReadBlockAt {
+			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一区间（offset=%d, limit=%d）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit/pattern。", head, n, disp, off, lim)
+		}
+		for _, step := range repeatedReadWarnSteps {
+			if n == step {
+				guardNote = fmt.Sprintf("\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一区间（%s，offset=%d, limit=%d）。请复用上文内容；达到 %d 次将被直接拦截。",
+					n, repeatedReadBlockAt, n, disp, off, lim, repeatedReadBlockAt)
+				break
+			}
+		}
+	}
+
 	if info.Size() > readFileStreamThreshold {
 		if req.pattern != "" {
 			return fmt.Sprintf("%s\n[error] 文件超过 %d MB，请缩小范围或改用 grep", head, readFileStreamThreshold>>20)
@@ -167,11 +220,14 @@ func renderBatchReadItem(cwd string, req batchReadRequest, maxChars int) string 
 		if serr != nil {
 			return fmt.Sprintf("%s\n[error] %s", head, serr.Error())
 		}
+		if guard != nil && guard.Files != nil && page.sumValid {
+			guard.Files.RecordSum(abs, page.sum)
+		}
 		suffix := ""
 		if page.hasMore {
 			suffix = fmt.Sprintf("\n… Next Read: offset=%d, limit=%d", page.line+1, req.limit)
 		}
-		return fmt.Sprintf("%s lines %d-%d\n%s%s", head, req.offset, page.line, page.body, suffix)
+		return fmt.Sprintf("%s lines %d-%d\n%s%s%s", head, req.offset, page.line, page.body, suffix, guardNote)
 	}
 
 	raw, err := os.ReadFile(abs)
@@ -182,8 +238,11 @@ func renderBatchReadItem(cwd string, req batchReadRequest, maxChars int) string 
 	if derr != "" {
 		return fmt.Sprintf("%s\n[error] %s", head, derr)
 	}
+	if guard != nil && guard.Files != nil {
+		guard.Files.MarkRead(abs, raw)
+	}
 	if req.pattern != "" {
-		return note + renderBatchReadPattern(cwd, req, text, maxChars)
+		return note + renderBatchReadPattern(cwd, req, text, maxChars) + guardNote
 	}
 	body, lastLine, totalLines, hasMore := pageReadLines(text, req.offset, req.limit, maxChars)
 	suffix := ""
@@ -192,13 +251,13 @@ func renderBatchReadItem(cwd string, req batchReadRequest, maxChars int) string 
 	} else if totalLines > 0 {
 		suffix = fmt.Sprintf("\n… 共 %d 行", totalLines)
 	}
-	return fmt.Sprintf("%s lines %d-%d\n%s%s%s", head, req.offset, lastLine, note, body, suffix)
+	return fmt.Sprintf("%s lines %d-%d\n%s%s%s%s", head, req.offset, lastLine, note, body, suffix, guardNote)
 }
 
-func newBatchReadTool(cwd string, _ *Guard) *simpleTool {
+func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "batch_read",
-		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行）。最多 24 项并发执行，按请求顺序返回并共享 max_chars 预算（默认 24,000，上限 60,000）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
+		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 60,000）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"requests":{"type":"array","description":"并发读取请求列表（1-24 项）","items":{"type":"object","properties":{
@@ -209,7 +268,7 @@ func newBatchReadTool(cwd string, _ *Guard) *simpleTool {
 				"query":{"type":"string","description":"pattern 的别名"},
 				"context":{"type":"integer","description":"pattern 匹配行的前后上下文行数（0-5）"}
 			},"required":["path"]}},
-			"max_chars":{"type":"integer","description":"所有请求共享的总字符预算，默认 24000，上限 60000"}
+			"max_chars":{"type":"integer","description":"所有请求严格共享的总字符预算，默认 24000，上限 60000"}
 		},"required":["requests"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			reqs, errMsg := parseBatchReadRequests(args)
@@ -222,9 +281,16 @@ func newBatchReadTool(cwd string, _ *Guard) *simpleTool {
 			} else if budget > batchReadMaxBudget {
 				budget = batchReadMaxBudget
 			}
-			perReq := budget / len(reqs)
-			if perReq < 500 {
-				perReq = 500
+			// Strictly divide the shared rune budget across requests and
+			// separators; the final clip guarantees total output <= budget.
+			separators := 2 * (len(reqs) - 1)
+			avail := budget - separators
+			if avail < len(reqs) {
+				avail = len(reqs)
+			}
+			perReq := avail / len(reqs)
+			if perReq < 1 {
+				perReq = 1
 			}
 			results := make([]string, len(reqs))
 			workers := len(reqs)
@@ -243,17 +309,17 @@ func newBatchReadTool(cwd string, _ *Guard) *simpleTool {
 					defer wg.Done()
 					for idx := range jobs {
 						if ctx.Err() != nil {
-							results[idx] = fmt.Sprintf("=== %s ===\n[error] 请求已取消：%v", reqs[idx].path, ctx.Err())
+							results[idx] = clipRunesStrict(fmt.Sprintf("=== %s ===\n[error] 请求已取消：%v", reqs[idx].path, ctx.Err()), perReq)
 							continue
 						}
-						results[idx] = renderBatchReadItem(cwd, reqs[idx], perReq)
+						results[idx] = renderBatchReadItem(guard, cwd, reqs[idx], perReq)
 					}
 				}()
 			}
 			wg.Wait()
 			out := strings.Join(results, "\n\n")
-			if trunc, ok := textutil.TruncateBytes(out, budget+4096); ok {
-				out = trunc + "\n… [batch_read 输出已达总字符预算，请缩小请求范围]"
+			if utf8.RuneCountInString(out) > budget {
+				out = clipRunesStrict(out, budget)
 			}
 			return synth.NewToolResult(out), nil
 		},

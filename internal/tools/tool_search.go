@@ -15,8 +15,8 @@ import (
 // set is capped at 12 tools so headless runs keep a small stable schema.
 var coreToolNames = map[string]bool{
 	"read_file": true, "write_file": true, "edit_file": true, "apply_patch": true,
-	"list_dir": true, "glob": true, "grep": true, "repo_map": true, "bash": true,
-	"todo_write": true, "task_output": true, "tool_search": true,
+	"list_dir": true, "glob": true, "grep": true, "repo_map": true, "batch_read": true, "bash": true,
+	"todo_write": true, "tool_search": true,
 }
 
 // CoreToolName reports whether a tool stays advertised when deferred tool
