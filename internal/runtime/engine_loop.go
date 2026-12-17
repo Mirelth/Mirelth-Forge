@@ -176,14 +176,19 @@ func (e *Engine) RebuildAgent() error {
 		// this turn are advertised on the very next model request.
 		agentProvider = &dynamicToolProvider{Provider: e.Provider, refresh: e.currentToolDefinitions}
 	}
+	// P2-4: reject a request that would cross the context-window redline after
+	// tools already ran so RunTurn can hand off instead of losing the turn to a
+	// provider 413 mid-turn. It sits inside promptGuardProvider so its estimate
+	// includes guard-injected reminders as well as the advertised tool schemas.
+	agentProvider = &handoffRedlineProvider{
+		Provider:        agentProvider,
+		contextLength:   e.Cfg.ContextLength,
+		toolDefinitions: e.currentToolDefinitions,
+	}
 	// Budget-awareness, phase convergence, observation masking and doom-loop
 	// reminders are applied at request time so the static system prompt prefix
 	// stays byte-stable for prompt caching.
 	agentProvider = &promptGuardProvider{Provider: agentProvider, state: e.promptGuardState(e.Cfg.MaxTurns)}
-	// P2-4: reject a request that would cross the context-window redline after
-	// tools already ran so RunTurn can hand off instead of losing the turn to a
-	// provider 413 mid-turn.
-	agentProvider = &handoffRedlineProvider{Provider: agentProvider, contextLength: e.Cfg.ContextLength}
 	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
 	if err != nil {
 		return err

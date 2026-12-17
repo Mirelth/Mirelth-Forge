@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -411,6 +412,331 @@ func TestRunTurnHandoffBudgetStopsAfterTwoHandoffs(t *testing.T) {
 	}
 	if toolCalls != 3 {
 		t.Fatalf("tool calls = %d, want 3 (one per attempt, no replay)", toolCalls)
+	}
+}
+
+// TestBuildTurnHandoffSummaryKeepsAllFourSectionsUnderLongObservations covers
+// review r1 finding 1: the summary must budget each section before assembly so
+// long goals/files/steps and many long tool facts never truncate away
+// 「已确认事实」 or 「剩余步骤」, and omitted observations must not claim the
+// session archive branch holds their full tool outputs.
+func TestBuildTurnHandoffSummaryKeepsAllFourSectionsUnderLongObservations(t *testing.T) {
+	todos := tools.NewTodoStore()
+	items := make([]tools.TodoItem, 0, 14)
+	for i := 0; i < 14; i++ {
+		items = append(items, tools.TodoItem{
+			ID:      fmt.Sprintf("t%d", i),
+			Content: fmt.Sprintf("待办步骤 %02d：%s", i, strings.Repeat("补齐长中文验收细节 ", 40)),
+			Status:  "pending",
+		})
+	}
+	todos.Set(items)
+	eng := &Engine{Todos: todos}
+
+	hs := newTurnHandoffState()
+	for i := 0; i < 24; i++ {
+		name := "write_file"
+		args := fmt.Sprintf(`{"path":"internal/runtime/generated/long-file-%02d-with-a-very-long-name.go","content":"%s"}`, i, strings.Repeat("长内容", 400))
+		switch i % 3 {
+		case 1:
+			name = "bash"
+			args = fmt.Sprintf(`{"command":"echo %s >> shell-file-%02d.txt"}`, strings.Repeat("very long shell argument ", 80), i)
+		case 2:
+			name = "run_code"
+			args = fmt.Sprintf(`{"language":"javascript","code":"tools.write_file({path: \"ptc-file-%02d.go\", content: \"%s\"});"}`, i, strings.Repeat("x", 1500))
+		}
+		hs.observeToolCall(synth.StreamEvent{
+			Type:    synth.StreamEventToolCall,
+			Content: name,
+			Data:    &synth.ToolCall{ID: fmt.Sprintf("call-%d", i), Name: name, Args: args},
+		})
+		hs.observeToolResult(synth.StreamEvent{
+			Type:    synth.StreamEventToolResult,
+			Content: strings.Repeat("工具返回的长结果 with long English tail ", 120),
+		})
+	}
+
+	summary := eng.buildTurnHandoffSummary(strings.Repeat("很长的原始目标描述 ", 200), hs, 1)
+	if len(summary) > handoffSummaryMaxBytes {
+		t.Fatalf("summary bytes = %d, want <= %d", len(summary), handoffSummaryMaxBytes)
+	}
+	headings := []string{"## 原始目标", "## 已修改文件清单", "## 已确认事实", "## 剩余步骤"}
+	lastIdx := -1
+	for _, h := range headings {
+		idx := strings.Index(summary, h)
+		if idx < 0 {
+			t.Fatalf("summary missing section %q:\n%s", h, summary)
+		}
+		if idx <= lastIdx {
+			t.Fatalf("section %q out of order (index %d <= %d)", h, idx, lastIdx)
+		}
+		lastIdx = idx
+	}
+	if !strings.HasSuffix(summary, handoffSummaryCloseTag) {
+		t.Fatalf("summary lost closing tag:\n%s", summary)
+	}
+	if !strings.Contains(summary, "## 已确认事实\n- ") || !strings.Contains(summary, "## 剩余步骤\n- ") {
+		t.Fatalf("facts or remaining steps section is empty:\n%s", summary)
+	}
+	if strings.Contains(summary, "完整记录保留在会话归档分支") {
+		t.Fatalf("summary contains the old inaccurate archive claim:\n%s", summary)
+	}
+	if !strings.Contains(summary, "工具输出不保存在会话归档分支中") {
+		t.Fatalf("summary should carry the accurate omission note for dropped observations:\n%s", summary)
+	}
+	if !strings.Contains(summary, "另有") {
+		t.Fatalf("expected omission notes for over-budget files/facts/steps:\n%s", summary)
+	}
+}
+
+// TestHandoffModifiedFilesIncludeBashRunCodeAndNoSpacePatch covers review r1
+// finding 2: files changed via shell redirection/sed, run_code PTC write/edit
+// calls, and the no-space "*** Update File:" patch marker must be listed.
+func TestHandoffModifiedFilesIncludeBashRunCodeAndNoSpacePatch(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		want []string
+	}{
+		{
+			name: "bash",
+			args: `{"command":"echo updated > bash-edited.txt && sed -i 's/old/new/' sed-edited.cfg && sed -i '' 's/a/b/' bsd-edited.cfg && printf x | tee tee.txt"}`,
+			want: []string{"bash-edited.txt", "sed-edited.cfg", "bsd-edited.cfg", "tee.txt"},
+		},
+		{
+			name: "bash",
+			args: `{"command":"cp src.txt copy.txt && mv old.go new.go && touch touched.md"}`,
+			want: []string{"copy.txt", "new.go", "touched.md"},
+		},
+		{
+			name: "run_code",
+			args: `{"language":"javascript","code":"tools.write_file({path: \"rc-created.go\", content: \"package main\"});\ntools.edit_file({path: 'rc-edited.go', old_str: 'a', new_str: 'b'});"}`,
+			want: []string{"rc-created.go", "rc-edited.go"},
+		},
+		{
+			name: "run_code",
+			args: `{"language":"bash","code":"echo x > rc-shell.txt"}`,
+			want: []string{"rc-shell.txt"},
+		},
+		{
+			name: "apply_patch",
+			args: `{"patch":"*** Begin Patch\n*** Update File:nospace.txt\n@@ -1 +1 @@\n-a\n+b\n*** End Patch"}`,
+			want: []string{"nospace.txt"},
+		},
+	}
+	for _, tc := range cases {
+		got := handoffModifiedTargets(tc.name, tc.args)
+		gotSet := map[string]bool{}
+		for _, p := range got {
+			gotSet[p] = true
+		}
+		for _, want := range tc.want {
+			if !gotSet[want] {
+				t.Fatalf("%s targets = %v, missing %q", tc.name, got, want)
+			}
+		}
+	}
+
+	hs := newTurnHandoffState()
+	addObs := func(name, args, result string) {
+		hs.observeToolCall(synth.StreamEvent{
+			Type:    synth.StreamEventToolCall,
+			Content: name,
+			Data:    &synth.ToolCall{ID: name, Name: name, Args: args},
+		})
+		hs.observeToolResult(synth.StreamEvent{Type: synth.StreamEventToolResult, Content: result})
+	}
+	addObs("bash", `{"command":"echo updated > bash-edited.txt && sed -i 's/old/new/' sed-edited.cfg"}`, "ok")
+	addObs("run_code", `{"language":"javascript","code":"tools.write_file({path: \"rc-created.go\", content: \"package main\"});\ntools.edit_file({path: 'rc-edited.go', old_str: 'a', new_str: 'b'});"}`, "ok")
+	addObs("apply_patch", `{"patch":"*** Begin Patch\n*** Update File:nospace.txt\n@@ -1 +1 @@\n-a\n+b\n*** End Patch"}`, "ok")
+
+	summary := (&Engine{}).buildTurnHandoffSummary("补齐文件修改清单", hs, 1)
+	if strings.Contains(summary, "本回合尚未记录到成功的文件修改") {
+		t.Fatalf("summary reported no modified files:\n%s", summary)
+	}
+	for _, want := range []string{"bash-edited.txt", "sed-edited.cfg", "rc-created.go", "rc-edited.go", "nospace.txt"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing modified file %q:\n%s", want, summary)
+		}
+	}
+}
+
+type redlineProbeProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *redlineProbeProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return &synth.CompletionResponse{Content: "ok"}, nil
+}
+
+func (p *redlineProbeProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	ch := make(chan synth.Chunk, 1)
+	ch <- synth.Chunk{Done: true}
+	close(ch)
+	return ch, nil
+}
+
+func (p *redlineProbeProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return &synth.ToolCallResponse{}, nil
+}
+
+func (p *redlineProbeProvider) Info() synth.ModelInfo {
+	return synth.ModelInfo{Name: "redline-probe", SupportsTools: true}
+}
+
+func (p *redlineProbeProvider) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+func readFirstChunk(t *testing.T, ch <-chan synth.Chunk) synth.Chunk {
+	t.Helper()
+	for chunk := range ch {
+		return chunk
+	}
+	t.Fatal("stream produced no chunk")
+	return synth.Chunk{}
+}
+
+func redlineTestContext() context.Context {
+	st := newTurnHandoffState()
+	st.observeToolCall(synth.StreamEvent{
+		Type:    synth.StreamEventToolCall,
+		Content: "read_file",
+		Data:    &synth.ToolCall{ID: "call-1", Name: "read_file", Args: `{"path":"a.txt"}`},
+	})
+	return withTurnHandoffState(context.Background(), st)
+}
+
+// TestRedlineEstimatorIncludesToolDefinitions covers review r1 finding 3: the
+// proactive 90% redline must count the advertised tool schemas, not just chat
+// messages.
+func TestRedlineEstimatorIncludesToolDefinitions(t *testing.T) {
+	messages := []synth.ChatMessage{{Role: "user", Content: "hello"}}
+	defs := []synth.ToolDefinition{{
+		Type: "function",
+		Function: synth.FunctionDefinition{
+			Name:        "write_file",
+			Description: strings.Repeat("long tool description ", 80),
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "string"},
+					"content": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}}
+	raw := estimateChatTokens(messages)
+	defTokens := estimateToolDefinitionTokens(defs)
+	if defTokens <= 0 {
+		t.Fatal("estimateToolDefinitionTokens returned 0")
+	}
+	contextLength := raw*100/contextRedlinePercent + 1 // raw alone stays just below redline
+	if raw*100 >= contextLength*contextRedlinePercent {
+		t.Fatalf("test setup: raw %d should be below redline for contextLength %d", raw, contextLength)
+	}
+	if (raw+defTokens)*100 < contextLength*contextRedlinePercent {
+		t.Fatalf("test setup: raw+defs %d should cross redline for contextLength %d", raw+defTokens, contextLength)
+	}
+	ctx := redlineTestContext()
+	req := &synth.CompletionRequest{Messages: messages}
+
+	withoutDefs := &redlineProbeProvider{}
+	pNoDefs := &handoffRedlineProvider{Provider: withoutDefs, contextLength: contextLength}
+	ch, err := pNoDefs.Stream(ctx, req)
+	if err != nil {
+		t.Fatalf("stream without defs: %v", err)
+	}
+	if chunk := readFirstChunk(t, ch); chunk.Error != "" {
+		t.Fatalf("messages alone should not trigger redline, got %q", chunk.Error)
+	}
+	if withoutDefs.callCount() != 1 {
+		t.Fatalf("provider calls without defs = %d, want 1", withoutDefs.callCount())
+	}
+
+	withDefs := &redlineProbeProvider{}
+	pWithDefs := &handoffRedlineProvider{
+		Provider:        withDefs,
+		contextLength:   contextLength,
+		toolDefinitions: func() []synth.ToolDefinition { return defs },
+	}
+	ch, err = pWithDefs.Stream(ctx, req)
+	if err != nil {
+		t.Fatalf("stream with defs: %v", err)
+	}
+	chunk := readFirstChunk(t, ch)
+	if !strings.Contains(chunk.Error, "context_length_exceeded") {
+		t.Fatalf("expected redline error when tool schemas push over 90%%, got %q", chunk.Error)
+	}
+	if withDefs.callCount() != 0 {
+		t.Fatalf("provider calls with defs = %d, want 0 (request must be blocked locally)", withDefs.callCount())
+	}
+}
+
+// TestRedlineEstimatorIncludesPromptGuardReminders proves the redline wrapper
+// sits inside promptGuardProvider so guard-injected tail reminders count toward
+// the 90% estimate.
+func TestRedlineEstimatorIncludesPromptGuardReminders(t *testing.T) {
+	cwd := t.TempDir()
+	messages := []synth.ChatMessage{
+		{Role: "user", Content: "edit file"},
+		{Role: "assistant", ToolCalls: []synth.FunctionCall{{
+			ID:        "call-1",
+			Name:      "write_file",
+			Arguments: `{"path":"a.txt","content":"updated"}`,
+		}}},
+		{Role: "tool", ToolCallID: "call-1", Content: "已写入 a.txt"},
+	}
+	state := newPromptGuardState(20)
+	state.setCwd(cwd)
+	prepared := state.prepare(messages)
+	raw := estimateChatTokens(messages)
+	preparedTokens := estimateChatTokens(prepared)
+	if preparedTokens <= raw {
+		t.Fatalf("test setup: prompt guard did not append a reminder (raw=%d prepared=%d)", raw, preparedTokens)
+	}
+	foundReminder := false
+	for _, m := range prepared {
+		if strings.Contains(m.Content, verifyBeforeFinishTag) {
+			foundReminder = true
+		}
+	}
+	if !foundReminder {
+		t.Fatalf("test setup: expected %s reminder in prepared messages", verifyBeforeFinishTag)
+	}
+	contextLength := raw*100/contextRedlinePercent + 1 // raw alone stays below redline
+	if raw*100 >= contextLength*contextRedlinePercent {
+		t.Fatalf("test setup: raw %d should be below redline for contextLength %d", raw, contextLength)
+	}
+	if preparedTokens*100 < contextLength*contextRedlinePercent {
+		t.Fatalf("test setup: prepared %d should cross redline for contextLength %d", preparedTokens, contextLength)
+	}
+
+	probe := &redlineProbeProvider{}
+	redline := &handoffRedlineProvider{Provider: probe, contextLength: contextLength}
+	guarded := &promptGuardProvider{Provider: redline, state: state}
+	ch, err := guarded.Stream(redlineTestContext(), &synth.CompletionRequest{Messages: append([]synth.ChatMessage(nil), messages...)})
+	if err != nil {
+		t.Fatalf("guarded stream: %v", err)
+	}
+	chunk := readFirstChunk(t, ch)
+	if !strings.Contains(chunk.Error, "context_length_exceeded") {
+		t.Fatalf("expected redline error after prompt-guard reminder, got %q", chunk.Error)
+	}
+	if probe.callCount() != 0 {
+		t.Fatalf("provider calls = %d, want 0 (prompt-guard reminder should push estimate over redline)", probe.callCount())
 	}
 }
 
