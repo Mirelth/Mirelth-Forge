@@ -169,12 +169,14 @@ func assistantReasoningFingerprint(content string, calls []synth.FunctionCall) s
 
 // openAIWireMessages renders the wire messages for a request, attaching
 // reasoning_content to in-turn assistant tool-call messages when the replay
-// strategy allows it.
+// strategy allows it. Both branches use the image-aware serializer so signed
+// tool image markers are translated into synthetic user image frames (or
+// direct content parts) even while reasoning replay is active.
 func (p *toolStreamProvider) openAIWireMessages(msgs []synth.ChatMessage) []map[string]any {
 	if !p.reasoningReplayEnabled() {
 		return openAIMessages(msgs)
 	}
-	return openAIMessagesWithReasoning(msgs, func(content string, calls []synth.FunctionCall) string {
+	return openAIMessagesWithToolImages(msgs, func(content string, calls []synth.FunctionCall) string {
 		return p.p15Reasoning.lookup(assistantReasoningFingerprint(content, calls))
 	})
 }
@@ -183,56 +185,10 @@ func (p *toolStreamProvider) openAIWireMessages(msgs []synth.ChatMessage) []map[
 // format and, when lookup is non-nil, replays reasoning_content onto assistant
 // tool-call messages that belong to the current user turn. DeepSeek rejects
 // reasoning_content on a new user turn, so messages at or before the last user
-// message never carry it.
+// message never carry it. Tool image markers are always serialized through the
+// image-aware path.
 func openAIMessagesWithReasoning(msgs []synth.ChatMessage, lookup func(string, []synth.FunctionCall) string) []map[string]any {
-	lastUser := -1
-	for i, m := range msgs {
-		if m.Role == "user" {
-			lastUser = i
-		}
-	}
-	out := make([]map[string]any, 0, len(msgs))
-	for i, m := range msgs {
-		switch m.Role {
-		case "tool":
-			out = append(out, map[string]any{
-				"role":         "tool",
-				"tool_call_id": m.ToolCallID,
-				"content":      m.Content,
-			})
-		case "assistant":
-			msg := map[string]any{"role": "assistant", "content": m.Content}
-			if len(m.ToolCalls) > 0 {
-				calls := make([]map[string]any, 0, len(m.ToolCalls))
-				for _, tc := range m.ToolCalls {
-					args := tc.Arguments
-					if strings.TrimSpace(args) == "" {
-						args = "{}"
-					}
-					calls = append(calls, map[string]any{
-						"id":   tc.ID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      tc.Name,
-							"arguments": args,
-						},
-					})
-				}
-				msg["tool_calls"] = calls
-				if lookup != nil && i > lastUser {
-					if r := lookup(m.Content, m.ToolCalls); r != "" {
-						msg["reasoning_content"] = r
-					}
-				}
-			}
-			out = append(out, msg)
-		case "system":
-			out = append(out, map[string]any{"role": "system", "content": m.Content})
-		default:
-			out = append(out, map[string]any{"role": "user", "content": m.Content})
-		}
-	}
-	return out
+	return openAIMessagesWithToolImages(msgs, lookup)
 }
 
 func (d openAIStreamDelta) reasoningText() string {

@@ -77,9 +77,14 @@ func vertexStreamEndpoint(cfg Config) (string, error) {
 }
 
 type vertexPart struct {
-	Text         string          `json:"text,omitempty"`
-	FunctionCall *vertexCall     `json:"functionCall,omitempty"`
-	FunctionResp *vertexRespPart `json:"functionResponse,omitempty"`
+	Text         string            `json:"text,omitempty"`
+	FunctionCall *vertexCall       `json:"functionCall,omitempty"`
+	FunctionResp *vertexRespPart   `json:"functionResponse,omitempty"`
+	InlineData   *vertexInlineData `json:"inlineData,omitempty"`
+}
+type vertexInlineData struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
 }
 type vertexCall struct {
 	Name string          `json:"name"`
@@ -111,6 +116,7 @@ type vertexResponse struct {
 // vertexContents converts Synth messages into Gemini contents. Tool results are
 // mapped back to the originating function name via the assistant tool_calls.
 func vertexContents(msgs []synth.ChatMessage) ([]vertexContent, string) {
+	msgs = ProjectToolImageWindow(msgs)
 	var contents []vertexContent
 	system := ""
 	idToName := map[string]string{}
@@ -144,13 +150,22 @@ func vertexContents(msgs []synth.ChatMessage) ([]vertexContent, string) {
 			if name == "" {
 				name = "tool"
 			}
+			clean, payloads, _ := ToolMessageWireContent(m.Content)
 			part := vertexPart{
-				FunctionResp: &vertexRespPart{Name: name, Response: map[string]any{"content": m.Content}},
+				FunctionResp: &vertexRespPart{Name: name, Response: map[string]any{"content": clean}},
+			}
+			imageParts := make([]vertexPart, 0, len(payloads))
+			for _, payload := range payloads {
+				imageParts = append(imageParts, vertexPart{
+					InlineData: &vertexInlineData{MimeType: payload.MIME, Data: payload.Base64},
+				})
 			}
 			if n := len(contents); n > 0 && contents[n-1].Role == "user" {
 				contents[n-1].Parts = append(contents[n-1].Parts, part)
+				contents[n-1].Parts = append(contents[n-1].Parts, imageParts...)
 			} else {
-				contents = append(contents, vertexContent{Role: "user", Parts: []vertexPart{part}})
+				parts := append([]vertexPart{part}, imageParts...)
+				contents = append(contents, vertexContent{Role: "user", Parts: parts})
 			}
 		default:
 			part := vertexPart{Text: m.Content}

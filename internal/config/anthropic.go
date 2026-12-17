@@ -191,6 +191,7 @@ func parseAnthropicToolInput(raw json.RawMessage) string {
 }
 
 func convertAnthropicMessages(msgs []synth.ChatMessage) ([]map[string]any, string) {
+	msgs = ProjectToolImageWindow(msgs)
 	var sysParts []string
 	type msgEntry struct {
 		role   string
@@ -236,10 +237,28 @@ func convertAnthropicMessages(msgs []synth.ChatMessage) ([]map[string]any, strin
 			}
 			appendBlocks("assistant", blocks...)
 		case "tool":
+			clean, payloads, _ := ToolMessageWireContent(m.Content)
 			block := map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolCallID,
-				"content":     m.Content,
+				"content":     clean,
+			}
+			if len(payloads) > 0 {
+				contentBlocks := make([]map[string]any, 0, len(payloads)+1)
+				if strings.TrimSpace(clean) != "" {
+					contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": clean})
+				}
+				for _, payload := range payloads {
+					contentBlocks = append(contentBlocks, map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": payload.MIME,
+							"data":       payload.Base64,
+						},
+					})
+				}
+				block["content"] = contentBlocks
 			}
 			if m.IsToolError {
 				block["is_error"] = true

@@ -43,10 +43,14 @@ func newBrowserTools(cfg *config.Config, guard *Guard) []*simpleTool {
 	if guard == nil || guard.Browser == nil {
 		return nil
 	}
-	return newBrowserToolsWithDriver(cfg, guard.Browser)
+	return newBrowserToolsWithDriverGuard(cfg, guard.Browser, guard)
 }
 
 func newBrowserToolsWithDriver(cfg *config.Config, drv browserDriver) []*simpleTool {
+	return newBrowserToolsWithDriverGuard(cfg, drv, nil)
+}
+
+func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard *Guard) []*simpleTool {
 	open := &simpleTool{
 		name:     "browser_open",
 		desc:     "用无头浏览器打开公网 http/https 页面，返回标题与可见文本（内网/回环地址一律拦截）。",
@@ -180,9 +184,12 @@ func newBrowserToolsWithDriver(cfg *config.Config, drv browserDriver) []*simpleT
 	}
 	shot := &simpleTool{
 		name:     "browser_screenshot",
-		desc:     "截取当前浏览器视口，按内容寻址保存到 Forge 数据目录并返回文件路径。",
+		desc:     "截取当前浏览器视口，按内容寻址保存到 Forge 数据目录并返回文件路径。视觉主模型可用时直接把截图作为图像负载发送，非视觉模型默认降级调用 AnalyzeImage 分析画面。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{}}`),
+		params: json.RawMessage(`{"type":"object","properties":{
+			"analyze":{"type":"boolean","description":"是否强制调用多模态视觉模型描述截图；默认在视觉主模型可用时直接附带图像，非视觉模型自动分析"},
+			"question":{"type":"string","description":"analyze 时希望视觉模型回答的问题"}
+		}}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			data, err := drv.Screenshot(ctx)
 			if err != nil {
@@ -192,7 +199,47 @@ func newBrowserToolsWithDriver(cfg *config.Config, drv browserDriver) []*simpleT
 			if err != nil {
 				return synth.NewToolErrorResult("保存截图失败：" + err.Error()), nil
 			}
-			return synth.NewToolResult(fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(data), sum)), nil
+			summary := fmt.Sprintf("%s (%d bytes, sha256=%s)", path, len(data), sum)
+			if w, h := imageDisplaySize(data); w > 0 && h > 0 {
+				summary += fmt.Sprintf(" | %dx%d px", w, h)
+			}
+			visionMain := toolVisionMain(guard)
+			explicitAnalyze, hasAnalyzeArg := args["analyze"].(bool)
+			attach := visionMain
+			analyze := false
+			if hasAnalyzeArg {
+				analyze = explicitAnalyze
+				if explicitAnalyze {
+					attach = false
+				}
+			} else {
+				analyze = !visionMain && guard != nil && guard.AnalyzeImage != nil
+			}
+			if attach {
+				ref, marker, aerr := buildToolImageAttachment(guard, "browser_screenshot", path, data)
+				if aerr == nil {
+					summary += fmt.Sprintf("\n[图像已附带] %dx%d px，由视觉主模型直接读取。\n%s", ref.Width, ref.Height, marker)
+				} else {
+					summary += "\n[图像附件生成失败] " + aerr.Error()
+					if guard != nil && guard.AnalyzeImage != nil && !hasAnalyzeArg {
+						analyze = true
+					}
+				}
+			}
+			if analyze {
+				if guard == nil || guard.AnalyzeImage == nil {
+					summary += "\n\n[视觉分析不可用] 当前服务商未启用多模态视觉模型；可改为让用户查看截图路径。"
+				} else {
+					question, _ := strArg(args, "question")
+					analysis, aerr := guard.AnalyzeImage(ctx, path, question)
+					if aerr != nil {
+						summary += "\n\n[视觉分析失败] " + aerr.Error()
+					} else {
+						summary += "\n\n[视觉分析]\n" + security.WrapUntrustedData("browser_screenshot", analysis)
+					}
+				}
+			}
+			return synth.NewToolResult(summary), nil
 		},
 	}
 	program := &simpleTool{

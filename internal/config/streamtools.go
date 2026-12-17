@@ -184,6 +184,9 @@ func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRe
 	case "openai", "azure":
 		return p.streamOpenAITools(ctx, req, tools, key)
 	default:
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
+			return p.streamGeminiNativeTools(ctx, req, tools, key)
+		}
 		return p.streamSyntheticTools(ctx, req, tools, key)
 	}
 }
@@ -241,6 +244,25 @@ func (p *toolStreamProvider) streamDelegatedComplete(ctx context.Context, req *s
 	completeProvider := p.Provider
 	if p.streamSource != nil {
 		completeProvider = p.streamSource
+	}
+	if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
+		resp, err := retrySynthComplete(ctx, func() (*synth.CompletionResponse, error) {
+			out, gerr := p.geminiNativeCallBudget(ctx, req.Messages, nil, req.MaxTokens, newStreamBudget(1))
+			if gerr != nil {
+				return nil, gerr
+			}
+			return &synth.CompletionResponse{Content: out.Content, Usage: out.Usage}, nil
+		})
+		if err == nil {
+			return streamToolResponse(ctx, &synth.ToolCallResponse{Content: resp.Content, Usage: resp.Usage})
+		}
+		if ctx.Err() != nil || !streamErrorFallbackAllowed(err) {
+			return errorChunkStream(err)
+		}
+		if len(tools) > 0 {
+			return p.fallbackStream(ctx, req, tools, key, err)
+		}
+		return errorChunkStream(err)
 	}
 	resp, err := retrySynthComplete(ctx, func() (*synth.CompletionResponse, error) {
 		return completeProvider.Complete(ctx, req)
@@ -388,6 +410,18 @@ func (p *toolStreamProvider) fallbackStream(ctx context.Context, req *synth.Comp
 }
 
 func (p *toolStreamProvider) callNonStreaming(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (*synth.ToolCallResponse, error) {
+	if MessagesHaveToolImages(req.Messages) {
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") {
+			// Preserve native inlineData serialization on the fallback path too;
+			// the wrapped Synth GeminiProvider only reads ChatMessage.Content.
+			return p.geminiNativeCall(ctx, req.Messages, tools, req.MaxTokens)
+		}
+		if streamToolsProtocol(p.cfg) == "openai" {
+			// OpenAI-compatible Synth providers only read ChatMessage.Content;
+			// use the Forge-native image-aware request for image turns.
+			return p.openAINativeCall(ctx, req, tools)
+		}
+	}
 	if len(tools) > 0 {
 		return p.Provider.CallTools(ctx, &synth.ToolCallRequest{
 			Model:    req.Model,
@@ -447,6 +481,14 @@ func (p *toolStreamProvider) CallTools(ctx context.Context, req *synth.ToolCallR
 	if len(req.Tools) > 0 {
 		if resp := p.takeCached(requestFingerprint(req.Messages, req.Tools)); resp != nil {
 			return resp, nil
+		}
+	}
+	if MessagesHaveToolImages(req.Messages) {
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") {
+			return p.geminiNativeCall(ctx, req.Messages, req.Tools, 0)
+		}
+		if streamToolsProtocol(p.cfg) == "openai" {
+			return p.openAINativeCall(ctx, &synth.CompletionRequest{Model: req.Model, Messages: req.Messages}, req.Tools)
 		}
 	}
 	return p.Provider.CallTools(ctx, req)
@@ -728,7 +770,7 @@ func openAIToolPayload(tools []synth.ToolDefinition) []map[string]any {
 
 // openAIMessages converts Synth messages into the OpenAI wire format.
 func openAIMessages(msgs []synth.ChatMessage) []map[string]any {
-	return openAIMessagesWithReasoning(msgs, nil)
+	return openAIMessagesWithToolImages(msgs, nil)
 }
 
 func marshalJSON(v any) ([]byte, error) { return json.Marshal(v) }
