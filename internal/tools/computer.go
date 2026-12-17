@@ -65,7 +65,7 @@ func newComputerTools(session *computeruse.Session, guard *Guard) []*simpleTool 
 	return []*simpleTool{
 		newComputerScreenshotTool(session, guard),
 		newComputerDisplaysTool(session),
-		newComputerWindowsTool(session),
+		newComputerWindowsTool(session, guard),
 		newComputerFocusTool(session),
 		newComputerMoveTool(session),
 		newComputerClickTool(session),
@@ -207,7 +207,7 @@ func newComputerDisplaysTool(session *computeruse.Session) *simpleTool {
 	}
 }
 
-func newComputerWindowsTool(session *computeruse.Session) *simpleTool {
+func newComputerWindowsTool(session *computeruse.Session, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "computer_windows",
 		desc:     "列出可见顶层窗口的 ID、PID、绝对屏幕坐标与标题，可用 filter 按标题子串过滤；配合 computer_focus 与 computer_screenshot(window=..) 使用。",
@@ -218,6 +218,11 @@ func newComputerWindowsTool(session *computeruse.Session) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult("枚举窗口失败：" + err.Error()), nil
 			}
+			if guard != nil {
+				// Window titles come from arbitrary applications and can carry
+				// prompt-injection text, so the session becomes tainted.
+				guard.MarkTainted("computer_windows")
+			}
 			filter, _ := strArg(args, "filter")
 			filter = strings.ToLower(strings.TrimSpace(filter))
 			var matched []computeruse.Window
@@ -227,7 +232,7 @@ func newComputerWindowsTool(session *computeruse.Session) *simpleTool {
 				}
 			}
 			if len(matched) == 0 {
-				return synth.NewToolResult(fmt.Sprintf("没有匹配的窗口（共扫描 %d 个可见窗口）。", len(windows))), nil
+				return synth.NewToolResult(security.WrapUntrustedData("computer_windows", fmt.Sprintf("没有匹配的窗口（共扫描 %d 个可见窗口）。", len(windows)))), nil
 			}
 			const maxListed = 120
 			truncated := len(matched) > maxListed
@@ -247,7 +252,7 @@ func newComputerWindowsTool(session *computeruse.Session) *simpleTool {
 				sb.WriteString("\n…(结果已截断，请用 filter 缩小范围)")
 			}
 			sb.WriteString("\n可用 computer_screenshot(window=\"标题片段\") 截取窗口，或 computer_focus(window=\"标题片段\") 置前。")
-			return synth.NewToolResult(sb.String()), nil
+			return synth.NewToolResult(security.WrapUntrustedData("computer_windows", sb.String())), nil
 		},
 	}
 }

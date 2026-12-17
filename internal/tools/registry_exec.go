@@ -145,6 +145,18 @@ func isUntrustedSourceTool(name string) bool {
 	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__")
 }
 
+// liveObservationTools report live, time-varying state (running task output,
+// screen/window captures, browser DOM, diagnostics). Repeating them is normal
+// polling, so the accumulated duplicate-call guard never blocks or hints them.
+func isLiveObservationTool(name string) bool {
+	switch name {
+	case "task_output", "computer_screenshot", "computer_windows",
+		"browser_screenshot", "browser_observe", "diagnostics":
+		return true
+	}
+	return false
+}
+
 // governanceExemptTool reports tools that enforce their own output budget
 // (pagination or offload) and therefore skip the session-wide cap.
 func governanceExemptTool(name string) bool {
@@ -159,6 +171,14 @@ func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bo
 		return true
 	}
 	if name == "bash" && boolArg(args, "network") {
+		return true
+	}
+	switch name {
+	case "computer_click", "computer_type", "computer_key", "computer_drag", "computer_focus",
+		"browser_click", "browser_type", "browser_program":
+		return true
+	}
+	if strings.HasPrefix(name, "mcp__") && !effReadOnly {
 		return true
 	}
 	return false
@@ -194,7 +214,11 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	// 0.5 Duplicate-call guard: identical tool+arguments repeated in one turn is
 	// almost always a loop. Read-only repeats are refused after two runs;
 	// mutating tools get a warning so "edit then re-run tests" still works.
-	dupCount := g.guard.noteCallSignature(toolCallSignature(name, args))
+	// Live observation tools poll changing state and are never counted.
+	dupCount := 0
+	if !isLiveObservationTool(name) {
+		dupCount = g.guard.noteCallSignature(toolCallSignature(name, args), effReadOnly)
+	}
 	dupMode := duplicateGuardMode()
 	dupBlocked := dupMode != "off" && dupCount >= 3 && (effReadOnly || dupMode == "all")
 	if dupBlocked {
@@ -437,6 +461,11 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				g.guard.workspaceMutations++
 				g.guard.mu.Unlock()
 			}
+		}
+		if err == nil && !res.IsError && !effReadOnly {
+			// A successful mutation makes earlier read-only counts stale: the
+			// workspace may now return different content for the same query.
+			g.guard.resetReadOnlyCallSignatures()
 		}
 	}
 	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {

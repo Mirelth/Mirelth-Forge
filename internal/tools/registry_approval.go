@@ -60,16 +60,40 @@ func duplicateGuardMode() string {
 	}
 }
 
+const (
+	readOnlySigPrefix = "ro\x00"
+	mutatingSigPrefix = "rw\x00"
+)
+
 // noteCallSignature counts identical (tool, arguments) calls inside the current
-// turn. Returns the new count so callers can warn or block.
-func (g *Guard) noteCallSignature(sig string) int {
+// turn. Read-only signatures are tracked separately from mutating ones so a
+// successful mutation can reset stale read-only counts without clearing
+// repeated-call detection for mutating tools. Returns the new count so callers
+// can warn or block.
+func (g *Guard) noteCallSignature(sig string, readOnly bool) int {
+	key := mutatingSigPrefix + sig
+	if readOnly {
+		key = readOnlySigPrefix + sig
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.turnCallSigs == nil {
 		g.turnCallSigs = map[string]int{}
 	}
-	g.turnCallSigs[sig]++
-	return g.turnCallSigs[sig]
+	g.turnCallSigs[key]++
+	return g.turnCallSigs[key]
+}
+
+// resetReadOnlyCallSignatures clears read-only signature counts after a
+// successful mutating tool call so later reads are not blocked by stale repeats.
+func (g *Guard) resetReadOnlyCallSignatures() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key := range g.turnCallSigs {
+		if strings.HasPrefix(key, readOnlySigPrefix) {
+			delete(g.turnCallSigs, key)
+		}
+	}
 }
 
 func toolCallSignature(name string, args map[string]any) string {
