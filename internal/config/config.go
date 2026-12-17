@@ -444,6 +444,9 @@ type Config struct {
 	// DeferTools advertises only core tools plus discovered optional tools,
 	// keeping large tool families out of every request's schema.
 	DeferTools bool `json:"deferTools"`
+	// ToolProfile scopes the advertised tool surface: full, coding, headless
+	// or desktop. Empty behaves as full.
+	ToolProfile string `json:"toolProfile,omitempty"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
 	RunCode bool `json:"runCode"`
 	// ShellTimeout is the default foreground `bash` deadline in seconds
@@ -524,12 +527,16 @@ type Overrides struct {
 	ResumeSession      string
 	PromptAgent        string
 	DeferTools         bool
-	RunCode            bool
-	GoalContinuations  int
-	Theme              string
-	StatuslineCompact  bool
-	ExtraSkillDirs     []string
-	DisabledSkills     []string
+	ToolProfile        string
+	// PrintMode marks non-interactive -p/run invocations so an unset tool
+	// profile defaults to headless.
+	PrintMode         bool
+	RunCode           bool
+	GoalContinuations int
+	Theme             string
+	StatuslineCompact bool
+	ExtraSkillDirs    []string
+	DisabledSkills    []string
 }
 
 type fileConfig struct {
@@ -554,6 +561,7 @@ type fileConfig struct {
 	AutoMemory          *bool           `json:"autoMemory,omitempty"`
 	MemoryExtraction    string          `json:"memoryExtraction,omitempty"`
 	DeferTools          bool            `json:"deferTools,omitempty"`
+	ToolProfile         string          `json:"toolProfile,omitempty"`
 	RunCode             bool            `json:"runCode,omitempty"`
 	ShellTimeout        int             `json:"shellTimeout,omitempty"`
 	CronMaxTasks        int             `json:"cronMaxTasks,omitempty"`
@@ -741,6 +749,30 @@ func NormalizeComputerScope(v string) string {
 		return ComputerScopeControl
 	case ComputerScopeFull, "":
 		return ComputerScopeFull
+	default:
+		return ""
+	}
+}
+
+// ToolProfile selects which built-in tool families are advertised for a run.
+const (
+	ToolProfileFull     = "full"
+	ToolProfileCoding   = "coding"
+	ToolProfileHeadless = "headless"
+	ToolProfileDesktop  = "desktop"
+)
+
+// NormalizeToolProfile returns a valid tool profile name, or "" when unknown.
+func NormalizeToolProfile(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case ToolProfileFull:
+		return ToolProfileFull
+	case ToolProfileCoding:
+		return ToolProfileCoding
+	case ToolProfileHeadless:
+		return ToolProfileHeadless
+	case ToolProfileDesktop:
+		return ToolProfileDesktop
 	default:
 		return ""
 	}
@@ -1011,6 +1043,23 @@ func Load(ov Overrides) Config {
 	case "1", "on", "true", "yes":
 		deferTools = true
 	}
+	toolProfile := ""
+	for _, cand := range []string{ov.ToolProfile, os.Getenv("FORGE_TOOL_PROFILE"), fc.ToolProfile} {
+		if p := NormalizeToolProfile(cand); p != "" {
+			toolProfile = p
+			break
+		}
+	}
+	if toolProfile == "" {
+		if ov.PrintMode {
+			toolProfile = ToolProfileHeadless
+		} else {
+			toolProfile = ToolProfileFull
+		}
+	}
+	if toolProfile == ToolProfileHeadless {
+		deferTools = true
+	}
 	runCode := fc.RunCode
 	if ov.RunCode {
 		runCode = true
@@ -1143,6 +1192,7 @@ func Load(ov Overrides) Config {
 		AutoMemory:          autoMemory,
 		MemoryExtraction:    memoryExtraction,
 		DeferTools:          deferTools,
+		ToolProfile:         toolProfile,
 		RunCode:             runCode,
 		ShellTimeout:        shellTimeout,
 		CronMaxTasks:        cronMaxTasks,
@@ -1250,6 +1300,7 @@ func SaveNonSensitive(cfg Config) error {
 		AutoMemory:          &cfg.AutoMemory,
 		MemoryExtraction:    cfg.MemoryExtraction,
 		DeferTools:          cfg.DeferTools,
+		ToolProfile:         cfg.ToolProfile,
 		RunCode:             cfg.RunCode,
 		ShellTimeout:        cfg.ShellTimeout,
 		CronMaxTasks:        cfg.CronMaxTasks,

@@ -48,6 +48,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
+  --tool-profile <档位>    full（默认）| coding | headless | desktop；headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
@@ -340,8 +341,10 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.ov.Yes = true
 		case "--print":
 			opts.printMode = true
+			opts.ov.PrintMode = true
 		case "-p", "--prompt":
 			opts.printMode = true
+			opts.ov.PrintMode = true
 			if idx := strings.IndexByte(arg, '='); idx >= 0 {
 				opts.positional = append(opts.positional, arg[idx+1:])
 			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -383,6 +386,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.ov.ContextLength, i = n, ni
 		case "--defer-tools":
 			opts.ov.DeferTools = true
+		case "--tool-profile":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			profile := config.NormalizeToolProfile(v)
+			if profile == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --tool-profile: %s（支持 full / coding / headless / desktop）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ToolProfile, i = profile, ni
 		case "--run-code":
 			opts.ov.RunCode = true
 		case "--goal-continue":
@@ -564,5 +579,9 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 		}
 	}
 
+	if len(opts.positional) > 0 && opts.positional[0] == "run" {
+		opts.printMode = true
+		opts.ov.PrintMode = true
+	}
 	return opts, 0, false
 }

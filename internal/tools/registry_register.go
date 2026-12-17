@@ -357,6 +357,9 @@ func RegisterAll(
 		}
 	}
 	for _, bt := range builtins {
+		if !toolAllowedByProfile(cfg, bt.name) {
+			continue
+		}
 		if !managedRegistrationAllowed(cfg, bt.name, false) {
 			continue
 		}
