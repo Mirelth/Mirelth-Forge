@@ -217,6 +217,20 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	st := verifyStateFromContext(ctx)
+	if st == nil {
+		st = &verifyLoopState{}
+		ctx = withVerifyState(ctx, st)
+	}
+	// Snapshot workspace mutations at the start of a top-level turn so the
+	// non-git Modified fallback uses this turn's delta rather than the
+	// session-cumulative counter (rework turns reuse the same baseline).
+	if !st.mutationBaselineSet && e.goalDepth == 0 && st.reworkDepth == 0 {
+		if e.Guard != nil {
+			st.mutationBaseline = e.Guard.WorkspaceMutations()
+		}
+		st.mutationBaselineSet = true
+	}
 	e.promptGuardState(e.Cfg.MaxTurns).reset(e.Cfg.MaxTurns)
 	turnMode := e.Cfg.Mode
 	if e.goalDepth == 0 {
@@ -560,6 +574,9 @@ func (e *Engine) RunTurn(
 		out.SnapshotID = cont.SnapshotID
 		out.Truncated = cont.Truncated
 		out.Reason = cont.Reason
+	}
+	if st := verifyStateFromContext(ctx); st != nil && e.goalDepth == 0 && st.reworkDepth == 0 {
+		out = e.maybeRunIndependentVerifier(ctx, userInput, out, onToken, onThought, onTool)
 	}
 	return out, nil
 }

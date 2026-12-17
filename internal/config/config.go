@@ -40,6 +40,29 @@ func NormalizeAgentPreset(v string) string {
 	return ""
 }
 
+// Independent verifier pass modes. "auto" is the conservative default: it runs
+// only after file modifications and enough tool activity to indicate a
+// non-trivial change. "always" verifies every file-modifying turn.
+const (
+	VerifyOff    = "off"
+	VerifyAuto   = "auto"
+	VerifyAlways = "always"
+)
+
+// NormalizeVerifyMode returns a valid verify mode, or "" when unknown.
+func NormalizeVerifyMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case VerifyOff, "false", "no", "0", "none":
+		return VerifyOff
+	case VerifyAuto:
+		return VerifyAuto
+	case VerifyAlways, "true", "yes", "on", "1":
+		return VerifyAlways
+	default:
+		return ""
+	}
+}
+
 type ApprovalMode string
 
 const (
@@ -475,6 +498,9 @@ type Config struct {
 	// GoalContinuations is how many times a goal-checked turn may auto-continue
 	// when the independent evaluator says the goal is not met (0 disables).
 	GoalContinuations int `json:"goalContinuations,omitempty"`
+	// AutoVerify controls the independent verifier pass: off, auto (default)
+	// or always.
+	AutoVerify string `json:"autoVerify,omitempty"`
 	// Theme selects the terminal presentation: "mono" strips colors, otherwise
 	// the automatic detection is used.
 	Theme string `json:"theme,omitempty"`
@@ -538,6 +564,7 @@ type Overrides struct {
 	PrintMode         bool
 	RunCode           bool
 	GoalContinuations int
+	AutoVerify        string
 	Theme             string
 	StatuslineCompact bool
 	ExtraSkillDirs    []string
@@ -577,6 +604,8 @@ type fileConfig struct {
 	SearXNGAPIKey       string          `json:"searxngAPIKey,omitempty"`
 	TavilyAPIKey        string          `json:"tavilyAPIKey,omitempty"`
 	GoalContinuations   int             `json:"goalContinuations,omitempty"`
+	AutoVerify          string          `json:"autoVerify,omitempty"`
+	AutoVerifySnake     string          `json:"auto_verify,omitempty"`
 	Theme               string          `json:"theme,omitempty"`
 	StatuslineCompact   bool            `json:"statuslineCompact,omitempty"`
 	Agent               string          `json:"agent,omitempty"`
@@ -1098,6 +1127,20 @@ func Load(ov Overrides) Config {
 	} else if goalContinuations > 5 {
 		goalContinuations = 5
 	}
+	autoVerify := VerifyAuto
+	if m := NormalizeVerifyMode(firstNonEmpty(fc.AutoVerify, fc.AutoVerifySnake)); m != "" {
+		autoVerify = m
+	}
+	for _, envKey := range []string{"FORGE_VERIFY", "FORGE_AUTO_VERIFY"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			if m := NormalizeVerifyMode(v); m != "" {
+				autoVerify = m
+			}
+		}
+	}
+	if m := NormalizeVerifyMode(ov.AutoVerify); m != "" {
+		autoVerify = m
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_RUN_CODE"))) {
 	case "1", "on", "true", "yes":
 		runCode = true
@@ -1215,6 +1258,7 @@ func Load(ov Overrides) Config {
 		BraveAPIKey:         webSearch.BraveAPIKey,
 		BingAPIKey:          webSearch.BingAPIKey,
 		GoalContinuations:   goalContinuations,
+		AutoVerify:          autoVerify,
 		Theme:               theme,
 		StatuslineCompact:   fc.StatuslineCompact || ov.StatuslineCompact,
 		SystemPromptExtra:   fc.SystemPrompt,
@@ -1333,6 +1377,7 @@ func SaveNonSensitive(cfg Config) error {
 		SearXNGAPIKey:       existing.SearXNGAPIKey,
 		TavilyAPIKey:        existing.TavilyAPIKey,
 		GoalContinuations:   cfg.GoalContinuations,
+		AutoVerify:          NormalizeVerifyMode(cfg.AutoVerify),
 		Theme:               cfg.Theme,
 		StatuslineCompact:   cfg.StatuslineCompact,
 		Agent:               cfg.PromptAgent,
