@@ -633,9 +633,10 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
 
             input_tokens = number(agent_result.get("n_input_tokens"), usage.get("input_tokens"))
             output_tokens = number(agent_result.get("n_output_tokens"), usage.get("output_tokens"))
-            usage_cache = number(usage.get("cache_read_tokens")) + number(
-                usage.get("cache_create_tokens")
-            )
+            cache_creation = usage.get("cache_creation_tokens")
+            if cache_creation is None:
+                cache_creation = usage.get("cache_create_tokens")
+            usage_cache = number(usage.get("cache_read_tokens")) + number(cache_creation)
             cache_tokens = number(agent_result.get("n_cache_tokens"), usage_cache)
             cost_usd = number(agent_result.get("cost_usd"), usage.get("cost_usd"))
             trials.append(

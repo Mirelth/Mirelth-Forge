@@ -303,7 +303,7 @@ class ComparisonAggregationTests(unittest.TestCase):
                     "input_tokens": 300,
                     "output_tokens": 30,
                     "cache_read_tokens": 40,
-                    "cache_create_tokens": 10,
+                    "cache_creation_tokens": 10,
                     "cost_usd": 2.0,
                 },
             )

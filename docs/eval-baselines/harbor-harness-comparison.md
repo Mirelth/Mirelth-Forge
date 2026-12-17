@@ -83,7 +83,7 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
 | --- | --- |
 | `n_trials` / `passed` / `failed` / `errors` | **仅完整 trial** 计入分母；`verifier_result.rewards.reward >= 1` 记为 passed；`exception_info` 非空计 errors |
 | `pass_at_1` | `passed / n_trials`（百分比，1 位小数；无完整 trial 时为 0） |
-| `input_tokens` / `output_tokens` / `cache_tokens` / `total_tokens` | `agent_result` 优先，缺失时回退 `agent/forge-usage.json`（`input_tokens`/`output_tokens`/`cache_read_tokens + cache_create_tokens`/`cost_usd`）；按 trial 求和 |
+| `input_tokens` / `output_tokens` / `cache_tokens` / `total_tokens` | `agent_result` 优先，缺失时回退 `agent/forge-usage.json`（`input_tokens`/`output_tokens`/`cache_read_tokens + cache_creation_tokens`，兼容旧键 `cache_create_tokens`/`cost_usd`）；按 trial 求和 |
 | `cost_usd` / `mean_cost_per_task_usd` | `agent_result.cost_usd` 求和与**单题均费**；费用越小越优 |
 | `duration_sec` / `mean_duration_sec` / **`median_duration_sec`** | 优先 `agent_execution` 起止时间，回退 trial 起止时间；同时报告均值与**中位耗时** |
 | `tool_calls` / `mean_tool_calls` | 优先统计 `agent/trajectory.json` 中 agent step 的 `tool_calls` 数，回退 `agent/forge.log` 的 `[tool]` 行；非 Forge Harness 无此数据时为 0 |
