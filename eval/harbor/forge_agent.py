@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -61,6 +63,9 @@ except ImportError:  # pragma: no cover - fallback keeps unit tests runnable off
                 raise RuntimeError("exec_as_agent requires a Harbor environment")
             return await runner(command, **kwargs)
 
+        async def exec_as_root(self, environment, command, **kwargs: Any):
+            return await self.exec_as_agent(environment, command, **kwargs)
+
     def with_prompt_template(func):  # type: ignore[no-redef]
         return func
 
@@ -112,6 +117,14 @@ _DEFAULT_TOOL_PROFILE = "headless"
 _VALID_TOOL_PROFILES = {"full", "coding", "headless", "desktop"}
 _ATIF_SCHEMA_VERSION = "ATIF-v1.5"
 _VERSION_PATTERN = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?")
+_FORGE_VERSION_OUTPUT_RE = re.compile(
+    r"^\s*forge\s+(v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)\b",
+    re.IGNORECASE,
+)
+
+
+class ForgeBinaryValidationError(RuntimeError):
+    """Raised when the Forge binary fails the version/commit validation gate."""
 
 
 def _coerce_bool(value: Any, default: bool = False) -> bool:
@@ -220,6 +233,142 @@ def parse_forge_version(output: str | None) -> str:
         return "unknown"
     match = _VERSION_PATTERN.search(output)
     return match.group(0) if match else output.strip().splitlines()[0][:80] or "unknown"
+
+
+def _normalize_version(version: str | None) -> str:
+    text = (version or "").strip()
+    return text[1:] if text[:1] in {"v", "V"} else text
+
+
+def parse_forge_cli_version(output: str | None) -> str:
+    """Strictly parse the version from ``forge <version> (...)`` output."""
+    match = _FORGE_VERSION_OUTPUT_RE.search(output or "")
+    if not match:
+        raise ForgeBinaryValidationError(
+            f"unexpected `forge --version` output: {(output or '').strip()[:120]!r}"
+        )
+    return match.group(1)
+
+
+def validate_forge_version_output(
+    output: str | None, expected_version: str | None = None
+) -> str:
+    """Validate `forge --version` output and optionally match the expected version."""
+    version = parse_forge_cli_version(output)
+    if expected_version and _normalize_version(version) != _normalize_version(expected_version):
+        raise ForgeBinaryValidationError(
+            f"forge --version mismatch: got {version}, expected {expected_version}"
+        )
+    return version
+
+
+def parse_go_build_info(output: str) -> dict[str, str]:
+    """Parse ``go version -m`` build settings (including vcs.revision/vcs.modified)."""
+    settings: dict[str, str] = {}
+    for line in (output or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("build\t"):
+            continue
+        entry = stripped[len("build\t") :]
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        settings[key.strip()] = value.strip()
+    return settings
+
+
+def read_forge_build_info(binary_path: Path | str, *, runner=None) -> dict[str, str]:
+    """Read embedded Go build info from a compiled Forge binary."""
+    path = Path(binary_path).expanduser()
+    if not path.is_file():
+        raise ForgeBinaryValidationError(f"Forge binary not found: {path}")
+    go_bin = shutil.which("go")
+    if not go_bin:
+        raise ForgeBinaryValidationError(
+            "go toolchain not found on PATH; cannot verify embedded vcs.revision for "
+            f"{path}. Install Go or run the gate on a machine with Go installed."
+        )
+    run = runner or subprocess.run
+    try:
+        proc = run(
+            [go_bin, "version", "-m", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ForgeBinaryValidationError(f"failed to inspect {path}: {exc}") from exc
+    if getattr(proc, "returncode", 1) != 0:
+        raise ForgeBinaryValidationError(
+            f"`go version -m {path}` failed: {(getattr(proc, 'stderr', '') or '').strip()[:200]}"
+        )
+    settings = parse_go_build_info(getattr(proc, "stdout", "") or "")
+    if not settings.get("vcs.revision"):
+        raise ForgeBinaryValidationError(
+            f"{path} has no embedded vcs.revision; rebuild with go build from a git checkout "
+            "(do not pass -buildvcs=false)."
+        )
+    return settings
+
+
+def validate_forge_binary_identity(
+    binary_path: Path | str,
+    *,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    allow_dirty: bool = False,
+    build_info_reader=None,
+) -> dict[str, Any]:
+    """Verify a Forge binary was built from the expected commit and a clean tree.
+
+    Returns an identity dict. Raises :class:`ForgeBinaryValidationError` when the
+    binary is missing, lacks build VCS metadata, was built from a dirty worktree,
+    or its embedded ``vcs.revision`` disagrees with ``expected_commit``.
+    """
+    path = Path(binary_path).expanduser()
+    if not path.is_file():
+        raise ForgeBinaryValidationError(
+            f"Forge binary not found: {path}. Build it first with: "
+            ".\\eval\\harbor\\build_linux_binary.ps1 (or ./eval/harbor/build_linux_binary.sh)"
+        )
+    reader = build_info_reader or read_forge_build_info
+    settings = reader(path)
+    revision = str(settings.get("vcs.revision") or "").strip().lower()
+    modified = str(settings.get("vcs.modified") or "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if not revision:
+        raise ForgeBinaryValidationError(
+            f"{path} has no embedded vcs.revision; rebuild with go build from a git checkout"
+        )
+    commit = (expected_commit or "").strip().lower()
+    if commit and commit != "head" and not (
+        revision.startswith(commit) or commit.startswith(revision)
+    ):
+        raise ForgeBinaryValidationError(
+            f"Forge binary {path} was built from commit {revision[:12]} but expected "
+            f"{commit[:12]}. Rebuild the binary at the current commit: "
+            ".\\eval\\harbor\\build_linux_binary.ps1 (or ./eval/harbor/build_linux_binary.sh)"
+        )
+    if modified and not allow_dirty:
+        raise ForgeBinaryValidationError(
+            f"Forge binary {path} reports vcs.modified=true (built from a dirty worktree). "
+            "Commit changes and rebuild, or pass --allow-dirty-binary / "
+            "FORGE_ALLOW_DIRTY_BINARY=1 for explicit experiments."
+        )
+    return {
+        "path": str(path),
+        "revision": revision,
+        "revision_short": revision[:12],
+        "modified": modified,
+        "vcs_time": str(settings.get("vcs.time") or ""),
+        "goos": str(settings.get("GOOS") or ""),
+        "goarch": str(settings.get("GOARCH") or ""),
+        "expected_version": expected_version or None,
+        "expected_commit": commit or None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -866,6 +1015,9 @@ class ForgeAgent(BaseInstalledAgent):
         tool_profile: str | None = _DEFAULT_TOOL_PROFILE,
         sandbox: bool | str = False,
         sandbox_network: bool | str = True,
+        expected_version: str | None = None,
+        expected_commit: str | None = None,
+        allow_dirty_binary: bool | str | None = None,
         **kwargs: Any,
     ):
         super().__init__(logs_dir=logs_dir, **kwargs)
@@ -886,6 +1038,16 @@ class ForgeAgent(BaseInstalledAgent):
         self._tool_profile = profile
         self._sandbox = _coerce_bool(sandbox, default=False)
         self._sandbox_network = _coerce_bool(sandbox_network, default=True)
+        raw_expected_version = expected_version or os.environ.get("FORGE_EXPECTED_VERSION", "")
+        self._expected_version = str(raw_expected_version).strip() or None
+        raw_expected_commit = expected_commit or os.environ.get("FORGE_EXPECTED_COMMIT", "")
+        self._expected_commit = str(raw_expected_commit).strip() or None
+        raw_allow_dirty = (
+            allow_dirty_binary
+            if allow_dirty_binary not in (None, "")
+            else os.environ.get("FORGE_ALLOW_DIRTY_BINARY", False)
+        )
+        self._allow_dirty_binary = _coerce_bool(raw_allow_dirty, default=False)
         self._forge_version = "unknown"
 
     @staticmethod
@@ -899,7 +1061,12 @@ class ForgeAgent(BaseInstalledAgent):
         if self._binary_path is not None:
             cand = self._binary_path
         else:
-            cand = _REPO_ROOT / "bin" / f"forge-linux-{arch}"
+            env_bin = os.environ.get("FORGE_LINUX_BIN", "").strip()
+            cand = (
+                Path(env_bin).expanduser()
+                if env_bin
+                else _REPO_ROOT / "bin" / f"forge-linux-{arch}"
+            )
         if not cand.is_file():
             raise FileNotFoundError(
                 f"Forge Linux binary not found at {cand}. "
@@ -912,11 +1079,20 @@ class ForgeAgent(BaseInstalledAgent):
         arch_res = await self.exec_as_root(environment, "uname -m")
         arch = normalize_container_arch(arch_res.stdout or "")
         local_bin = self._resolve_local_binary(arch)
+        validate_forge_binary_identity(
+            local_bin,
+            expected_version=self._expected_version,
+            expected_commit=self._expected_commit,
+            allow_dirty=self._allow_dirty_binary,
+        )
 
         await environment.upload_file(local_bin, "/usr/local/bin/forge")
         await self.exec_as_root(environment, "chmod 0755 /usr/local/bin/forge")
         version_res = await self.exec_as_agent(environment, "/usr/local/bin/forge --version")
-        self._forge_version = parse_forge_version(getattr(version_res, "stdout", None))
+        self._forge_version = validate_forge_version_output(
+            getattr(version_res, "stdout", None),
+            expected_version=self._expected_version,
+        )
 
     def build_cli_args(self) -> list[str]:
         args = [
@@ -957,6 +1133,9 @@ class ForgeAgent(BaseInstalledAgent):
             "FORGE_USAGE_JSON": (EnvironmentPaths.agent_dir / "forge-usage.json").as_posix(),
             "FORGE_SANDBOX": "1" if self._sandbox else "0",
         }
+        shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
+        if shell_persist:
+            container_env["FORGE_SHELL_PERSIST"] = shell_persist
         if model:
             container_env["FORGE_MODEL"] = model
 

@@ -76,7 +76,7 @@ harbor run `
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `binary_path` | `bin/forge-linux-<arch>` | 自定义 Linux 二进制路径 |
+| `binary_path` | `bin/forge-linux-<arch>`（或 `FORGE_LINUX_BIN`） | 自定义 Linux 二进制路径；未显式传入时优先读取 `FORGE_LINUX_BIN` |
 | `provider` | 自动从 `model` 前缀或 `FORGE_PROVIDER` 推断 | 显式指定 Forge provider |
 | `base_url` | 自动读取 `FORGE_BASE_URL` / `OPENAI_BASE_URL` 等 | 显式覆盖接口地址 |
 | `rewrite_localhost` | `true` | 自动将 `127.0.0.1` / `localhost` 改写为 `host.docker.internal` 供容器访问宿主机网关 |
@@ -86,6 +86,11 @@ harbor run `
 | `defer_tools` | `false` | 是否启用 `--defer-tools` |
 | `sandbox` | `false` | 是否启用 Forge 内层 Linux 沙箱（默认关闭，避免与 Harbor Docker 容器叠加导致 `/var/lib/apt` 等系统目录只读）；始终注入 `FORGE_SANDBOX=0/1` 并同步写容器内 `config.json` |
 | `sandbox_network` | `true` | 若启用内层沙箱，是否允许沙箱内联网 |
+| `expected_version` | 读 `FORGE_EXPECTED_VERSION`（默认空） | 版本强校验：容器 `forge --version` 必须匹配该版本（空值仅校验语义格式） |
+| `expected_commit` | 读 `FORGE_EXPECTED_COMMIT`（默认空） | 提交强校验：本地上传二进制的内嵌 `vcs.revision` 必须匹配该 commit/短 SHA；L1/L2 入口默认校验为仓库 HEAD |
+| `allow_dirty_binary` | 读 `FORGE_ALLOW_DIRTY_BINARY`（默认 `false`） | 是否允许 `vcs.modified=true` 的脏构建二进制；默认拒绝，仅用于显式对照实验 |
+
+评测入口（`scripts/eval_l1_errorset.py` / `scripts/eval_l2_release.py`）在真正调用 Harbor 前会执行版本/提交门禁：校验二进制内嵌 `vcs.revision` 与仓库 HEAD 一致、拒绝脏构建，并在宿主机可执行时校验 `forge --version` 格式与 `--expect-version`。可用 `--forge-bin` / `FORGE_LINUX_BIN` 指定二进制，`--expect-version` / `FORGE_EXPECTED_VERSION` 与 `--expect-commit` / `FORGE_EXPECTED_COMMIT` 覆盖期望值，`--allow-dirty-binary` 或 `FORGE_ALLOW_DIRTY_BINARY=1` 显式放行脏构建（`--no-allow-dirty-binary` 可覆盖环境变量）。
 
 ## Token 与费用统计
 
@@ -105,7 +110,7 @@ harbor run `
 
 ## 失败聚类与三级回归
 
-Harbor 跑完后可用离线聚类脚本把 trial 归类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `verifier_failed` / `environment_error` / `other`），并可选接入 OpenAI 兼容模型做 LLM Judge：
+Harbor 跑完后可用离线聚类脚本把 trial 归类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 读取 `verifier/test-stdout.txt`，将上游 apt-get 404 / `Failed to fetch` / verifier `curl`·`uvx` 缺失等基建故障从 `verifier_failed` 中剥离；并可选接入 OpenAI 兼容模型做 LLM Judge：
 
 ```bash
 python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md

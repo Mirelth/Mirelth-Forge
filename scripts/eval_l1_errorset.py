@@ -144,6 +144,10 @@ def build_l1_command(
     jobs_dir: str = "jobs",
     job_name: str | None = None,
     harbor_bin: str | None = None,
+    binary_path: str | None = None,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    allow_dirty_binary: bool = False,
 ) -> list[str]:
     return common.build_harbor_run_command(
         model=model,
@@ -155,6 +159,10 @@ def build_l1_command(
             sandbox=sandbox,
             run_code=run_code,
             defer_tools=defer_tools,
+            binary_path=binary_path,
+            expected_version=expected_version,
+            expected_commit=expected_commit,
+            allow_dirty_binary=allow_dirty_binary,
         ),
         task_names=[e["task"] for e in entries],
         n_concurrent=n_concurrent,
@@ -204,6 +212,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jobs-dir", default="jobs")
     parser.add_argument("--job-name", default="")
     parser.add_argument("--harbor-bin", default=None)
+    parser.add_argument(
+        "--forge-bin",
+        default="",
+        help="待测 Linux Forge 二进制（默认 bin/forge-linux-<arch> 或 FORGE_LINUX_BIN）",
+    )
+    parser.add_argument(
+        "--expect-version",
+        default=os.environ.get("FORGE_EXPECTED_VERSION", ""),
+        help="期望的 forge --version 版本号（留空仅校验语义格式）",
+    )
+    parser.add_argument(
+        "--expect-commit",
+        default=os.environ.get("FORGE_EXPECTED_COMMIT", ""),
+        help="期望的 git commit（默认校验为仓库 HEAD）",
+    )
+    parser.add_argument(
+        "--allow-dirty-binary",
+        dest="allow_dirty_binary",
+        action="store_true",
+        default=None,
+        help="显式允许 vcs.modified=true 的二进制（默认读取 FORGE_ALLOW_DIRTY_BINARY）",
+    )
+    parser.add_argument(
+        "--no-allow-dirty-binary",
+        dest="allow_dirty_binary",
+        action="store_false",
+        help="显式拒绝脏二进制（覆盖 FORGE_ALLOW_DIRTY_BINARY=1）",
+    )
     parser.add_argument("--tasks", default="", help="逗号分隔的显式任务名")
     parser.add_argument(
         "--category",
@@ -252,6 +288,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         model = args.model
 
+    expected_version = (args.expect_version or "").strip() or None
+    expected_commit = (args.expect_commit or "").strip() or None
+    allow_dirty_binary = common.resolve_allow_dirty_binary(args.allow_dirty_binary)
+    identity: dict[str, Any] | None = None
+    if not args.dry_run:
+        try:
+            identity = common.validate_forge_entry_gate(
+                args.forge_bin or None,
+                expected_version=expected_version,
+                expected_commit=expected_commit,
+                allow_dirty=allow_dirty_binary,
+            )
+        except common.ForgeBinaryValidationError as exc:
+            print(f"error: Forge binary version/commit gate failed: {exc}", file=sys.stderr)
+            return 2
+        expected_commit = identity["revision"]
+        print(f"Forge gate OK: {identity['path']} ({common.format_forge_identity(identity)})")
+    agent_binary = args.forge_bin or None
+
     cmd = build_l1_command(
         model=model,
         entries=selected,
@@ -269,6 +324,10 @@ def main(argv: list[str] | None = None) -> int:
         jobs_dir=args.jobs_dir,
         job_name=args.job_name or None,
         harbor_bin=args.harbor_bin,
+        binary_path=agent_binary,
+        expected_version=expected_version,
+        expected_commit=expected_commit,
+        allow_dirty_binary=allow_dirty_binary,
     )
     manifest = {
         "tier": "L1",
@@ -287,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
             "OPENAI_API_KEY / ANTHROPIC_API_KEY / FORGE_API_KEY": "按模型 provider 设置",
         },
     }
+    if identity is not None:
+        manifest["forge_binary"] = identity
     if args.manifest_out:
         out = Path(args.manifest_out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -297,6 +358,10 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print(f"Tasks: {len(selected)} (max_turns={args.max_turns}, ATIF=on)")
         print("Environment: PYTHONPATH=<repo-root>; OPENAI_API_KEY / OPENAI_BASE_URL as needed")
+        gate_bin = args.forge_bin or str(common.default_linux_forge_bin())
+        print(
+            f"Forge gate: {gate_bin} (--version + embedded vcs.revision vs HEAD, clean tree)"
+        )
         print(common.format_command(cmd))
         return 0
 

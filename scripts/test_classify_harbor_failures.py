@@ -28,6 +28,7 @@ def make_trial(
     exception_text=None,
     timing=True,
     suffix="abc",
+    verifier_stdout=None,
 ):
     trial_dir = job_dir / f"{task}__{suffix}"
     (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
@@ -57,6 +58,11 @@ def make_trial(
         (trial_dir / "agent" / "forge.log").write_text(log_text, encoding="utf-8")
     if exception_text is not None:
         (trial_dir / "exception.txt").write_text(exception_text, encoding="utf-8")
+    if verifier_stdout is not None:
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        (trial_dir / "verifier" / "test-stdout.txt").write_text(
+            verifier_stdout, encoding="utf-8"
+        )
     return trial_dir
 
 
@@ -309,6 +315,90 @@ class ClassifyTrialTests(unittest.TestCase):
             self.assertEqual(data["totals"]["trials"], 2)
             self.assertEqual(data["totals"]["passed"], 1)
             self.assertIn("Harbor 失败归因聚类报告", md_out.read_text(encoding="utf-8"))
+
+    def test_verifier_infra_error_separated_from_verifier_failed(self):
+        qemu_stdout = (
+            "Get:4 http://deb.debian.org/debian-security bullseye-security/main amd64 Packages [475 kB]\n"
+            "Get:1 http://deb.debian.org/debian bullseye/main amd64 libldap-2.4-2 amd64 2.4.57+dfsg-3+deb11u1 [232 kB]\n"
+            "Err:2 http://deb.debian.org/debian-security bullseye-security/main amd64 libnghttp2-14 amd64 1.43.0-1+deb11u3\n"
+            "  404  Not Found [IP: 198.18.0.107 80]\n"
+            "E: Failed to fetch http://deb.debian.org/debian-security/pool/updates/main/c/curl/curl_7.74.0-1.3%2bdeb11u16_amd64.deb  404  Not Found [IP: 198.18.0.107 80]\n"
+            "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n"
+            "/tests/test.sh: line 8: curl: command not found\n"
+            "/tests/test.sh: line 10: /root/.local/bin/env: No such file or directory\n"
+            "/tests/test.sh: line 19: uvx: command not found\n"
+        )
+        genuine_stdout = (
+            "============================= test session starts ==============================\n"
+            "FAILED ../tests/test_outputs.py::test_hello_html_exists\n"
+            "E       assert 'TEST PASSED' in '... ❌ TEST FAILED: Web server returned HTTP 404 ...'\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            job = make_job(Path(tmp))
+            make_trial(job, "qemu-alpine-ssh", reward=0.0, verifier_stdout=qemu_stdout)
+            make_trial(job, "configure-git-webserver", reward=0.0, verifier_stdout=genuine_stdout)
+            make_trial(job, "passed-with-apt-log", reward=1.0, verifier_stdout=qemu_stdout)
+            by_task = {r["task"]: r for r in classify.collect_records([job])[0]}
+
+            qemu = by_task["qemu-alpine-ssh"]
+            self.assertEqual(qemu["category"], "infra_verifier_error")
+            self.assertIn("apt_get_404", qemu["signals"])
+            self.assertIn("failed_to_fetch", qemu["signals"])
+            self.assertIn("verifier_curl_missing", qemu["signals"])
+            self.assertIn("verifier_uvx_missing", qemu["signals"])
+            self.assertIn("Failed to fetch", qemu["reason"])
+
+            web = by_task["configure-git-webserver"]
+            self.assertEqual(web["category"], "verifier_failed")
+            self.assertEqual(web["signals"], [])
+            self.assertEqual(by_task["passed-with-apt-log"]["category"], "passed")
+
+            report = classify.summarize(list(by_task.values()))
+            self.assertEqual(report["categories"]["infra_verifier_error"]["count"], 1)
+            self.assertEqual(
+                report["categories"]["infra_verifier_error"]["tasks"], ["qemu-alpine-ssh"]
+            )
+            self.assertEqual(report["categories"]["verifier_failed"]["count"], 1)
+            self.assertEqual(
+                report["categories"]["verifier_failed"]["tasks"], ["configure-git-webserver"]
+            )
+            md = classify.render_markdown(report)
+            self.assertIn("`infra_verifier_error`", md)
+            self.assertIn("`qemu-alpine-ssh`", md)
+
+    def test_detect_verifier_infra_error_patterns(self):
+        self.assertEqual(
+            classify.detect_verifier_infra_error(""),
+            {"signals": [], "evidence": []},
+        )
+        failed_fetch = classify.detect_verifier_infra_error(
+            "E: Failed to fetch http://deb.debian.org/x.deb  404  Not Found [IP: 1.2.3.4 80]\n"
+        )
+        self.assertIn("failed_to_fetch", failed_fetch["signals"])
+        self.assertIn("apt_get_404", failed_fetch["signals"])
+
+        curl = classify.detect_verifier_infra_error("/tests/test.sh: line 8: curl: command not found\n")
+        self.assertEqual(curl["signals"], ["verifier_curl_missing"])
+        uvx = classify.detect_verifier_infra_error("/tests/test.sh: line 19: uvx: command not found\n")
+        self.assertEqual(uvx["signals"], ["verifier_uvx_missing"])
+
+        http_404 = classify.detect_verifier_infra_error(
+            "E       assert 'TEST PASSED' in 'Web server returned HTTP 404'\n"
+            "curl: (22) The requested URL returned error: 404\n"
+        )
+        self.assertEqual(http_404["signals"], [])
+
+    def test_exception_trial_is_not_reclassified_as_verifier_infra(self):
+        record = {
+            "task": "crashed",
+            "reward": 0.0,
+            "exception_type": "NonZeroAgentExitCodeError",
+            "exception_message": "Command failed (exit 1): forge",
+            "verifier_infra": {"signals": ["verifier_curl_missing"], "evidence": ["curl: command not found"]},
+        }
+        category, signals, _reason = classify.classify_trial(record)
+        self.assertNotEqual(category, "infra_verifier_error")
+        self.assertIn("verifier_curl_missing", signals)
 
     def test_latest_flag_selects_newest_job(self):
         with tempfile.TemporaryDirectory() as tmp:
