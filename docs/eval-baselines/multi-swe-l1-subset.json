@@ -96,6 +96,36 @@
       "iamkun/dayjs": 3
     }
   },
+  "harness_comparison": {
+    "task_count": 14,
+    "repos": [
+      "vuejs/core",
+      "cli/cli",
+      "ponylang/ponyc",
+      "fasterxml/jackson-databind",
+      "fmtlib/fmt",
+      "BurntSushi/ripgrep",
+      "catchorg/Catch2",
+      "iamkun/dayjs"
+    ],
+    "selection_rule": "Fixed 14-task comparison slice over the 40-task Multi-SWE L1 subset: covers all 8 repos and includes all 7 PASS controls plus 5 Forge-own-issue failures and 2 model-capability failures, so all harnesses run the exact same tasks under the same model/timeout policy.",
+    "tasks": [
+      "multi-swe-vuejs__core-11761",
+      "multi-swe-vuejs__core-10161",
+      "multi-swe-cli__cli-495",
+      "multi-swe-cli__cli-1373",
+      "multi-swe-cli__cli-2263",
+      "multi-swe-ponylang__ponyc-1051",
+      "multi-swe-fasterxml__jackson-databind-4338",
+      "multi-swe-fasterxml__jackson-databind-4050",
+      "multi-swe-fmtlib__fmt-3537",
+      "multi-swe-fmtlib__fmt-2158",
+      "multi-swe-BurntSushi__ripgrep-1367",
+      "multi-swe-BurntSushi__ripgrep-2209",
+      "multi-swe-catchorg__Catch2-2288",
+      "multi-swe-iamkun__dayjs-556"
+    ]
+  },
   "summary": {
     "tasks": 40,
     "passed": 7,

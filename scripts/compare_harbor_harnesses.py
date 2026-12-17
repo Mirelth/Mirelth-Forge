@@ -3,14 +3,23 @@
 
 计划模式（默认 ``--dry-run``）读取 ``eval/harbor/harness_comparison.json``，
 为 Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI 生成严格同题的
-``harbor run`` 命令；聚合模式（``--aggregate <jobs-root>``）读取
-``<jobs-root>/<harness-id>/<job>/<trial>/result.json``，输出 Markdown/JSON
-对比表（Pass@1、Token、费用、耗时、异常数）。
+``harbor run`` 命令；支持两条赛道的固定题集：
+
+* ``harbor-index``（默认，15–20 题，``selection.tasks`` 非空时按题名逐条固定）；
+* ``multi-swe-l1``（从 ``docs/eval-baselines/multi-swe-l1-subset.json`` 的
+  ``harness_comparison.tasks`` 读取固定切片）；
+* ``all``（两条赛道都生成，各写入 ``<jobs-root>/<suite-id>/<harness-id>``）。
+
+聚合模式（``--aggregate <jobs-root>``）读取
+``<jobs-root>/<harness-id>/<job>/<trial>/result.json``（或 suite 子目录布局），
+输出 Markdown/JSON 对比表（Pass@1、Input/Cache Tokens、单题费用、中位耗时、
+异常数），缺少完整可解析 ``result.json`` 的不完整 trial 目录不计入分母。
 
 示例::
 
     python scripts/compare_harbor_harnesses.py --dry-run
-    python scripts/compare_harbor_harnesses.py --run --model openai/<model>
+    python scripts/compare_harbor_harnesses.py --dry-run --suite multi-swe-l1
+    python scripts/compare_harbor_harnesses.py --run --model openai/<model> --continue-on-error
     python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \\
         --json-out eval-reports/harness-compare.json --md-out eval-reports/harness-compare.md
 """
@@ -19,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -31,13 +41,252 @@ if str(SCRIPTS_DIR) not in sys.path:
 import harbor_eval_common as common  # noqa: E402
 
 DEFAULT_CONFIG = common.REPO_ROOT / "eval" / "harbor" / "harness_comparison.json"
+PRIMARY_SUITE = "harbor-index"
+MULTI_SWE_SUITE = "multi-swe-l1"
+ALL_SUITES = "all"
+REQUIRED_HARNESS_IDS = ("forge", "opencode", "codex", "terminus-2")
+HARBOR_INDEX_MIN_TASKS = 15
+HARBOR_INDEX_MAX_TASKS = 20
+INCOMPLETE_STATUSES = {"running", "pending", "in_progress", "queued"}
+
+
+def _resolve_path(value: str | Path, *, base_dir: Path | None = None) -> Path:
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    candidates: list[Path] = []
+    if base_dir is not None:
+        candidates.append(base_dir / path)
+    candidates.append(common.REPO_ROOT / path)
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[-1]
+
+
+def _dotted_get(data: Any, key: str) -> Any:
+    node = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _load_subset_tasks(block: dict[str, Any], base_dir: Path | None) -> list[str]:
+    subset_file = block.get("subset_file")
+    if not isinstance(subset_file, str) or not subset_file.strip():
+        raise ValueError("multi_swe_l1.subset_file is required")
+    subset_path = _resolve_path(subset_file, base_dir=base_dir)
+    if not subset_path.is_file():
+        raise ValueError(f"multi_swe_l1.subset_file not found: {subset_path}")
+    try:
+        subset = json.loads(subset_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read multi_swe_l1.subset_file {subset_path}: {exc}") from exc
+    if not isinstance(subset, dict):
+        raise ValueError(f"invalid multi_swe_l1.subset_file: {subset_path}")
+    selection = block.get("selection") or {}
+    tasks_key = str(selection.get("tasks_key") or "harness_comparison.tasks")
+    raw_tasks = _dotted_get(subset, tasks_key)
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError(
+            f"multi_swe_l1 subset {subset_path} has no task list at {tasks_key!r}"
+        )
+    tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
+    if len(tasks) != len(set(tasks)):
+        raise ValueError(f"multi_swe_l1 subset tasks contain duplicates ({tasks_key})")
+    subset_pool = subset.get("tasks")
+    if isinstance(subset_pool, list):
+        pool_names = {
+            str(item.get("task") if isinstance(item, dict) else item).strip()
+            for item in subset_pool
+        }
+        missing = [name for name in tasks if name not in pool_names]
+        if missing:
+            raise ValueError(
+                f"multi_swe_l1 selection references tasks outside the L1 subset: {missing[:5]}"
+            )
+    min_tasks = int(selection.get("min_tasks", 1))
+    max_tasks = int(selection.get("max_tasks", len(tasks)))
+    declared = selection.get("task_count")
+    if declared is not None and int(declared) != len(tasks):
+        raise ValueError(
+            f"multi_swe_l1 selection.task_count={declared} does not match {len(tasks)} tasks in {tasks_key}"
+        )
+    if not (min_tasks <= len(tasks) <= max_tasks):
+        raise ValueError(
+            f"multi_swe_l1 selection has {len(tasks)} tasks, expected {min_tasks}..{max_tasks}"
+        )
+    return tasks
+
+
+def validate_selection(
+    selection: dict[str, Any],
+    *,
+    name: str = "selection",
+    default_min: int | None = None,
+    default_max: int | None = None,
+) -> tuple[list[str], int | None]:
+    if not isinstance(selection, dict):
+        raise ValueError(f"{name} must be an object")
+    raw_tasks = selection.get("tasks")
+    if raw_tasks is None:
+        raw_tasks = []
+    if not isinstance(raw_tasks, list):
+        raise ValueError(f"{name}.tasks must be a list")
+    tasks: list[str] = []
+    for item in raw_tasks:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{name}.tasks must contain non-empty task names")
+        tasks.append(item.strip())
+    if len(tasks) != len(set(tasks)):
+        raise ValueError(f"{name}.tasks contains duplicates")
+
+    n_tasks = selection.get("n_tasks")
+    if n_tasks is not None:
+        if isinstance(n_tasks, bool) or not isinstance(n_tasks, int) or n_tasks < 1:
+            raise ValueError(f"{name}.n_tasks must be a positive integer")
+    min_tasks = selection.get("min_tasks", default_min)
+    max_tasks = selection.get("max_tasks", default_max)
+    if min_tasks is not None and (not isinstance(min_tasks, int) or min_tasks < 1):
+        raise ValueError(f"{name}.min_tasks must be a positive integer")
+    if max_tasks is not None and (not isinstance(max_tasks, int) or max_tasks < 1):
+        raise ValueError(f"{name}.max_tasks must be a positive integer")
+    if min_tasks is not None and max_tasks is not None and min_tasks > max_tasks:
+        raise ValueError(f"{name}.min_tasks cannot exceed max_tasks")
+
+    if tasks:
+        count = len(tasks)
+        if n_tasks is not None and int(n_tasks) != count:
+            raise ValueError(
+                f"{name}.n_tasks={n_tasks} conflicts with {count} pinned tasks"
+            )
+    else:
+        count = int(n_tasks) if n_tasks is not None else 0
+        if n_tasks is None:
+            raise ValueError(f"{name} must set tasks or n_tasks")
+    if min_tasks is not None and count < int(min_tasks):
+        raise ValueError(f"{name} selects {count} tasks, below min_tasks={min_tasks}")
+    if max_tasks is not None and count > int(max_tasks):
+        raise ValueError(f"{name} selects {count} tasks, above max_tasks={max_tasks}")
+    return tasks, (int(n_tasks) if n_tasks is not None else None)
+
+
+def validate_config(
+    cfg: dict[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate the comparison config and return resolved suite info."""
+    if not isinstance(cfg, dict):
+        raise ValueError("config root must be an object")
+    schema = cfg.get("schema_version", 1)
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema < 1:
+        raise ValueError("schema_version must be a positive integer")
+    if not isinstance(cfg.get("model"), str) or not cfg["model"].strip():
+        raise ValueError("model is required")
+    if not isinstance(cfg.get("dataset"), str) or not cfg["dataset"].strip():
+        raise ValueError("dataset is required")
+    n_samples = cfg.get("n_samples", 1)
+    if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 1:
+        raise ValueError("n_samples must be a positive integer")
+    n_concurrent = cfg.get("n_concurrent", 4)
+    if isinstance(n_concurrent, bool) or not isinstance(n_concurrent, int) or n_concurrent < 1:
+        raise ValueError("n_concurrent must be a positive integer")
+    timeout_multiplier = cfg.get("timeout_multiplier", 1.0)
+    if isinstance(timeout_multiplier, bool) or not isinstance(timeout_multiplier, (int, float)):
+        raise ValueError("timeout_multiplier must be a number")
+    if float(timeout_multiplier) <= 0:
+        raise ValueError("timeout_multiplier must be > 0")
+
+    raw_harnesses = cfg.get("harnesses")
+    if not isinstance(raw_harnesses, list) or not raw_harnesses:
+        raise ValueError("harnesses must be a non-empty list")
+    seen_ids: set[str] = set()
+    for harness in raw_harnesses:
+        if not isinstance(harness, dict):
+            raise ValueError("each harness entry must be an object")
+        hid = harness.get("id")
+        if not isinstance(hid, str) or not hid.strip():
+            raise ValueError("each harness needs a non-empty id")
+        if hid in seen_ids:
+            raise ValueError(f"duplicate harness id: {hid}")
+        seen_ids.add(hid)
+        if not isinstance(harness.get("agent"), str) or not harness["agent"].strip():
+            raise ValueError(f"harness {hid!r} has no agent")
+        kwargs = harness.get("agent_kwargs")
+        if kwargs is not None and not isinstance(kwargs, dict):
+            raise ValueError(f"harness {hid!r} agent_kwargs must be an object")
+    required = cfg.get("required_harnesses")
+    required_ids = (
+        [str(item) for item in required] if isinstance(required, list) else list(REQUIRED_HARNESS_IDS)
+    )
+    missing = [hid for hid in required_ids if hid not in seen_ids]
+    if missing:
+        raise ValueError(f"config is missing required harness(es): {missing}")
+
+    selection = cfg.get("selection")
+    if not isinstance(selection, dict):
+        raise ValueError("selection is required")
+    harbor_index_min = selection.get(
+        "min_tasks",
+        HARBOR_INDEX_MIN_TASKS if cfg["dataset"] == "harbor-index" else None,
+    )
+    harbor_index_max = selection.get(
+        "max_tasks",
+        HARBOR_INDEX_MAX_TASKS if cfg["dataset"] == "harbor-index" else None,
+    )
+    validate_selection(
+        selection,
+        name="selection",
+        default_min=harbor_index_min,
+        default_max=harbor_index_max,
+    )
+
+    multi = cfg.get("multi_swe_l1")
+    if multi is not None:
+        if not isinstance(multi, dict):
+            raise ValueError("multi_swe_l1 must be an object")
+        if not isinstance(multi.get("dataset"), str) or not multi["dataset"].strip():
+            raise ValueError("multi_swe_l1.dataset is required")
+        _load_subset_tasks(multi, base_dir)
+    return cfg
 
 
 def load_config(path: Path | str) -> dict[str, Any]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    config_path = Path(path)
+    data = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("harnesses"), list):
         raise ValueError(f"invalid harness comparison config: {path}")
+    validate_config(data, base_dir=config_path.parent)
     return data
+
+
+def _suite_specs(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    suites: list[dict[str, Any]] = [
+        {
+            "id": str(cfg.get("suite_id") or PRIMARY_SUITE),
+            "label": str(cfg.get("suite_label") or PRIMARY_SUITE),
+            "dataset": str(cfg["dataset"]),
+            "selection": cfg.get("selection") or {},
+            "kind": "primary",
+            "subset_file": None,
+        }
+    ]
+    multi = cfg.get("multi_swe_l1")
+    if isinstance(multi, dict):
+        suites.append(
+            {
+                "id": str(multi.get("id") or MULTI_SWE_SUITE),
+                "label": str(multi.get("label") or MULTI_SWE_SUITE),
+                "dataset": str(multi["dataset"]),
+                "selection": multi.get("selection") or {},
+                "kind": "multi-swe-l1",
+                "subset_file": multi.get("subset_file"),
+            }
+        )
+    return suites
 
 
 def _selection_config(
@@ -58,6 +307,40 @@ def _selection_config(
     return tasks, n_tasks
 
 
+def resolve_suite(
+    cfg: dict[str, Any],
+    suite: str | None = None,
+    *,
+    tasks_override: list[str] | None = None,
+    n_tasks_override: int | None = None,
+    base_dir: Path | None = None,
+) -> tuple[dict[str, Any], list[str], int | None]:
+    """Resolve one suite's dataset, pinned task list and n_tasks."""
+    wanted = (suite or PRIMARY_SUITE).strip() or PRIMARY_SUITE
+    specs = _suite_specs(cfg)
+    matches = [spec for spec in specs if spec["id"] == wanted]
+    if not matches:
+        available = ", ".join(spec["id"] for spec in specs)
+        raise ValueError(f"unknown suite {wanted!r}; available: {available}")
+    spec = matches[0]
+    if spec["kind"] == "multi-swe-l1":
+        tasks = _load_subset_tasks(cfg["multi_swe_l1"], base_dir)
+        if tasks_override is not None:
+            tasks = [str(t).strip() for t in tasks_override if str(t).strip()]
+        if n_tasks_override is not None:
+            raise ValueError(
+                f"--n-tasks is not supported for suite {wanted!r}; tasks are pinned"
+            )
+        if not tasks:
+            raise ValueError(f"suite {wanted!r} has no tasks")
+        n_tasks = None
+    else:
+        tasks, n_tasks = _selection_config(
+            cfg, tasks_override=tasks_override, n_tasks_override=n_tasks_override
+        )
+    return spec, tasks, n_tasks
+
+
 def build_plan(
     cfg: dict[str, Any],
     *,
@@ -71,64 +354,110 @@ def build_plan(
     jobs_root: str | Path | None = None,
     only_harnesses: list[str] | None = None,
     harbor_bin: str | None = None,
+    suite: str | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
+    validate_config(cfg, base_dir=base_dir)
     model_name = model or cfg.get("model") or ""
     if not model_name:
         raise ValueError("model is required (config or --model)")
-    dataset_name = dataset or cfg.get("dataset") or "harbor-index"
-    tasks, n_tasks = _selection_config(
-        cfg, tasks_override=tasks_override, n_tasks_override=n_tasks_override
-    )
+    suite_name = (suite or PRIMARY_SUITE).strip() or PRIMARY_SUITE
+    specs = _suite_specs(cfg)
+    if suite_name == ALL_SUITES:
+        selected = specs
+    else:
+        selected = [spec for spec in specs if spec["id"] == suite_name]
+        if not selected:
+            available = ", ".join(spec["id"] for spec in specs)
+            raise ValueError(f"unknown suite {suite_name!r}; available: {available}, {ALL_SUITES}")
+    if len(selected) > 1 and tasks_override is not None:
+        raise ValueError("--tasks requires a single suite (use --suite harbor-index or multi-swe-l1)")
+
     root = str(jobs_root or (common.REPO_ROOT / "jobs" / "harness-compare"))
     wanted = set(only_harnesses or [])
+    n_concurrent_value = n_concurrent or int(cfg.get("n_concurrent", 4))
+    n_samples_value = n_samples or int(cfg.get("n_samples", 1))
+    timeout_value = (
+        timeout_multiplier
+        if timeout_multiplier is not None
+        else float(cfg.get("timeout_multiplier", 1.0))
+    )
     plan_entries: list[dict[str, Any]] = []
-    for harness in cfg["harnesses"]:
-        hid = str(harness.get("id") or harness.get("label") or "")
-        if not hid or (wanted and hid not in wanted):
-            continue
-        agent = str(harness.get("agent") or "")
-        if not agent:
-            raise ValueError(f"harness {hid!r} has no agent")
-        harness_jobs_dir = str(Path(root) / hid)
-        kwargs = {str(k): str(v) for k, v in (harness.get("agent_kwargs") or {}).items()}
-        cmd = common.build_harbor_run_command(
-            model=model_name,
-            dataset=dataset_name,
-            agent=agent,
-            agent_kwargs=kwargs,
-            task_names=tasks or None,
-            n_tasks=n_tasks if not tasks else None,
-            n_concurrent=n_concurrent or int(cfg.get("n_concurrent", 4)),
-            n_samples=n_samples or int(cfg.get("n_samples", 1)),
-            timeout_multiplier=(
-                timeout_multiplier
-                if timeout_multiplier is not None
-                else float(cfg.get("timeout_multiplier", 1.0))
-            ),
-            jobs_dir=harness_jobs_dir,
-            job_name=f"cmp-{hid}",
-            harbor_bin=harbor_bin,
+    suite_entries: list[dict[str, Any]] = []
+    for spec in selected:
+        spec, tasks, n_tasks = resolve_suite(
+            cfg,
+            spec["id"],
+            tasks_override=tasks_override,
+            n_tasks_override=n_tasks_override,
+            base_dir=base_dir,
         )
-        plan_entries.append(
+        if dataset is not None and len(selected) > 1:
+            raise ValueError("--dataset requires a single suite")
+        dataset_name = dataset or spec["dataset"]
+        suite_root = Path(root) if (len(selected) == 1 and spec["id"] == PRIMARY_SUITE) else Path(root) / spec["id"]
+        suite_entries.append(
             {
-                "id": hid,
-                "label": harness.get("label") or hid,
-                "agent": agent,
-                "agent_kwargs": kwargs,
-                "jobs_dir": harness_jobs_dir,
-                "command": cmd,
-                "setup": harness.get("setup"),
+                "id": spec["id"],
+                "label": spec["label"],
+                "dataset": dataset_name,
+                "tasks": tasks,
+                "n_tasks": n_tasks,
+                "jobs_dir": str(suite_root),
+                "subset_file": spec.get("subset_file"),
             }
         )
+        for harness in cfg["harnesses"]:
+            hid = str(harness.get("id") or harness.get("label") or "")
+            if not hid or (wanted and hid not in wanted):
+                continue
+            agent = str(harness.get("agent") or "")
+            if not agent:
+                raise ValueError(f"harness {hid!r} has no agent")
+            harness_jobs_dir = str(suite_root / hid)
+            kwargs = {str(k): str(v) for k, v in (harness.get("agent_kwargs") or {}).items()}
+            cmd = common.build_harbor_run_command(
+                model=model_name,
+                dataset=dataset_name,
+                agent=agent,
+                agent_kwargs=kwargs,
+                task_names=tasks or None,
+                n_tasks=n_tasks if not tasks else None,
+                n_concurrent=n_concurrent_value,
+                n_samples=n_samples_value,
+                timeout_multiplier=timeout_value,
+                jobs_dir=harness_jobs_dir,
+                job_name=f"cmp-{hid}",
+                harbor_bin=harbor_bin,
+            )
+            plan_entries.append(
+                {
+                    "id": hid,
+                    "label": harness.get("label") or hid,
+                    "suite": spec["id"],
+                    "suite_label": spec["label"],
+                    "dataset": dataset_name,
+                    "agent": agent,
+                    "agent_kwargs": kwargs,
+                    "tasks": tasks,
+                    "n_tasks": n_tasks,
+                    "jobs_dir": harness_jobs_dir,
+                    "command": cmd,
+                    "setup": harness.get("setup"),
+                }
+            )
+    primary = suite_entries[0] if suite_entries else {"dataset": "", "tasks": [], "n_tasks": None}
     return {
-        "schema_version": 1,
-        "dataset": dataset_name,
+        "schema_version": 2,
+        "suite": suite_name,
+        "dataset": primary["dataset"],
         "model": model_name,
-        "tasks": tasks,
-        "n_tasks": n_tasks,
-        "n_concurrent": n_concurrent or int(cfg.get("n_concurrent", 4)),
-        "n_samples": n_samples or int(cfg.get("n_samples", 1)),
+        "tasks": primary["tasks"],
+        "n_tasks": primary["n_tasks"],
+        "n_concurrent": n_concurrent_value,
+        "n_samples": n_samples_value,
         "jobs_root": root,
+        "suites": suite_entries,
         "harnesses": plan_entries,
     }
 
@@ -165,7 +494,7 @@ def _trial_tool_calls(trial_dir: Path) -> int:
             total = sum(len(step.get("tool_calls") or []) for step in steps if isinstance(step, dict))
             if total:
                 return total
-        except (OSError, json.JSONDecodeError, TypeError):
+        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
             pass
     log = trial_dir / "agent" / "forge.log"
     if log.is_file():
@@ -177,38 +506,97 @@ def _trial_tool_calls(trial_dir: Path) -> int:
     return 0
 
 
+def _trial_marker(path: Path) -> bool:
+    if not path.is_dir() or path.name.startswith("."):
+        return False
+    return (
+        (path / "result.json").is_file()
+        or (path / "exception.txt").is_file()
+        or (path / "agent").is_dir()
+        or (path / "verifier").is_dir()
+    )
+
+
+def _has_direct_trial(path: Path, depth: int = 0) -> bool:
+    """True when ``path`` directly contains trial dirs (i.e. it is a job dir)."""
+    if depth > 4:
+        return False
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if _trial_marker(child) and not _has_direct_trial(child, depth + 1):
+            return True
+    return False
+
+
+def _looks_like_job_dir(path: Path) -> bool:
+    if not path.is_dir() or path.name.startswith("."):
+        return False
+    if (path / "result.json").is_file() and not _has_direct_trial(path):
+        # A single trial-shaped dir is not a job container.
+        return False
+    return _has_direct_trial(path)
+
+
 def _iter_job_dirs(harness_dir: Path) -> list[Path]:
     if not harness_dir.is_dir():
         return []
-    if (harness_dir / "result.json").is_file():
+    if (harness_dir / "result.json").is_file() and not _has_direct_trial(harness_dir):
         return [harness_dir]
     jobs = []
-    for child in sorted(harness_dir.iterdir()):
-        if child.is_dir() and ((child / "result.json").is_file() or any(
-            sub.is_dir() for sub in child.iterdir()
-        )):
+    try:
+        children = sorted(harness_dir.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if child.is_dir() and not child.name.startswith(".") and _looks_like_job_dir(child):
             jobs.append(child)
     return jobs
 
 
+def _load_trial_result(path: Path) -> dict[str, Any] | None:
+    """Return parsed result.json, or None when the trial directory is incomplete."""
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(loaded, dict) or not loaded:
+        return None
+    status = loaded.get("status")
+    if isinstance(status, str) and status.strip().lower() in INCOMPLETE_STATUSES:
+        return None
+    return loaded
+
+
+def _median(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    return round(float(statistics.median(values)), 1)
+
+
 def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
-    """Aggregate Pass@1 / tokens / cost / duration for one harness's jobs."""
+    """Aggregate Pass@1 / tokens / cost / median duration for one harness's jobs."""
     trials: list[dict[str, Any]] = []
+    excluded_incomplete = 0
     for job_dir in _iter_job_dirs(harness_dir):
-        for trial_dir in sorted(job_dir.iterdir()):
+        try:
+            children = sorted(job_dir.iterdir())
+        except OSError:
+            continue
+        for trial_dir in children:
             if not trial_dir.is_dir() or trial_dir.name.startswith("."):
                 continue
-            result_path = trial_dir / "result.json"
-            if not result_path.is_file():
-                # Incomplete trial dirs (no result.json) are excluded from metrics.
+            result = _load_trial_result(trial_dir / "result.json")
+            if result is None:
+                # Incomplete trial dirs (missing/unparseable result.json or still running)
+                # are excluded from the denominator.
+                if _trial_marker(trial_dir) or (trial_dir / "result.json").is_file():
+                    excluded_incomplete += 1
                 continue
-            result: dict[str, Any] = {}
-            try:
-                loaded = json.loads(result_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    result = loaded
-            except (OSError, json.JSONDecodeError):
-                result = {}
             reward = None
             verifier = result.get("verifier_result")
             if isinstance(verifier, dict):
@@ -228,7 +616,7 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
                     loaded_usage = json.loads(usage_path.read_text(encoding="utf-8"))
                     if isinstance(loaded_usage, dict):
                         usage = loaded_usage
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                     usage = {}
             exc = result.get("exception_info")
             exception_type = exc.get("exception_type") if isinstance(exc, dict) else None
@@ -245,7 +633,11 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
 
             input_tokens = number(agent_result.get("n_input_tokens"), usage.get("input_tokens"))
             output_tokens = number(agent_result.get("n_output_tokens"), usage.get("output_tokens"))
-            cache_tokens = number(agent_result.get("n_cache_tokens"), usage.get("cache_read_tokens"))
+            cache_creation = usage.get("cache_creation_tokens")
+            if cache_creation is None:
+                cache_creation = usage.get("cache_create_tokens")
+            usage_cache = number(usage.get("cache_read_tokens")) + number(cache_creation)
+            cache_tokens = number(agent_result.get("n_cache_tokens"), usage_cache)
             cost_usd = number(agent_result.get("cost_usd"), usage.get("cost_usd"))
             trials.append(
                 {
@@ -272,6 +664,7 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
     total_cost = sum(t["cost_usd"] for t in trials)
     total_duration = sum(t["duration_sec"] for t in trials)
     total_tool_calls = sum(t["tool_calls"] for t in trials)
+    durations = [t["duration_sec"] for t in trials]
     return {
         "id": harness_id,
         "label": harness_id,
@@ -290,10 +683,67 @@ def aggregate_harness(harness_id: str, harness_dir: Path) -> dict[str, Any]:
         "mean_cost_per_task_usd": round(total_cost / n, 4) if n else 0.0,
         "duration_sec": round(total_duration, 1),
         "mean_duration_sec": round(total_duration / n, 1) if n else 0.0,
+        "median_duration_sec": _median(durations),
         "tool_calls": total_tool_calls,
         "mean_tool_calls": round(total_tool_calls / n, 1) if n else 0.0,
+        "excluded_incomplete": excluded_incomplete,
         "trials": trials,
     }
+
+
+def _is_trial_result_dir(path: Path) -> bool:
+    result_path = path / "result.json"
+    if not result_path.is_file():
+        return False
+    try:
+        loaded = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return isinstance(loaded, dict) and bool(
+        loaded.get("task_name") or loaded.get("trial_name") or "verifier_result" in loaded
+    )
+
+
+def _is_harness_dir(path: Path) -> bool:
+    if not path.is_dir() or path.name.startswith("."):
+        return False
+    if (path / "result.json").is_file():
+        if _is_trial_result_dir(path):
+            return False
+        return True
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return False
+    return any(
+        child.is_dir() and not child.name.startswith(".") and _looks_like_job_dir(child)
+        for child in children
+    )
+
+
+def _discover_harness_dirs(root: Path) -> list[tuple[str, Path, str | None]]:
+    """Find harness dirs in either <root>/<harness>/... or <root>/<suite>/<harness>/... layout."""
+    discovered: list[tuple[str, Path, str | None]] = []
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return discovered
+    for child in children:
+        if not child.is_dir() or child.name.startswith(".") or child.name == "reports":
+            continue
+        if _is_harness_dir(child):
+            discovered.append((child.name, child, None))
+            continue
+        try:
+            grandchildren = sorted(child.iterdir())
+        except OSError:
+            continue
+        for sub in grandchildren:
+            if not sub.is_dir() or sub.name.startswith("."):
+                continue
+            if _is_harness_dir(sub):
+                discovered.append((f"{child.name}/{sub.name}", sub, child.name))
+    return discovered
 
 
 def aggregate_root(
@@ -309,18 +759,15 @@ def aggregate_root(
         for spec in harness_specs:
             if spec.get("id"):
                 labels[str(spec["id"])] = str(spec.get("label") or spec["id"])
-    dirs: list[Path] = []
-    if root.is_dir():
-        for child in sorted(root.iterdir()):
-            if child.is_dir() and not child.name.startswith(".") and child.name != "reports":
-                if _iter_job_dirs(child):
-                    dirs.append(child)
-    for child in dirs:
-        metrics = aggregate_harness(child.name, child)
-        metrics["label"] = labels.get(child.name, child.name)
+    for harness_id, harness_dir, suite_name in _discover_harness_dirs(root):
+        metrics = aggregate_harness(harness_id, harness_dir)
+        base_id = harness_id.split("/", 1)[-1]
+        base_label = labels.get(harness_id) or labels.get(base_id) or harness_id
+        metrics["label"] = f"{base_label} ({suite_name})" if suite_name else base_label
+        metrics["suite"] = suite_name
         harnesses.append(metrics)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "jobs_root": str(root),
         "harnesses": harnesses,
     }
@@ -329,25 +776,31 @@ def aggregate_root(
 def render_markdown(comparison: dict[str, Any], *, title: str | None = None) -> str:
     lines = [f"# {title or '同模型横向 Harness 对比'}", ""]
     lines.append(
-        "> Pass@1 = 通过 trial 数 / 总 trial 数；费用与 Token 来自各 trial 的 "
-        "`result.json`（`agent_result`），耗时按 `agent_execution` 或 trial 起止时间估算；"
-        "Tool 调用数优先读取 ATIF `trajectory.json`，其次 `forge.log` 的 `[tool]` 行。"
+        "> Pass@1 = 通过 trial 数 / 完整 trial 数；费用与 Token 来自各 trial 的 "
+        "`result.json`（`agent_result`，缺失时回退 `agent/forge-usage.json`）；耗时按 "
+        "`agent_execution` 或 trial 起止时间估算并同时给出均值与中位数；Tool 调用数优先读取 "
+        "ATIF `trajectory.json`，其次 `forge.log` 的 `[tool]` 行；缺少完整可解析 "
+        "`result.json` 的不完整 trial 目录被排除出分母并在「排除不完整」列计数。"
     )
     lines.append("")
     lines.append(
         "| Harness | 题数 | 通过 | Pass@1 | 输入 Tokens | 输出 Tokens | 缓存 Tokens | "
-        "总费用 | 单任务均费 | 总耗时(s) | 单任务均耗时(s) | 异常数 | 工具调用 |"
+        "总费用 | 单题均费 | 总耗时(s) | 中位耗时(s) | 单任务均耗时(s) | 异常数 | 工具调用 | 排除不完整 |"
     )
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append(
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )
     for h in comparison.get("harnesses", []):
         lines.append(
             f"| {h['label']} | {h['n_trials']} | {h['passed']} | {h['pass_at_1']}% | "
             f"{h['input_tokens']:,} | {h['output_tokens']:,} | {h['cache_tokens']:,} | "
             f"${h['cost_usd']:.4f} | ${h['mean_cost_per_task_usd']:.4f} | "
-            f"{h['duration_sec']:,.0f} | {h['mean_duration_sec']:,.0f} | {h['errors']} | {h['tool_calls']} |"
+            f"{h['duration_sec']:,.1f} | {h.get('median_duration_sec', 0.0):,.1f} | "
+            f"{h['mean_duration_sec']:,.1f} | {h['errors']} | {h['tool_calls']} | "
+            f"{h.get('excluded_incomplete', 0)} |"
         )
     if not comparison.get("harnesses"):
-        lines.append("| （无结果） | - | - | - | - | - | - | - | - | - | - | - | - |")
+        lines.append("| （无结果） | - | - | - | - | - | - | - | - | - | - | - | - | - | - |")
     lines.append("")
     return "\n".join(lines)
 
@@ -357,7 +810,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--model", default=None)
     parser.add_argument("--dataset", default=None)
-    parser.add_argument("--tasks", default="", help="逗号分隔任务名（覆盖配置中的 tasks/n_tasks）")
+    parser.add_argument(
+        "--suite",
+        default=PRIMARY_SUITE,
+        help="赛道：harbor-index（默认）、multi-swe-l1 或 all",
+    )
+    parser.add_argument("--tasks", default="", help="逗号分隔任务名（覆盖所选赛道 tasks/n_tasks）")
     parser.add_argument("--n-tasks", type=int, default=None)
     parser.add_argument("--n-concurrent", type=int, default=None)
     parser.add_argument("--n-samples", type=int, default=None)
@@ -408,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = load_config(args.config)
+        config_dir = Path(args.config).resolve().parent
         tasks_override = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
         plan = build_plan(
             cfg,
@@ -421,6 +880,8 @@ def main(argv: list[str] | None = None) -> int:
             jobs_root=args.jobs_root,
             only_harnesses=args.harness,
             harbor_bin=args.harbor_bin,
+            suite=args.suite,
+            base_dir=config_dir,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -432,14 +893,16 @@ def main(argv: list[str] | None = None) -> int:
         out.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.dry_run:
-        print(f"Dataset: {plan['dataset']} | Model: {plan['model']}")
-        if plan["tasks"]:
-            print(f"Tasks ({len(plan['tasks'])}): {', '.join(plan['tasks'])}")
-        else:
-            print(f"Tasks: --n-tasks {plan['n_tasks']} (configure selection.tasks to pin the subset)")
-        print(f"n_concurrent={plan['n_concurrent']} n_samples={plan['n_samples']}")
+        print(f"Model: {plan['model']} | Suite: {plan['suite']}")
+        for suite in plan.get("suites") or []:
+            print(f"\nSuite: {suite['label']} ({suite['id']}) | Dataset: {suite['dataset']}")
+            if suite["tasks"]:
+                print(f"Tasks ({len(suite['tasks'])}): {', '.join(suite['tasks'])}")
+            else:
+                print(f"Tasks: --n-tasks {suite['n_tasks']} (configure selection.tasks to pin the subset)")
+        print(f"\nn_concurrent={plan['n_concurrent']} n_samples={plan['n_samples']}")
         for entry in plan["harnesses"]:
-            print(f"\n## {entry['label']} ({entry['id']}) -> {entry['jobs_dir']}")
+            print(f"\n## {entry['label']} ({entry['id']}) [{entry.get('suite', PRIMARY_SUITE)}] -> {entry['jobs_dir']}")
             print("$ " + common.format_command(entry["command"]))
             if entry.get("setup"):
                 print(f"# setup: {entry['setup']}")
@@ -449,7 +912,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failures = 0
     for entry in plan["harnesses"]:
-        print(f"\n== Running {entry['label']} ({entry['id']})")
+        print(f"\n== Running {entry['label']} ({entry['id']}) [{entry.get('suite', PRIMARY_SUITE)}]")
         code = common.run_command(entry["command"], env=common.harbor_env(), cwd=common.REPO_ROOT)
         if code != 0:
             failures += 1
