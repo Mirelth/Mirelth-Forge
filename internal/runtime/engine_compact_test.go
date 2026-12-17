@@ -38,9 +38,11 @@ type scriptedCompactionProvider struct {
 	streamAnswer      string
 	streamOverflowErr string
 
-	toolCalls    int
-	toolCallName string
-	toolCallArgs func(n int) string
+	toolCalls         int
+	toolExecuted      int
+	toolCallName      string
+	toolCallArgs      func(n int) string
+	toolCallStopAfter int
 }
 
 func (p *scriptedCompactionProvider) Complete(_ context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
@@ -109,8 +111,13 @@ func (p *scriptedCompactionProvider) CallTools(context.Context, *synth.ToolCallR
 	n := p.toolCalls
 	name := p.toolCallName
 	args := p.toolCallArgs
+	stopAfter := p.toolCallStopAfter
+	empty := name == "" || (stopAfter > 0 && n > stopAfter)
+	if !empty {
+		p.toolExecuted++
+	}
 	p.mu.Unlock()
-	if name == "" {
+	if empty {
 		return &synth.ToolCallResponse{}, nil
 	}
 	raw := "{}"
@@ -153,7 +160,7 @@ func (p *scriptedCompactionProvider) requestSnapshot() ([]int, []string) {
 func (p *scriptedCompactionProvider) toolCallCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.toolCalls
+	return p.toolExecuted
 }
 
 func compactionHistoryTree(t *testing.T, dir string, nodes int) *session.Tree {
@@ -431,10 +438,12 @@ func TestRunTurnReactiveCompactOnlyOnce(t *testing.T) {
 	}
 }
 
-// TestRunTurnReactiveCompactDoesNotReplayExecutedTools covers the P1 review
-// finding: if the 413 arrives after a tool already ran, retrying the whole turn
-// from scratch would execute a non-idempotent tool again.
-func TestRunTurnReactiveCompactDoesNotReplayExecutedTools(t *testing.T) {
+// TestRunTurnPostTool413HandsOffWithoutReplayingExecutedTools covers the P1
+// review finding (never replay a non-idempotent tool) under P2-4's handoff
+// behavior: a 413 after a tool already ran no longer aborts the turn with an
+// error; it writes a checkpoint handoff and continues in a clean context while
+// the already-executed write happens exactly once.
+func TestRunTurnPostTool413HandsOffWithoutReplayingExecutedTools(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Yes: true})
@@ -451,10 +460,11 @@ func TestRunTurnReactiveCompactDoesNotReplayExecutedTools(t *testing.T) {
 	}
 
 	provider := &scriptedCompactionProvider{
-		streamAnswer: "pre-tool narration",
+		streamAnswer: "recovered after handoff",
 		// Second model request of the first attempt follows the tool execution.
-		streamFailAt: map[int]bool{2: true, 4: true},
-		toolCallName: "write_file",
+		streamFailAt:      map[int]bool{2: true},
+		toolCallName:      "write_file",
+		toolCallStopAfter: 1,
 		toolCallArgs: func(n int) string {
 			return fmt.Sprintf(`{"path":"side_effect.txt","content":"call-%d"}`, n)
 		},
@@ -466,17 +476,27 @@ func TestRunTurnReactiveCompactDoesNotReplayExecutedTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := eng.RunTurn(ctx, "执行一次工具", nil, nil, nil, nil); err == nil {
-		t.Fatal("expected the post-tool 413 to surface as an error")
+	var thoughts strings.Builder
+	out, err := eng.RunTurn(ctx, "执行一次工具", nil, nil, func(s string) {
+		thoughts.WriteString(s)
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected post-tool 413 to hand off and continue, got %v", err)
+	}
+	if !strings.Contains(out.Answer, "recovered after handoff") {
+		t.Fatalf("answer = %q, want continuation answer", out.Answer)
 	}
 	if got := provider.toolCallCount(); got != 1 {
 		t.Fatalf("tool executions = %d, want 1 (no replay after side effects)", got)
 	}
-	if provider.streamCalls != 2 {
-		t.Fatalf("stream calls = %d, want 2 (no second attempt)", provider.streamCalls)
+	if provider.streamCalls != 3 {
+		t.Fatalf("stream calls = %d, want 3 (tool round + 413 + clean continuation)", provider.streamCalls)
 	}
 	if provider.completeCalls != 0 {
-		t.Fatalf("compaction calls = %d, want 0 after tool side effects", provider.completeCalls)
+		t.Fatalf("compaction calls = %d, want 0 (deterministic handoff without model summarization)", provider.completeCalls)
+	}
+	if !strings.Contains(thoughts.String(), "上下文交接") {
+		t.Fatalf("missing handoff notice: %q", thoughts.String())
 	}
 	data, err := os.ReadFile(filepath.Join(tmp, "side_effect.txt"))
 	if err != nil {
@@ -484,6 +504,10 @@ func TestRunTurnReactiveCompactDoesNotReplayExecutedTools(t *testing.T) {
 	}
 	if string(data) != "call-1" {
 		t.Fatalf("side effect content = %q, want only the first write", data)
+	}
+	path := eng.Tree.ActiveContextPath()
+	if len(path) == 0 || path[0].Role != "summary" {
+		t.Fatalf("expected handoff summary checkpoint at path head, got %+v", path)
 	}
 }
 
