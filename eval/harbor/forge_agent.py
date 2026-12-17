@@ -1017,7 +1017,7 @@ class ForgeAgent(BaseInstalledAgent):
         sandbox_network: bool | str = True,
         expected_version: str | None = None,
         expected_commit: str | None = None,
-        allow_dirty_binary: bool | str = False,
+        allow_dirty_binary: bool | str | None = None,
         **kwargs: Any,
     ):
         super().__init__(logs_dir=logs_dir, **kwargs)

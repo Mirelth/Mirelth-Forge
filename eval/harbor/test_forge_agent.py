@@ -328,6 +328,36 @@ class ForgeAgentUnitTests(unittest.TestCase):
             default_env = agent.build_container_env(host_env={})
             self.assertNotIn("FORGE_SHELL_PERSIST", default_env)
 
+    def test_allow_dirty_binary_defaults_to_env_and_explicit_kwarg_overrides(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"FORGE_ALLOW_DIRTY_BINARY": "1"}):
+                self.assertTrue(
+                    ForgeAgent(logs_dir=Path(tmp))._allow_dirty_binary
+                )
+                self.assertFalse(
+                    ForgeAgent(
+                        logs_dir=Path(tmp), allow_dirty_binary="false"
+                    )._allow_dirty_binary
+                )
+                self.assertFalse(
+                    ForgeAgent(
+                        logs_dir=Path(tmp), allow_dirty_binary=False
+                    )._allow_dirty_binary
+                )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FORGE_ALLOW_DIRTY_BINARY", None)
+                self.assertFalse(
+                    ForgeAgent(logs_dir=Path(tmp))._allow_dirty_binary
+                )
+                self.assertTrue(
+                    ForgeAgent(
+                        logs_dir=Path(tmp), allow_dirty_binary="true"
+                    )._allow_dirty_binary
+                )
+
 
 class ForgeSessionToATIFTests(unittest.TestCase):
     def test_converts_tree_to_atif(self):
