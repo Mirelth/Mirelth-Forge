@@ -91,7 +91,8 @@ type EngineOptions struct {
 	AskUser           tools.AskUserFunc
 	AllowUnconfigured bool
 	// OnThought receives streamed provider reasoning deltas (thought events)
-	// when the active provider exposes reasoning_content/reasoning.
+	// when the active provider exposes reasoning_content/reasoning and no
+	// per-turn RunTurn onThought callback is set.
 	OnThought func(string)
 }
 

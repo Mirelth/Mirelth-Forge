@@ -226,6 +226,28 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	// P1-5: provider reasoning_content/reasoning arrives out of band through
+	// the provider hook during the stream. Reset it for this turn, route it
+	// through the turn's thought stream, and restore the engine-wide handler
+	// afterwards. RunTurn's onThought callback is authoritative while set; the
+	// engine-wide handler only fires as a fallback when onThought is nil.
+	e.ResetProviderReasoning()
+	thoughts := newThoughtStream(onThought)
+	var prevThoughtHandler func(string)
+	prevThoughtHandler = e.swapThoughtHandler(func(delta string) {
+		if delta == "" {
+			return
+		}
+		if onThought != nil {
+			thoughts.emit(delta)
+			return
+		}
+		thoughts.record(delta)
+		if prevThoughtHandler != nil {
+			prevThoughtHandler(delta)
+		}
+	})
+	defer e.swapThoughtHandler(prevThoughtHandler)
 	st := verifyStateFromContext(ctx)
 	if st == nil {
 		st = &verifyLoopState{}
@@ -352,7 +374,6 @@ func (e *Engine) RunTurn(
 	var answerBuf strings.Builder
 	var finalBuf strings.Builder
 	var completeText string
-	var thoughtBuf strings.Builder
 	toolCalls := 0
 	var streamErr error
 
@@ -371,7 +392,7 @@ func (e *Engine) RunTurn(
 	for {
 		answerBuf.Reset()
 		finalBuf.Reset()
-		thoughtBuf.Reset()
+		thoughts.reset()
 		completeText = ""
 		toolCalls = 0
 		streamErr = nil
@@ -384,12 +405,7 @@ func (e *Engine) RunTurn(
 			}
 			switch ev.Type {
 			case synth.StreamEventThought:
-				if ev.Content != "" {
-					thoughtBuf.WriteString(ev.Content)
-					if onThought != nil {
-						onThought(ev.Content)
-					}
-				}
+				thoughts.emit(ev.Content)
 			case synth.StreamEventToken:
 				if ev.Content != "" {
 					answerBuf.WriteString(ev.Content)
@@ -503,7 +519,7 @@ func (e *Engine) RunTurn(
 		// only the user message, so the effort is lost on restart and /cost
 		// reports nothing for the tokens already spent.
 		if ans != "" {
-			e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+			e.Tree.Append("assistant", ans, thoughts.String(), snapID)
 			e.syncedHeadID = e.Tree.HeadID
 		}
 		e.recordTurnUsage(msg.Content, ans)
@@ -534,7 +550,7 @@ func (e *Engine) RunTurn(
 		})
 		return &TurnOutput{
 			Answer:     answerBuf.String(),
-			Reasoning:  thoughtBuf.String(),
+			Reasoning:  thoughts.String(),
 			SnapshotID: snapID,
 			ToolCalls:  toolCalls,
 			Trajectory: traj,
@@ -556,7 +572,7 @@ func (e *Engine) RunTurn(
 		"model":         e.Cfg.Model,
 	})
 
-	e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+	e.Tree.Append("assistant", ans, thoughts.String(), snapID)
 	e.syncedHeadID = e.Tree.HeadID
 	e.recordTurnUsage(msg.Content, ans)
 	if serr := e.saveSession(); serr != nil {
@@ -605,7 +621,7 @@ func (e *Engine) RunTurn(
 
 	out := &TurnOutput{
 		Answer:     ans,
-		Reasoning:  thoughtBuf.String(),
+		Reasoning:  thoughts.String(),
 		SnapshotID: snapID,
 		ToolCalls:  toolCalls,
 		Trajectory: traj,

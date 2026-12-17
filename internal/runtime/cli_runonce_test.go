@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -375,5 +376,59 @@ func TestRunOnceUsageJSONIncludesOpenAICacheStats(t *testing.T) {
 	}
 	if got.InputTokens <= 0 || got.OutputTokens <= 0 {
 		t.Fatalf("usage tokens = %d/%d, want positive\nraw: %s", got.InputTokens, got.OutputTokens, raw)
+	}
+}
+
+func TestRunOncePrintsProviderReasoningOnce(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_REASONING_STRATEGY", "")
+	t.Setenv("FORGE_REASONING_REPLAY", "")
+	t.Setenv("FORGE_USAGE_JSON", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"because\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		Provider:      "openai",
+		BaseURL:       srv.URL + "/v1",
+		APIKey:        "sk-test",
+		Model:         "gpt-4o-mini",
+		ContextLength: 32000,
+		Cwd:           t.TempDir(),
+		DataDir:       t.TempDir(),
+		Approval:      config.ApprovalNever,
+		MaxTurns:      2,
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = w
+	code := RunOnce(context.Background(), cfg, "hello", nil)
+	os.Stderr = oldStderr
+	_ = w.Close()
+	raw, readErr := io.ReadAll(r)
+	_ = r.Close()
+	if readErr != nil {
+		t.Fatalf("read stderr: %v", readErr)
+	}
+	if code != 0 {
+		t.Fatalf("RunOnce returned %d, want 0; stderr=%s", code, raw)
+	}
+	if n := strings.Count(string(raw), "because"); n != 1 {
+		t.Fatalf("provider reasoning printed %d times, want 1; stderr=%q", n, raw)
+	}
+	if !strings.Contains(string(raw), "[thought] because") {
+		t.Fatalf("missing thought line in stderr: %q", raw)
 	}
 }

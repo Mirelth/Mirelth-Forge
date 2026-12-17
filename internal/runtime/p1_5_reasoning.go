@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"strings"
+	"sync"
+
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -91,4 +94,70 @@ func (e *Engine) CacheMissTokens() int {
 		return pmp.CacheMissTokens()
 	}
 	return 0
+}
+
+// thoughtStream serializes thought deltas for one RunTurn. Both Synth thought
+// events and out-of-band provider reasoning_content deltas arrive while the
+// turn is streaming, so the buffer and callback path are shared.
+type thoughtStream struct {
+	mu        sync.Mutex
+	buf       strings.Builder
+	onThought func(string)
+}
+
+func newThoughtStream(onThought func(string)) *thoughtStream {
+	return &thoughtStream{onThought: onThought}
+}
+
+func (s *thoughtStream) emit(delta string) {
+	if s == nil || delta == "" {
+		return
+	}
+	s.mu.Lock()
+	s.buf.WriteString(delta)
+	cb := s.onThought
+	s.mu.Unlock()
+	if cb != nil {
+		cb(delta)
+	}
+}
+
+func (s *thoughtStream) record(delta string) {
+	if s == nil || delta == "" {
+		return
+	}
+	s.mu.Lock()
+	s.buf.WriteString(delta)
+	s.mu.Unlock()
+}
+
+func (s *thoughtStream) reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.buf.Reset()
+	s.mu.Unlock()
+}
+
+func (s *thoughtStream) String() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+// swapThoughtHandler replaces the engine-wide provider reasoning callback and
+// returns the previous one so RunTurn can restore it when the turn ends.
+func (e *Engine) swapThoughtHandler(fn func(string)) func(string) {
+	if e == nil {
+		return nil
+	}
+	e.thoughtMu.Lock()
+	prev := e.thoughtHandler
+	e.thoughtHandler = fn
+	e.thoughtMu.Unlock()
+	return prev
 }
