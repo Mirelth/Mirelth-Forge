@@ -180,6 +180,10 @@ func (e *Engine) RebuildAgent() error {
 	// reminders are applied at request time so the static system prompt prefix
 	// stays byte-stable for prompt caching.
 	agentProvider = &promptGuardProvider{Provider: agentProvider, state: e.promptGuardState(e.Cfg.MaxTurns)}
+	// P2-4: reject a request that would cross the context-window redline after
+	// tools already ran so RunTurn can hand off instead of losing the turn to a
+	// provider 413 mid-turn.
+	agentProvider = &handoffRedlineProvider{Provider: agentProvider, contextLength: e.Cfg.ContextLength}
 	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
 	if err != nil {
 		return err
@@ -222,6 +226,8 @@ func (e *Engine) RunTurn(
 		st = &verifyLoopState{}
 		ctx = withVerifyState(ctx, st)
 	}
+	handoff := newTurnHandoffState()
+	ctx = withTurnHandoffState(ctx, handoff)
 	// Snapshot workspace mutations at the start of a top-level turn so the
 	// non-git Modified fallback uses this turn's delta rather than the
 	// session-cumulative counter (rework turns reuse the same baseline).
@@ -348,7 +354,15 @@ func (e *Engine) RunTurn(
 	// Reactive compaction: when the model rejects a turn for exceeding the
 	// context window (HTTP 413 / ContextLengthExceeded), compact once in place
 	// and retry the same turn instead of failing it outright.
+	//
+	// P2-4: once tools have already executed, the attempt cannot be replayed from
+	// scratch (tool results are not part of the retried history, so the model
+	// could repeat non-idempotent writes/shell commands). On a 413 / context
+	// overflow or 90% context-window redline, write a structured checkpoint
+	// handoff and continue the remaining turns in a clean context instead
+	// (bounded to maxTurnHandoffs per turn).
 	reactiveCompactUsed := false
+	totalToolCalls := 0
 	for {
 		answerBuf.Reset()
 		finalBuf.Reset()
@@ -356,6 +370,7 @@ func (e *Engine) RunTurn(
 		completeText = ""
 		toolCalls = 0
 		streamErr = nil
+		handoff.resetAttempt()
 
 		for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
 			if evErr != nil {
@@ -380,6 +395,7 @@ func (e *Engine) RunTurn(
 				}
 			case synth.StreamEventToolCall:
 				toolCalls++
+				handoff.observeToolCall(ev)
 				// Reset final-turn buffer so pre-tool-call narration or intermediate
 				// chatter is not concatenated onto the final assistant answer.
 				finalBuf.Reset()
@@ -387,6 +403,7 @@ func (e *Engine) RunTurn(
 					onTool("call", ev.Content)
 				}
 			case synth.StreamEventToolResult:
+				handoff.observeToolResult(ev)
 				if onTool != nil {
 					onTool("result", ev.Content)
 				}
@@ -401,11 +418,32 @@ func (e *Engine) RunTurn(
 				streamErr = fmt.Errorf("%s", ev.Content)
 			}
 		}
+		totalToolCalls += toolCalls
 
-		// A failed attempt that already executed tools must not be replayed from
-		// scratch: tool results are not part of the retried history, so the model
-		// could repeat non-idempotent writes/shell commands. Surface the error.
-		if streamErr == nil || reactiveCompactUsed || ctx.Err() != nil || toolCalls > 0 || !isContextOverflowError(streamErr) {
+		if streamErr == nil || ctx.Err() != nil {
+			break
+		}
+		if toolCalls > 0 {
+			if !isContextOverflowError(streamErr) || handoff.handoffsUsed() >= maxTurnHandoffs {
+				break
+			}
+			if narr := strings.TrimSpace(answerBuf.String()); narr != "" {
+				handoff.noteNarration(narr)
+			}
+			handoffIndex := handoff.noteHandoff()
+			summary := e.buildTurnHandoffSummary(userInput, handoff, handoffIndex)
+			cont, herr := e.applyTurnHandoff(ctx, summary, handoffIndex)
+			if herr != nil {
+				streamErr = herr
+				break
+			}
+			msg = synth.Message{Role: synth.RoleUser, Content: cont}
+			if onThought != nil {
+				onThought(fmt.Sprintf(i18n.T("[上下文交接] 第 %d/%d 次无损检查点交接：已归档旧上下文并在干净上下文中继续剩余步骤\n"), handoffIndex, maxTurnHandoffs))
+			}
+			continue
+		}
+		if reactiveCompactUsed || !isContextOverflowError(streamErr) {
 			break
 		}
 		reactiveCompactUsed = true
@@ -424,6 +462,8 @@ func (e *Engine) RunTurn(
 		}
 		break
 	}
+	// Report cumulative tool calls across reactive retries and handoffs.
+	toolCalls = totalToolCalls
 
 	// exit_plan_mode approves inside the tool call and flips Cfg.Mode mid-turn;
 	// rebuild after the agent iterator finishes so the next request carries the
