@@ -10,8 +10,5 @@ import (
 // native image payloads, older screenshots fold to resolution/path/status text
 // summaries. The source conversation is never mutated.
 func (s *promptGuardState) projectToolImages(messages []synth.ChatMessage) []synth.ChatMessage {
-	if s == nil {
-		return config.ProjectToolImageWindow(messages)
-	}
 	return config.ProjectToolImageWindow(messages)
 }

@@ -410,10 +410,17 @@ func (p *toolStreamProvider) fallbackStream(ctx context.Context, req *synth.Comp
 }
 
 func (p *toolStreamProvider) callNonStreaming(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (*synth.ToolCallResponse, error) {
-	if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
-		// Preserve native inlineData serialization on the fallback path too;
-		// the wrapped Synth GeminiProvider only reads ChatMessage.Content.
-		return p.geminiNativeCall(ctx, req.Messages, tools, req.MaxTokens)
+	if MessagesHaveToolImages(req.Messages) {
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") {
+			// Preserve native inlineData serialization on the fallback path too;
+			// the wrapped Synth GeminiProvider only reads ChatMessage.Content.
+			return p.geminiNativeCall(ctx, req.Messages, tools, req.MaxTokens)
+		}
+		if streamToolsProtocol(p.cfg) == "openai" {
+			// OpenAI-compatible Synth providers only read ChatMessage.Content;
+			// use the Forge-native image-aware request for image turns.
+			return p.openAINativeCall(ctx, req, tools)
+		}
 	}
 	if len(tools) > 0 {
 		return p.Provider.CallTools(ctx, &synth.ToolCallRequest{
@@ -476,8 +483,13 @@ func (p *toolStreamProvider) CallTools(ctx context.Context, req *synth.ToolCallR
 			return resp, nil
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
-		return p.geminiNativeCall(ctx, req.Messages, req.Tools, 0)
+	if MessagesHaveToolImages(req.Messages) {
+		if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") {
+			return p.geminiNativeCall(ctx, req.Messages, req.Tools, 0)
+		}
+		if streamToolsProtocol(p.cfg) == "openai" {
+			return p.openAINativeCall(ctx, &synth.CompletionRequest{Model: req.Model, Messages: req.Messages}, req.Tools)
+		}
 	}
 	return p.Provider.CallTools(ctx, req)
 }

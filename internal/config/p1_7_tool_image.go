@@ -370,14 +370,17 @@ func filepathExt(path string) string {
 }
 
 // MainModelSupportsVision reports whether the configured main model can receive
-// image payloads directly. Demo/mock/ollama run without a vision-capable main
-// endpoint and always degrade to AnalyzeImage.
+// image payloads directly. Only provider protocols whose serializer consumes
+// tool image markers qualify (Anthropic, Gemini, Vertex, Azure and the
+// OpenAI-compatible classes, including unknown/custom endpoints). Demo/mock/
+// ollama and providers without a marker serializer (Bedrock, Cohere) run
+// without direct image payloads and always degrade to AnalyzeImage.
 func MainModelSupportsVision(cfg Config) bool {
 	if strings.TrimSpace(cfg.Model) == "" {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
-	case "demo", "mock", "ollama":
+	case "demo", "mock", "ollama", "bedrock", "cohere":
 		return false
 	}
 	return ModelSupports(cfg.Model, "vision")

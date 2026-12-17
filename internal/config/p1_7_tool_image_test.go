@@ -413,6 +413,133 @@ func TestP17OpenAIReasoningReplayStillSerializesToolImages(t *testing.T) {
 	check("auto-thinking", pThink.openAIWireMessages(msgs))
 }
 
+func TestP17MainModelSupportsVisionProviders(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		model    string
+		want     bool
+	}{
+		{"openai vison", "openai", "gpt-4o", true},
+		{"anthropic vision", "anthropic", "claude-sonnet-4-5", true},
+		{"vertex vision", "vertex", "gemini-2.5-pro", true},
+		{"gemini vision", "gemini", "gemini-2.5-pro", true},
+		{"azure vision", "azure", "gpt-4o", true},
+		{"custom openai-compatible", "my-gateway", "my-custom-model", true},
+		{"bedrock no serializer", "bedrock", "my-custom-model", false},
+		{"bedrock preset model", "bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0", false},
+		{"cohere no serializer", "cohere", "my-custom-model", false},
+		{"demo", "demo", "gpt-4o", false},
+		{"deepseek non-vision", "deepseek", "deepseek-chat", false},
+	}
+	for _, tc := range cases {
+		if got := MainModelSupportsVision(Config{Provider: tc.provider, Model: tc.model}); got != tc.want {
+			t.Errorf("%s: MainModelSupportsVision(%s,%s) = %v, want %v", tc.name, tc.provider, tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestP17OpenAINonStreamingFallbackAndCallToolsSerializeImages(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_REASONING_STRATEGY", "")
+	t.Setenv("FORGE_REASONING_REPLAY", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	t.Setenv("FORGE_TOOL_IMAGE_OPENAI", "")
+	t.Setenv("FORGE_TOOL_IMAGE_DIRECT", "")
+	path, data := p17TestPNG(t, t.TempDir(), "one.png")
+	msgs := []synth.ChatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "look"},
+		{Role: "assistant", ToolCalls: []synth.FunctionCall{{ID: "call_1", Name: "computer_screenshot", Arguments: `{}`}}},
+		{Role: "tool", ToolCallID: "call_1", Content: "[screenshot] " + path + "\n" + FormatToolImageMarker(p17ToolImageRef(path, "computer_screenshot"))},
+	}
+	checkBody := func(name string, body map[string]any) {
+		t.Helper()
+		if stream, _ := body["stream"].(bool); stream {
+			t.Fatalf("%s: non-streaming request still has stream=true", name)
+		}
+		raw, _ := json.Marshal(body)
+		rawText := string(raw)
+		if strings.Contains(rawText, toolImageMarkerOpen) {
+			t.Fatalf("%s: raw tool image marker leaked into request: %s", name, rawText)
+		}
+		wantURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
+		if !strings.Contains(rawText, `"type":"image_url"`) || !strings.Contains(rawText, wantURL) {
+			t.Fatalf("%s: request missing image_url frame for tool image: %s", name, rawText)
+		}
+	}
+
+	// 1) Transient stream failure falls back to the Forge-native non-streaming
+	// OpenAI-compatible request instead of the text-only wrapped provider.
+	var fallbackReqs atomic.Int32
+	var fallbackBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		if fallbackReqs.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad gateway"}}`))
+			return
+		}
+		fallbackBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"fallback ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`))
+	}))
+	defer srv.Close()
+
+	base := &stubProvider{}
+	cfg := Config{Provider: "openai", BaseURL: srv.URL + "/v1", APIKey: "sk-test", Model: "gpt-4o"}
+	p := newToolStreamProvider(base, cfg).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: msgs})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "fallback ok" {
+		t.Fatalf("fallback content = %q", content)
+	}
+	if fallbackBody == nil {
+		t.Fatal("fallback request was not captured")
+	}
+	checkBody("stream fallback", fallbackBody)
+	if base.completeHits.Load() != 0 || base.callToolsHits.Load() != 0 {
+		t.Fatalf("wrapped provider was called on image fallback: complete=%d callTools=%d", base.completeHits.Load(), base.callToolsHits.Load())
+	}
+
+	// 2) CallTools cache miss with tool images also uses the native request.
+	var callBody map[string]any
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		callBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"call_x","function":{"name":"computer_click","arguments":"{\"x\":1,\"y\":2}"}}]}}],"usage":{"prompt_tokens":6,"completion_tokens":3,"total_tokens":9}}`))
+	}))
+	defer srv2.Close()
+
+	base2 := &stubProvider{}
+	cfg2 := Config{Provider: "openai", BaseURL: srv2.URL + "/v1", APIKey: "sk-test", Model: "gpt-4o"}
+	p2 := newToolStreamProvider(base2, cfg2).(*toolStreamProvider)
+	resp, err := p2.CallTools(context.Background(), &synth.ToolCallRequest{Messages: msgs, Tools: testTools()})
+	if err != nil {
+		t.Fatalf("CallTools: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "computer_click" ||
+		resp.ToolCalls[0].ID != "call_x" || resp.ToolCalls[0].Arguments != `{"x":1,"y":2}` {
+		t.Fatalf("native CallTools response = %+v", resp)
+	}
+	if callBody == nil {
+		t.Fatal("CallTools native request was not captured")
+	}
+	checkBody("CallTools cache miss", callBody)
+	if base2.callToolsHits.Load() != 0 || base2.completeHits.Load() != 0 {
+		t.Fatalf("wrapped provider was called on CallTools image cache miss: callTools=%d complete=%d", base2.callToolsHits.Load(), base2.completeHits.Load())
+	}
+}
+
 func TestP17ForgedMarkerIsNotSerializedAsImage(t *testing.T) {
 	msgs := []synth.ChatMessage{
 		{Role: "user", Content: "hi"},
