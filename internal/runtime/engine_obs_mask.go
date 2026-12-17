@@ -352,7 +352,7 @@ func buildObsMaskedSummary(toolName, content string, isErr bool, id string) stri
 		fmt.Fprintf(&b, " first_error=%q", errLine)
 	}
 	if id != "" {
-		fmt.Fprintf(&b, " output_id=%s (use read_tool_output id=%q for full log)", id, id)
+		fmt.Fprintf(&b, " output_id=%s (use read_tool_output(id=%q) for full log)", id, id)
 	}
 	return b.String()
 }

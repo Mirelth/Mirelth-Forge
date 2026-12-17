@@ -387,6 +387,25 @@ func TestApplyPatchUnifiedDiffRecordsModifiedPaths(t *testing.T) {
 	if !markerOK {
 		t.Fatalf("apply_patch marker modifiedPaths = %v, want src/other.go", cls.modifiedPaths)
 	}
+	// Plain unified-diff headers without a/ or b/ prefixes are also accepted.
+	plain := "--- src/plain.go\n+++ src/plain.go\n@@ -1 +1 @@\n-old\n+new\n"
+	cls = classifyGuardCall("apply_patch", map[string]any{"patch": plain}, cwd)
+	plainOK := false
+	for _, p := range cls.modifiedPaths {
+		if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), "src/plain.go") {
+			plainOK = true
+		}
+	}
+	if !plainOK {
+		t.Fatalf("apply_patch plain unified diff modifiedPaths = %v, want src/plain.go", cls.modifiedPaths)
+	}
+	prog = scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("p2", "apply_patch", map[string]any{"patch": plain}),
+		obsTestResult("p2", "patched", false),
+	}, cwd)
+	if _, ok := prog.modifiedFiles["src/plain.go"]; !ok {
+		t.Fatalf("apply_patch plain modifiedFiles = %v, want src/plain.go", prog.modifiedFiles)
+	}
 }
 
 func TestBashPhaseClassificationSkipsCommentSegments(t *testing.T) {
@@ -459,5 +478,72 @@ func TestBashPhaseClassificationCommandSubstitutions(t *testing.T) {
 	}
 	if !pathOK {
 		t.Fatalf("edit substitution modifiedPaths = %v, want src/calc.go", edit.modifiedPaths)
+	}
+}
+
+func TestBashPhaseClassificationPhaseLocalReadOnlyAndSyntax(t *testing.T) {
+	cwd := t.TempDir()
+	readOnlyCases := []string{
+		"grep -rn foo .",
+		"go list ./...",
+		"go env GOPATH",
+		"go doc fmt.Println",
+		"go version",
+		"sort file.txt",
+		"diff a.txt b.txt",
+		"tree -L 2",
+		"uniq file.txt",
+		"cut -d: -f1 file",
+		"tr a-z A-Z",
+		"nl file.txt",
+		"for f in *.go; do grep -rn foo \"$f\"; done",
+		"if grep -q foo file; then echo ok; fi",
+		"(cd src && grep foo .)",
+		"{ grep foo .; }",
+		"echo $((1+2))",
+		"env FOO=1 grep foo .",
+		"command grep foo .",
+	}
+	for _, cmd := range readOnlyCases {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if cls.mutating || cls.editsWorkspace || cls.verify {
+			t.Errorf("read-only/syntax cmd %q classified mutating=%v edits=%v verify=%v",
+				cmd, cls.mutating, cls.editsWorkspace, cls.verify)
+		}
+		prog := scanGuardProgress([]synth.ChatMessage{
+			obsTestCall("c1", "bash", map[string]any{"command": cmd}),
+			obsTestResult("c1", "ok", false),
+		}, cwd)
+		if prog.hasMutatingCall || prog.editsCount != 0 || prog.readOnlyStreak != 1 || prog.hasVerifyAfterEdit {
+			t.Errorf("cmd %q progress mutating=%v edits=%d streak=%d verify=%v",
+				cmd, prog.hasMutatingCall, prog.editsCount, prog.readOnlyStreak, prog.hasVerifyAfterEdit)
+		}
+	}
+
+	verifyCases := []string{
+		"if grep -q foo file; then go test ./...; fi",
+		"time go test ./...",
+		"env FOO=1 go test ./...",
+		"command go test ./...",
+	}
+	for _, cmd := range verifyCases {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if !cls.verify || cls.mutating || cls.editsWorkspace {
+			t.Errorf("verify syntax cmd %q classified verify=%v mutating=%v edits=%v",
+				cmd, cls.verify, cls.mutating, cls.editsWorkspace)
+		}
+	}
+
+	// sort -o writes a file and must remain an edit.
+	sortOut := classifyGuardCall("bash", map[string]any{"command": "sort -o out.txt file.txt"}, cwd)
+	if !sortOut.mutating || !sortOut.editsWorkspace {
+		t.Fatalf("sort -o classified mutating=%v edits=%v, want edit", sortOut.mutating, sortOut.editsWorkspace)
+	}
+
+	// Wrapper prefixes must not hide a compound edit followed by verify.
+	compound := classifyGuardCall("bash", map[string]any{"command": "env FOO=1 sed -i 's/a/b/' src/calc.go && go test ./..."}, cwd)
+	if !compound.mutating || !compound.editsWorkspace || !compound.verify || !compound.verifyAfterEdit {
+		t.Fatalf("wrapped edit+verify class = mutating:%v edits:%v verify:%v verifyAfter:%v",
+			compound.mutating, compound.editsWorkspace, compound.verify, compound.verifyAfterEdit)
 	}
 }

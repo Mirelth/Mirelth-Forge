@@ -335,6 +335,13 @@ func collectGuardShellEvents(cmd, cwd string, depth int) []guardShellEvent {
 		if strings.HasPrefix(cleanShellWord(tokens[0]), "#") {
 			continue
 		}
+		tokens, syntaxOnly := normalizeGuardShellTokens(tokens)
+		if len(tokens) == 0 || syntaxOnly {
+			if len(seg.writeTargets) > 0 {
+				events = append(events, guardShellEvent{edit: true, paths: append([]string(nil), seg.writeTargets...)})
+			}
+			continue
+		}
 		if guardTokensAreVerify(tokens) {
 			events = append(events, guardShellEvent{verify: true})
 			continue
@@ -348,6 +355,114 @@ func collectGuardShellEvents(cmd, cwd string, depth int) []guardShellEvent {
 		events = append(events, guardShellEvent{edit: true, paths: paths})
 	}
 	return events
+}
+
+func isGuardGroupingToken(t string) bool {
+	switch t {
+	case "(", ")", "{", "}", "((", "))", "[[", "]]", ";;", ";":
+		return true
+	}
+	return false
+}
+
+// normalizeGuardShellTokens strips shell syntax that is not a command:
+// control keywords/grouping tokens, arithmetic/condition constructs and
+// wrapper prefixes (time/env/command). It returns syntaxOnly=true for
+// segments that only contain shell syntax (e.g. "for x in *", "done", "[[ -f x ]]").
+func normalizeGuardShellTokens(tokens []string) ([]string, bool) {
+	cleaned := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		cleaned = append(cleaned, cleanShellWord(t))
+	}
+	if len(cleaned) > 0 {
+		last := cleaned[len(cleaned)-1]
+		if !strings.Contains(last, "$((") {
+			trimmed := strings.TrimRight(last, ")}")
+			if trimmed != last {
+				if trimmed == "" {
+					cleaned = cleaned[:len(cleaned)-1]
+				} else {
+					cleaned[len(cleaned)-1] = trimmed
+				}
+			}
+		}
+	}
+	for len(cleaned) > 0 {
+		first := cleaned[0]
+		if strings.TrimSpace(first) == "" || isGuardGroupingToken(first) {
+			cleaned = cleaned[1:]
+			continue
+		}
+		if strings.HasPrefix(first, "((") || strings.HasPrefix(first, "$((") || strings.HasPrefix(first, "[[") {
+			return nil, true
+		}
+		trimmedLeft := strings.TrimLeft(first, "({")
+		if trimmedLeft == "" {
+			cleaned = cleaned[1:]
+			continue
+		}
+		if trimmedLeft != first {
+			cleaned[0] = trimmedLeft
+			first = trimmedLeft
+		}
+		if strings.HasSuffix(first, ")") && !strings.HasPrefix(first, "(") && len(first) > 1 {
+			// case-pattern label such as "*.go)" introduces the following command.
+			cleaned = cleaned[1:]
+			continue
+		}
+		lower := strings.ToLower(first)
+		if lower == "[" || lower == "test" {
+			return nil, true
+		}
+		switch lower {
+		case "for", "select", "case", "function":
+			return nil, true
+		case "do", "then", "else", "elif", "if", "while", "until", "!", "builtin", "nohup":
+			cleaned = cleaned[1:]
+			continue
+		case "done", "fi", "esac", "}":
+			cleaned = cleaned[1:]
+			continue
+		case "time":
+			cleaned = cleaned[1:]
+			for len(cleaned) > 0 && strings.HasPrefix(cleaned[0], "-") {
+				cleaned = cleaned[1:]
+			}
+			continue
+		case "command":
+			cleaned = cleaned[1:]
+			for len(cleaned) > 0 && strings.HasPrefix(cleaned[0], "-") {
+				cleaned = cleaned[1:]
+			}
+			continue
+		case "env":
+			cleaned = cleaned[1:]
+			for len(cleaned) > 0 {
+				t := cleaned[0]
+				if t == "-u" && len(cleaned) > 1 {
+					cleaned = cleaned[2:]
+					continue
+				}
+				if strings.HasPrefix(t, "-") || looksLikeGuardEnvAssignment(t) {
+					cleaned = cleaned[1:]
+					continue
+				}
+				break
+			}
+			continue
+		}
+		break
+	}
+	if len(cleaned) > 0 {
+		if t := strings.TrimLeft(cleaned[0], "({"); t != cleaned[0] {
+			if t == "" {
+				cleaned = cleaned[1:]
+			} else {
+				cleaned[0] = t
+			}
+		}
+	}
+	return cleaned, false
 }
 
 // splitShellSegments tokenizes a shell command into simple command segments,
@@ -746,6 +861,10 @@ func readShellSubstitution(text string, i int) (string, int) {
 	if depth != 0 {
 		return "", i
 	}
+	if start < n && text[start] == '(' {
+		// $((...)) is arithmetic expansion, not a command substitution.
+		return "", i
+	}
 	return text[start : i-1], i
 }
 
@@ -847,7 +966,15 @@ func guardTokensAreVerify(tokens []string) bool {
 // test/build/lint verification command.
 func guardCommandIsVerify(cmd string) bool {
 	for _, seg := range splitShellSegments(cmd) {
-		if guardTokensAreVerify(guardSegmentTokens(seg.text)) {
+		tokens := guardSegmentTokens(seg.text)
+		if len(tokens) == 0 || strings.HasPrefix(cleanShellWord(tokens[0]), "#") {
+			continue
+		}
+		tokens, syntaxOnly := normalizeGuardShellTokens(tokens)
+		if syntaxOnly || len(tokens) == 0 {
+			continue
+		}
+		if guardTokensAreVerify(tokens) {
 			return true
 		}
 	}
@@ -858,15 +985,60 @@ func guardSegmentIsReadOnly(tokens []string, cwd string) bool {
 	if len(tokens) == 0 {
 		return true
 	}
-	first := strings.ToLower(tokens[0])
+	first := strings.ToLower(cleanShellWord(tokens[0]))
 	switch first {
-	case "cd", "pushd", "popd", "export", "set", "unset", "true", "false", ":", "alias", "shopt":
+	case "cd", "pushd", "popd", "export", "set", "unset", "true", "false", ":", "alias", "shopt",
+		"read", "shift", "printf", "type", "exit", "return", "break", "continue", "wait":
+		return true
+	}
+	if guardPhaseLocalReadOnly(tokens) {
 		return true
 	}
 	if cwd == "" {
 		cwd = "."
 	}
 	return security.ReadOnlyCommandInCwd(tokens, cwd)
+}
+
+// guardPhaseLocalReadOnly extends the phase classifier's read-only set for
+// common inspection commands that security.ReadOnlyCommandInCwd does not
+// cover. It intentionally lives in the runtime phase heuristic so security
+// policy behavior stays unchanged.
+func guardPhaseLocalReadOnly(tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	first := strings.ToLower(cleanShellWord(tokens[0]))
+	switch first {
+	case "grep", "egrep", "fgrep", "uniq", "cut", "tr", "nl", "jq",
+		"basename", "dirname", "realpath", "readlink", "md5sum", "sha256sum",
+		"xxd", "od", "strings", "printenv", "id", "hostname", "ps",
+		"test", "[", "[[":
+		return true
+	case "diff", "tree", "sort":
+		return !guardCommandWritesOutputFile(tokens)
+	case "go":
+		if len(tokens) < 2 {
+			return true
+		}
+		switch strings.ToLower(cleanShellWord(tokens[1])) {
+		case "list", "env", "doc", "version", "help", "bug":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func guardCommandWritesOutputFile(tokens []string) bool {
+	for _, raw := range tokens[1:] {
+		t := cleanShellWord(raw)
+		if t == "-o" || t == "--output" || strings.HasPrefix(t, "--output=") ||
+			(strings.HasPrefix(t, "-o") && len(t) > 2) {
+			return true
+		}
+	}
+	return false
 }
 
 // inferGuardSegmentEditPaths extracts likely modified file paths from a
@@ -969,8 +1141,8 @@ func extractGuardModifiedPaths(name string, args map[string]any) []string {
 
 var (
 	guardPatchHeaderRe = regexp.MustCompile(`(?m)^\*\*\*\s+(?:Add|Update|Delete|Move to)\s+File:\s*(.+?)\s*$`)
-	guardPatchPlusRe   = regexp.MustCompile(`(?m)^\+\+\+\s+b/(.+?)\s*$`)
-	guardPatchMinusRe  = regexp.MustCompile(`(?m)^---\s+a/(.+?)\s*$`)
+	guardPatchPlusRe   = regexp.MustCompile(`(?m)^\+\+\+\s+(?:[ab]/)?(.+?)\s*$`)
+	guardPatchMinusRe  = regexp.MustCompile(`(?m)^---\s+(?:[ab]/)?(.+?)\s*$`)
 )
 
 func parseGuardPatchPaths(patch string) []string {
