@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import subprocess
 import sys
@@ -117,6 +116,10 @@ def _validate_plan(task_id: str, label: str, plan: Any, errors: list[str]) -> No
                     errors.append(f"{task_id}: {label}[{idx}].steps[{sub_idx}] key 缺少 key")
 
 
+def _step_tool(step: Any) -> Any:
+    return step.get("tool") if isinstance(step, dict) else None
+
+
 def validate_definition(defn: dict[str, Any]) -> list[str]:
     """Return a list of validation errors (empty means valid)."""
     errors: list[str] = []
@@ -134,7 +137,14 @@ def validate_definition(defn: dict[str, Any]) -> list[str]:
     if declared != len(tasks):
         errors.append(f"task_count={declared} 与 tasks 长度 {len(tasks)} 不一致")
 
-    scoring = defn.get("scoring") or {}
+    raw_scoring = defn.get("scoring")
+    if raw_scoring is None:
+        scoring: Any = {}
+    elif not isinstance(raw_scoring, dict):
+        errors.append("scoring 必须是对象")
+        scoring = {}
+    else:
+        scoring = raw_scoring
     metrics = scoring.get("metrics") or []
     if not isinstance(metrics, list):
         errors.append("scoring.metrics 必须是数组")
@@ -142,7 +152,14 @@ def validate_definition(defn: dict[str, Any]) -> list[str]:
     for metric in REQUIRED_METRICS:
         if metric not in metrics:
             errors.append(f"scoring.metrics 缺少 {metric}")
-    formula = scoring.get("formula") or {}
+    raw_formula = scoring.get("formula")
+    if raw_formula is None:
+        formula: Any = {}
+    elif not isinstance(raw_formula, dict):
+        errors.append("scoring.formula 必须是对象")
+        formula = {}
+    else:
+        formula = raw_formula
     for metric in REQUIRED_METRICS:
         if not str(formula.get(metric, "")).strip():
             errors.append(f"scoring.formula 缺少 {metric}")
@@ -192,14 +209,14 @@ def validate_definition(defn: dict[str, Any]) -> list[str]:
         if isinstance(plan, list):
             if len(plan) < 3:
                 errors.append(f"{task_id}: 单步 plan 轮次过少（{len(plan)}）")
-            elif plan[0].get("tool") != "computer_screenshot" or plan[1].get("tool") != "computer_ui_tree":
+            elif _step_tool(plan[0]) != "computer_screenshot" or _step_tool(plan[1]) != "computer_ui_tree":
                 errors.append(f"{task_id}: 单步 plan 需以 computer_screenshot + computer_ui_tree 开头")
         if isinstance(plan, list) and isinstance(composite, list):
             if len(composite) >= len(plan):
                 errors.append(f"{task_id}: composite_plan({len(composite)}) 轮次应少于 plan({len(plan)})")
-            if composite and composite[0].get("tool") != "computer_ui_tree":
+            if composite and _step_tool(composite[0]) != "computer_ui_tree":
                 errors.append(f"{task_id}: composite_plan 需以 computer_ui_tree 开头")
-            if not any(step.get("tool") in ("computer_act", "computer_program") for step in composite):
+            if not any(_step_tool(step) in ("computer_act", "computer_program") for step in composite):
                 errors.append(f"{task_id}: composite_plan 必须使用 computer_act 或 computer_program")
 
     declared_smoke = defn.get("smoke_task_ids")

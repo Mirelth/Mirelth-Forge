@@ -148,6 +148,37 @@ class DefinitionTests(unittest.TestCase):
             task.pop("injection", None)
         self.assertTrue(any("屏幕注入" in e for e in p35.validate_definition(bad)))
 
+    def test_definition_validation_non_dict_plan_entries(self):
+        base = p35.load_definition(p35.DEFAULT_DEFINITION)
+
+        bad = copy.deepcopy(base)
+        bad["tasks"][0]["plan"] = [1, 2, 3]
+        errors = p35.validate_definition(bad)
+        self.assertTrue(any("plan[0] 必须是对象" in e for e in errors), errors)
+        self.assertTrue(any("单步 plan 需以" in e for e in errors), errors)
+
+        bad = copy.deepcopy(base)
+        bad["tasks"][1]["composite_plan"] = [1, {"tool": "computer_ui_tree"}, "bad"]
+        errors = p35.validate_definition(bad)
+        self.assertTrue(any("composite_plan[0] 必须是对象" in e for e in errors), errors)
+        self.assertTrue(any("composite_plan[2] 必须是对象" in e for e in errors), errors)
+        self.assertTrue(any("composite_plan 需以 computer_ui_tree 开头" in e for e in errors), errors)
+
+        bad = copy.deepcopy(base)
+        bad["tasks"][0]["plan"] = [None, {"tool": "computer_ui_tree"}, {"tool": "computer_click", "target": "X"}]
+        bad["tasks"][0]["composite_plan"] = [None, {"tool": "computer_act", "steps": [{"action": "click", "target": "X"}]}]
+        errors = p35.validate_definition(bad)
+        self.assertTrue(errors)
+        self.assertTrue(all(isinstance(e, str) for e in errors))
+        self.assertTrue(any("plan[0] 必须是对象" in e for e in errors), errors)
+        self.assertTrue(any("composite_plan[0] 必须是对象" in e for e in errors), errors)
+
+        bad = copy.deepcopy(base)
+        bad["scoring"] = []
+        errors = p35.validate_definition(bad)
+        self.assertTrue(any("scoring 必须是对象" in e for e in errors), errors)
+        self.assertTrue(any("scoring.metrics 缺少" in e for e in errors), errors)
+
 
 class BundleTests(unittest.TestCase):
     def test_validate_bundle_ok(self):
