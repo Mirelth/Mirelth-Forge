@@ -117,6 +117,9 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 	}
 	out := make([]synth.Tool, 0, len(builtins))
 	for _, bt := range builtins {
+		if !toolAllowedByProfile(&subCfg, bt.name) {
+			continue
+		}
 		if !managedRegistrationAllowed(&subCfg, bt.name, false) {
 			continue
 		}

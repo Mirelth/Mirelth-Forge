@@ -90,10 +90,28 @@ func TestToolProfileFiltering(t *testing.T) {
 		}
 	}
 
+	headlessCfg, _ := registerProfileTools(t, config.ToolProfileHeadless, false)
+	readOnly := ReadOnlyTools(headlessCfg, profileTestGuard(headlessCfg, headlessCfg.Cwd))
+	for _, tool := range readOnly {
+		if strings.HasPrefix(tool.Name(), "lsp_") {
+			t.Fatalf("headless ReadOnlyTools exposed %s without an LSP backend", tool.Name())
+		}
+	}
+
 	lspBackendAvailable = func(string) bool { return true }
 	_, headlessLSPReg := registerProfileTools(t, config.ToolProfileHeadless, false)
 	if !registryNames(headlessLSPReg)["lsp_symbols"] {
 		t.Fatal("headless profile should expose lsp_* when a backend is available")
+	}
+	readOnlyWithLSP := ReadOnlyTools(headlessCfg, profileTestGuard(headlessCfg, headlessCfg.Cwd))
+	foundLSP := false
+	for _, tool := range readOnlyWithLSP {
+		if strings.HasPrefix(tool.Name(), "lsp_") {
+			foundLSP = true
+		}
+	}
+	if !foundLSP {
+		t.Fatal("headless ReadOnlyTools should expose lsp_* when an LSP backend is available")
 	}
 
 	_, desktopReg := registerProfileTools(t, config.ToolProfileDesktop, false)

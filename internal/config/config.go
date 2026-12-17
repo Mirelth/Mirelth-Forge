@@ -502,6 +502,11 @@ type Config struct {
 	// provider/model. Non-empty forces the most restrictive approval mode and
 	// drops the model so a denied model can never be used.
 	ManagedViolation string `json:"-"`
+	// toolProfileExplicit and deferToolsExplicit remember whether the profile
+	// or defer switch came from CLI/env/file config, so SaveNonSensitive can
+	// avoid pinning resolved defaults (notably PrintMode -> headless).
+	toolProfileExplicit bool
+	deferToolsExplicit  bool
 }
 
 type Overrides struct {
@@ -1036,17 +1041,22 @@ func Load(ov Overrides) Config {
 	}
 
 	deferTools := fc.DeferTools
+	deferToolsExplicit := fc.DeferTools
 	if ov.DeferTools {
 		deferTools = true
+		deferToolsExplicit = true
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_DEFER_TOOLS"))) {
 	case "1", "on", "true", "yes":
 		deferTools = true
+		deferToolsExplicit = true
 	}
 	toolProfile := ""
+	toolProfileExplicit := false
 	for _, cand := range []string{ov.ToolProfile, os.Getenv("FORGE_TOOL_PROFILE"), fc.ToolProfile} {
 		if p := NormalizeToolProfile(cand); p != "" {
 			toolProfile = p
+			toolProfileExplicit = true
 			break
 		}
 	}
@@ -1215,6 +1225,8 @@ func Load(ov Overrides) Config {
 		ResumeSession:       ov.ResumeSession,
 		Managed:             managed,
 		ManagedViolation:    managedViolation,
+		toolProfileExplicit: toolProfileExplicit,
+		deferToolsExplicit:  deferToolsExplicit,
 	}
 }
 
@@ -1278,6 +1290,16 @@ func SaveNonSensitive(cfg Config) error {
 	}
 	compaction := NormalizeCompactionOptions(cfg.Compaction)
 	triggerRatio := compaction.TriggerRatio
+	savedToolProfile := ""
+	if cfg.toolProfileExplicit {
+		savedToolProfile = NormalizeToolProfile(cfg.ToolProfile)
+	}
+	savedDeferTools := cfg.DeferTools
+	if savedDeferTools && !cfg.deferToolsExplicit && cfg.ToolProfile == ToolProfileHeadless {
+		// DeferTools forced only by the headless profile is recomputed on every
+		// load; persisting it would stick after switching profiles.
+		savedDeferTools = false
+	}
 	fc := fileConfig{
 		Provider:            cfg.Provider,
 		BaseURL:             cfg.BaseURL,
@@ -1299,8 +1321,8 @@ func SaveNonSensitive(cfg Config) error {
 		MemoryPath:          cfg.MemoryPath,
 		AutoMemory:          &cfg.AutoMemory,
 		MemoryExtraction:    cfg.MemoryExtraction,
-		DeferTools:          cfg.DeferTools,
-		ToolProfile:         cfg.ToolProfile,
+		DeferTools:          savedDeferTools,
+		ToolProfile:         savedToolProfile,
 		RunCode:             cfg.RunCode,
 		ShellTimeout:        cfg.ShellTimeout,
 		CronMaxTasks:        cfg.CronMaxTasks,
