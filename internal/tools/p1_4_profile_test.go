@@ -75,7 +75,7 @@ func TestToolProfileFiltering(t *testing.T) {
 	headless := registryNames(headlessReg)
 	for _, name := range []string{
 		"read_file", "write_file", "edit_file", "apply_patch", "list_dir", "glob", "grep",
-		"repo_map", "web_fetch", "web_search", "use_skill", "diagnostics", "bash",
+		"repo_map", "batch_read", "web_fetch", "web_search", "use_skill", "diagnostics", "bash",
 		"tool_search", "todo_write", "task_output", "spawn_agent",
 	} {
 		if !headless[name] {
@@ -164,14 +164,17 @@ func TestHeadlessExposesAtMost12ToolsAndShrinksSchema(t *testing.T) {
 			t.Fatalf("headless exposed non-core tool %s", name)
 		}
 	}
-
-	_, fullReg := registerProfileTools(t, config.ToolProfileFull, false)
-	fullDefs := fullReg.Definitions()
-	headlessDefs := reg.Definitions()
 	exposedSet := map[string]bool{}
 	for _, name := range exposed {
 		exposedSet[name] = true
 	}
+	if !exposedSet["batch_read"] || !exposedSet["repo_map"] || !exposedSet["task_output"] {
+		t.Fatalf("headless deferred surface must expose batch_read, repo_map and task_output, got %v", exposed)
+	}
+
+	_, fullReg := registerProfileTools(t, config.ToolProfileFull, false)
+	fullDefs := fullReg.Definitions()
+	headlessDefs := reg.Definitions()
 	headlessExposedDefs := make([]map[string]any, 0, len(exposed))
 	for _, def := range headlessDefs {
 		fn, _ := def["function"].(map[string]any)

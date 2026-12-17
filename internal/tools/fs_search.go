@@ -100,6 +100,12 @@ func globToRe(pat string) (*regexp.Regexp, error) {
 }
 
 func walkRepo(start string, fn func(abs, rel string)) {
+	walkRepoPruned(start, nil, fn)
+}
+
+// walkRepoPruned walks start like walkRepo, pruning directories for which
+// pruneDir(relSlash) reports true (used to stop descending past depth limits).
+func walkRepoPruned(start string, pruneDir func(relSlash string) bool, fn func(abs, rel string)) {
 	ig := newGitIgnoreMatcher(start)
 	count := 0
 	_ = filepath.WalkDir(start, func(p string, d os.DirEntry, err error) error {
@@ -113,7 +119,7 @@ func walkRepo(start string, fn func(abs, rel string)) {
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
 			if p != start {
-				if skipWalkDirs[d.Name()] || ig.Match(relSlash, true) {
+				if skipWalkDirs[d.Name()] || ig.Match(relSlash, true) || (pruneDir != nil && pruneDir(relSlash)) {
 					return filepath.SkipDir
 				}
 				ig.LoadDir(p)
@@ -612,83 +618,6 @@ func newGrepTool(cwd string, guard *Guard) *simpleTool {
 				joined = guard.Outputs.FormatOffloaded("grep", joined, 32000)
 			}
 			return synth.NewToolResult(joined), nil
-		},
-	}
-}
-
-var symbolRe = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|def|fn|struct|trait|impl|func)\s+([A-Za-z_$][\w$]*)`)
-
-func newRepoMapTool(cwd string) *simpleTool {
-	return &simpleTool{
-		name:     "repo_map",
-		desc:     "按顶层目录列出仓库结构与顶层声明，快速掌握仓库全貌。",
-		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
-		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
-			limit := intArg(args, "limit", 600)
-			if limit < 1 {
-				limit = 1
-			} else if limit > 2000 {
-				limit = 2000
-			}
-			groups := map[string][]string{}
-			scanned := 0
-			walkRepo(cwd, func(abs, rel string) {
-				if scanned >= limit {
-					return
-				}
-				info, err := os.Stat(abs)
-				if err != nil || info.Size() > 256*1024 {
-					return
-				}
-				raw, err := os.ReadFile(abs)
-				if err != nil || security.IsBinary(raw) {
-					return
-				}
-				scanned++
-				var syms []string
-				seen := map[string]bool{}
-				for _, line := range strings.Split(string(raw), "\n") {
-					if m := symbolRe.FindStringSubmatch(line); m != nil && !seen[m[1]] {
-						seen[m[1]] = true
-						syms = append(syms, m[1])
-						if len(syms) >= 12 {
-							break
-						}
-					}
-				}
-				top := "."
-				if idx := strings.IndexByte(rel, '/'); idx >= 0 {
-					top = rel[:idx]
-				}
-				entry := rel
-				if len(syms) > 0 {
-					entry = rel + ": " + strings.Join(syms, ", ")
-				}
-				groups[top] = append(groups[top], entry)
-			})
-			var dirs []string
-			for d := range groups {
-				dirs = append(dirs, d)
-			}
-			sort.Strings(dirs)
-			var lines []string
-			for _, d := range dirs {
-				if len(lines) >= 200 {
-					break
-				}
-				lines = append(lines, d+"/")
-				for _, e := range groups[d] {
-					if len(lines) >= 200 {
-						break
-					}
-					lines = append(lines, "  "+e)
-				}
-			}
-			if len(lines) == 0 {
-				return synth.NewToolResult("没有可扫描的文件"), nil
-			}
-			return synth.NewToolResult(strings.Join(lines, "\n") + fmt.Sprintf("\n\n扫描 %d 个文件", scanned)), nil
 		},
 	}
 }
