@@ -28,11 +28,11 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 ## 外部基准 Harbor 三级回归
 
-`terminal-bench@2.0` 等外部基准通过 Harbor 适配器 `eval.harbor.forge_agent:ForgeAgent` 离线/在线评测（接入步骤与参数见 [eval/harbor/README.md](../eval/harbor/README.md)，v1.0.0 全量 89 题基线与路线图见 [eval-baselines/terminal-bench-2.0-v1.0.0.md](eval-baselines/terminal-bench-2.0-v1.0.0.md) 与 [eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md](eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md)）。固定三级漏斗避免每次改动都跑 4–5 小时全量题：
+`terminal-bench@2.0` 等外部基准通过 Harbor 适配器 `eval.harbor.forge_agent:ForgeAgent` 离线/在线评测（接入步骤与参数见 [eval/harbor/README.md](../eval/harbor/README.md)，v1.0.0 全量 89 题基线与路线图见 [eval-baselines/terminal-bench-2.0-v1.0.0.md](eval-baselines/terminal-bench-2.0-v1.0.0.md) 与 [eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md](eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md)；全部基线与 v1.1 产物的索引见 [eval-baselines/README.md](eval-baselines/README.md)）。固定三级漏斗避免每次改动都跑 4–5 小时全量题：
 
 | 层级 | 脚本 | 触发时机 | 内容与目标 |
 | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（25）、失败聚类与分层脚本单测（33）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`；离线、$0，默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 66.5s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（33）、失败聚类与分层脚本单测（18+26）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`（含 P2-5 守卫组）；离线、$0，默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 66.5s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 优化引擎/工具/Prompt 后 | 从 v1.0.0 基线提取 27 道非 PASS 错题（11 撞 `max_turns`、5 流式/Agent 异常、8 正常退出未过 Verifier、3 超时未出分），按类别轮询 `--select N` 抽样或 `--tasks` 指定，Harbor 运行后自动失败聚类；15–30 分钟 / $2–4 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md`；4–5 小时 / $10–20 |
 
@@ -49,16 +49,30 @@ python scripts/eval_l1_errorset.py --tasks caffe-cifar-10,compile-compcert --mod
 python scripts/eval_l2_release.py --dry-run --model openai/gpt-4o-mini --tag v1.1.0
 ```
 
-Harbor 批次跑完后可用离线脚本对失败 trial 聚类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 从 `verifier_failed` 中剥离 `verifier/test-stdout.txt` 里的上游 apt-get 404 / `Failed to fetch` / `curl`/`uvx` 缺失等 Verifier 基建故障；可选接入 OpenAI 兼容模型做 LLM Judge 根因归类：
+评测入口（`scripts/eval_l1_errorset.py` / `scripts/eval_l2_release.py` / `ForgeAgent`）还会在真正调用 Harbor 前执行**版本/提交门禁**：校验上传二进制内嵌 `vcs.revision` 与仓库 HEAD 一致、默认拒绝 `vcs.modified=true` 的脏构建；宿主机可执行时校验 `forge --version` 语义格式与期望版本。可用 `--forge-bin` / `FORGE_LINUX_BIN` 指定二进制，`--expect-version` / `FORGE_EXPECTED_VERSION` 与 `--expect-commit` / `FORGE_EXPECTED_COMMIT` 覆盖期望值，`--allow-dirty-binary` 或 `FORGE_ALLOW_DIRTY_BINARY=1` 显式放行脏构建（`--no-allow-dirty-binary` 覆盖环境变量）。
+
+Harbor 批次跑完后可用离线脚本对失败 trial 聚类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 从 `verifier_failed` 中剥离 `verifier/test-stdout.txt` 里的上游 apt-get 404 / `Failed to fetch` / `curl`/`uvx` 缺失等 Verifier 基建故障（含 uv 环境引导失败，测试 18 个）；可选接入 OpenAI 兼容模型做 LLM Judge 根因归类：
 
 ```bash
 python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md
 python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge --judge-model gpt-4o-mini
 ```
 
-同模型横向 Harness 对比（Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI）使用 `scripts/compare_harbor_harnesses.py` 与配置 `eval/harbor/harness_comparison.json`：`--dry-run` 生成同题命令计划，`--run` 顺序执行，`--aggregate <jobs-root>` 汇总 Pass@1、Token、费用、耗时与异常。方案、指标口径与结果模板见 [eval-baselines/harbor-harness-comparison.md](eval-baselines/harbor-harness-comparison.md)；适配器上游 PR 清单见 [eval-baselines/harbor-upstream-pr.md](eval-baselines/harbor-upstream-pr.md)。
+同模型横向 Harness 对比（Forge / Terminus-2 / OpenCode / Claude Code / Codex CLI）使用 `scripts/compare_harbor_harnesses.py` 与配置 `eval/harbor/harness_comparison.json`（schema_version 2）：`--dry-run` 生成同题命令计划，`--run` 顺序执行，`--aggregate <jobs-root>` 汇总 Pass@1、Input/Cache Tokens、单题费用、中位/平均耗时、工具调用与异常；`--suite harbor-index|multi-swe-l1|all` 覆盖 harbor-index（15–20 题）与 Multi-SWE 14 题切片（来自 [eval-baselines/multi-swe-l1-subset.json](eval-baselines/multi-swe-l1-subset.json) 的 `harness_comparison.tasks`），聚合与 Markdown 同源并排除缺少 `result.json` 的不完整目录（独立单测 10 个）。方案、指标口径与结果模板见 [eval-baselines/harbor-harness-comparison.md](eval-baselines/harbor-harness-comparison.md)；适配器上游 PR 清单见 [eval-baselines/harbor-upstream-pr.md](eval-baselines/harbor-upstream-pr.md)。
 
-> 截至 2026-12-16：上述脚本、配置与离线单测已落地并通过；真实 Harbor L1/L2 与横向对比尚未在本机执行（需要 Docker 与可用模型 API Key），基线继续沿用 v1.0.0 数据。
+> 截至 2026-12-18：上述脚本、配置、离线单测与 v1.1 工程能力均已落地并通过离线验证；**真实 Harbor L1/L2、Multi-SWE 复测、同模型横向对比、安全复跑与真机 Computer Use 尚未在本机执行**（需要 Docker、可用模型 API Key 与桌面会话），对外基线继续沿用 v1.0.0 数据（TB 2.0 62/89 = 69.7%）。v1.1.0 未发版、未改版本号、未打 tag；逐项状态与剩余步骤见 [roadmap-v1.1-plan.md](roadmap-v1.1-plan.md) 第七节。
+
+## v1.1 评测相关能力（2026-12-18）
+
+v1.1 工程改动（`a9753cb..main`）对评测口径与 Harbor 适配器有直接影响：
+
+- **`tool_profile` 工具面裁剪（P1-4）**：`--tool-profile full|coding|headless|desktop` / `FORGE_TOOL_PROFILE` / 配置 `toolProfile`；`forge -p`/run 与 Harbor `ForgeAgent`（`--ak tool_profile=headless` 默认）使用 `headless`，隐藏 `cron_*`、`team_board`、`mcp_add_server`、`ask_user`、`browser_*`、`computer_*` 及无后端时的 `lsp_*`，并默认延迟加载核心工具（单测断言暴露 ≤12 工具、schema 明显收缩）。`desktop` 保留核心编码 + `computer_*`/`browser_*`；工具定义按名称确定性排序以稳定前缀缓存。
+- **Prompt Cache 与思考链统计（P1-5）**：OpenAI 兼容与 DeepSeek 的 `prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 已解析并计入 usage/ATIF；`reasoning_content`/`reasoning` 流式解析与轮内工具循环回传（默认 `auto`，可用 `FORGE_REASONING_STRATEGY=auto|interleaved|off` 切换），`RunTurn` 透传 Thought 事件；系统提示日期在引擎初始化冻结。真实网关 `cache_read_tokens > 0` 尚未实测。
+- **独立上下文 Verifier Pass（P2-3）**：`--verify off|auto|always` / 配置 `auto_verify` / `FORGE_AUTO_VERIFY`；默认 `auto` 仅在有实际文件修改且工具调用 ≥5 次时在交卷前拉起干净上下文 Verifier（硬预算：每回合 1 次验收、累计 8 轮、最多 2 轮返工），失败通过 `<independent-verifier-feedback>` 驱动返工。它属于运行时行为，Harbor 评测默认沿用 `auto`（可用 `--ak`/环境变量关闭做对照）。
+- **跨协议 Tool Image Sidecar 与图像滑动窗（P1-7）**：`computer_screenshot`/`browser_screenshot`/图片 `read_file` 在视觉主模型下直接送图（Anthropic `tool_result` 图块、Gemini/Vertex `inlineData`、OpenAI 兼容网关合成 `user` 图像帧），非视觉模型降级 `AnalyzeImage`；上下文仅保留最近 2 张原生图像（`FORGE_TOOL_IMAGE_WINDOW` 可调），更早截图折叠为文字摘要。
+- **Computer Use 工具与离线基准（P2-6 / P3-5）**：新增 `computer_ui_tree`、`computer_act`、`computer_program`（Goja 复合动作 + 变化检测）与 `--browser-allow-loopback`（`FORGE_BROWSER_ALLOW_LOOPBACK=1`，仅放行回环，云元数据/私有网段仍拦截）。离线 OSWorld-lite 12 题基线（`python scripts/p3_5_osworld_lite.py --run-offline`）与屏幕注入对抗结果为 **离线模拟**（单步 12/12、复合动作轮次 -67.57%、注入 25/25 封装 / 12/12 动作被拒），真机 GUI 与真实模型/官方 OSWorld 未执行；详见 [eval-baselines/computer-use-v1.1.0.md](eval-baselines/computer-use-v1.1.0.md)。
+- **评测去噪、版本门禁与 Multi-SWE 抽样（P1-6）**：见上文 `infra_verifier_error` 与版本/提交门禁；固定 40 题 Multi-SWE L1 子集见 [eval-baselines/multi-swe-l1-subset.json](eval-baselines/multi-swe-l1-subset.json)（覆盖 8 仓，含 14 题横向对比切片）。
+- **离线汇总**：并行任务产出的 `docs/eval-baselines/v1.1.0-offline-verification.md` 汇总离线验证；若合并时尚未落地则标记待补。
 
 ## 离线守卫回归
 
@@ -74,6 +88,8 @@ python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge 
 ```bash
 go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v
 ```
+
+P2-5 另将 v1.1 关键行为沉淀为 `TestRealworldRegressionSuiteP25Guards` 的 7 个子守卫（回合内观测折叠、零修改中段检查点、`task_output` 长等待、实时观测免重复拦截、工具参数自愈、独立 Verifier 返工、OpenAI 缓存/思考链记账），随同一 `go test ./internal/eval -run TestRealworldRegressionSuite` 默认运行。
 
 这些用例不计入 `smoke`/`realworld`，也不产生模型分数；它们是 Bug 回归门禁。如何把新的真实卡点沉淀成这类用例，见 [self-bootstrap.md](self-bootstrap.md)。
 

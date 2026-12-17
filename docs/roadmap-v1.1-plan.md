@@ -300,3 +300,65 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare --js
 # 8. L2 全量 89 题发版基线（v1.1.0，1.0x 超时 + ATIF）
 python scripts/eval_l2_release.py --model openai/openkodo/deepseek-v4.1-flash-1214 --tag v1.1.0
 ```
+
+---
+
+## 七、实施状态与验收附录（2026-12-18，`a9753cb..main`）
+
+> 本附录记录 20 个交付项在 `main`（截至 `7eff8f3`）的落地状态与可复核证据。**正文各交付项保留 `[ ]`**：多数 DoD 含真实 Docker Harbor、真实模型网关或真机桌面验证，未实测前不勾选；离线完成不等于线上指标达成。**v1.1.0 尚未发版**：`cmd/forge` 版本号未改、未打 tag、未产出全平台发布包、上游 Harbor PR 未提交；对外成绩仍为 v1.0.0 基线（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。
+>
+> 离线验证汇总见 [eval-baselines/v1.1.0-offline-verification.md](eval-baselines/v1.1.0-offline-verification.md)（由并行任务产出；若合并时该文件尚未落地，则视为待补项）。全部基线产物索引见 [eval-baselines/README.md](eval-baselines/README.md)。
+
+### 7.1 交付项状态总览
+
+| 交付项 | 状态 | 已实现证据（commit / 代码 / 离线测试与产物） | 仍待线上验证（pending） |
+| --- | --- | --- | --- |
+| **P1-8** 观测工具豁免与外泄审批 | ✅ 代码完成（离线验证） | `5dcf17e`；`internal/tools/p1_8_tool_guard_test.go`、`internal/tools/computer_test.go`、`registry_exec.go`/`registry_approval.go` | 真实截图/窗口污点在 Harbor 容器中的行为未单独跑批；屏幕注入离线验收见 P3-5 |
+| **P1-1** 回合内观测折叠 | ✅ 代码完成（离线验证） | `d13f4b2`、`bff35ae`、`1274297`、`b82f712`；`internal/runtime/engine_obs_mask_test.go`；P2-5 守卫 `p2-5-intra-turn-observation-masking` | 20 轮长对话真实 Token 降幅需 L1-27 实测 |
+| **P1-2** 阶段感知收敛守卫 | ✅ 代码完成（离线验证） | 同 P1-1 提交；`internal/runtime/p1_2_convergence_test.go`；P2-5 守卫 `p2-5-mid-turn-zero-edit-checkpoint` | `max_turns=16/128` 真实挽回率需 Multi-SWE / L1 实测 |
+| **P1-3** `task_output` 长等待与持久化 Shell | ✅ 代码完成（离线验证） | `65c4db6`、`206dd89`；`bg_wait_test.go`、`shell_persist_test.go`、`cmd/forge/p1_3_headless_test.go`；P2-5 守卫 `p2-5-task-output-long-wait` | `FORGE_SHELL_PERSIST` 小样本 A/B 未跑；`caffe`/`compcert` 轮询次数需 L1 实测 |
+| **P1-4** `tool_profile` 场景化裁剪 | ✅ 代码完成（离线验证） | `7b73446`、`6281e51`；`internal/tools/p1_4_profile_test.go`（headless ≤12 工具、schema 收缩、desktop/full 零退化）、`cmd/forge/main_flags_test.go`、`internal/config/config_test.go` | 真实评测 schema 接口体积与费用降幅未测 |
+| **P1-5** 缓存统计 + `reasoning_content` + 前缀稳定 | ⚠️ 代码完成（离线验证）；真实缓存命中未测 | `b7e70c2`、`c919623`；`internal/config/stream_openai_test.go`、`internal/runtime/harness_test.go`（`TestSystemPromptDateFrozenAtEngineInit`、`TestPromptPrefixBytesStableAcrossOpenAIAndAnthropic`）、`p1_5_reasoning_test.go`、`cli_runonce_test.go`；P2-5 守卫 `p2-5-openai-cache-reasoning-accounting` | **真实网关 `cache_read_tokens > 0` 与费用降幅未实测**（DoD 未满足） |
+| **P1-6** 评测去噪、版本门禁与 Multi-SWE 抽样 | ✅ 代码完成（离线验证） | `efe8921`、`84e9c71`、`c2f8d2d`；`scripts/test_classify_harbor_failures.py`（18 tests）、`scripts/test_eval_tiers.py`（26 tests）、`scripts/test_forge_agent.py` 版本/提交门禁用例；`docs/eval-baselines/multi-swe-l1-subset.json`（40 题 / 8 仓 + 14 题对比切片） | 对 `jobs/2026-12-17__00-19-11` 实跑重聚类与 L1 批次未执行 |
+| **P1-7** Tool Image Sidecar 与图像滑动窗 | ✅ 代码完成（离线验证） | `8884c7a`、`944fb56`、`d6f7deb`；`internal/config/p1_7_tool_image_test.go`（含 10 次截屏仅保留最新 2 张、三协议序列化、伪造标记拒绝）、`internal/tools/p1_7_image_bridge_test.go`、`p1_7_images_test.go` | 真实视觉主模型与兼容网关端到端收图、TTFT 与费用未测 |
+| **P2-1** `repo_map` v2 与 `batch_read` | ✅ 代码完成（离线验证） | `3884b4a`、`f2e40cc`、`8f27c36`、`536db4b`、`135aa41`；`internal/tools/p2_1_repomap_test.go`（7 语言提取、10,000 文件 <500ms、budget/UTF-16 等） | 大仓真实修复收益需 Multi-SWE L1 实测 |
+| **P2-2** 参数自愈与编辑诊断 | ✅ 代码完成（离线验证） | `5fc08ba`、`aff366d`；`internal/tools/p2_2_tool_args_test.go`、`fs_edit_test.go`、`internal/runtime/p2_2_subagent_guidance_test.go`；P2-5 守卫 `p2-5-tool-arg-self-heal` | BFCL / Multi-SWE 真实通过率未测 |
+| **P2-3** 独立上下文 Verifier Pass | ✅ 代码完成（离线验证） | `e9c6589`、`ebb107d`、`8e8ec98`；`internal/runtime/p2_3_verifier_test.go`（15 tests，含漏验→检出→返工通过、预算触顶优雅停止、8 轮上限）、`cmd/forge/p2_3_verify_test.go`；P2-5 守卫 `p2-5-independent-verifier-rework` | 真实 L1/L2 的挽回率与额外 Token 成本未测 |
+| **P2-4** 超限检查点交接与 Synth ADR | ✅ 代码完成（离线验证）+ ADR 定稿 | `9e07793`、`d98fb84`、`40899c2`；`internal/runtime/p2_4_handoff_test.go`、`engine_compact_test.go`；`docs/adr-agent-loop-control.md`（v1.2 自建原生 Loop 决策） | 真实 413/长上下文批次行为未测 |
+| **P2-5** L0 守卫沉淀 + 垂直 Skill | ✅ 代码完成（离线验证） | `2e56273`；`TestRealworldRegressionSuiteP25Guards` 7 个子守卫、`builtin_skills/multi-repo-debug/SKILL.md`、`devops-sre-runbook/SKILL.md`、`builtin_skills_test.go` | `eval_l0_gate.py` 实时耗时与 `--full` 复测需在发版前跑 |
+| **P2-6** UI 控件树 + Goja 复合动作 + 本地 Web | ✅ 代码完成（离线验证） | `6e7e33d`；`internal/tools/p2_6_test.go`、`internal/computeruse/p2_6_test.go`、`internal/browser/p2_6_loopback_test.go`、`cmd/forge/main_flags_test.go` | 真机桌面轮次 -50% 与跨平台后端（Windows/macOS/Linux）实机验证未执行 |
+| **P3-1** 同模型横向 Harness 对比 | 🟡 离线套件完成；真实对比未执行 | `1e00941`、`82e3316`；`eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`scripts/test_compare_harbor_harnesses.py`（10 tests）、`docs/eval-baselines/harbor-harness-comparison.md`（结果表为空模板） | **真实 `harbor-index` + Multi-SWE 多 Harness 批次未运行**；需先固定 `selection.tasks` 并回填结果表 |
+| **P3-2** 双轨 L1 复测与安全红线复核 | ⏳ 未执行（live-blocked） | 无代码提交；抽样集与脚本已在 P1-6/P3-1 就绪 | Docker + 模型凭据下跑 L1-27、Multi-SWE 40→170 题、InjecAgent/安全复跑（目标 100/100） |
+| **P3-3** `v1.1.0` L2 全量 89 题官方基线 | ⏳ 未执行（live-blocked） | `scripts/eval_l2_release.py` 已就绪并覆盖版本门禁 | 重编零 CGO Linux 二进制、`eval_l0_gate.py --full`、`eval_l2_release.py --tag v1.1.0`、`harbor view jobs` 回放与成本验收 |
+| **P3-4** 上游 Harbor PR 与 `v1.1.0` 发版收官 | 🟡 文档/发布准备完成；PR 与发版未执行 | 本附录 + `CHANGELOG.md` v1.1 工程段 + `docs/eval.md` + `harbor-upstream-pr.md` + `eval-baselines/README.md` + `terminal-bench-2.0-v1.0.0-roadmap.md` 更新 | **上游 PR 未提交；版本号未 bump；未打 tag、未切发版包**；需先完成 P3-2/P3-3 与真实 ATIF 样本 |
+| **P3-5** Computer Use 基准与屏幕防注入 | 🟡 离线基线完成；真机/在线未执行 | `d6e7c6b`、`c357fcc`；`docs/eval-baselines/computer-use-v1.1.0.md`、`computer-use-osworld-lite.json`、`scripts/p3_5_osworld_lite.py`、`scripts/test_p3_5_osworld_lite.py`（10 tests）；离线：OSWorld-lite 12/12（复合动作轮次 -67.57%）、屏幕注入 25/25 封装、12/12 动作被拒 | 真机 GUI 冒烟（`FORGE_P35_LIVE_GUI=1`）、真实模型调用、官方 OSWorld 跑分与真实费用未执行 |
+
+### 7.2 离线复核入口
+
+```bash
+# 离线单测（无需 Docker / API Key）
+PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent
+python -m unittest scripts/test_classify_harbor_failures.py scripts/test_eval_tiers.py
+PYTHONPATH=. python -m unittest scripts.test_compare_harbor_harnesses
+PYTHONIOENCODING=utf-8 python -m unittest scripts/test_p3_5_osworld_lite.py
+go test ./internal/config ./internal/tools ./internal/runtime ./internal/computeruse ./internal/security ./internal/eval -count=1
+
+# L0 门禁与 P3-5 离线基线
+python scripts/eval_l0_gate.py
+python scripts/eval_l0_gate.py --full
+python scripts/p3_5_osworld_lite.py --run-offline
+```
+
+各分支合并前已运行对应定向单测；本附录整理时未重新执行真实 Harbor / Docker / 模型批次，未重编或发布二进制。
+
+### 7.3 发版前必须完成的剩余步骤（P3-4）
+
+1. **构建合规二进制**：干净工作树（无未提交改动）下重编零 CGO `bin/forge-linux-amd64`（`./eval/harbor/build_linux_binary.sh` 或 PowerShell 脚本），确认内嵌 `vcs.revision` 与仓库 HEAD 一致（版本门禁默认拒绝脏构建）。
+2. **离线门禁**：`python scripts/eval_l0_gate.py --full` 与 `python scripts/p3_5_osworld_lite.py --run-offline` 全绿并记录耗时（< 120s 目标）。
+3. **L1 错题集实测（P3-2）**：具备 Docker + 模型凭据后跑 `python scripts/eval_l1_errorset.py --model <provider>/<model>`（先 `--select 12` 抽样再完整 27 题），保存 `eval-reports/l1-*.json/.md`；验收目标挽回 ≥ 15/27。
+4. **Multi-SWE 与安全复跑（P3-2）**：用 `docs/eval-baselines/multi-swe-l1-subset.json` 40 题（通过后扩至 170 题，`--max-turns 16` 与 `48` 两档）复测；复跑 InjecAgent 与安全沙箱回归，确认 100/100、AgentDojo ≥ 86/97 零退化。
+5. **同模型横向对比（P3-1）**：首次 `harbor-index` 跑通后把实际 18 题写入 `eval/harbor/harness_comparison.json` 的 `selection.tasks`；执行 `scripts/compare_harbor_harnesses.py --run --suite all --continue-on-error` 与 `--aggregate`，回填 `docs/eval-baselines/harbor-harness-comparison.md` 两张结果表与结论；不得填写估算值。
+6. **L2 发版基线（P3-3）**：`python scripts/eval_l2_release.py --tag v1.1.0 --model <provider>/<model>`（`1.0x` 超时、`max_turns=128`、`tool_profile=headless`、ATIF）；用 `harbor view jobs` 校验轨迹回放；验收目标 TB 2.0 ≥ 71/89（80%）、`cache_tokens > 0`、总费用 ≤ \$10（较 \$21.58 降 ≥ 50%）。
+7. **Computer Use 真机/在线补测（P3-5）**：具备桌面会话与模型网关时执行 `FORGE_P35_LIVE_GUI=1 go test ./internal/computeruse -run TestP35LiveGUISmoke` 与在线 OSWorld-lite 跑分，把真实成功率/轮次/耗时/费用补进 `docs/eval-baselines/computer-use-v1.1.0.md`（现有数值仅为离线模拟）。
+8. **汇总离线验证**：确认 `docs/eval-baselines/v1.1.0-offline-verification.md` 已合入并在 `docs/eval-baselines/README.md` 索引；若仍缺失则补写或标记待补。
+9. **仅在实测成绩单齐备后发版（P3-4）**：bump `cmd/forge` 版本至 `v1.1.0` 并更新 `CHANGELOG.md` 条目为正式 `[1.1.0]` 日期；打 tag、执行 `scripts/build_release.sh` 产出全平台发版包并做安装冒烟；随后按 `docs/eval-baselines/harbor-upstream-pr.md` 第 3 节向 `harbor-framework/harbor` 提交上游 PR（附 v1.1.0 合规成绩单与真实 ATIF 样例）。**在 P3-2/P3-3/横向对比/真机 Computer Use 实测未完成前，不 bump 版本、不打 tag、不提 PR。**
