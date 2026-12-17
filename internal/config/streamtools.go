@@ -41,10 +41,16 @@ type toolCallDelta struct {
 // clients in this package.
 type toolStreamEvent struct {
 	Content string
-	Calls   []toolCallDelta
-	Usage   *synth.Usage
-	Done    bool
-	Error   string
+	// Reasoning carries reasoning_content/reasoning deltas from thinking models.
+	Reasoning string
+	Calls     []toolCallDelta
+	Usage     *synth.Usage
+	// CacheReadTokens and CacheMissTokens carry provider prompt-cache telemetry
+	// from the final usage frame.
+	CacheReadTokens int
+	CacheMissTokens int
+	Done            bool
+	Error           string
 	// Permanent marks an in-stream error that retrying or a non-streaming
 	// fallback cannot fix (bad request, auth failure, content policy...).
 	Permanent bool
@@ -110,6 +116,9 @@ type toolStreamProvider struct {
 	cacheMu     sync.Mutex
 	cacheRead   int
 	cacheCreate int
+	cacheMiss   int
+
+	p15Reasoning reasoningBridge
 }
 
 func newToolStreamProvider(base synth.Provider, cfg Config) synth.Provider {
@@ -280,6 +289,7 @@ func (p *toolStreamProvider) forwardDelegatedEvents(ctx context.Context, events 
 		defer close(ch)
 		var usage synth.Usage
 		gotUsage := false
+		var cacheRead, cacheMiss int
 		send := func(c synth.Chunk) bool {
 			select {
 			case ch <- c:
@@ -294,15 +304,26 @@ func (p *toolStreamProvider) forwardDelegatedEvents(ctx context.Context, events 
 					return
 				}
 			}
+			if ev.Reasoning != "" && p.reasoningEnabled() {
+				p.p15Reasoning.emit(ev.Reasoning)
+			}
 			if ev.Usage != nil {
 				usage = *ev.Usage
 				gotUsage = true
+			}
+			if ev.CacheReadTokens > 0 {
+				cacheRead = ev.CacheReadTokens
+			}
+			if ev.CacheMissTokens > 0 {
+				cacheMiss = ev.CacheMissTokens
 			}
 			if ev.Error != "" {
 				_ = send(synth.Chunk{Error: ev.Error})
 				return
 			}
 			if ev.Done {
+				p.addCacheStats(0, cacheRead)
+				p.addCacheMiss(cacheMiss)
 				var usagePtr *synth.Usage
 				if gotUsage {
 					usagePtr = &usage
@@ -454,6 +475,23 @@ func (p *toolStreamProvider) addCacheStats(creation, read int) {
 	p.cacheMu.Unlock()
 }
 
+func (p *toolStreamProvider) addCacheMiss(miss int) {
+	if miss <= 0 {
+		return
+	}
+	p.cacheMu.Lock()
+	p.cacheMiss += miss
+	p.cacheMu.Unlock()
+}
+
+// CacheMissTokens reports cumulative prompt-cache misses (DeepSeek
+// prompt_cache_miss_tokens or the OpenAI prompt remainder).
+func (p *toolStreamProvider) CacheMissTokens() int {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	return p.cacheMiss
+}
+
 func (p *toolStreamProvider) streamToolsEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(envString("FORGE_STREAM_TOOLS"))) {
 	case "0", "off", "false", "no":
@@ -533,8 +571,10 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStr
 		defer close(ch)
 		acc := newToolCallAccumulator()
 		var content strings.Builder
+		var reasoning strings.Builder
 		var usage synth.Usage
 		gotUsage := false
+		var cacheRead, cacheMiss int
 		send := func(c synth.Chunk) bool {
 			select {
 			case ch <- c:
@@ -550,6 +590,10 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStr
 					return
 				}
 			}
+			if ev.Reasoning != "" && p.reasoningEnabled() {
+				reasoning.WriteString(ev.Reasoning)
+				p.p15Reasoning.emit(ev.Reasoning)
+			}
 			for _, d := range ev.Calls {
 				acc.add(d)
 			}
@@ -557,14 +601,26 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStr
 				usage = *ev.Usage
 				gotUsage = true
 			}
+			if ev.CacheReadTokens > 0 {
+				cacheRead = ev.CacheReadTokens
+			}
+			if ev.CacheMissTokens > 0 {
+				cacheMiss = ev.CacheMissTokens
+			}
 			if ev.Error != "" {
 				_ = send(synth.Chunk{Error: ev.Error})
 				return
 			}
 			if ev.Done {
+				calls := acc.result()
+				p.addCacheStats(0, cacheRead)
+				p.addCacheMiss(cacheMiss)
+				if p.reasoningReplayEnabled() && reasoning.Len() > 0 {
+					p.p15Reasoning.store(assistantReasoningFingerprint(content.String(), calls), reasoning.String())
+				}
 				p.storeCached(key, &synth.ToolCallResponse{
 					Content:   content.String(),
-					ToolCalls: acc.result(),
+					ToolCalls: calls,
 				})
 				var usagePtr *synth.Usage
 				if gotUsage {
@@ -635,6 +691,11 @@ func ToolDefinitionsFromRegistry(defs []map[string]any) []synth.ToolDefinition {
 			out = append(out, td)
 		}
 	}
+	// Deterministic tool order keeps the request prefix byte-stable so
+	// provider prompt caches hit across turns and retries.
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Function.Name < out[j].Function.Name
+	})
 	return out
 }
 
@@ -644,9 +705,15 @@ func stringField(m map[string]any, key string) string {
 }
 
 // openAIToolPayload renders tools in the OpenAI function-calling shape.
+// Definitions are emitted in name order so the tools block stays byte-stable
+// for provider prompt caching regardless of caller ordering.
 func openAIToolPayload(tools []synth.ToolDefinition) []map[string]any {
-	out := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
+	ordered := append([]synth.ToolDefinition(nil), tools...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].Function.Name < ordered[j].Function.Name
+	})
+	out := make([]map[string]any, 0, len(ordered))
+	for _, t := range ordered {
 		fn := map[string]any{"name": t.Function.Name}
 		if t.Function.Description != "" {
 			fn["description"] = t.Function.Description
@@ -661,43 +728,7 @@ func openAIToolPayload(tools []synth.ToolDefinition) []map[string]any {
 
 // openAIMessages converts Synth messages into the OpenAI wire format.
 func openAIMessages(msgs []synth.ChatMessage) []map[string]any {
-	out := make([]map[string]any, 0, len(msgs))
-	for _, m := range msgs {
-		switch m.Role {
-		case "tool":
-			out = append(out, map[string]any{
-				"role":         "tool",
-				"tool_call_id": m.ToolCallID,
-				"content":      m.Content,
-			})
-		case "assistant":
-			msg := map[string]any{"role": "assistant", "content": m.Content}
-			if len(m.ToolCalls) > 0 {
-				calls := make([]map[string]any, 0, len(m.ToolCalls))
-				for _, tc := range m.ToolCalls {
-					args := tc.Arguments
-					if strings.TrimSpace(args) == "" {
-						args = "{}"
-					}
-					calls = append(calls, map[string]any{
-						"id":   tc.ID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      tc.Name,
-							"arguments": args,
-						},
-					})
-				}
-				msg["tool_calls"] = calls
-			}
-			out = append(out, msg)
-		case "system":
-			out = append(out, map[string]any{"role": "system", "content": m.Content})
-		default:
-			out = append(out, map[string]any{"role": "user", "content": m.Content})
-		}
-	}
-	return out
+	return openAIMessagesWithReasoning(msgs, nil)
 }
 
 func marshalJSON(v any) ([]byte, error) { return json.Marshal(v) }

@@ -32,8 +32,10 @@ func openAIStreamEndpoint(cfg Config) string {
 }
 
 type openAIStreamDelta struct {
-	Content   string `json:"content"`
-	ToolCalls []struct {
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content"`
+	Reasoning        string `json:"reasoning"`
+	ToolCalls        []struct {
 		Index    int    `json:"index"`
 		ID       string `json:"id"`
 		Function struct {
@@ -48,11 +50,7 @@ type openAIStreamChunk struct {
 		Delta        openAIStreamDelta `json:"delta"`
 		FinishReason string            `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage *openAIUsage `json:"usage"`
 	Error *struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
@@ -70,7 +68,7 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools []synth.ToolDefinition) map[string]any {
 	payload := map[string]any{
 		"model":    p.cfg.Model,
-		"messages": openAIMessages(req.Messages),
+		"messages": p.openAIWireMessages(req.Messages),
 		"stream":   true,
 	}
 	if len(tools) > 0 {
@@ -197,15 +195,16 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			}
 			ev := toolStreamEvent{}
 			if chunk.Usage != nil {
-				ev.Usage = &synth.Usage{
-					PromptTokens:     chunk.Usage.PromptTokens,
-					CompletionTokens: chunk.Usage.CompletionTokens,
-					TotalTokens:      chunk.Usage.TotalTokens,
-				}
+				ev.Usage = chunk.Usage.toSynthUsage()
+				ev.CacheReadTokens = chunk.Usage.cacheReadTokens()
+				ev.CacheMissTokens = chunk.Usage.cacheMissTokens()
 			}
 			for _, choice := range chunk.Choices {
 				if choice.Delta.Content != "" {
 					ev.Content += choice.Delta.Content
+				}
+				if r := choice.Delta.reasoningText(); r != "" {
+					ev.Reasoning += r
 				}
 				for _, tc := range choice.Delta.ToolCalls {
 					ev.Calls = append(ev.Calls, toolCallDelta{
@@ -216,8 +215,8 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 					})
 				}
 			}
-			if ev.Content != "" || len(ev.Calls) > 0 || ev.Usage != nil {
-				if ev.Content != "" || len(ev.Calls) > 0 {
+			if ev.Content != "" || ev.Reasoning != "" || len(ev.Calls) > 0 || ev.Usage != nil {
+				if ev.Content != "" || ev.Reasoning != "" || len(ev.Calls) > 0 {
 					sawData = true
 				}
 				if !send(ev) {
@@ -259,14 +258,13 @@ func (p *toolStreamProvider) openAIJSONEvents(resp *http.Response) (<-chan toolS
 	events := make(chan toolStreamEvent, 4)
 	ev := toolStreamEvent{Done: true}
 	if parsed.Usage != nil {
-		ev.Usage = &synth.Usage{
-			PromptTokens:     parsed.Usage.PromptTokens,
-			CompletionTokens: parsed.Usage.CompletionTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-		}
+		ev.Usage = parsed.Usage.toSynthUsage()
+		ev.CacheReadTokens = parsed.Usage.cacheReadTokens()
+		ev.CacheMissTokens = parsed.Usage.cacheMissTokens()
 	}
 	if len(parsed.Choices) > 0 {
 		ev.Content = parsed.Choices[0].Message.Content
+		ev.Reasoning = parsed.messageReasoning()
 		for i, tc := range parsed.Choices[0].Message.ToolCalls {
 			ev.Calls = append(ev.Calls, toolCallDelta{
 				Index:     i,
@@ -284,8 +282,10 @@ func (p *toolStreamProvider) openAIJSONEvents(resp *http.Response) (<-chan toolS
 type openAINonStreamResponse struct {
 	Choices []struct {
 		Message struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Function struct {
 					Name      string `json:"name"`
@@ -294,9 +294,5 @@ type openAINonStreamResponse struct {
 			} `json:"tool_calls"`
 		} `json:"message"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage *openAIUsage `json:"usage"`
 }

@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/browser"
 	"github.com/Mirelth/Mirelth-Forge/internal/computeruse"
@@ -32,44 +31,47 @@ const PromptVersion = "v2.2"
 // basePrompt is defined in prompts.go, which embeds prompts/base.md.
 
 type Engine struct {
-	Cfg              config.Config
-	Provider         synth.Provider
-	Multimodal       synth.MultimodalProvider
-	Policy           *security.Policy
-	Snapshots        *snapshot.Store
-	Tree             *session.Tree
-	MCP              *mcpext.Manager
-	WASM             *security.WASMHost
-	Guard            *tools.Guard
-	Registry         *synth.ToolRegistry
-	Memory           synth.Memory
-	Cost             *synth.CostTracker
-	Agent            *synth.CapabilityAgent
-	Locks            *synth.FileLockManager
-	TeamBoard        *team.Board
-	Tasks            *tools.TaskManager
-	Todos            *tools.TodoStore
-	Outputs          *tools.OutputStore
-	Files            *tools.FileReadTracker
-	Computer         *computeruse.Session
-	Browser          *browser.Session
-	Audit            *security.AuditLogger
-	Trace            *TraceRecorder
-	metaMu           sync.RWMutex
-	sysPromptTokens  int
-	agentBranch      string
-	syncedHeadID     string
-	costRecSeen      int
-	goalDepth        int
-	goalLoop         goalLoopState
-	goalTurnSig      string
-	advertisedMu     sync.Mutex
-	advertised       *synth.ToolRegistry
-	promptGuard      *promptGuardState
-	bgCtx            context.Context
-	bgCancel         context.CancelFunc
-	memoryRunnerOnce sync.Once
-	memoryRunner     *session.MemoryExtractionRunner
+	Cfg               config.Config
+	Provider          synth.Provider
+	Multimodal        synth.MultimodalProvider
+	Policy            *security.Policy
+	Snapshots         *snapshot.Store
+	Tree              *session.Tree
+	MCP               *mcpext.Manager
+	WASM              *security.WASMHost
+	Guard             *tools.Guard
+	Registry          *synth.ToolRegistry
+	Memory            synth.Memory
+	Cost              *synth.CostTracker
+	Agent             *synth.CapabilityAgent
+	Locks             *synth.FileLockManager
+	TeamBoard         *team.Board
+	Tasks             *tools.TaskManager
+	Todos             *tools.TodoStore
+	Outputs           *tools.OutputStore
+	Files             *tools.FileReadTracker
+	Computer          *computeruse.Session
+	Browser           *browser.Session
+	Audit             *security.AuditLogger
+	Trace             *TraceRecorder
+	metaMu            sync.RWMutex
+	sysPromptTokens   int
+	agentBranch       string
+	syncedHeadID      string
+	costRecSeen       int
+	goalDepth         int
+	goalLoop          goalLoopState
+	goalTurnSig       string
+	advertisedMu      sync.Mutex
+	advertised        *synth.ToolRegistry
+	promptGuard       *promptGuardState
+	thoughtMu         sync.Mutex
+	thoughtHandler    func(string)
+	providerReasoning strings.Builder
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	memoryRunnerOnce  sync.Once
+	memoryRunner      *session.MemoryExtractionRunner
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -88,6 +90,9 @@ type EngineOptions struct {
 	Confirm           tools.ConfirmFunc
 	AskUser           tools.AskUserFunc
 	AllowUnconfigured bool
+	// OnThought receives streamed provider reasoning deltas (thought events)
+	// when the active provider exposes reasoning_content/reasoning.
+	OnThought func(string)
 }
 
 // unconfiguredProvider lets interactive TUI boot cleanly into the onboarding
@@ -159,7 +164,7 @@ func BuildSystemPrompt(cfg config.Config) string {
 		fmt.Sprintf("Platform: %s/%s", runtime.GOOS, runtime.GOARCH),
 		fmt.Sprintf("Context window budget: %s tokens", config.FormatContextLength(cfg.ContextLength)),
 		thinkingGuidance(cfg.ThinkingEffort),
-		fmt.Sprintf("Date: %s", time.Now().Format("2006-01-02")),
+		fmt.Sprintf("Date: %s", promptDateSnapshot()),
 	}, "\n")
 
 	modeName := "build"
@@ -198,6 +203,9 @@ func BuildSystemPrompt(cfg config.Config) string {
 }
 
 func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Engine, error) {
+	// Freeze the system-prompt date at session initialization so mid-session
+	// rebuilds (mode/agent/config switches) keep a byte-stable prompt prefix.
+	freezePromptDateNow()
 	// Ask the endpoint for the model's real context window when the caller did
 	// not configure one; this keeps 1M-token models from being compacted at the
 	// 128k fallback. Best-effort with a short deadline.
@@ -298,6 +306,10 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		Files:      tools.NewFileReadTracker(),
 		Audit:      security.NewAuditLogger(cfg.DataDir),
 		Trace:      NewTraceRecorder(cfg.DataDir),
+	}
+	eng.bindReasoningBridge(provider)
+	if opts.OnThought != nil {
+		eng.SetThoughtHandler(opts.OnThought)
 	}
 	eng.bgCtx, eng.bgCancel = context.WithCancel(context.Background())
 	if cfg.ComputerUse {
@@ -495,6 +507,7 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 	e.Provider = p
 	e.Multimodal = mm
 	e.metaMu.Unlock()
+	e.bindReasoningBridge(p)
 	if err := e.RebuildAgent(); err != nil {
 		return err
 	}

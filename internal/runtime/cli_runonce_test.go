@@ -3,6 +3,9 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,5 +277,103 @@ func TestWriteFileAtomicReplacesExistingFile(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "usage.json" {
 		t.Fatalf("unexpected files after atomic overwrite: %+v", entries)
+	}
+}
+
+type cacheStatStubProvider struct {
+	read int
+	miss int
+}
+
+func (p *cacheStatStubProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	return &synth.CompletionResponse{}, nil
+}
+
+func (p *cacheStatStubProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	ch := make(chan synth.Chunk)
+	close(ch)
+	return ch, nil
+}
+
+func (p *cacheStatStubProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	return &synth.ToolCallResponse{}, nil
+}
+
+func (p *cacheStatStubProvider) Info() synth.ModelInfo { return synth.ModelInfo{Name: "stub"} }
+
+func (p *cacheStatStubProvider) CacheStats() config.CacheStats {
+	return config.CacheStats{CacheReadTokens: p.read}
+}
+
+func (p *cacheStatStubProvider) CacheMissTokens() int { return p.miss }
+
+func TestRunOnceUsageSnapshotIncludesPromptCacheMiss(t *testing.T) {
+	tree := session.NewTree(t.TempDir())
+	cost := synth.NewCostTracker(config.SynthPricingMap(), nil)
+	eng := &Engine{
+		Tree:     tree,
+		Cost:     cost,
+		Provider: &cacheStatStubProvider{read: 12, miss: 7},
+	}
+	st := newUsageSnapshotState(eng)
+	got := st.snapshot(eng, true)
+	if got.CacheReadTokens != 12 || got.CacheMissTokens != 7 {
+		t.Fatalf("snapshot cache = %+v, want read=12 miss=7", got)
+	}
+}
+
+func TestRunOnceUsageJSONIncludesOpenAICacheStats(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_REASONING_STRATEGY", "")
+	t.Setenv("FORGE_REASONING_REPLAY", "")
+	usagePath := filepath.Join(t.TempDir(), "usage.json")
+	t.Setenv("FORGE_USAGE_JSON", usagePath)
+
+	var chatRequests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		chatRequests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"because\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":8}}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		Provider:      "openai",
+		BaseURL:       srv.URL + "/v1",
+		APIKey:        "sk-test",
+		Model:         "gpt-4o-mini",
+		ContextLength: 32000,
+		Cwd:           t.TempDir(),
+		DataDir:       t.TempDir(),
+		Approval:      config.ApprovalNever,
+		MaxTurns:      4,
+	}
+	if code := RunOnce(context.Background(), cfg, "hello", nil); code != 0 {
+		t.Fatalf("RunOnce returned %d, want 0", code)
+	}
+	if chatRequests != 1 {
+		t.Fatalf("chat requests = %d, want 1", chatRequests)
+	}
+	raw, err := os.ReadFile(usagePath)
+	if err != nil {
+		t.Fatalf("read usage JSON: %v", err)
+	}
+	var got runOnceUsage
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal usage JSON: %v\nraw: %s", err, raw)
+	}
+	if got.CacheReadTokens != 8 || got.CacheMissTokens != 12 {
+		t.Fatalf("usage cache = read %d miss %d, want read 8 miss 12\nraw: %s",
+			got.CacheReadTokens, got.CacheMissTokens, raw)
+	}
+	if got.InputTokens <= 0 || got.OutputTokens <= 0 {
+		t.Fatalf("usage tokens = %d/%d, want positive\nraw: %s", got.InputTokens, got.OutputTokens, raw)
 	}
 }
