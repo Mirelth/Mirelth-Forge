@@ -36,6 +36,11 @@ const (
 	toolImageMaxBytes      = 12 << 20
 )
 
+// ToolImageMaxBytes returns the maximum image handle size accepted by the
+// protocol serializers (and enforced by the tool-side bridge before a handle is
+// reported as ready).
+func ToolImageMaxBytes() int { return toolImageMaxBytes }
+
 // ToolImageRef describes one tool-produced image handle.
 type ToolImageRef struct {
 	Path         string `json:"path"`

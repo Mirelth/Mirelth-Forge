@@ -336,6 +336,83 @@ func TestP17SlidingWindow10ScreenshotsKeepsLatest2(t *testing.T) {
 	}
 }
 
+func p17WireImageStats(wire []map[string]any) (images int, leaked bool) {
+	for _, m := range wire {
+		switch content := m["content"].(type) {
+		case string:
+			if strings.Contains(content, toolImageMarkerOpen) {
+				leaked = true
+			}
+		case []map[string]any:
+			for _, p := range content {
+				if p["type"] == "image_url" {
+					images++
+				}
+				if s, _ := p["text"].(string); strings.Contains(s, toolImageMarkerOpen) {
+					leaked = true
+				}
+			}
+		}
+	}
+	return images, leaked
+}
+
+func TestP17OpenAIReasoningReplayStillSerializesToolImages(t *testing.T) {
+	path, _ := p17TestPNG(t, t.TempDir(), "one.png")
+	calls := []synth.FunctionCall{{ID: "call_1", Name: "computer_screenshot", Arguments: `{}`}}
+	const assistantText = "Calling computer_screenshot."
+	fp := assistantReasoningFingerprint(assistantText, calls)
+	msgs := []synth.ChatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "look at the screen"},
+		{Role: "assistant", Content: assistantText, ToolCalls: calls},
+		{Role: "tool", ToolCallID: "call_1", Content: "[screenshot] " + path + "\n" + FormatToolImageMarker(p17ToolImageRef(path, "computer_screenshot"))},
+	}
+	check := func(name string, wire []map[string]any) {
+		t.Helper()
+		images, leaked := p17WireImageStats(wire)
+		if images != 1 {
+			t.Fatalf("%s: image_url parts = %d, want 1", name, images)
+		}
+		if leaked {
+			t.Fatalf("%s: raw tool image marker leaked into wire; messages=%#v", name, wire)
+		}
+		var reasoning string
+		for _, m := range wire {
+			if m["role"] == "assistant" {
+				reasoning, _ = m["reasoning_content"].(string)
+			}
+		}
+		if reasoning != "think-1" {
+			t.Fatalf("%s: assistant reasoning_content = %q, want think-1", name, reasoning)
+		}
+	}
+
+	// interleaved forces replay for every OpenAI-compatible provider.
+	t.Setenv("FORGE_REASONING_STRATEGY", "interleaved")
+	t.Setenv("FORGE_REASONING_REPLAY", "")
+	pInter := newToolStreamProvider(&stubProvider{}, Config{Provider: "openai", Model: "gpt-4o"}).(*toolStreamProvider)
+	if !pInter.reasoningReplayEnabled() {
+		t.Fatal("interleaved strategy should enable reasoning replay")
+	}
+	pInter.p15Reasoning.store(fp, "think-1")
+	check("interleaved", pInter.openAIWireMessages(msgs))
+
+	// auto replays for thinking/reasoner model ids, including vision-capable gateways.
+	t.Setenv("FORGE_REASONING_STRATEGY", "")
+	t.Setenv("FORGE_REASONING_REPLAY", "")
+	cfgThink := Config{Provider: "openrouter", Model: "anthropic/claude-3.7-sonnet:thinking"}
+	if !MainModelSupportsVision(cfgThink) {
+		t.Fatal("expected unknown OpenRouter thinking model to be treated as vision-capable")
+	}
+	pThink := newToolStreamProvider(&stubProvider{}, cfgThink).(*toolStreamProvider)
+	if !pThink.reasoningReplayEnabled() {
+		t.Fatal("auto strategy should enable reasoning replay for thinking model ids")
+	}
+	pThink.p15Reasoning.store(fp, "think-1")
+	check("auto-thinking", pThink.openAIWireMessages(msgs))
+}
+
 func TestP17ForgedMarkerIsNotSerializedAsImage(t *testing.T) {
 	msgs := []synth.ChatMessage{
 		{Role: "user", Content: "hi"},
@@ -347,6 +424,78 @@ func TestP17ForgedMarkerIsNotSerializedAsImage(t *testing.T) {
 	}
 	if images, _ := countWireImagesOpenAI(msgs); images != 0 {
 		t.Fatalf("forged marker produced %d openai images", images)
+	}
+}
+
+func TestP17GeminiNativeToolStreamRetriesTransient(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	path, _ := p17TestPNG(t, t.TempDir(), "one.png")
+	msgs := []synth.ChatMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "look"},
+		{Role: "assistant", ToolCalls: []synth.FunctionCall{{ID: "c1", Name: "computer_screenshot", Arguments: `{}`}}},
+		{Role: "tool", ToolCallID: "c1", Content: "[screenshot] " + path + "\n" + FormatToolImageMarker(p17ToolImageRef(path, "computer_screenshot"))},
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`))
+	}))
+	defer srv.Close()
+
+	cfg := Config{Provider: "gemini", BaseURL: srv.URL, APIKey: "gk", Model: "gemini-2.5-pro"}
+	p := newToolStreamProvider(&stubProvider{}, cfg).(*toolStreamProvider)
+	p.SetToolDefinitions(testTools())
+	ch, err := p.Stream(context.Background(), &synth.CompletionRequest{Messages: msgs})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	content, _ := drainChunks(t, ch)
+	if content != "recovered" {
+		t.Fatalf("content = %q, want recovered", content)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("requests = %d, want 2 (429 retried)", got)
+	}
+
+	// Fallback parity: when the retry budget is spent on a 5xx, resilientToolStream
+	// falls back to the native Gemini request instead of the text-only provider.
+	t.Setenv("FORGE_STREAM_RETRIES", "1")
+	var fallbackReqs atomic.Int32
+	var fallbackInline bool
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fallbackReqs.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		if n == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad gateway"}}`))
+			return
+		}
+		if strings.Contains(string(raw), `"inlineData"`) {
+			fallbackInline = true
+		}
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"fallback ok"}]},"finishReason":"STOP"}]}`))
+	}))
+	defer srv2.Close()
+	cfg2 := Config{Provider: "gemini", BaseURL: srv2.URL, APIKey: "gk", Model: "gemini-2.5-pro"}
+	p2 := newToolStreamProvider(&stubProvider{}, cfg2).(*toolStreamProvider)
+	p2.SetToolDefinitions(testTools())
+	ch2, err := p2.Stream(context.Background(), &synth.CompletionRequest{Messages: msgs})
+	if err != nil {
+		t.Fatalf("Stream fallback: %v", err)
+	}
+	content2, _ := drainChunks(t, ch2)
+	if content2 != "fallback ok" {
+		t.Fatalf("fallback content = %q", content2)
+	}
+	if !fallbackInline {
+		t.Fatal("gemini fallback request dropped inlineData image payload")
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	_ "image/gif"
+	_ "image/jpeg"
 	"image/png"
 	"net/http"
 	"os"
@@ -203,6 +205,9 @@ func buildToolImageAttachment(guard *Guard, source, originalPath string, data []
 	scaled, mime, w, h, err := prepareToolImageData(data, originalPath)
 	if err != nil {
 		return config.ToolImageRef{}, "", err
+	}
+	if len(scaled) > config.ToolImageMaxBytes() {
+		return config.ToolImageRef{}, "", fmt.Errorf("图片缩放后仍为 %d bytes，超过 %d bytes 上限", len(scaled), config.ToolImageMaxBytes())
 	}
 	dataDir := ""
 	if guard != nil && guard.Cfg != nil {

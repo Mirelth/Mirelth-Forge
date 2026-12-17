@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -36,11 +35,16 @@ func geminiNativeEndpoint(cfg Config, model string) string {
 	return base + "/models/" + url.PathEscape(m) + ":generateContent?key=" + url.QueryEscape(cfg.APIKey)
 }
 
-// geminiNativeCall issues one non-streaming Gemini generateContent request with
-// the native inlineData serialization. Used only when the conversation carries
-// tool image markers: Synth's GeminiProvider only reads ChatMessage.Content and
-// would drop the images, so the tool-stream path must send the native payload.
+// geminiNativeCall issues one Gemini generateContent request with the native
+// inlineData serialization, retrying transient failures within the
+// FORGE_STREAM_RETRIES budget. Used only when the conversation carries tool
+// image markers: Synth's GeminiProvider only reads ChatMessage.Content and
+// would drop the images, so tool-stream paths must send the native payload.
 func (p *toolStreamProvider) geminiNativeCall(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int) (*synth.ToolCallResponse, error) {
+	return p.geminiNativeCallBudget(ctx, msgs, tools, maxTokens, newStreamBudget(streamRetryAttempts()))
+}
+
+func (p *toolStreamProvider) geminiNativeCallBudget(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int, budget *streamBudget) (*synth.ToolCallResponse, error) {
 	contents, system := geminiContents(msgs)
 	payload := map[string]any{"contents": contents}
 	if system != "" {
@@ -61,24 +65,26 @@ func (p *toolStreamProvider) geminiNativeCall(ctx context.Context, msgs []synth.
 	if len(gen) > 0 {
 		payload["generationConfig"] = gen
 	}
-	body, err := json.Marshal(payload)
+	endpoint := geminiNativeEndpoint(p.cfg, p.cfg.Model)
+	resp, err := doStreamRequest(ctx, func() (*http.Request, error) {
+		body, merr := json.Marshal(payload)
+		if merr != nil {
+			return nil, merr
+		}
+		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if rerr != nil {
+			return nil, rerr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		return httpReq, nil
+	}, budget)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, geminiNativeEndpoint(p.cfg, p.cfg.Model), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 180 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("gemini 请求失败：%w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &streamHTTPError{Status: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return nil, fmt.Errorf("gemini 响应读取失败：%w", rerr)
 	}
 	var parsed vertexResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -116,14 +122,40 @@ func (p *toolStreamProvider) geminiNativeCall(ctx context.Context, msgs []synth.
 	return out, nil
 }
 
-// streamGeminiNativeTools answers one tool-enabled turn with a native Gemini
-// request (non-streaming, replayed as chunks) and caches the tool calls for the
-// following CallTools call, mirroring the single-request contract.
-func (p *toolStreamProvider) streamGeminiNativeTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
-	resp, err := p.geminiNativeCall(ctx, req.Messages, tools, req.MaxTokens)
+// openGeminiNativeEvents adapts one retried Gemini native call into the
+// protocol event stream consumed by resilientToolStream.
+func (p *toolStreamProvider) openGeminiNativeEvents(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
+	resp, err := p.geminiNativeCallBudget(ctx, req.Messages, tools, req.MaxTokens, budget)
 	if err != nil {
 		return nil, err
 	}
-	p.storeCached(key, resp)
-	return streamToolResponse(ctx, resp), nil
+	if strings.TrimSpace(resp.Content) == "" && len(resp.ToolCalls) == 0 {
+		return nil, fmt.Errorf("gemini native response contained no content or tool calls")
+	}
+	ev := toolStreamEvent{Content: resp.Content, Done: true}
+	for i, tc := range resp.ToolCalls {
+		ev.Calls = append(ev.Calls, toolCallDelta{
+			Index:     i,
+			ID:        tc.ID,
+			Name:      tc.Name,
+			Arguments: tc.Arguments,
+		})
+	}
+	if resp.Usage != (synth.Usage{}) {
+		usage := resp.Usage
+		ev.Usage = &usage
+	}
+	ch := make(chan toolStreamEvent, 1)
+	ch <- ev
+	close(ch)
+	return ch, nil
+}
+
+// streamGeminiNativeTools answers one tool-enabled turn with a native Gemini
+// request and caches the tool calls for the following CallTools call, sharing
+// the same retry and non-streaming fallback path as Anthropic/OpenAI/Vertex.
+func (p *toolStreamProvider) streamGeminiNativeTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, key string) (<-chan synth.Chunk, error) {
+	return p.resilientToolStream(ctx, req, tools, key, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		return p.openGeminiNativeEvents(ctx, req, tools, budget)
+	}), nil
 }

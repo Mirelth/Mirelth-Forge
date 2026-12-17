@@ -247,7 +247,7 @@ func (p *toolStreamProvider) streamDelegatedComplete(ctx context.Context, req *s
 	}
 	if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
 		resp, err := retrySynthComplete(ctx, func() (*synth.CompletionResponse, error) {
-			out, gerr := p.geminiNativeCall(ctx, req.Messages, nil, req.MaxTokens)
+			out, gerr := p.geminiNativeCallBudget(ctx, req.Messages, nil, req.MaxTokens, newStreamBudget(1))
 			if gerr != nil {
 				return nil, gerr
 			}
@@ -410,6 +410,11 @@ func (p *toolStreamProvider) fallbackStream(ctx context.Context, req *synth.Comp
 }
 
 func (p *toolStreamProvider) callNonStreaming(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) (*synth.ToolCallResponse, error) {
+	if strings.EqualFold(strings.TrimSpace(p.cfg.Provider), "gemini") && MessagesHaveToolImages(req.Messages) {
+		// Preserve native inlineData serialization on the fallback path too;
+		// the wrapped Synth GeminiProvider only reads ChatMessage.Content.
+		return p.geminiNativeCall(ctx, req.Messages, tools, req.MaxTokens)
+	}
 	if len(tools) > 0 {
 		return p.Provider.CallTools(ctx, &synth.ToolCallRequest{
 			Model:    req.Model,

@@ -105,7 +105,7 @@ func newComputerScreenshotTool(session *computeruse.Session, guard *Guard) *simp
 			"region":{"type":"object","description":"可选截屏区域（绝对虚拟屏幕像素坐标，可为负）","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}},"required":["x","y","width","height"]},
 			"display":{"type":"integer","description":"可选显示器序号（先用 computer_displays 查询）"},
 			"window":{"type":"string","description":"可选窗口 ID 或标题片段（先用 computer_windows 查询；与 region/display 互斥）"},
-			"analyze":{"type":"boolean","description":"是否调用多模态视觉模型描述截图；默认在视觉模型可用时自动分析，传 false 可关闭"},
+			"analyze":{"type":"boolean","description":"是否强制调用多模态视觉模型描述截图；默认在视觉主模型可用时直接附带图像，非视觉模型自动调用 AnalyzeImage 分析画面，传 true 可强制文本分析、false 可关闭分析"},
 			"question":{"type":"string","description":"analyze 时希望视觉模型回答的问题"}
 		}}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

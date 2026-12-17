@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -27,6 +29,21 @@ func p17PNGBytes(t *testing.T, w, h int) []byte {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func p17JPEGBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 120, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
 	}
 	return buf.Bytes()
 }
@@ -194,6 +211,56 @@ func TestP17ReadFileImageSharesBridge(t *testing.T) {
 	}
 	if !strings.Contains(res2.Content, "a settings dialog") || strings.Contains(res2.Content, "[forge-tool-image:") {
 		t.Fatalf("fallback content=%s", res2.Content)
+	}
+}
+
+func TestP17JPEGAndGIFScalingAndDimensions(t *testing.T) {
+	t.Setenv("FORGE_TOOL_IMAGE_MAX_EDGE", "64")
+	cfg, guard := p17Guard(t, "openai", "gpt-4o", nil)
+
+	jpegData := p17JPEGBytes(t, 200, 100)
+	jpegPath := filepath.Join(cfg.Cwd, "large.jpg")
+	if err := os.WriteFile(jpegPath, jpegData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if w, h := imageDisplaySize(jpegData); w != 200 || h != 100 {
+		t.Fatalf("JPEG display size = %dx%d, want 200x100", w, h)
+	}
+	ref, marker, err := buildToolImageAttachment(guard, "read_file", jpegPath, jpegData)
+	if err != nil {
+		t.Fatalf("buildToolImageAttachment(JPEG): %v", err)
+	}
+	if ref.Width != 64 || ref.Height != 32 {
+		t.Fatalf("JPEG scaled dims = %dx%d, want 64x32", ref.Width, ref.Height)
+	}
+	if ref.MIME != "image/png" {
+		t.Fatalf("scaled JPEG handle MIME = %q, want image/png", ref.MIME)
+	}
+	handleData, err := os.ReadFile(ref.Path)
+	if err != nil {
+		t.Fatalf("read JPEG handle: %v", err)
+	}
+	img, _, err := image.Decode(bytes.NewReader(handleData))
+	if err != nil {
+		t.Fatalf("decode JPEG handle: %v", err)
+	}
+	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 32 {
+		t.Fatalf("JPEG handle dims = %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+	if refs := p17ImageRefs(t, marker); len(refs) != 1 || refs[0].Path != ref.Path {
+		t.Fatalf("JPEG marker refs = %+v", refs)
+	}
+
+	// GIF decoding is registered too: a valid GIF reports real dimensions.
+	gifImg := image.NewPaletted(image.Rect(0, 0, 30, 20), color.Palette{
+		color.RGBA{A: 0}, color.RGBA{G: 200, A: 255},
+	})
+	var gifBuf bytes.Buffer
+	if err := gif.Encode(&gifBuf, gifImg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w, h := imageDisplaySize(gifBuf.Bytes()); w != 30 || h != 20 {
+		t.Fatalf("GIF display size = %dx%d, want 30x20", w, h)
 	}
 }
 
