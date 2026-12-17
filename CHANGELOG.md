@@ -2,6 +2,46 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## v1.1 工程改动（2026-12-18，未发版）
+
+> **发版状态**：本条目记录 `a9753cb..main` 的 v1.1 工程改动。**v1.1.0 尚未发版**：未改 `cmd/forge` 版本号、未打 tag、未产出全平台发布包、上游 Harbor PR 未提交；真实 Harbor L1-27 / L2-89、Multi-SWE L1 复测、InjecAgent 安全复跑、同模型横向批次与真机 Computer Use 均**未执行**。对外可引用的成绩仍是 v1.0.0 基线（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。本次验证范围仅为离线单测与脚本门禁；逐项证据与剩余发版步骤见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。
+
+### 安全与 Agent Loop 内核（P1-8 / P1-1 / P1-2 / P1-3 / P2-4）
+
+- **P1-8 实时观测重复调用豁免与外泄审批缺口修复（`5dcf17e`，merge `da06278`）**：`duplicate-call guard` 豁免 `task_output`、`computer_screenshot`、`computer_windows`、`computer_ui_tree`、`browser_observe`、`browser_screenshot`、`diagnostics` 等实时观测工具；mutating 工具成功后重置只读调用签名；`isExfilSensitiveTool` 纳入 `computer_click/type/key/drag/focus/act/program`、`browser_click/type/program` 与非只读 `mcp__*`；`computer_windows` 输出经 `security.WrapUntrustedData` 封装并 `MarkTainted`。离线覆盖见 `internal/tools/p1_8_tool_guard_test.go`。
+- **P1-1 回合内观测折叠（`d13f4b2`、`bff35ae`、`1274297`、`b82f712`，merge `83eebf8`）**：新增 `internal/runtime/engine_obs_mask.go`，发送请求前做非破坏性投影：保留最近 `K=5` 轮完整工具输出，更早且超阈值输出折叠为单行摘要 + 退出码/首条错误行 + `output_store` ID，并按批推进水位线以保持前缀缓存稳定；最近修改文件的关键错误帧豁免；支持 `FORGE_OBS_MASK=0`、`FORGE_OBS_KEEP_RECENT`、`FORGE_OBS_MASK_BATCH`、`FORGE_OBS_FOLD_CHARS`。
+- **P1-2 阶段感知收敛守卫（同批提交）**：`engine_loop_guard.go` + `p1_2_convergence.go` 追踪 `hasMutatingCall`/`readOnlyStreak`/`editsCount`/`hasVerifyAfterLastEdit`，在零修改且已用 ≥50% 轮次或连续 ≥6 轮纯只读探索时注入 `<edit-checkpoint>`，落盘后缺验证时注入 `<verify-before-finish>`；按阶段本地分类只读 shell 语法。
+- **P1-3 `task_output` 自适应长等待与 headless Shell cwd 持久化（`65c4db6`、`206dd89`，merge `234f629`）**：传入 `id` 且未显式 `wait=false` 时默认阻塞等待，默认等待 60s、单次上限 180s，连续运行中附输出增量与退避指引；headless/评测模式（以 `FORGE_USAGE_JSON` 标记，`FORGE_HEADLESS=0` 可关）默认启用 `FORGE_SHELL_PERSIST=1`，`FORGE_SHELL_PERSIST=0` 显式关闭。
+- **P2-4 单回合超限检查点交接与 Synth 循环 ADR（`9e07793`、`d98fb84`、`40899c2`，merge `8593426`）**：`internal/runtime/p2_4_handoff.go` 在 `toolCalls > 0` 且命中 90% 窗口红线或真实 413/`ContextLengthExceeded` 时生成四段式检查点摘要（原始目标 / 已修改文件清单 / 已确认事实 / 剩余步骤；密钥脱敏、8KiB 预算），在干净上下文接续剩余轮次，每回合最多 2 次交接；`docs/adr-agent-loop-control.md` 定稿：Synth v8 单轮多工具默认串行、内部并行开关不可达且非只读感知，PTC `tools.parallel` 是当前唯一并发只读原语，v1.2 决定自建 Forge 原生标准 Agent Loop。
+
+### 工具面、大仓代码智能与工具自愈（P1-4 / P2-1 / P2-2）
+
+- **P1-4 场景化 `tool_profile`（`7b73446`、`6281e51`，merge `66b408b`）**：新增 `full`（交互默认）/`coding`/`headless`/`desktop` 四档，`--tool-profile` / `FORGE_TOOL_PROFILE` / 配置 `toolProfile`；`forge -p`/run 与 Harbor `ForgeAgent` 默认 `headless` 并强制 `DeferTools=true`；`headless` 隐藏 `cron_*`、`team_board`、`mcp_add_server`、`ask_user`、`browser_*`、`computer_*` 及无可用后端时的 `lsp_*`；工具定义按名称确定性排序；默认档位不落盘、子代理工具同样按档位过滤。离线单测覆盖 headless 暴露 ≤12 工具与 schema 收缩、desktop/full 零退化（`internal/tools/p1_4_profile_test.go`）。
+- **P2-1 `repo_map` v2 与 `batch_read`（`3884b4a`、`f2e40cc`、`8f27c36`、`536db4b`、`135aa41`，merge `d6b35f1`）**：`internal/tools/p2_1_repomap.go` 新增 `path`/`query`/`max_lines`（默认 200、上限 600）/`depth`，扩展 Go、TS/JS、Rust、Python、Java、C/C++、Pony 顶层声明提取与行号区间；新增 `batch_read` 批量并行只读原语（严格预算、读记录与 stale guard、UTF-16 2–16MB 回退、大文件流式哈希）；单测含 7 语言符号提取与 10,000 文件扫描 <500ms。
+- **P2-2 参数前置校验自愈与编辑容错（`5fc08ba`、`aff366d`，merge `a6e4879`）**：`guardedTool.Execute` 执行前做 schema 校验并返回结构化纠错（字段名、期望类型、示例，含 `oneOf`）；`diagnoseEditMiss` 在匹配失败时返回最接近代码块行号区间与缩进差异；补充大仓只读探索子代理触发准则与摘要规范（`internal/runtime/p2_2_subagent_guidance_test.go`）。
+
+### 成本、Prompt Cache 与多模态（P1-5 / P1-7 / P2-6）
+
+- **P1-5 OpenAI/DeepSeek 缓存统计与 `reasoning_content`（`b7e70c2`，merge `b52e702`；`c919623`，merge `8f2f1ac`）**：解析 `prompt_tokens_details.cached_tokens` 与 DeepSeek `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`，汇入 `CacheStats`、`FORGE_USAGE_JSON` 与 ATIF；`reasoning_content`/`reasoning` 流式解析、Thought 事件透传与回传策略（默认 `auto` 仅在轮内工具循环回传，`interleaved` 全量回传，`off` 关闭；`FORGE_REASONING_STRATEGY`/`FORGE_REASONING_REPLAY`）；`RunTurn` 捕获推理 Thought 流；系统提示日期快照固定在引擎初始化，并新增双协议前缀字节稳定性测试。**真实网关 `cache_read_tokens > 0` 与费用降幅未实测。**
+- **P1-7 跨协议 Tool Image Sidecar 与图像滑动窗（`8884c7a`、`944fb56`、`d6f7deb`，merge `bbeab6d`）**：`computer_screenshot`/`browser_screenshot`/图片 `read_file` 共用图像桥，视觉主模型直接收图（非视觉模型降级 `AnalyzeImage`）；Anthropic 原生 `tool_result` image 块、Gemini/Vertex `inlineData`、OpenAI 兼容网关合成随后 `user` 图像帧或直出模式；默认仅保留最近 2 张原生图像（`FORGE_TOOL_IMAGE_WINDOW`），更早截图折叠为文字摘要；拒绝伪造图像标记；覆盖 JPEG/GIF、Gemini 瞬断重试、流式、非流式回退、`CallTools` 与 reasoning 回放路径。
+- **P2-6 零 CGO UI 控件树、Goja 复合动作与本地 Web 闭环（`6e7e33d`，merge `c5d3b1a`）**：新增 `computer_ui_tree`（Windows PowerShell UIAutomation / macOS JXA AX / Linux AT-SPI·xdotool 回退）、`computer_act` 与 `computer_program`（Goja 沙箱，click→type→key→wait_settle→diff→screenshot）及屏幕差变化检测；`--browser-allow-loopback` / `FORGE_BROWSER_ALLOW_LOOPBACK=1` 显式放行 localhost/127.0.0.1/::1，云元数据 `169.254.169.254` 与私有网段仍永久拦截。
+
+### 独立验收闭环（P2-3）
+
+- **P2-3 Independent Verifier Pass（`e9c6589`、`ebb107d`、`8e8ec98`，merge `9e5dcf2`）**：`--verify off|auto|always` / `auto_verify`（默认 `auto`：仅当回合有实际文件修改且工具调用 ≥5 次时触发，`always` 跳过复杂度阈值）；干净上下文 Verifier 只接收原始需求、`git diff` 与产物清单，使用受限只读工具和受控命令白名单（30s 超时、输出脱敏与 `<untrusted-data>` 封装）；硬预算为每回合最多 1 次验收、Verifier 累计最多 8 轮、主 Agent 最多 2 轮返工，超限优雅停止；验收失败时以 `<independent-verifier-feedback>` 驱动返工；验收产物按 cwd 收敛并做每回合 delta。
+
+### 评测管线、离线门禁、Computer Use 基准与横向对比（P1-6 / P2-5 / P3-1 / P3-5）
+
+- **P1-6 评测去噪、版本门禁与 Multi-SWE 抽样集（`efe8921`、`84e9c71`、`c2f8d2d`，merge `61d8a9c`）**：`classify_harbor_failures.py` 新增 `infra_verifier_error` 类别（`verifier/test-stdout.txt` 中上游 apt-get 404、`Failed to fetch`、`curl`/`uvx` 缺失、uv 引导失败等），从 `verifier_failed` 剥离；`ForgeAgent` 与 L1/L2 入口增加版本/提交强校验（`expected_version`/`expected_commit`，内嵌 `vcs.revision` 对仓库 HEAD，`FORGE_EXPECTED_VERSION`/`FORGE_EXPECTED_COMMIT`），默认拒绝脏构建二进制（`FORGE_ALLOW_DIRTY_BINARY` 显式放行）；新增 `docs/eval-baselines/multi-swe-l1-subset.json`（40 题、8 仓，含 14 题横向对比切片）。
+- **P2-5 L0 守卫与垂直 Skill（`2e56273`，merge `e8ff3ef`）**：`TestRealworldRegressionSuiteP25Guards` 沉淀 7 个离线守卫（回合内折叠、零修改中段检查点、`task_output` 长等待、实时观测免误杀、工具参数自愈、Verifier 返工、OpenAI 缓存/思考链记账）；新增内置 Skill `multi-repo-debug` 与 `devops-sre-runbook`。
+- **P3-1 同模型横向对比离线套件（`1e00941`、`82e3316`，merge `63c8ab4`）**：`eval/harbor/harness_comparison.json`（schema_version 2）与 `scripts/compare_harbor_harnesses.py` 支持 `--suite harbor-index|multi-swe-l1|all`、14 题 Multi-SWE 切片、确定性聚合（Pass@1 / Input·Cache Tokens / 费用 / 中位耗时 / 工具调用 / 异常）与不完整目录排除，`--aggregate` 输出与 Markdown 同源的 JSON；方案、指标口径与结果模板见 `docs/eval-baselines/harbor-harness-comparison.md`。**真实多 Harness 横向批次未执行。**
+- **P3-5 Computer Use 离线基准与屏幕注入验收（`d6e7c6b`、`c357fcc`，merge `7eff8f3`）**：`SimDesktop` 离线确定性环境运行 OSWorld-lite 12 题，单步计划 12/12（74 轮）对比复合动作 12/12（24 轮，轮次 -67.57%），Smoke 4/4；屏幕提示词注入对抗 5 载荷 × 5 入口 25/25 安全封装、12/12 诱导动作被拒（11/11 走污点升级）；报告见 `docs/eval-baselines/computer-use-v1.1.0.md`，任务定义见 `computer-use-osworld-lite.json`。**仅为离线模拟结果：未执行真机 GUI、真实模型调用与官方 OSWorld 跑分。**
+
+### 发布准备与文档（P3-4）
+
+- 新增 `docs/eval-baselines/README.md` 基线索引；在 `docs/roadmap-v1.1-plan.md` 追加第七节实施状态与验收附录；同步 `docs/eval.md`、`docs/eval-baselines/harbor-upstream-pr.md` 与 `docs/eval-baselines/terminal-bench-2.0-v1.0.0-roadmap.md`；登记并行产出的 `docs/eval-baselines/v1.1.0-offline-verification.md` 路径（若合并时尚未落地则标记待补）。
+- **明确未做**：未改 `cmd/forge` 版本号；未创建 `v1.1.0` tag 或全平台发版包；未向 `harbor-framework/harbor` 提交上游 PR；未运行真实 Harbor L1-27 / L2-89、Multi-SWE 复测、InjecAgent 复跑、同模型横向批次与真机 Computer Use。具体剩余步骤见 `docs/roadmap-v1.1-plan.md` 第 7.3 节。
+
 ## [Unreleased] — 2026-12-16
 
 ### 评测（Harbor P2 能力与离线回归）

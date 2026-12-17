@@ -173,4 +173,12 @@ go test ./internal/eval -count=1
 
 1. 启动 Docker Desktop 并设置 `OPENAI_API_KEY`（及 `OPENAI_BASE_URL`）后，运行 `eval_l1_errorset.py --select 12` 验证 P0/P1 合入后的 12 题抽样挽回率，随后跑完整 27 题错题集；
 2. 用真实 Harbor 批次检验 `trajectory.json` 合规性与 `harbor view jobs` 回放，随后执行 `harbor-index` 同模型横向对比与全量 89 题 L2 发版基线；
-3. 若使用 OpenAI 兼容 / DeepSeek 协议统计费用降幅，按需在 `stream_openai.go` 补齐 `prompt_tokens_details.cached_tokens` 解析，并根据 L1 聚类结果把新暴露的 Harness 卡点沉淀为 `internal/eval` 离线守卫。
+3. ~~若使用 OpenAI 兼容 / DeepSeek 协议统计费用降幅，按需在 `stream_openai.go` 补齐 `prompt_tokens_details.cached_tokens` 解析~~（2026-12-18 已由 v1.1 P1-5 `b7e70c2` 落地：OpenAI/DeepSeek 缓存统计与 `reasoning_content` 已解析，见 6.4），并根据 L1 聚类结果把新暴露的 Harness 卡点沉淀为 `internal/eval` 离线守卫。
+
+### 6.4 v1.1 工程演进与状态更新（2026-12-18，`a9753cb..main`）
+
+v1.1 路线图（[../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md)）在 `a9753cb..main` 完成了 19 个交付项（P1-1..P1-8、P2-1..P2-6、P3-1..P3-5）中的全部离线工程实现，并新增独立验收、多模态、Computer Use 与横向对比能力。对照本文档第六节：
+
+- **已补齐**：OpenAI/DeepSeek `cached_tokens` + `reasoning_content` 解析与回传、系统提示日期冻结与双协议前缀稳定（P1-5，`b7e70c2`/`c919623`）；回合内观测折叠与阶段感知收敛守卫（P1-1/P1-2）；`task_output` 自适应长等待与 headless 持久化 Shell（P1-3）；`tool_profile` 裁剪（P1-4）；Tool Image Sidecar 与图像滑动窗（P1-7）；独立上下文 Verifier（P2-3）；超限检查点交接与 Synth ADR（P2-4）；`repo_map` v2 / `batch_read` / 参数自愈（P2-1/P2-2）；UI 控件树与 Goja 复合动作（P2-6）；评测去噪 `infra_verifier_error`、版本/提交门禁、Multi-SWE L1 40 题子集（P1-6）；离线守卫与垂直 Skill（P2-5）；横向对比离线套件（P3-1）；Computer Use 离线 OSWorld-lite 基线（P3-5，仅离线模拟）。
+- **仍未执行（live-blocked）**：真实 Docker Harbor L1-27 / L2-89 批次（P3-2/P3-3）、Multi-SWE 真实复测、InjecAgent/安全复跑、真实多 Harness 横向批次、真机 Computer Use 与官方 OSWorld 跑分、上游 Harbor PR（P3-4）。对外成绩仍为 v1.0.0 基线（62/89 = 69.7%）。
+- **发版状态**：v1.1.0 未发版、未 bump `cmd/forge` 版本号、未打 tag、未产出发布包。逐项证据、状态表与剩余步骤见 [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) 第七节；基线产物索引见 [README.md](README.md)；离线验证汇总见 [v1.1.0-offline-verification.md](v1.1.0-offline-verification.md)（并行任务产出，合并时待确认）。
