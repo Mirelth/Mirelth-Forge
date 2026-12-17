@@ -115,6 +115,64 @@ func TestGovernToolOutputKeepsTailError(t *testing.T) {
 	}
 }
 
+func TestEnsureSavedReusesVerifiedInlineIDAndSavesNew(t *testing.T) {
+	store := NewOutputStore(t.TempDir())
+	if got := InlineOutputID("plain output"); got != "" {
+		t.Fatalf("InlineOutputID on plain text = %q, want empty", got)
+	}
+	// Incidental id="out-..." literals in arbitrary output are not markers.
+	literal := `{"node": "out-999"}` + ` id="out-999"` + `
+full output body with literal out-999`
+	if got := InlineOutputID(literal); got != "" {
+		t.Fatalf("InlineOutputID on literal id text = %q, want empty", got)
+	}
+	id := store.EnsureSaved("bash", literal)
+	if id == "" || id == "out-999" || id != "out-1" {
+		t.Fatalf("EnsureSaved literal output id = %q, want fresh out-1", id)
+	}
+	page, err := store.Read(id, 1, 10, "")
+	if err != nil || !strings.Contains(page, "full output body with literal out-999") {
+		t.Fatalf("saved literal output not readable: err=%v page=%q", err, page)
+	}
+	// A governance marker referencing an id that is not in this store must not
+	// be reused; the text is spilled under a fresh id instead.
+	foreign := `[提示：完整输出已落盘 id="out-7"]`
+	if got := InlineOutputID(foreign); got != "out-7" {
+		t.Fatalf("InlineOutputID(foreign marker) = %q, want out-7", got)
+	}
+	fresh := store.EnsureSaved("bash", foreign)
+	if fresh == "out-7" || fresh == "" || fresh == id {
+		t.Fatalf("EnsureSaved foreign marker id = %q, want fresh id", fresh)
+	}
+	if page, err := store.Read(fresh, 1, 10, ""); err != nil || !strings.Contains(page, foreign) {
+		t.Fatalf("foreign marker text not readable: err=%v page=%q", err, page)
+	}
+	// A governance marker referencing an id present in this store is reused.
+	before := len(store.SnapshotFiles())
+	realSpill := `[提示：完整输出已落盘 id="` + id + `"；可调用 read_tool_output(id="` + id + `")]`
+	if got := store.EnsureSaved("bash", realSpill); got != id {
+		t.Fatalf("EnsureSaved existing marker id = %q, want %q", got, id)
+	}
+	if got := InlineOutputID(`read_tool_output(id="` + id + `", offset=1, limit=200)`); got != id {
+		t.Fatalf("InlineOutputID read_tool_output marker = %q, want %q", got, id)
+	}
+	if got := InlineOutputID(`完整输出已落盘 id=` + id + `]`); got != id {
+		t.Fatalf("InlineOutputID unquoted spill marker = %q, want %q", got, id)
+	}
+	if after := len(store.SnapshotFiles()); after != before {
+		t.Fatalf("EnsureSaved spilled again for existing id: files %d -> %d", before, after)
+	}
+	// Repeated Save of identical content deduplicates to the existing id.
+	if again, _, err := store.Save("other", literal); err != nil || again != id {
+		t.Fatalf("Save dedupe = (%q, %v), want %q", again, err, id)
+	}
+	// A nil store never returns an inline marker id.
+	var nilStore *OutputStore
+	if got := nilStore.EnsureSaved("bash", foreign); got != "" {
+		t.Fatalf("nil store EnsureSaved = %q, want empty", got)
+	}
+}
+
 func bigBashOutputCommand() string {
 	const padding = "0123456789012345678901234567890123456789"
 	switch currentShell().Kind {

@@ -135,6 +135,8 @@ func (e *Engine) promptGuardState(maxTurns int) *promptGuardState {
 	} else {
 		e.promptGuard.setMaxTurns(maxTurns)
 	}
+	e.promptGuard.setOutputStore(e.Outputs)
+	e.promptGuard.setCwd(e.Cfg.Cwd)
 	return e.promptGuard
 }
 
@@ -174,8 +176,9 @@ func (e *Engine) RebuildAgent() error {
 		// this turn are advertised on the very next model request.
 		agentProvider = &dynamicToolProvider{Provider: e.Provider, refresh: e.currentToolDefinitions}
 	}
-	// Budget-awareness and doom-loop reminders are injected at request time so
-	// the static system prompt prefix stays byte-stable for prompt caching.
+	// Budget-awareness, phase convergence, observation masking and doom-loop
+	// reminders are applied at request time so the static system prompt prefix
+	// stays byte-stable for prompt caching.
 	agentProvider = &promptGuardProvider{Provider: agentProvider, state: e.promptGuardState(e.Cfg.MaxTurns)}
 	agent, err := synth.NewAgent("forge", sysPrompt, agentProvider, opts...)
 	if err != nil {

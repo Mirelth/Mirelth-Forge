@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,10 +30,11 @@ const (
 // OutputStore persists oversized tool outputs under <dataDir>/tool-outputs/
 // so agents never lose full build/test logs while keeping context windows compact.
 type OutputStore struct {
-	mu    sync.Mutex
-	dir   string
-	seq   int
-	files map[string]string
+	mu     sync.Mutex
+	dir    string
+	seq    int
+	files  map[string]string
+	hashes map[string]string
 }
 
 func NewOutputStore(dataDir string) *OutputStore {
@@ -40,8 +43,9 @@ func NewOutputStore(dataDir string) *OutputStore {
 		dir = filepath.Join(dataDir, "tool-outputs")
 	}
 	return &OutputStore{
-		dir:   dir,
-		files: map[string]string{},
+		dir:    dir,
+		files:  map[string]string{},
+		hashes: map[string]string{},
 	}
 }
 
@@ -82,11 +86,74 @@ func (s *OutputStore) RestoreFiles(files map[string]string) {
 	}
 }
 
+var (
+	inlineSpillIDRe = regexp.MustCompile(`完整输出已落盘\s*id=(?:"(out-[A-Za-z0-9_-]+)"|(out-[A-Za-z0-9_-]+))`)
+	inlineReadIDRe  = regexp.MustCompile(`read_tool_output\(\s*id=(?:"(out-[A-Za-z0-9_-]+)"|(out-[A-Za-z0-9_-]+))`)
+)
+
+// InlineOutputID returns the OutputStore id referenced by an actual
+// governance marker (完整输出已落盘 id=... or read_tool_output(id=...)),
+// ignoring incidental id="out-..." literals in arbitrary tool output.
+func InlineOutputID(text string) string {
+	for _, re := range []*regexp.Regexp{inlineSpillIDRe, inlineReadIDRe} {
+		if m := re.FindStringSubmatch(text); len(m) == 3 {
+			if m[1] != "" {
+				return m[1]
+			}
+			if m[2] != "" {
+				return m[2]
+			}
+		}
+	}
+	return ""
+}
+
+// EnsureSaved returns the id already embedded in text when that id exists in
+// this store, or stores text and returns the newly assigned id. It returns ""
+// for a nil store or a failed write.
+func (s *OutputStore) EnsureSaved(toolName, text string) string {
+	if s == nil {
+		return ""
+	}
+	if id := InlineOutputID(text); id != "" {
+		s.mu.Lock()
+		path := s.files[id]
+		s.mu.Unlock()
+		if path != "" {
+			if _, err := os.Stat(path); err == nil {
+				return id
+			}
+		}
+	}
+	id, _, err := s.Save(toolName, text)
+	if err != nil {
+		return ""
+	}
+	return id
+}
+
 func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 	if s == nil {
 		return "", len(fullText), fmt.Errorf("未启用工具输出存储")
 	}
+	sanitized, _ := security.RedactSecrets(fullText)
+	sum := sha256.Sum256([]byte(sanitized))
+	hashKey := hex.EncodeToString(sum[:])
+
 	s.mu.Lock()
+	if s.hashes == nil {
+		s.hashes = map[string]string{}
+	}
+	if existing := s.hashes[hashKey]; existing != "" {
+		path := s.files[existing]
+		s.mu.Unlock()
+		if path != "" {
+			if _, err := os.Stat(path); err == nil {
+				return existing, len(sanitized), nil
+			}
+		}
+		s.mu.Lock()
+	}
 	s.seq++
 	id := fmt.Sprintf("out-%d", s.seq)
 	dir := s.dir
@@ -96,7 +163,7 @@ func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 	s.mu.Unlock()
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", len(fullText), err
+		return "", len(sanitized), err
 	}
 	safeName := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -105,12 +172,12 @@ func (s *OutputStore) Save(toolName, fullText string) (string, int, error) {
 		return '_'
 	}, toolName)
 	dst := filepath.Join(dir, fmt.Sprintf("%s-%s.log", id, safeName))
-	sanitized, _ := security.RedactSecrets(fullText)
 	if err := os.WriteFile(dst, []byte(sanitized), 0o600); err != nil {
 		return "", len(sanitized), err
 	}
 	s.mu.Lock()
 	s.files[id] = dst
+	s.hashes[hashKey] = id
 	s.mu.Unlock()
 	return id, len(sanitized), nil
 }

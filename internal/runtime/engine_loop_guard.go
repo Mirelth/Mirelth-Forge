@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -32,19 +33,50 @@ const (
 // for one reasoning round, or provider retries) reuse the previous result so
 // message prefixes stay byte-stable and provider fingerprints still match.
 type promptGuardState struct {
-	mu         sync.Mutex
-	maxTurns   int
-	rounds     int
-	lastKey    string
-	lastOut    []synth.ChatMessage
-	budgetSent bool
-	loopSig    string
+	mu               sync.Mutex
+	maxTurns         int
+	rounds           int
+	lastKey          string
+	lastOut          []synth.ChatMessage
+	budgetSent       bool
+	loopSig          string
+	cwd              string
+	obsOutputs       *tools.OutputStore
+	obsCfg           obsMaskConfig
+	obsNextAdvance   int
+	obsMaskWatermark int
+	obsMaskCache     map[string]string
+	obsMaskIDs       map[string]string
+
+	hasMutatingCall        bool
+	readOnlyStreak         int
+	editsCount             int
+	hasVerifyAfterLastEdit bool
+	editCheckpointSent     bool
 }
 
 func newPromptGuardState(maxTurns int) *promptGuardState {
-	s := &promptGuardState{}
+	s := &promptGuardState{obsCfg: obsMaskConfigFromEnv(), obsMaskCache: map[string]string{}, obsMaskIDs: map[string]string{}}
 	s.setMaxTurns(maxTurns)
 	return s
+}
+
+func (s *promptGuardState) setOutputStore(store *tools.OutputStore) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.obsOutputs = store
+	s.mu.Unlock()
+}
+
+func (s *promptGuardState) setCwd(cwd string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cwd = cwd
+	s.mu.Unlock()
 }
 
 func (s *promptGuardState) setMaxTurns(maxTurns int) {
@@ -75,6 +107,16 @@ func (s *promptGuardState) reset(maxTurns int) {
 	s.lastOut = nil
 	s.budgetSent = false
 	s.loopSig = ""
+	s.obsCfg = obsMaskConfigFromEnv()
+	s.obsNextAdvance = 0
+	s.obsMaskWatermark = 0
+	s.obsMaskCache = map[string]string{}
+	s.obsMaskIDs = map[string]string{}
+	s.hasMutatingCall = false
+	s.readOnlyStreak = 0
+	s.editsCount = 0
+	s.hasVerifyAfterLastEdit = false
+	s.editCheckpointSent = false
 	s.mu.Unlock()
 }
 
@@ -91,12 +133,35 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 	s.lastKey = key
 	s.rounds++
 
-	remaining := s.maxTurns - s.rounds + 1
+	prog := scanGuardProgress(messages, s.cwd)
+	s.hasMutatingCall = prog.hasMutatingCall
+	s.readOnlyStreak = prog.readOnlyStreak
+	s.editsCount = prog.editsCount
+	s.hasVerifyAfterLastEdit = prog.hasVerifyAfterEdit
+
+	projected := s.projectObsMasked(messages, prog)
+
 	var notes []string
-	if !s.budgetSent && remaining > 0 && remaining*100 <= s.maxTurns*softWrapRemainingPct {
-		s.budgetSent = true
-		notes = append(notes, fmt.Sprintf("%s\n轮次预算即将耗尽（剩余约 %d 轮，共 %d 轮）。请立即停止发散探索与重复试错：优先完成当前最关键修改，运行最终验证，并尽快输出完整结论。\n%s",
-			budgetReminderTag, remaining, s.maxTurns, budgetReminderTag))
+	if !s.editCheckpointSent && !prog.hasMutatingCall && prog.editsCount == 0 && prog.hasAnyToolCall {
+		timeTrigger := s.maxTurns > 0 && s.rounds*2 >= s.maxTurns
+		streakTrigger := prog.readOnlyStreak >= editCheckpointReadOnlyStreak
+		if timeTrigger || streakTrigger {
+			s.editCheckpointSent = true
+			notes = append(notes, fmt.Sprintf("%s\n已使用 %d/%d 轮且连续 %d 轮仅做只读探索，尚未产生任何文件修改。请立即收敛：先落盘最小可验证补丁（write_file/edit_file/apply_patch），再运行与改动直接相关的定向测试，避免继续无边界只读探索。\n%s",
+				editCheckpointTag, s.rounds, s.maxTurns, prog.readOnlyStreak, editCheckpointTag))
+		}
+	}
+	if prog.editsCount > 0 && !prog.hasVerifyAfterEdit {
+		notes = append(notes, fmt.Sprintf("%s\n已完成 %d 次修改但尚未在最近一次修改后运行验证。结束前请先运行针对改动文件的定向测试或构建命令（如 go test / pytest / 编译检查），确认结果后再给出最终结论。\n%s",
+			verifyBeforeFinishTag, prog.editsCount, verifyBeforeFinishTag))
+	}
+	if !s.budgetSent && s.maxTurns > 0 {
+		remaining := s.maxTurns - s.rounds + 1
+		if remaining > 0 && remaining*100 <= s.maxTurns*softWrapRemainingPct {
+			s.budgetSent = true
+			notes = append(notes, fmt.Sprintf("%s\n轮次预算即将耗尽（剩余约 %d 轮，共 %d 轮）。请立即停止发散探索与重复试错：优先完成当前最关键修改，运行最终验证，并尽快输出完整结论。\n%s",
+				budgetReminderTag, remaining, s.maxTurns, budgetReminderTag))
+		}
 	}
 	if sig, detail := detectDoomLoop(messages); sig != "" {
 		if sig != s.loopSig {
@@ -108,8 +173,8 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 		s.loopSig = ""
 	}
 
-	out := make([]synth.ChatMessage, 0, len(messages)+len(notes))
-	out = append(out, messages...)
+	out := make([]synth.ChatMessage, 0, len(projected)+len(notes))
+	out = append(out, projected...)
 	for _, note := range notes {
 		// Append at the tail so the existing system prompt and conversation
 		// prefix stay byte-identical for prompt caching.
