@@ -156,7 +156,7 @@ func isUntrustedSourceTool(name string) bool {
 // polling, so the accumulated duplicate-call guard never blocks or hints them.
 func isLiveObservationTool(name string) bool {
 	switch name {
-	case "task_output", "computer_screenshot", "computer_windows",
+	case "task_output", "computer_screenshot", "computer_windows", "computer_ui_tree",
 		"browser_screenshot", "browser_observe", "diagnostics":
 		return true
 	}
@@ -181,6 +181,7 @@ func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bo
 	}
 	switch name {
 	case "computer_click", "computer_type", "computer_key", "computer_drag", "computer_focus",
+		"computer_act", "computer_program",
 		"browser_click", "browser_type", "browser_program":
 		return true
 	}

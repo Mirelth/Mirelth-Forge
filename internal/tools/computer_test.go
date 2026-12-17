@@ -26,10 +26,22 @@ type fakeComputerBackend struct {
 	lastText   string
 	lastRegion *computeruse.Rect
 	focused    string
+	uiControls []computeruse.Control
 }
 
 func (f *fakeComputerBackend) Name() string    { return "fake" }
 func (f *fakeComputerBackend) Available() bool { return true }
+
+func (f *fakeComputerBackend) UITree(context.Context, int) ([]computeruse.Control, error) {
+	if f.uiControls != nil {
+		return f.uiControls, nil
+	}
+	return []computeruse.Control{
+		{Role: "button", Text: "Submit", X: 60, Y: 50, Width: 40, Height: 20, Focused: true},
+		{Role: "edit", Text: "Search", Value: "hello", X: 120, Y: 40, Width: 80, Height: 24},
+		{Role: "button", Text: "Disabled", X: 200, Y: 40, Width: 60, Height: 24, Disabled: true},
+	}, nil
+}
 
 func (f *fakeComputerBackend) ScreenSize(context.Context) (int, int, float64, error) {
 	return f.width, f.height, f.scale, nil

@@ -43,6 +43,9 @@ func newBrowserTools(cfg *config.Config, guard *Guard) []*simpleTool {
 	if guard == nil || guard.Browser == nil {
 		return nil
 	}
+	// The config is authoritative: opt-in loopback navigation only when the
+	// user explicitly enabled --browser-allow-loopback / config.
+	guard.Browser.SetAllowLoopback(cfg != nil && cfg.BrowserAllowLoopback)
 	return newBrowserToolsWithDriverGuard(cfg, guard.Browser, guard)
 }
 
@@ -53,7 +56,7 @@ func newBrowserToolsWithDriver(cfg *config.Config, drv browserDriver) []*simpleT
 func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard *Guard) []*simpleTool {
 	open := &simpleTool{
 		name:     "browser_open",
-		desc:     "用无头浏览器打开公网 http/https 页面，返回标题与可见文本（内网/回环地址一律拦截）。",
+		desc:     "用无头浏览器打开公网 http/https 页面，返回标题与可见文本（内网/云元数据/回环地址默认拦截；回环 localhost/127.0.0.1/::1 仅在显式启用 --browser-allow-loopback 后允许本地 Web 自验，私有网段与 169.254.169.254 永不解禁）。",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -67,6 +70,10 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 			rawURL, _ := strArg(args, "url")
 			if strings.TrimSpace(rawURL) == "" {
 				return synth.NewToolErrorResult("缺少 url 参数"), nil
+			}
+			allowLoopback := cfg != nil && cfg.BrowserAllowLoopback
+			if err := browser.CheckOpenURL(rawURL, allowLoopback); err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			text, err := drv.Open(ctx, rawURL, intArg(args, "max_chars", 12000))
 			if err != nil {

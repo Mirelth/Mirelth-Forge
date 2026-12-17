@@ -165,6 +165,20 @@ func (b *windowsBackend) Scroll(ctx context.Context, x, y, dx, dy int) error {
 	return err
 }
 
+func (b *windowsBackend) UITree(ctx context.Context, maxControls int) ([]Control, error) {
+	if maxControls <= 0 {
+		maxControls = DefaultUITreeMaxControls
+	}
+	if maxControls > MaxUITreeMaxControls {
+		maxControls = MaxUITreeMaxControls
+	}
+	resp, err := b.call(ctx, map[string]any{"op": "ui_tree", "max": maxControls})
+	if err != nil {
+		return nil, err
+	}
+	return parseUITreeRows(jsonString(resp, "lines"), maxControls), nil
+}
+
 // ---- long-lived PowerShell helper ----
 
 type psHelper struct {
@@ -373,6 +387,7 @@ public static class Desktop {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
     [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
@@ -517,6 +532,72 @@ while ($true) {
             'key' {
                 [System.Windows.Forms.SendKeys]::SendWait([string]$r.send)
                 Send-Result @{ ok = $true }
+            }
+            'ui_tree' {
+                $lines = New-Object System.Collections.Generic.List[string]
+                $max = 120
+                if ($null -ne $r.max -and [int]$r.max -gt 0) { $max = [int]$r.max }
+                if ($max -gt 400) { $max = 400 }
+                $tab = [string][char]9
+                $cleanField = {
+                    param($s)
+                    if ($null -eq $s) { return '' }
+                    return (([string]$s) -replace '[\t\r\n]+', ' ').Trim()
+                }
+                $failed = $null
+                try {
+                    Add-Type -AssemblyName UIAutomationClient
+                    Add-Type -AssemblyName UIAutomationTypes
+                    $hwnd = [Desktop]::GetForegroundWindow()
+                    if ($hwnd -eq [IntPtr]::Zero) { throw 'no foreground window' }
+                    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                    if ($null -eq $root) { throw 'cannot read foreground window UIAutomation root' }
+                    $interactive = @('Button','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','ListItem','MenuItem','TabItem','Slider','Spinner','TreeItem','SplitButton','DataItem','Menu','List','Tree','Tab','MenuBar')
+                    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                    $scanned = 0
+                    foreach ($el in $all) {
+                        if ($lines.Count -ge $max -or $scanned -ge 3000) { break }
+                        $scanned++
+                        try {
+                            $cur = $el.Current
+                            $ct = $cur.ControlType.ProgrammaticName
+                            if ($null -eq $ct) { continue }
+                            $typeName = $ct -replace '^ControlType\.', ''
+                            $role = $typeName.ToLower()
+                            $focused = [bool]$cur.HasKeyboardFocus
+                            if (-not $focused -and -not ($interactive -contains $typeName)) { continue }
+                            if ([bool]$cur.IsOffscreen -and -not $focused) { continue }
+                            $rect = $cur.BoundingRectangle
+                            $w = [int]$rect.Width
+                            $h = [int]$rect.Height
+                            if ($w -le 0 -or $h -le 0) { continue }
+                            $text = & $cleanField $cur.Name
+                            $val = ''
+                            try {
+                                if ([bool]$cur.IsPassword) {
+                                    $val = '[REDACTED]'
+                                } else {
+                                    $vp = $null
+                                    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                                        $val = & $cleanField $vp.Current.Value
+                                    }
+                                }
+                            } catch {}
+                            $flags = @()
+                            if ($focused) { $flags += 'focused' }
+                            if (-not [bool]$cur.IsEnabled) { $flags += 'disabled' }
+                            $row = @($role, $text, $val, [string]([int]$rect.X), [string]([int]$rect.Y), [string]$w, [string]$h, ($flags -join ','))
+                            $lines.Add(($row -join $tab))
+                        } catch {}
+                    }
+                } catch {
+                    $failed = $_.Exception.Message
+                }
+                if ($null -ne $failed) {
+                    Send-Result @{ ok = $false; error = $failed }
+                } else {
+                    Send-Result @{ ok = $true; lines = [string]::Join([string][char]10, $lines) }
+                }
             }
             default {
                 Send-Result @{ ok = $false; error = "unknown op: $($r.op)" }

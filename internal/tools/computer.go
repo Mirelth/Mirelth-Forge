@@ -19,6 +19,7 @@ var computerToolOps = map[string]string{
 	"computer_screenshot": "截屏",
 	"computer_displays":   "列出显示器",
 	"computer_windows":    "列出窗口",
+	"computer_ui_tree":    "读取 UI 控件树",
 	"computer_focus":      "聚焦窗口",
 	"computer_move":       "移动鼠标",
 	"computer_click":      "鼠标点击",
@@ -26,6 +27,8 @@ var computerToolOps = map[string]string{
 	"computer_type":       "键盘输入文本",
 	"computer_key":        "发送快捷键",
 	"computer_scroll":     "滚轮滚动",
+	"computer_act":        "执行复合桌面动作",
+	"computer_program":    "运行桌面自动化程序",
 }
 
 // computerToolClass maps tools to --computer-use-scope levels.
@@ -33,6 +36,7 @@ var computerToolClass = map[string]string{
 	"computer_screenshot": "capture",
 	"computer_displays":   "capture",
 	"computer_windows":    "capture",
+	"computer_ui_tree":    "capture",
 	"computer_focus":      "mouse",
 	"computer_move":       "mouse",
 	"computer_click":      "mouse",
@@ -40,6 +44,8 @@ var computerToolClass = map[string]string{
 	"computer_scroll":     "mouse",
 	"computer_type":       "keyboard",
 	"computer_key":        "keyboard",
+	"computer_act":        "keyboard",
+	"computer_program":    "keyboard",
 }
 
 // computerScopeAllows reports whether a tool class is enabled by the scope.
@@ -66,6 +72,7 @@ func newComputerTools(session *computeruse.Session, guard *Guard) []*simpleTool 
 		newComputerScreenshotTool(session, guard),
 		newComputerDisplaysTool(session),
 		newComputerWindowsTool(session, guard),
+		newComputerUITreeTool(session, guard),
 		newComputerFocusTool(session),
 		newComputerMoveTool(session),
 		newComputerClickTool(session),
@@ -73,6 +80,8 @@ func newComputerTools(session *computeruse.Session, guard *Guard) []*simpleTool 
 		newComputerTypeTool(session),
 		newComputerKeyTool(session),
 		newComputerScrollTool(session),
+		newComputerActTool(session, guard),
+		newComputerProgramTool(session, guard),
 	}
 }
 
@@ -155,46 +164,53 @@ func newComputerScreenshotTool(session *computeruse.Session, guard *Guard) *simp
 			// Vision main models receive the screenshot directly through the
 			// P1-7 Tool Image Sidecar bridge; non-vision models fall back to
 			// AnalyzeImage. An explicit analyze=true still requests text analysis.
-			visionMain := toolVisionMain(guard)
-			explicitAnalyze, hasAnalyzeArg := args["analyze"].(bool)
-			attach := visionMain
-			analyze := false
-			if hasAnalyzeArg {
-				analyze = explicitAnalyze
-				if explicitAnalyze {
-					attach = false
-				}
-			} else {
-				analyze = !visionMain && guard != nil && guard.AnalyzeImage != nil
-			}
-			if attach {
-				ref, marker, aerr := attachToolImageFile(guard, "computer_screenshot", shot.Path)
-				if aerr == nil {
-					fmt.Fprintf(&sb, "\n[图像已附带] %dx%d px，由视觉主模型直接读取。", ref.Width, ref.Height)
-					sb.WriteString("\n" + marker)
-				} else {
-					sb.WriteString("\n\n[图像附件生成失败] " + aerr.Error())
-					if guard != nil && guard.AnalyzeImage != nil && !hasAnalyzeArg {
-						analyze = true
-					}
-				}
-			}
-			if analyze {
-				if guard == nil || guard.AnalyzeImage == nil {
-					sb.WriteString("\n\n[视觉分析不可用] 当前服务商未启用多模态视觉模型；可改为让用户查看截图路径。")
-				} else {
-					question, _ := strArg(args, "question")
-					analysis, aerr := guard.AnalyzeImage(ctx, shot.Path, question)
-					if aerr != nil {
-						sb.WriteString("\n\n[视觉分析失败] " + aerr.Error())
-					} else {
-						sb.WriteString("\n\n[视觉分析]\n" + security.WrapUntrustedData("computer_screenshot", analysis))
-					}
-				}
-			}
+			appendComputerScreenshotAnalysis(ctx, &sb, guard, shot, args)
 			sb.WriteString("\n" + computerToolHint)
 			return synth.NewToolResult(sb.String()), nil
 		},
+	}
+}
+
+// appendComputerScreenshotAnalysis appends the P1-7 image sidecar attachment
+// and/or AnalyzeImage fallback to a screenshot result. It is shared by
+// computer_screenshot and the final screenshot of computer_act.
+func appendComputerScreenshotAnalysis(ctx context.Context, sb *strings.Builder, guard *Guard, shot *computeruse.Screenshot, args map[string]any) {
+	visionMain := toolVisionMain(guard)
+	explicitAnalyze, hasAnalyzeArg := args["analyze"].(bool)
+	attach := visionMain
+	analyze := false
+	if hasAnalyzeArg {
+		analyze = explicitAnalyze
+		if explicitAnalyze {
+			attach = false
+		}
+	} else {
+		analyze = !visionMain && guard != nil && guard.AnalyzeImage != nil
+	}
+	if attach {
+		ref, marker, aerr := attachToolImageFile(guard, "computer_screenshot", shot.Path)
+		if aerr == nil {
+			fmt.Fprintf(sb, "\n[图像已附带] %dx%d px，由视觉主模型直接读取。", ref.Width, ref.Height)
+			sb.WriteString("\n" + marker)
+		} else {
+			sb.WriteString("\n\n[图像附件生成失败] " + aerr.Error())
+			if guard != nil && guard.AnalyzeImage != nil && !hasAnalyzeArg {
+				analyze = true
+			}
+		}
+	}
+	if analyze {
+		if guard == nil || guard.AnalyzeImage == nil {
+			sb.WriteString("\n\n[视觉分析不可用] 当前服务商未启用多模态视觉模型；可改为让用户查看截图路径。")
+		} else {
+			question, _ := strArg(args, "question")
+			analysis, aerr := guard.AnalyzeImage(ctx, shot.Path, question)
+			if aerr != nil {
+				sb.WriteString("\n\n[视觉分析失败] " + aerr.Error())
+			} else {
+				sb.WriteString("\n\n[视觉分析]\n" + security.WrapUntrustedData("computer_screenshot", analysis))
+			}
+		}
 	}
 }
 

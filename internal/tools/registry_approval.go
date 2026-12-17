@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/computeruse"
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/diff"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -235,6 +236,17 @@ func auditTarget(name string, args map[string]any) string {
 	case "computer_windows":
 		filter, _ := strArg(args, "filter")
 		raw = "list windows " + strings.TrimSpace(filter)
+	case "computer_ui_tree":
+		raw = fmt.Sprintf("ui tree max=%d", intArg(args, "max", computeruse.DefaultUITreeMaxControls))
+	case "computer_act":
+		if steps, ok := args["steps"].([]any); ok {
+			raw = fmt.Sprintf("composite %d steps", len(steps))
+		} else {
+			raw = "composite"
+		}
+	case "computer_program":
+		code, _ := strArg(args, "code")
+		raw = fmt.Sprintf("[program %d chars]", utf8.RuneCountInString(code))
 	case "computer_focus":
 		raw, _ = strArg(args, "window")
 	case "computer_key":

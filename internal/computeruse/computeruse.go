@@ -122,6 +122,9 @@ type Backend interface {
 	// Scroll scrolls by amount wheel steps; positive dy scrolls up, positive dx
 	// scrolls right. Pass NoCoord for x/y to keep the current pointer position.
 	Scroll(ctx context.Context, x, y, dx, dy int) error
+	// UITree enumerates interactive controls of the focused window in absolute
+	// virtual-screen pixel coordinates (at most maxControls rows).
+	UITree(ctx context.Context, maxControls int) ([]Control, error)
 }
 
 // Session serializes desktop actions and converts screenshot coordinates into
@@ -405,6 +408,30 @@ func (s *Session) Scroll(ctx context.Context, x, y, dx, dy int) error {
 		nx, ny = s.toNativeLocked(ctx, x, y)
 	}
 	return s.backend.Scroll(ctx, nx, ny, dx, dy)
+}
+
+// UITree enumerates interactive controls of the focused window. Coordinates
+// are control centers in absolute virtual-screen screenshot pixels.
+func (s *Session) UITree(ctx context.Context, maxControls int) ([]Control, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.Available() {
+		return nil, ErrUnavailable
+	}
+	if maxControls <= 0 {
+		maxControls = DefaultUITreeMaxControls
+	}
+	if maxControls > MaxUITreeMaxControls {
+		maxControls = MaxUITreeMaxControls
+	}
+	controls, err := s.backend.UITree(ctx, maxControls)
+	if err != nil {
+		return nil, err
+	}
+	if len(controls) > maxControls {
+		controls = controls[:maxControls]
+	}
+	return controls, nil
 }
 
 func (s *Session) ensureScaleLocked(ctx context.Context) float64 {

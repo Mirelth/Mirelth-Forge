@@ -5,6 +5,7 @@ package computeruse
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os/exec"
@@ -332,6 +333,119 @@ func (b *darwinBackend) Scroll(ctx context.Context, x, y, dx, dy int) error {
 	}
 	return nil
 }
+
+// UITree reads the frontmost window's accessibility tree through JXA
+// (osascript -l JavaScript, no CGO and no third-party tool needed). JXA
+// positions are in logical points, so they are scaled to screenshot pixels.
+func (b *darwinBackend) UITree(ctx context.Context, maxControls int) ([]Control, error) {
+	if maxControls <= 0 {
+		maxControls = DefaultUITreeMaxControls
+	}
+	if maxControls > MaxUITreeMaxControls {
+		maxControls = MaxUITreeMaxControls
+	}
+	script := fmt.Sprintf(darwinUITreeScript, maxControls)
+	out, err := runDarwinCmd(ctx, nil, "osascript", "-l", "JavaScript", "-e", script)
+	if err != nil {
+		return nil, fmt.Errorf("读取 macOS AX 控件树失败：%w", err)
+	}
+	var resp struct {
+		OK    bool   `json:"ok"`
+		Lines string `json:"lines"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &resp); err != nil {
+		return nil, fmt.Errorf("解析 macOS AX 控件树响应失败：%w", err)
+	}
+	if !resp.OK {
+		return nil, fmt.Errorf("读取 macOS AX 控件树失败：%s", resp.Error)
+	}
+	controls := parseUITreeRows(resp.Lines, maxControls)
+	if scale := b.detectScale(ctx); scale > 0 && scale != 1 {
+		for i := range controls {
+			controls[i].X = int(math.Round(float64(controls[i].X) * scale))
+			controls[i].Y = int(math.Round(float64(controls[i].Y) * scale))
+			controls[i].Width = int(math.Round(float64(controls[i].Width) * scale))
+			controls[i].Height = int(math.Round(float64(controls[i].Height) * scale))
+		}
+	}
+	return controls, nil
+}
+
+const darwinUITreeScript = `(function () {
+  var max = %d;
+  var lines = [];
+  var visited = 0;
+  var interactive = {
+    AXButton: 1, AXTextField: 1, AXTextArea: 1, AXSecureTextField: 1, AXSearchField: 1,
+    AXCheckBox: 1, AXRadioButton: 1, AXPopUpButton: 1, AXMenuButton: 1, AXMenuItem: 1,
+    AXLink: 1, AXSlider: 1, AXIncrementor: 1, AXComboBox: 1, AXDisclosureTriangle: 1
+  };
+  var roleMap = {
+    AXButton: 'button', AXTextField: 'edit', AXTextArea: 'edit', AXSecureTextField: 'edit',
+    AXSearchField: 'edit', AXCheckBox: 'checkbox', AXRadioButton: 'radiobutton',
+    AXPopUpButton: 'combobox', AXMenuButton: 'menuitem', AXMenuItem: 'menuitem',
+    AXLink: 'hyperlink', AXSlider: 'slider', AXIncrementor: 'spinner',
+    AXComboBox: 'combobox', AXDisclosureTriangle: 'button'
+  };
+  function clean(v) {
+    if (v === undefined || v === null) { return ''; }
+    return String(v).replace(/[\t\r\n]+/g, ' ').trim();
+  }
+  function tryGet(el, prop) {
+    try {
+      var fn = el[prop];
+      if (typeof fn !== 'function') { return null; }
+      return fn.call(el);
+    } catch (e) {
+      return null;
+    }
+  }
+  function walk(el, depth) {
+    if (el === null || el === undefined || lines.length >= max || depth > 10 || visited > 800) { return; }
+    visited++;
+    var role = tryGet(el, 'role') || '';
+    var focused = tryGet(el, 'focused') === true;
+    var x = null, y = null, w = 0, h = 0;
+    var pos = tryGet(el, 'position');
+    if (pos && pos.length >= 2) { x = pos[0]; y = pos[1]; }
+    var sz = tryGet(el, 'size');
+    if (sz && sz.length >= 2) { w = sz[0]; h = sz[1]; }
+    if ((interactive[role] === 1 || focused) && x !== null && y !== null && w > 0 && h > 0) {
+      var text = clean(tryGet(el, 'title') || tryGet(el, 'description') || tryGet(el, 'name') || '');
+      var val = '';
+      if (role === 'AXSecureTextField') {
+        val = '[REDACTED]';
+      } else {
+        var rawVal = tryGet(el, 'value');
+        if (rawVal !== null && typeof rawVal !== 'object') { val = clean(rawVal); }
+      }
+      var flags = [];
+      if (focused) { flags.push('focused'); }
+      if (tryGet(el, 'enabled') === false) { flags.push('disabled'); }
+      var mapped = roleMap[role] || role.toLowerCase().replace(/^ax/, '');
+      lines.push([mapped, text, val, String(Math.round(x)), String(Math.round(y)), String(Math.round(w)), String(Math.round(h)), flags.join(',')].join('\t'));
+    }
+    var kids = tryGet(el, 'uiElements');
+    if (kids && kids.length) {
+      for (var i = 0; i < kids.length; i++) {
+        if (lines.length >= max) { return; }
+        walk(kids[i], depth + 1);
+      }
+    }
+  }
+  try {
+    var se = Application('System Events');
+    var procs = se.processes.whose({frontmost: true})();
+    if (!procs || procs.length === 0) { throw new Error('没有前台应用'); }
+    var windows = procs[0].windows();
+    if (!windows || windows.length === 0) { throw new Error('前台应用没有窗口'); }
+    walk(windows[0], 0);
+    return JSON.stringify({ok: true, lines: lines.join('\n')});
+  } catch (e) {
+    return JSON.stringify({ok: false, error: String(e)});
+  }
+})()`
 
 var darwinKeyCodes = map[string]int{
 	"enter": 36, "tab": 48, "space": 49, "backspace": 51, "esc": 53,
