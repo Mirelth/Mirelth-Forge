@@ -31,6 +31,7 @@ CATEGORIES = (
     "stream_interrupted",
     "runtime_timeout",
     "verifier_timeout",
+    "infra_verifier_error",
     "verifier_failed",
     "environment_error",
     "other",
@@ -42,6 +43,7 @@ CATEGORY_LABELS = {
     "stream_interrupted": "流式中断 / 流式错误",
     "runtime_timeout": "运行超时 / 环境启动超时",
     "verifier_timeout": "验证超时",
+    "infra_verifier_error": "Verifier 基建故障 / 上游 apt 404 或依赖缺失",
     "verifier_failed": "正常退出但 Verifier 未过",
     "environment_error": "环境 / Docker 错误",
     "other": "其他 / 未知",
@@ -70,7 +72,26 @@ _ENV_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_VERIFIER_INFRA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "apt_get_404",
+        re.compile(r"Failed to fetch\s+https?://\S+.*\b404\b|\b404\s+Not Found\s*\[IP:", re.IGNORECASE),
+    ),
+    (
+        "failed_to_fetch",
+        re.compile(r"\b(?:E:\s*)?Failed to fetch\s+https?://\S+", re.IGNORECASE),
+    ),
+    ("apt_unable_fetch", re.compile(r"Unable to fetch some archives", re.IGNORECASE)),
+    ("verifier_curl_missing", re.compile(r"\bcurl:\s*(?:command not found|not found)", re.IGNORECASE)),
+    ("verifier_uvx_missing", re.compile(r"\buvx:\s*(?:command not found|not found)", re.IGNORECASE)),
+    (
+        "verifier_uv_env_missing",
+        re.compile(r"/\.local/bin/env:\s*No such file or directory", re.IGNORECASE),
+    ),
+)
+
 MAX_LOG_SCAN_BYTES = 512 * 1024
+MAX_VERIFIER_SCAN_BYTES = 512 * 1024
 MAX_EXCERPT_CHARS = 600
 
 
@@ -82,6 +103,62 @@ def _read_text(path: Path, limit: int | None = None) -> str:
     if limit is not None and len(data) > limit:
         data = data[-limit:]
     return data.decode("utf-8", errors="replace")
+
+
+def _read_text_bounded(path: Path, limit: int) -> str:
+    """Read a file keeping the head and tail when it exceeds ``limit`` bytes.
+
+    Verifier setup noise (apt-get/curl/uvx failures) happens at the start of
+    ``verifier/test-stdout.txt`` while pytest failures land at the end, so a
+    tail-only slice would miss either half.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    if len(data) <= limit:
+        return data.decode("utf-8", errors="replace")
+    half = limit // 2
+    head = data[:half].decode("utf-8", errors="replace")
+    tail = data[-half:].decode("utf-8", errors="replace")
+    return f"{head}\n...\n{tail}"
+
+
+def detect_verifier_infra_error(text: str) -> dict[str, Any]:
+    """Detect upstream verifier infrastructure failures in verifier stdout.
+
+    Matches apt-get mirror 404s / ``Failed to fetch`` and missing verifier
+    prerequisites (``curl``/``uvx``/uv env bootstrap). Deliberately narrow so
+    application-level "HTTP 404" assertions stay ``verifier_failed``.
+    """
+    if not text:
+        return {"signals": [], "evidence": []}
+    signals: list[str] = []
+    evidence: list[str] = []
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            continue
+        matched = False
+        for name, pattern in _VERIFIER_INFRA_PATTERNS:
+            if pattern.search(line):
+                matched = True
+                if name not in signals:
+                    signals.append(name)
+        if "404" in line and "Not Found" in line and idx > 0:
+            prev = lines[idx - 1].strip()
+            if prev.startswith(("Err:", "E:")):
+                matched = True
+                if "apt_get_404" not in signals:
+                    signals.append("apt_get_404")
+                if len(evidence) < 5 and prev[:MAX_EXCERPT_CHARS] not in evidence:
+                    evidence.append(prev[:MAX_EXCERPT_CHARS])
+        if matched and len(evidence) < 5:
+            excerpt = line[:MAX_EXCERPT_CHARS]
+            if excerpt not in evidence:
+                evidence.append(excerpt)
+    return {"signals": signals, "evidence": evidence}
 
 
 def _read_json(path: Path) -> Any:
@@ -309,6 +386,14 @@ def extract_trial(trial_dir: Path, job_dir: Path | None = None) -> dict[str, Any
         cost_usd = _coerce_float(agent_result.get("cost_usd"))
 
     reward = _extract_reward(result)
+    verifier_stdout = _read_text_bounded(
+        trial_dir / "verifier" / "test-stdout.txt", MAX_VERIFIER_SCAN_BYTES
+    )
+    if not verifier_stdout:
+        verifier_stdout = _read_text_bounded(
+            trial_dir / "verifier" / "stdout.txt", MAX_VERIFIER_SCAN_BYTES
+        )
+    verifier_infra = detect_verifier_infra_error(verifier_stdout)
 
     return {
         "job": job_dir.name if job_dir is not None else "",
@@ -330,6 +415,7 @@ def extract_trial(trial_dir: Path, job_dir: Path | None = None) -> dict[str, Any
         "duration_sec": _extract_duration_sec(result),
         "has_result": bool(result),
         "has_exception_txt": bool(exception_text.strip()),
+        "verifier_infra": verifier_infra,
     }
 
 
@@ -396,6 +482,31 @@ def classify_trial(record: dict[str, Any]) -> tuple[str, list[str], str]:
         exception_message + "\n" + exception_type
     ) or (not exception_type and _ENV_ERROR_RE.search(exception_message)):
         return "environment_error", signals, exception_message or exception_type
+
+    verifier_infra = record.get("verifier_infra")
+    if not isinstance(verifier_infra, dict):
+        verifier_infra = detect_verifier_infra_error(str(record.get("verifier_stdout") or ""))
+    infra_signals = [
+        str(sig) for sig in (verifier_infra.get("signals") or []) if str(sig).strip()
+    ]
+    infra_evidence = [
+        str(line) for line in (verifier_infra.get("evidence") or []) if str(line).strip()
+    ]
+    for sig in infra_signals:
+        if sig not in signals:
+            signals.append(sig)
+
+    if infra_signals and not exception_type and (reward is None or reward < 1.0):
+        reason = ""
+        for needle in ("Failed to fetch", "command not found", "Unable to fetch"):
+            reason = next((line for line in infra_evidence if needle in line), "")
+            if reason:
+                break
+        if not reason:
+            reason = infra_evidence[0] if infra_evidence else (
+                "verifier infrastructure failure: " + ", ".join(infra_signals)
+            )
+        return "infra_verifier_error", signals, reason
 
     if not exception_type and reward is not None and reward == 0.0:
         return "verifier_failed", signals, "agent exited normally; verifier returned 0"
@@ -544,8 +655,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     if report["failures"]:
         lines.append("")
         lines.append("> 分类由 `scripts/classify_harbor_failures.py` 根据 trial 的 `result.json`、"
-                     "`exception.txt`、`agent/forge.log` 与 `agent/forge-usage.json` 自动判定；"
-                     "可用 `--llm-judge` 追加模型二次归因。")
+                     "`exception.txt`、`verifier/test-stdout.txt`、`agent/forge.log` 与 "
+                     "`agent/forge-usage.json` 自动判定；可用 `--llm-judge` 追加模型二次归因。")
     lines.append("")
     return "\n".join(lines)
 
@@ -559,7 +670,8 @@ JudgeFn = Callable[[dict[str, Any]], dict[str, Any]]
 _JUDGE_SYSTEM_PROMPT = (
     "You are triaging failed Terminal-Bench/Harbor agent trials. "
     "Classify the root cause into one of: max_turns_exceeded, stream_interrupted, "
-    "runtime_timeout, verifier_timeout, verifier_failed, environment_error, other. "
+    "runtime_timeout, verifier_timeout, infra_verifier_error, verifier_failed, "
+    "environment_error, other. "
     "Reply with a single JSON object: "
     '{"category": "...", "root_cause": "...", "suggested_fix": "...", "confidence": 0.0-1.0}.'
 )
@@ -577,6 +689,7 @@ def build_judge_prompt(record: dict[str, Any]) -> str:
         "log_error_lines": record.get("log_error_lines"),
         "log_excerpt": record.get("log_excerpt"),
         "tool_calls_logged": record.get("tool_calls_logged"),
+        "verifier_infra": record.get("verifier_infra"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 

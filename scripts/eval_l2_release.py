@@ -21,6 +21,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -61,6 +62,10 @@ def build_l2_command(
     jobs_dir: str = "jobs",
     job_name: str | None = None,
     harbor_bin: str | None = None,
+    binary_path: str | None = None,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    allow_dirty_binary: bool = False,
 ) -> list[str]:
     return common.build_harbor_run_command(
         model=model,
@@ -72,6 +77,10 @@ def build_l2_command(
             sandbox=sandbox,
             run_code=run_code,
             defer_tools=defer_tools,
+            binary_path=binary_path,
+            expected_version=expected_version,
+            expected_commit=expected_commit,
+            allow_dirty_binary=allow_dirty_binary,
         ),
         n_concurrent=n_concurrent,
         n_samples=n_samples,
@@ -102,6 +111,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jobs-dir", default="jobs")
     parser.add_argument("--job-name", default="")
     parser.add_argument("--harbor-bin", default=None)
+    parser.add_argument(
+        "--forge-bin",
+        default="",
+        help="待测 Linux Forge 二进制（默认 bin/forge-linux-<arch> 或 FORGE_LINUX_BIN）",
+    )
+    parser.add_argument(
+        "--expect-version",
+        default=os.environ.get("FORGE_EXPECTED_VERSION", ""),
+        help="期望的 forge --version 版本号（留空仅校验语义格式）",
+    )
+    parser.add_argument(
+        "--expect-commit",
+        default=os.environ.get("FORGE_EXPECTED_COMMIT", ""),
+        help="期望的 git commit（默认校验为仓库 HEAD）",
+    )
+    parser.add_argument(
+        "--allow-dirty-binary",
+        action="store_true",
+        help="显式允许 vcs.modified=true 的二进制（默认拒绝）",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default="", help="失败聚类 JSON 输出路径")
     parser.add_argument("--md-out", default="", help="失败聚类 Markdown 输出路径")
@@ -120,6 +149,22 @@ def main(argv: list[str] | None = None) -> int:
         model = args.model
 
     job_name = args.job_name or (f"release-{args.tag}" if args.tag else None)
+    expected_version = (args.expect_version or "").strip() or None
+    expected_commit = (args.expect_commit or "").strip() or None
+    identity: dict[str, Any] | None = None
+    if not args.dry_run:
+        try:
+            identity = common.validate_forge_entry_gate(
+                args.forge_bin or None,
+                expected_version=expected_version,
+                expected_commit=expected_commit,
+                allow_dirty=args.allow_dirty_binary,
+            )
+        except common.ForgeBinaryValidationError as exc:
+            print(f"error: Forge binary version/commit gate failed: {exc}", file=sys.stderr)
+            return 2
+        expected_commit = identity["revision"]
+        print(f"Forge gate OK: {identity['path']} ({common.format_forge_identity(identity)})")
     cmd = build_l2_command(
         model=model,
         dataset=args.dataset,
@@ -136,6 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         jobs_dir=args.jobs_dir,
         job_name=job_name,
         harbor_bin=args.harbor_bin,
+        binary_path=args.forge_bin or None,
+        expected_version=expected_version,
+        expected_commit=expected_commit,
+        allow_dirty_binary=args.allow_dirty_binary,
     )
     expected = expected_task_count()
     if args.dry_run:
@@ -149,6 +198,10 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.agent_timeout_multiplier if args.agent_timeout_multiplier is not None else 'inherit'}, ATIF=on"
         )
         print("Environment: PYTHONPATH=<repo-root>; OPENAI_API_KEY / OPENAI_BASE_URL as needed")
+        gate_bin = args.forge_bin or str(common.default_linux_forge_bin())
+        print(
+            f"Forge gate: {gate_bin} (--version + embedded vcs.revision vs HEAD, clean tree)"
+        )
         print(common.format_command(cmd))
         return 0
 

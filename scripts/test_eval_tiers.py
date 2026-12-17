@@ -15,6 +15,7 @@ import eval_l0_gate as l0  # noqa: E402
 import eval_l1_errorset as l1  # noqa: E402
 import eval_l2_release as l2  # noqa: E402
 import harbor_eval_common as common  # noqa: E402
+from eval.harbor import forge_agent  # noqa: E402
 
 
 class ErrorSetTests(unittest.TestCase):
@@ -399,6 +400,256 @@ class HarnessComparisonTests(unittest.TestCase):
             self.assertEqual(forge["passed"], 1)
             self.assertEqual(forge["pass_at_1"], 100.0)
             self.assertEqual(forge["input_tokens"], 10)
+
+
+class ForgeBinaryGateTests(unittest.TestCase):
+    def _fake_binary(self, tmp: str, name: str = "fake-forge-linux") -> Path:
+        path = Path(tmp) / name
+        path.write_bytes(b"fake-binary")
+        return path
+
+    def test_validate_forge_binary_identity_accepts_matching_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = self._fake_binary(tmp)
+            revision = "a" * 40
+            identity = forge_agent.validate_forge_binary_identity(
+                binary,
+                expected_version="v1.1.0",
+                expected_commit=revision[:12],
+                build_info_reader=lambda _path: {
+                    "vcs.revision": revision,
+                    "vcs.modified": "false",
+                    "GOOS": "linux",
+                    "GOARCH": "amd64",
+                },
+            )
+            self.assertEqual(identity["revision_short"], revision[:12])
+            self.assertFalse(identity["modified"])
+            self.assertEqual(identity["goos"], "linux")
+            self.assertEqual(identity["expected_version"], "v1.1.0")
+
+    def test_validate_forge_binary_identity_rejects_stale_dirty_and_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = self._fake_binary(tmp)
+            revision = "b" * 40
+            with self.assertRaises(forge_agent.ForgeBinaryValidationError) as ctx:
+                forge_agent.validate_forge_binary_identity(
+                    binary,
+                    expected_commit="c" * 40,
+                    build_info_reader=lambda _path: {
+                        "vcs.revision": revision,
+                        "vcs.modified": "false",
+                    },
+                )
+            self.assertIn("was built from commit", str(ctx.exception))
+
+            with self.assertRaises(forge_agent.ForgeBinaryValidationError) as ctx:
+                forge_agent.validate_forge_binary_identity(
+                    binary,
+                    expected_commit=revision,
+                    build_info_reader=lambda _path: {
+                        "vcs.revision": revision,
+                        "vcs.modified": "true",
+                    },
+                )
+            self.assertIn("dirty worktree", str(ctx.exception))
+
+            allowed = forge_agent.validate_forge_binary_identity(
+                binary,
+                expected_commit=revision,
+                allow_dirty=True,
+                build_info_reader=lambda _path: {
+                    "vcs.revision": revision,
+                    "vcs.modified": "true",
+                },
+            )
+            self.assertTrue(allowed["modified"])
+
+            with self.assertRaises(forge_agent.ForgeBinaryValidationError):
+                forge_agent.validate_forge_binary_identity(
+                    binary,
+                    expected_commit=revision,
+                    build_info_reader=lambda _path: {"vcs.modified": "false"},
+                )
+            with self.assertRaises(forge_agent.ForgeBinaryValidationError):
+                forge_agent.validate_forge_binary_identity(
+                    Path(tmp) / "missing-binary",
+                    expected_commit=revision,
+                )
+
+    def test_parse_go_build_info_and_strict_version_output(self):
+        output = (
+            "bin/forge-linux-amd64: go1.27.4\n"
+            "\tpath\tgithub.com/Mirelth/Mirelth-Forge/cmd/forge\n"
+            "\tbuild\tGOOS=linux\n"
+            "\tbuild\tvcs.revision=abc123\n"
+            "\tbuild\tvcs.modified=false\n"
+        )
+        settings = forge_agent.parse_go_build_info(output)
+        self.assertEqual(settings["vcs.revision"], "abc123")
+        self.assertEqual(settings["GOOS"], "linux")
+
+        self.assertEqual(
+            forge_agent.validate_forge_version_output(
+                "forge 1.1.0 (Powered by synth)\n", expected_version="v1.1.0"
+            ),
+            "1.1.0",
+        )
+        self.assertEqual(
+            forge_agent.validate_forge_version_output(
+                "forge v1.1.2-dev.1 (Powered by synth)\n"
+            ),
+            "v1.1.2-dev.1",
+        )
+        with self.assertRaises(forge_agent.ForgeBinaryValidationError):
+            forge_agent.validate_forge_version_output(
+                "forge 1.0.0 (Powered by synth)\n", expected_version="1.1.0"
+            )
+        with self.assertRaises(forge_agent.ForgeBinaryValidationError):
+            forge_agent.validate_forge_version_output("dev build\n")
+
+    def test_entry_gate_resolves_head_and_runs_version_when_injected(self):
+        head = common.git_head_commit()
+        self.assertIsNotNone(head)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "forge.exe"
+            binary.write_bytes(b"fake")
+
+            class _Proc:
+                returncode = 0
+                stdout = "forge 1.1.0 (Powered by synth)\n"
+                stderr = ""
+
+            identity = common.validate_forge_entry_gate(
+                binary,
+                expected_version="1.1.0",
+                expected_commit="HEAD",
+                build_info_reader=lambda _path: {
+                    "vcs.revision": head,
+                    "vcs.modified": "false",
+                },
+                version_runner=lambda cmd, **kwargs: _Proc(),
+            )
+            self.assertEqual(identity["repo_commit"], head)
+            self.assertEqual(identity["version"], "1.1.0")
+            self.assertIn("commit=", common.format_forge_identity(identity))
+
+            with self.assertRaises(common.ForgeBinaryValidationError):
+                common.validate_forge_entry_gate(
+                    binary,
+                    expected_version="2.0.0",
+                    expected_commit="HEAD",
+                    build_info_reader=lambda _path: {
+                        "vcs.revision": head,
+                        "vcs.modified": "false",
+                    },
+                    version_runner=lambda cmd, **kwargs: _Proc(),
+                )
+
+    def test_gate_rejects_stale_binary_at_l1_and_l2_entry_before_harbor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = self._fake_binary(tmp)
+            head = common.git_head_commit()
+            stale = lambda _path: {  # noqa: E731
+                "vcs.revision": "f" * 40,
+                "vcs.modified": "false",
+            }
+            with self.assertRaises(common.ForgeBinaryValidationError):
+                common.validate_forge_entry_gate(
+                    binary,
+                    expected_commit=head,
+                    build_info_reader=stale,
+                )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = l1.main(
+                    ["--model", "openai/m", "--forge-bin", str(Path(tmp) / "missing")]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("gate failed", err.getvalue())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = l2.main(
+                    ["--model", "openai/m", "--forge-bin", str(Path(tmp) / "missing")]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("gate failed", err.getvalue())
+
+    def test_l1_and_l2_commands_pass_gate_kwargs_to_forge_agent(self):
+        entries = l1.load_errorset(common.DEFAULT_BASELINE)[:1]
+        cmd = l1.build_l1_command(
+            model="openai/m",
+            entries=entries,
+            binary_path="bin/custom-forge",
+            expected_version="1.1.0",
+            expected_commit="abc1234",
+            allow_dirty_binary=True,
+        )
+        rendered = common.format_command(cmd)
+        self.assertIn("--ak binary_path=bin/custom-forge", rendered)
+        self.assertIn("--ak expected_version=1.1.0", rendered)
+        self.assertIn("--ak expected_commit=abc1234", rendered)
+        self.assertIn("--ak allow_dirty_binary=true", rendered)
+        l2_cmd = l2.build_l2_command(
+            model="openai/m",
+            expected_version="1.1.0",
+            expected_commit="abc1234",
+        )
+        l2_rendered = common.format_command(l2_cmd)
+        self.assertIn("--ak expected_version=1.1.0", l2_rendered)
+        self.assertIn("--ak expected_commit=abc1234", l2_rendered)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            l1.main(["--dry-run", "--model", "openai/m", "--select", "2"])
+        self.assertIn("Forge gate:", buf.getvalue())
+
+
+class MultiSweSubsetTests(unittest.TestCase):
+    REQUIRED_REPOS = {
+        "vuejs/core",
+        "cli/cli",
+        "ponylang/ponyc",
+        "fasterxml/jackson-databind",
+        "fmtlib/fmt",
+        "BurntSushi/ripgrep",
+        "catchorg/Catch2",
+        "iamkun/dayjs",
+    }
+
+    def test_subset_shape_provenance_and_repo_coverage(self):
+        path = common.REPO_ROOT / "docs" / "eval-baselines" / "multi-swe-l1-subset.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        tasks = data["tasks"]
+        self.assertGreaterEqual(len(tasks), 30)
+        self.assertLessEqual(len(tasks), 50)
+        self.assertEqual(data["dataset"], "multi-swe-flash")
+        self.assertEqual(data["agent"], common.FORGE_AGENT)
+        self.assertEqual(data["agent_kwargs"]["max_turns"], 16)
+        self.assertTrue(data["provenance"]["source_report"])
+        self.assertTrue(data["provenance"]["selection_rule"])
+
+        names = [t["task"] for t in tasks]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(name.startswith("multi-swe-") for name in names))
+        repos = {t["repo"] for t in tasks}
+        self.assertEqual(repos, self.REQUIRED_REPOS)
+        self.assertEqual(data["selection"]["task_count"], len(tasks))
+        self.assertEqual(set(data["selection"]["repo_quotas"]), self.REQUIRED_REPOS)
+
+        for entry in tasks:
+            self.assertIn(entry["status"], {"PASS", "FAIL"})
+            self.assertIn(entry["baseline_status"], {"passed", "failed"})
+            self.assertTrue(entry["language"])
+            self.assertTrue(entry["link"].startswith("https://github.com/"))
+            self.assertTrue(entry["repo"].lower() in entry["task"].lower().replace("__", "/"))
+        summary = data["summary"]
+        passed = sum(1 for t in tasks if t["status"] == "PASS")
+        self.assertEqual(summary["tasks"], len(tasks))
+        self.assertEqual(summary["passed"], passed)
+        self.assertEqual(summary["failed"], len(tasks) - passed)
+        self.assertEqual(sum(summary["by_repo"][r]["tasks"] for r in self.REQUIRED_REPOS), len(tasks))
+        self.assertGreater(summary["forge_own_issue_failures"], 0)
 
 
 if __name__ == "__main__":

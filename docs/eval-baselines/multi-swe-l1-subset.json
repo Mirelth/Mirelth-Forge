@@ -1,0 +1,563 @@
+{
+  "dataset": "multi-swe-flash",
+  "subset": "multi-swe-l1",
+  "description": "Multi-SWE flash 代表性 L1 固定抽样集（40 题，覆盖 8 个高失败率仓库），与 TB-27 错题集组成双轨 L1 回归集。",
+  "forge_version": "v1.0.0",
+  "forge_commit": "ace6229",
+  "baseline_model": "openkodo/deepseek-v4.1-flash-1214",
+  "date_range": "2026-12-17",
+  "agent": "eval.harbor.forge_agent:ForgeAgent",
+  "agent_kwargs": {
+    "max_turns": 16,
+    "thinking": "medium",
+    "approval": "never",
+    "sandbox": false,
+    "sandbox_network": true,
+    "run_code": false,
+    "defer_tools": false
+  },
+  "provenance": {
+    "source_report": "Forge 1,021 题全清单 / 全池测试报告（v1.0.0 ace6229，2026-12-17，--max-turns 16，模型 deepseek-v4.1-flash-1214，skip59 补判后口径）",
+    "source_pool": "300 道 Multi-SWE flash 真实仓库修复题（全池 1,021 题中的 Multi-SWE 部分，通过 81/300）",
+    "repo_population": {
+      "vuejs/core": {
+        "total": 42,
+        "passed": 14,
+        "failed": 28,
+        "forge_own_issue_failures": 26
+      },
+      "cli/cli": {
+        "total": 45,
+        "passed": 10,
+        "failed": 35,
+        "forge_own_issue_failures": 24
+      },
+      "ponylang/ponyc": {
+        "total": 23,
+        "passed": 0,
+        "failed": 23,
+        "forge_own_issue_failures": 23
+      },
+      "fasterxml/jackson-databind": {
+        "total": 27,
+        "passed": 10,
+        "failed": 17,
+        "forge_own_issue_failures": 16
+      },
+      "fmtlib/fmt": {
+        "total": 18,
+        "passed": 3,
+        "failed": 15,
+        "forge_own_issue_failures": 11
+      },
+      "BurntSushi/ripgrep": {
+        "total": 12,
+        "passed": 3,
+        "failed": 9,
+        "forge_own_issue_failures": 8
+      },
+      "catchorg/Catch2": {
+        "total": 12,
+        "passed": 1,
+        "failed": 11,
+        "forge_own_issue_failures": 7
+      },
+      "iamkun/dayjs": {
+        "total": 22,
+        "passed": 13,
+        "failed": 9,
+        "forge_own_issue_failures": 5
+      }
+    },
+    "selection_rule": "Deterministic stratified sampling: per-repo quota over the 8 highest-failure repos, split into Forge-own-issue failures, model-capability failures and passed controls; within each stratum sort task IDs ascending and pick evenly spaced indices floor((i+0.5)*N/k).",
+    "task_id_format": "multi-swe-<org>__<repo>-<number> (exact 题号 from the 1,021-task list)",
+    "l1_policy": "Run with max_turns=16 (baseline parity) and max_turns=48 (v1.1 retest) via scripts/eval_l1_errorset.py-style Harbor command; dual-track with TB-27."
+  },
+  "selection": {
+    "task_count": 40,
+    "repos": [
+      "vuejs/core",
+      "cli/cli",
+      "ponylang/ponyc",
+      "fasterxml/jackson-databind",
+      "fmtlib/fmt",
+      "BurntSushi/ripgrep",
+      "catchorg/Catch2",
+      "iamkun/dayjs"
+    ],
+    "repo_quotas": {
+      "vuejs/core": 8,
+      "cli/cli": 6,
+      "ponylang/ponyc": 6,
+      "fasterxml/jackson-databind": 5,
+      "fmtlib/fmt": 4,
+      "BurntSushi/ripgrep": 4,
+      "catchorg/Catch2": 4,
+      "iamkun/dayjs": 3
+    }
+  },
+  "summary": {
+    "tasks": 40,
+    "passed": 7,
+    "failed": 33,
+    "scored": 40,
+    "overall_pass_rate": 17.5,
+    "scored_pass_rate": 17.5,
+    "pass_rate": 17.5,
+    "forge_own_issue_failures": 26,
+    "model_capability_failures": 7,
+    "by_repo": {
+      "vuejs/core": {
+        "tasks": 8,
+        "passed": 1,
+        "failed": 7,
+        "forge_own_issue_failures": 6,
+        "model_capability_failures": 1,
+        "languages": [
+          "typescript"
+        ]
+      },
+      "cli/cli": {
+        "tasks": 6,
+        "passed": 1,
+        "failed": 5,
+        "forge_own_issue_failures": 4,
+        "model_capability_failures": 1,
+        "languages": [
+          "go"
+        ]
+      },
+      "ponylang/ponyc": {
+        "tasks": 6,
+        "passed": 0,
+        "failed": 6,
+        "forge_own_issue_failures": 6,
+        "model_capability_failures": 0,
+        "languages": [
+          "c"
+        ]
+      },
+      "fasterxml/jackson-databind": {
+        "tasks": 5,
+        "passed": 1,
+        "failed": 4,
+        "forge_own_issue_failures": 3,
+        "model_capability_failures": 1,
+        "languages": [
+          "java"
+        ]
+      },
+      "fmtlib/fmt": {
+        "tasks": 4,
+        "passed": 1,
+        "failed": 3,
+        "forge_own_issue_failures": 2,
+        "model_capability_failures": 1,
+        "languages": [
+          "c++"
+        ]
+      },
+      "BurntSushi/ripgrep": {
+        "tasks": 4,
+        "passed": 1,
+        "failed": 3,
+        "forge_own_issue_failures": 2,
+        "model_capability_failures": 1,
+        "languages": [
+          "rust"
+        ]
+      },
+      "catchorg/Catch2": {
+        "tasks": 4,
+        "passed": 1,
+        "failed": 3,
+        "forge_own_issue_failures": 2,
+        "model_capability_failures": 1,
+        "languages": [
+          "c++"
+        ]
+      },
+      "iamkun/dayjs": {
+        "tasks": 3,
+        "passed": 1,
+        "failed": 2,
+        "forge_own_issue_failures": 1,
+        "model_capability_failures": 1,
+        "languages": [
+          "javascript"
+        ]
+      }
+    },
+    "by_language": {
+      "c": 6,
+      "c++": 8,
+      "go": 6,
+      "java": 5,
+      "javascript": 3,
+      "rust": 4,
+      "typescript": 8
+    }
+  },
+  "tasks": [
+    {
+      "task": "multi-swe-BurntSushi__ripgrep-1367",
+      "repo": "BurntSushi/ripgrep",
+      "language": "rust",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/BurntSushi/ripgrep"
+    },
+    {
+      "task": "multi-swe-BurntSushi__ripgrep-2209",
+      "repo": "BurntSushi/ripgrep",
+      "language": "rust",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/BurntSushi/ripgrep"
+    },
+    {
+      "task": "multi-swe-BurntSushi__ripgrep-2488",
+      "repo": "BurntSushi/ripgrep",
+      "language": "rust",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/BurntSushi/ripgrep"
+    },
+    {
+      "task": "multi-swe-BurntSushi__ripgrep-727",
+      "repo": "BurntSushi/ripgrep",
+      "language": "rust",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/BurntSushi/ripgrep"
+    },
+    {
+      "task": "multi-swe-catchorg__Catch2-1608",
+      "repo": "catchorg/Catch2",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/catchorg/Catch2"
+    },
+    {
+      "task": "multi-swe-catchorg__Catch2-2128",
+      "repo": "catchorg/Catch2",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/catchorg/Catch2"
+    },
+    {
+      "task": "multi-swe-catchorg__Catch2-2288",
+      "repo": "catchorg/Catch2",
+      "language": "c++",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/catchorg/Catch2"
+    },
+    {
+      "task": "multi-swe-catchorg__Catch2-2723",
+      "repo": "catchorg/Catch2",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/catchorg/Catch2"
+    },
+    {
+      "task": "multi-swe-cli__cli-1373",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-cli__cli-2263",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-cli__cli-474",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-cli__cli-495",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-cli__cli-708",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-cli__cli-962",
+      "repo": "cli/cli",
+      "language": "go",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/cli/cli"
+    },
+    {
+      "task": "multi-swe-fasterxml__jackson-databind-4050",
+      "repo": "fasterxml/jackson-databind",
+      "language": "java",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/fasterxml/jackson-databind"
+    },
+    {
+      "task": "multi-swe-fasterxml__jackson-databind-4257",
+      "repo": "fasterxml/jackson-databind",
+      "language": "java",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/fasterxml/jackson-databind"
+    },
+    {
+      "task": "multi-swe-fasterxml__jackson-databind-4325",
+      "repo": "fasterxml/jackson-databind",
+      "language": "java",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/fasterxml/jackson-databind"
+    },
+    {
+      "task": "multi-swe-fasterxml__jackson-databind-4338",
+      "repo": "fasterxml/jackson-databind",
+      "language": "java",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/fasterxml/jackson-databind"
+    },
+    {
+      "task": "multi-swe-fasterxml__jackson-databind-4426",
+      "repo": "fasterxml/jackson-databind",
+      "language": "java",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/fasterxml/jackson-databind"
+    },
+    {
+      "task": "multi-swe-fmtlib__fmt-2158",
+      "repo": "fmtlib/fmt",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/fmtlib/fmt"
+    },
+    {
+      "task": "multi-swe-fmtlib__fmt-2292",
+      "repo": "fmtlib/fmt",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/fmtlib/fmt"
+    },
+    {
+      "task": "multi-swe-fmtlib__fmt-3272",
+      "repo": "fmtlib/fmt",
+      "language": "c++",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/fmtlib/fmt"
+    },
+    {
+      "task": "multi-swe-fmtlib__fmt-3537",
+      "repo": "fmtlib/fmt",
+      "language": "c++",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/fmtlib/fmt"
+    },
+    {
+      "task": "multi-swe-iamkun__dayjs-556",
+      "repo": "iamkun/dayjs",
+      "language": "javascript",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/iamkun/dayjs"
+    },
+    {
+      "task": "multi-swe-iamkun__dayjs-569",
+      "repo": "iamkun/dayjs",
+      "language": "javascript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/iamkun/dayjs"
+    },
+    {
+      "task": "multi-swe-iamkun__dayjs-745",
+      "repo": "iamkun/dayjs",
+      "language": "javascript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/iamkun/dayjs"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-1051",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-1260",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-1516",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-2007",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-2203",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-ponylang__ponyc-2261",
+      "repo": "ponylang/ponyc",
+      "language": "c",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/ponylang/ponyc"
+    },
+    {
+      "task": "multi-swe-vuejs__core-10161",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-10416",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-11491",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-11761",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "PASS",
+      "baseline_status": "passed",
+      "baseline_attribution": "—（通过）",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-11899",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-8785",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-9492",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "Forge 本体问题",
+      "link": "https://github.com/vuejs/core"
+    },
+    {
+      "task": "multi-swe-vuejs__core-9532",
+      "repo": "vuejs/core",
+      "language": "typescript",
+      "status": "FAIL",
+      "baseline_status": "failed",
+      "baseline_attribution": "模型能力（经 Forge）",
+      "link": "https://github.com/vuejs/core"
+    }
+  ]
+}

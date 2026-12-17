@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,15 @@ from pathlib import Path
 from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from eval.harbor.forge_agent import (  # noqa: E402
+    ForgeBinaryValidationError,
+    validate_forge_binary_identity,
+    validate_forge_version_output,
+)
+
 DEFAULT_DATASET = "terminal-bench@2.0"
 DEFAULT_BASELINE = REPO_ROOT / "docs" / "eval-baselines" / "terminal-bench-2.0-v1.0.0.json"
 FORGE_AGENT = "eval.harbor.forge_agent:ForgeAgent"
@@ -129,6 +139,10 @@ def forge_agent_kwargs(
     sandbox_network: bool = True,
     run_code: bool = False,
     defer_tools: bool = False,
+    binary_path: str | None = None,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    allow_dirty_binary: bool = False,
 ) -> dict[str, str]:
     kwargs: dict[str, str] = {
         "max_turns": str(int(max_turns)),
@@ -140,7 +154,136 @@ def forge_agent_kwargs(
         kwargs["run_code"] = "true"
     if defer_tools:
         kwargs["defer_tools"] = "true"
+    if binary_path:
+        kwargs["binary_path"] = str(binary_path)
+    if expected_version:
+        kwargs["expected_version"] = str(expected_version)
+    if expected_commit:
+        kwargs["expected_commit"] = str(expected_commit)
+    if allow_dirty_binary:
+        kwargs["allow_dirty_binary"] = "true"
     return kwargs
+
+
+def host_forge_arch() -> str:
+    machine = platform.machine().strip().lower()
+    if machine in {"x86_64", "amd64"}:
+        return "amd64"
+    if machine in {"aarch64", "arm64"}:
+        return "arm64"
+    return machine or "amd64"
+
+
+def default_linux_forge_bin(
+    arch: str | None = None, repo_root: Path | str | None = None
+) -> Path:
+    """Return the Linux Forge binary path consumed by ForgeAgent by default."""
+    env_bin = os.environ.get("FORGE_LINUX_BIN", "").strip()
+    if env_bin:
+        return Path(env_bin).expanduser()
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    return root / "bin" / f"forge-linux-{arch or host_forge_arch()}"
+
+
+def git_head_commit(repo_root: Path | str | None = None) -> str | None:
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    commit = proc.stdout.strip().lower()
+    return commit or None
+
+
+def validate_forge_entry_gate(
+    binary_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    expected_version: str | None = None,
+    expected_commit: str | None = None,
+    allow_dirty: bool = False,
+    build_info_reader=None,
+    version_runner=None,
+) -> dict[str, Any]:
+    """Strong evals entry gate: verify the Forge binary commit and version.
+
+    - Requires the Linux binary to exist and embed ``vcs.revision`` matching the
+      expected commit (defaults to ``git rev-parse HEAD`` of ``repo_root``).
+    - Rejects binaries built from a dirty worktree unless ``allow_dirty``.
+    - When the binary is runnable on this host (``.exe`` on Windows or any
+      executable elsewhere), runs ``forge --version`` and validates the output
+      against ``expected_version`` when supplied.
+    """
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    binary = (
+        Path(binary_path).expanduser()
+        if binary_path
+        else default_linux_forge_bin(repo_root=root)
+    )
+    resolved_commit = (expected_commit or "").strip()
+    if not resolved_commit or resolved_commit.lower() == "head":
+        resolved_commit = git_head_commit(root) or ""
+        if not resolved_commit:
+            raise ForgeBinaryValidationError(
+                f"cannot resolve git HEAD for {root}; pass an explicit expected commit"
+            )
+    identity = validate_forge_binary_identity(
+        binary,
+        expected_version=expected_version,
+        expected_commit=resolved_commit,
+        allow_dirty=allow_dirty,
+        build_info_reader=build_info_reader,
+    )
+    identity["repo_commit"] = resolved_commit
+
+    runnable = True
+    if os.name == "nt" and binary.suffix.lower() != ".exe":
+        runnable = False
+    elif version_runner is None and os.name != "nt" and not os.access(binary, os.X_OK):
+        runnable = False
+    if runnable:
+        run = version_runner or subprocess.run
+        try:
+            proc = run(
+                [str(binary), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ForgeBinaryValidationError(
+                f"failed to run `{binary} --version`: {exc}"
+            ) from exc
+        if getattr(proc, "returncode", 1) != 0:
+            raise ForgeBinaryValidationError(
+                f"`{binary} --version` failed: "
+                f"{(getattr(proc, 'stderr', '') or '').strip()[:200]}"
+            )
+        identity["version"] = validate_forge_version_output(
+            getattr(proc, "stdout", None), expected_version=expected_version
+        )
+    else:
+        identity["version"] = None
+        identity["version_check"] = (
+            "deferred to container install (binary not runnable on this host)"
+        )
+    return identity
+
+
+def format_forge_identity(identity: dict[str, Any]) -> str:
+    parts = [f"commit={identity.get('revision_short', '?')}"]
+    if identity.get("version"):
+        parts.append(f"version={identity['version']}")
+    parts.append(f"modified={identity.get('modified')}")
+    return " ".join(parts)
 
 
 def run_command(

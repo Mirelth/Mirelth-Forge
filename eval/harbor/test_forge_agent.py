@@ -7,15 +7,19 @@ from pathlib import Path
 
 from eval.harbor.forge_agent import (
     ForgeAgent,
+    ForgeBinaryValidationError,
     find_latest_forge_session,
     forge_session_to_atif,
     load_forge_session,
     normalize_container_arch,
     parse_forge_log_tool_names,
+    parse_go_build_info,
     parse_forge_version,
     resolve_base_url,
     resolve_provider_and_model,
     rewrite_localhost_url,
+    validate_forge_binary_identity,
+    validate_forge_version_output,
     write_trajectory,
 )
 
@@ -242,6 +246,53 @@ class ForgeAgentUnitTests(unittest.TestCase):
         self.assertEqual(parse_forge_version("Forge 1.1.2-dev.1 (linux/amd64)"), "1.1.2-dev.1")
         self.assertEqual(parse_forge_version(""), "unknown")
         self.assertEqual(parse_forge_version("dev build"), "dev build")
+
+    def test_strict_version_and_build_info_gate(self):
+        self.assertEqual(
+            validate_forge_version_output("forge 1.1.0 (Powered by synth)\n", "v1.1.0"),
+            "1.1.0",
+        )
+        with self.assertRaises(ForgeBinaryValidationError):
+            validate_forge_version_output("forge 1.0.0 (Powered by synth)\n", "1.1.0")
+        with self.assertRaises(ForgeBinaryValidationError):
+            validate_forge_version_output("dev build\n")
+
+        settings = parse_go_build_info(
+            "forge-linux-amd64: go1.27.4\n"
+            "\tpath\tgithub.com/Mirelth/Mirelth-Forge/cmd/forge\n"
+            "\tbuild\tGOOS=linux\n"
+            "\tbuild\tGOARCH=amd64\n"
+            "\tbuild\tvcs.revision=" + "a" * 40 + "\n"
+            "\tbuild\tvcs.modified=false\n"
+        )
+        self.assertEqual(settings["vcs.revision"], "a" * 40)
+        self.assertEqual(settings["GOARCH"], "amd64")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "forge-linux-amd64"
+            binary.write_bytes(b"fake")
+            identity = validate_forge_binary_identity(
+                binary,
+                expected_version="1.1.0",
+                expected_commit="a" * 12,
+                build_info_reader=lambda _path: settings,
+            )
+            self.assertEqual(identity["revision_short"], "a" * 12)
+
+            with self.assertRaises(ForgeBinaryValidationError):
+                validate_forge_binary_identity(
+                    binary,
+                    expected_commit="b" * 40,
+                    build_info_reader=lambda _path: settings,
+                )
+
+            dirty = dict(settings, **{"vcs.modified": "true"})
+            with self.assertRaises(ForgeBinaryValidationError):
+                validate_forge_binary_identity(
+                    binary,
+                    expected_commit="a" * 40,
+                    build_info_reader=lambda _path: dirty,
+                )
 
     def test_parse_forge_log_tool_names(self):
         log = "[tool] bash\nordinary output\n[tool] read_file\n[tool]\n"
@@ -624,6 +675,92 @@ class ForgeAgentExportTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await agent.run("task", FailingEnv(), ctx)
             self.assertTrue((logs_dir / "trajectory.json").is_file())
+
+
+class _InstallEnvironment(_FakeEnvironment):
+    def __init__(self, version_output: str, uname: str = "x86_64\n"):
+        super().__init__(None)
+        self.version_output = version_output
+        self.uname = uname
+
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        self.commands.append(command)
+        if "uname -m" in command:
+            return _FakeExecResult(stdout=self.uname)
+        if "--version" in command:
+            return _FakeExecResult(stdout=self.version_output)
+        return _FakeExecResult()
+
+
+class ForgeAgentInstallGateTests(unittest.IsolatedAsyncioTestCase):
+    async def _install(self, env, *, build_info, **agent_kwargs):
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "forge-linux-amd64"
+            binary.write_bytes(b"fake")
+            agent = ForgeAgent(
+                logs_dir=root / "logs",
+                binary_path=str(binary),
+                model_name="openai/gpt-4o-mini",
+                **agent_kwargs,
+            )
+            with mock.patch(
+                "eval.harbor.forge_agent.read_forge_build_info",
+                lambda _path: build_info,
+            ):
+                await agent.install(env)
+            return agent, env
+
+    async def test_install_validates_version_and_commit(self):
+        revision = "a" * 40
+        build_info = {"vcs.revision": revision, "vcs.modified": "false"}
+        env = _InstallEnvironment("forge 1.1.0 (Powered by synth)\n")
+        agent, env = await self._install(
+            env,
+            build_info=build_info,
+            expected_version="v1.1.0",
+            expected_commit=revision[:12],
+        )
+        self.assertEqual(agent.version(), "1.1.0")
+        self.assertTrue(any(dst == "/usr/local/bin/forge" for _, dst in env.uploads))
+        self.assertIn("/usr/local/bin/forge --version", env.commands)
+
+    async def test_install_rejects_version_mismatch(self):
+        build_info = {"vcs.revision": "a" * 40, "vcs.modified": "false"}
+        env = _InstallEnvironment("forge 9.9.9 (Powered by synth)\n")
+        with self.assertRaises(ForgeBinaryValidationError):
+            await self._install(
+                env, build_info=build_info, expected_version="1.1.0"
+            )
+
+    async def test_install_rejects_stale_or_dirty_binary_before_upload(self):
+        env = _InstallEnvironment("forge 1.1.0 (Powered by synth)\n")
+        with self.assertRaises(ForgeBinaryValidationError):
+            await self._install(
+                env,
+                build_info={"vcs.revision": "b" * 40, "vcs.modified": "false"},
+                expected_commit="a" * 40,
+            )
+        self.assertEqual(env.uploads, [])
+
+        with self.assertRaises(ForgeBinaryValidationError):
+            await self._install(
+                env,
+                build_info={"vcs.revision": "a" * 40, "vcs.modified": "true"},
+                expected_commit="a" * 40,
+            )
+        self.assertEqual(env.uploads, [])
+
+        agent, env = await self._install(
+            env,
+            build_info={"vcs.revision": "a" * 40, "vcs.modified": "true"},
+            expected_commit="a" * 40,
+            allow_dirty_binary="true",
+        )
+        self.assertEqual(agent.version(), "1.1.0")
+        self.assertTrue(env.uploads)
 
 
 if __name__ == "__main__":
