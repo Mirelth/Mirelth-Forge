@@ -49,7 +49,7 @@ python scripts/eval_l1_errorset.py --tasks caffe-cifar-10,compile-compcert --mod
 python scripts/eval_l2_release.py --dry-run --model openai/gpt-4o-mini --tag v1.1.0
 ```
 
-Harbor 批次跑完后可用离线脚本对失败 trial 聚类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `verifier_failed` / `environment_error` / `other`），可选接入 OpenAI 兼容模型做 LLM Judge 根因归类：
+Harbor 批次跑完后可用离线脚本对失败 trial 聚类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 从 `verifier_failed` 中剥离 `verifier/test-stdout.txt` 里的上游 apt-get 404 / `Failed to fetch` / `curl`/`uvx` 缺失等 Verifier 基建故障；可选接入 OpenAI 兼容模型做 LLM Judge 根因归类：
 
 ```bash
 python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md

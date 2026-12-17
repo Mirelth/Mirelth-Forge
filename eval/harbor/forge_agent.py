@@ -1061,7 +1061,12 @@ class ForgeAgent(BaseInstalledAgent):
         if self._binary_path is not None:
             cand = self._binary_path
         else:
-            cand = _REPO_ROOT / "bin" / f"forge-linux-{arch}"
+            env_bin = os.environ.get("FORGE_LINUX_BIN", "").strip()
+            cand = (
+                Path(env_bin).expanduser()
+                if env_bin
+                else _REPO_ROOT / "bin" / f"forge-linux-{arch}"
+            )
         if not cand.is_file():
             raise FileNotFoundError(
                 f"Forge Linux binary not found at {cand}. "
@@ -1128,6 +1133,9 @@ class ForgeAgent(BaseInstalledAgent):
             "FORGE_USAGE_JSON": (EnvironmentPaths.agent_dir / "forge-usage.json").as_posix(),
             "FORGE_SANDBOX": "1" if self._sandbox else "0",
         }
+        shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
+        if shell_persist:
+            container_env["FORGE_SHELL_PERSIST"] = shell_persist
         if model:
             container_env["FORGE_MODEL"] = model
 

@@ -299,6 +299,35 @@ class ForgeAgentUnitTests(unittest.TestCase):
         self.assertEqual(parse_forge_log_tool_names(log), ["bash", "read_file"])
         self.assertEqual(parse_forge_log_tool_names(None), [])
 
+    def test_resolve_local_binary_honors_forge_linux_bin_and_binary_path(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_bin = Path(tmp) / "env-forge-linux"
+            env_bin.write_bytes(b"env")
+            explicit = Path(tmp) / "explicit-forge-linux"
+            explicit.write_bytes(b"explicit")
+
+            with mock.patch.dict(os.environ, {"FORGE_LINUX_BIN": str(env_bin)}):
+                agent = ForgeAgent(logs_dir=Path(tmp))
+                self.assertEqual(agent._resolve_local_binary("amd64"), env_bin)
+
+                explicit_agent = ForgeAgent(
+                    logs_dir=Path(tmp), binary_path=str(explicit)
+                )
+                self.assertEqual(
+                    explicit_agent._resolve_local_binary("amd64"), explicit
+                )
+
+    def test_build_container_env_forwards_shell_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = ForgeAgent(logs_dir=Path(tmp))
+            env = agent.build_container_env(host_env={"FORGE_SHELL_PERSIST": "1"})
+            self.assertEqual(env["FORGE_SHELL_PERSIST"], "1")
+            default_env = agent.build_container_env(host_env={})
+            self.assertNotIn("FORGE_SHELL_PERSIST", default_env)
+
 
 class ForgeSessionToATIFTests(unittest.TestCase):
     def test_converts_tree_to_atif(self):

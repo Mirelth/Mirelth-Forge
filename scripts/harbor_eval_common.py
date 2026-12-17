@@ -174,6 +174,21 @@ def host_forge_arch() -> str:
     return machine or "amd64"
 
 
+def env_flag_enabled(name: str, env: dict[str, str] | None = None) -> bool:
+    source = env if env is not None else os.environ
+    raw = str(source.get(name, "")).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_allow_dirty_binary(
+    cli_value: bool | None, env: dict[str, str] | None = None
+) -> bool:
+    """Resolve allow_dirty_binary with CLI precedence over FORGE_ALLOW_DIRTY_BINARY."""
+    if cli_value is not None:
+        return bool(cli_value)
+    return env_flag_enabled("FORGE_ALLOW_DIRTY_BINARY", env)
+
+
 def default_linux_forge_bin(
     arch: str | None = None, repo_root: Path | str | None = None
 ) -> Path:

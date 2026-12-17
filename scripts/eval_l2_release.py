@@ -128,8 +128,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--allow-dirty-binary",
+        dest="allow_dirty_binary",
         action="store_true",
-        help="显式允许 vcs.modified=true 的二进制（默认拒绝）",
+        default=None,
+        help="显式允许 vcs.modified=true 的二进制（默认读取 FORGE_ALLOW_DIRTY_BINARY）",
+    )
+    parser.add_argument(
+        "--no-allow-dirty-binary",
+        dest="allow_dirty_binary",
+        action="store_false",
+        help="显式拒绝脏二进制（覆盖 FORGE_ALLOW_DIRTY_BINARY=1）",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json-out", default="", help="失败聚类 JSON 输出路径")
@@ -151,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     job_name = args.job_name or (f"release-{args.tag}" if args.tag else None)
     expected_version = (args.expect_version or "").strip() or None
     expected_commit = (args.expect_commit or "").strip() or None
+    allow_dirty_binary = common.resolve_allow_dirty_binary(args.allow_dirty_binary)
     identity: dict[str, Any] | None = None
     if not args.dry_run:
         try:
@@ -158,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.forge_bin or None,
                 expected_version=expected_version,
                 expected_commit=expected_commit,
-                allow_dirty=args.allow_dirty_binary,
+                allow_dirty=allow_dirty_binary,
             )
         except common.ForgeBinaryValidationError as exc:
             print(f"error: Forge binary version/commit gate failed: {exc}", file=sys.stderr)
@@ -184,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         binary_path=args.forge_bin or None,
         expected_version=expected_version,
         expected_commit=expected_commit,
-        allow_dirty_binary=args.allow_dirty_binary,
+        allow_dirty_binary=allow_dirty_binary,
     )
     expected = expected_task_count()
     if args.dry_run:

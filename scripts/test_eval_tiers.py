@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -603,6 +604,72 @@ class ForgeBinaryGateTests(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             l1.main(["--dry-run", "--model", "openai/m", "--select", "2"])
         self.assertIn("Forge gate:", buf.getvalue())
+
+    def test_allow_dirty_env_default_and_cli_precedence(self):
+        from unittest import mock
+
+        self.assertFalse(common.resolve_allow_dirty_binary(None, {}))
+        self.assertTrue(
+            common.resolve_allow_dirty_binary(
+                None, {"FORGE_ALLOW_DIRTY_BINARY": "1"}
+            )
+        )
+        self.assertTrue(
+            common.resolve_allow_dirty_binary(
+                None, {"FORGE_ALLOW_DIRTY_BINARY": "true"}
+            )
+        )
+        self.assertFalse(
+            common.resolve_allow_dirty_binary(
+                False, {"FORGE_ALLOW_DIRTY_BINARY": "1"}
+            )
+        )
+        self.assertTrue(common.resolve_allow_dirty_binary(True, {}))
+
+        parser = l1.build_parser()
+        self.assertIsNone(parser.parse_args(["--list"]).allow_dirty_binary)
+        self.assertTrue(
+            parser.parse_args(["--list", "--allow-dirty-binary"]).allow_dirty_binary
+        )
+        self.assertFalse(
+            parser.parse_args(["--list", "--no-allow-dirty-binary"]).allow_dirty_binary
+        )
+        l2_parser = l2.build_parser()
+        self.assertFalse(
+            l2_parser.parse_args(["--dry-run", "--no-allow-dirty-binary"]).allow_dirty_binary
+        )
+
+        captured: dict[str, object] = {}
+
+        def fake_gate(*_args, **kwargs):
+            captured.update(kwargs)
+            raise common.ForgeBinaryValidationError("captured")
+
+        with mock.patch.object(
+            l1.common, "validate_forge_entry_gate", side_effect=fake_gate
+        ), mock.patch.dict(os.environ, {"FORGE_ALLOW_DIRTY_BINARY": "1"}):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = l1.main(["--model", "openai/m"])
+            self.assertEqual(code, 2)
+            self.assertTrue(captured["allow_dirty"])
+
+        captured.clear()
+        with mock.patch.object(
+            l1.common, "validate_forge_entry_gate", side_effect=fake_gate
+        ), mock.patch.dict(os.environ, {"FORGE_ALLOW_DIRTY_BINARY": "1"}):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = l1.main(["--model", "openai/m", "--no-allow-dirty-binary"])
+            self.assertEqual(code, 2)
+            self.assertFalse(captured["allow_dirty"])
+
+        captured.clear()
+        with mock.patch.object(
+            l2.common, "validate_forge_entry_gate", side_effect=fake_gate
+        ), mock.patch.dict(os.environ, {"FORGE_ALLOW_DIRTY_BINARY": "1"}):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = l2.main(["--model", "openai/m"])
+            self.assertEqual(code, 2)
+            self.assertTrue(captured["allow_dirty"])
 
 
 class MultiSweSubsetTests(unittest.TestCase):
