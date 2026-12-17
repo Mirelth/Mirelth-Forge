@@ -274,10 +274,10 @@ var repeatedReadWarnSteps = []int{3, 5, 8}
 func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "read_file",
-		desc:     "读取文件内容（支持代码文本与 .ipynb Notebook），输出带行号；单行超过 2,000 字符会截断。大文件用 offset/limit 分页，max_chars 控制单次返回的字符预算（默认/上限 100,000），结果末尾给出 Next Read 续读参数。",
+		desc:     "读取文件内容（支持代码文本、.ipynb Notebook 与 png/jpg/gif/webp 图片），输出带行号；图片在视觉主模型下作为图像负载直接返回（非视觉模型降级 AnalyzeImage）。单行超过 2,000 字符会截断。大文件用 offset/limit 分页，max_chars 控制单次返回的字符预算（默认/上限 100,000），结果末尾给出 Next Read 续读参数。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["path"]}`),
-		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
 				return synth.NewToolErrorResult("缺少 path 参数"), nil
@@ -292,6 +292,10 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 			}
 			if info.IsDir() {
 				return synth.NewToolErrorResult("这是一个目录，无法按文件读取：" + target), nil
+			}
+			disp := security.RelativeDisplay(cwd, abs)
+			if isImageFilePath(abs) || (info.Size() <= toolImageInputMaxBytes && isImageBytes(readFileHead(abs, 512))) {
+				return readFileImageResult(ctx, guard, abs, disp, args)
 			}
 			offset := intArg(args, "offset", 1)
 			if offset < 1 {
@@ -309,7 +313,6 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 			} else if maxChars > readFileMaxCharsLimit {
 				maxChars = readFileMaxCharsLimit
 			}
-			disp := security.RelativeDisplay(cwd, abs)
 
 			var repeatNote string
 			if guard != nil && guard.Files != nil {

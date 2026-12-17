@@ -99,7 +99,7 @@ func coordArg(args map[string]any, key string) (int, bool) {
 func newComputerScreenshotTool(session *computeruse.Session, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "computer_screenshot",
-		desc:     "截取当前主显示器（或指定区域）的屏幕为 PNG；视觉模型可用时默认自动分析画面（analyze=false 关闭）。返回截图像素尺寸、坐标 scale 与文件路径；坐标空间为整屏物理像素（原点 0,0）。",
+		desc:     "截取当前主显示器（或指定区域）的屏幕为 PNG；视觉主模型可用时直接把截图作为图像负载发送，非视觉模型默认自动降级调用 AnalyzeImage 分析画面（analyze=false 关闭）。返回截图像素尺寸、坐标 scale 与文件路径；坐标空间为整屏物理像素（原点 0,0）。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"region":{"type":"object","description":"可选截屏区域（绝对虚拟屏幕像素坐标，可为负）","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}},"required":["x","y","width","height"]},
@@ -152,12 +152,32 @@ func newComputerScreenshotTool(session *computeruse.Session, guard *Guard) *simp
 			if region != nil {
 				fmt.Fprintf(&sb, "\n注意：origin=(%d,%d)；点击/输入时请把图中坐标加上该 origin 得到绝对屏幕坐标。", shot.OriginX, shot.OriginY)
 			}
-			// Tool results are text-only, so a visual analysis is what actually
-			// lets the agent "see" the screen. Default it on when a multimodal
-			// provider exists; analyze=false opts out.
-			analyze := guard != nil && guard.AnalyzeImage != nil
-			if v, ok := args["analyze"].(bool); ok {
-				analyze = v
+			// Vision main models receive the screenshot directly through the
+			// P1-7 Tool Image Sidecar bridge; non-vision models fall back to
+			// AnalyzeImage. An explicit analyze=true still requests text analysis.
+			visionMain := toolVisionMain(guard)
+			explicitAnalyze, hasAnalyzeArg := args["analyze"].(bool)
+			attach := visionMain
+			analyze := false
+			if hasAnalyzeArg {
+				analyze = explicitAnalyze
+				if explicitAnalyze {
+					attach = false
+				}
+			} else {
+				analyze = !visionMain && guard != nil && guard.AnalyzeImage != nil
+			}
+			if attach {
+				ref, marker, aerr := attachToolImageFile(guard, "computer_screenshot", shot.Path)
+				if aerr == nil {
+					fmt.Fprintf(&sb, "\n[图像已附带] %dx%d px，由视觉主模型直接读取。", ref.Width, ref.Height)
+					sb.WriteString("\n" + marker)
+				} else {
+					sb.WriteString("\n\n[图像附件生成失败] " + aerr.Error())
+					if guard != nil && guard.AnalyzeImage != nil && !hasAnalyzeArg {
+						analyze = true
+					}
+				}
 			}
 			if analyze {
 				if guard == nil || guard.AnalyzeImage == nil {

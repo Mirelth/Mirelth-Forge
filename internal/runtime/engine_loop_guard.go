@@ -140,6 +140,7 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 	s.hasVerifyAfterLastEdit = prog.hasVerifyAfterEdit
 
 	projected := s.projectObsMasked(messages, prog)
+	projected = s.projectToolImages(projected)
 
 	var notes []string
 	if !s.editCheckpointSent && !prog.hasMutatingCall && prog.editsCount == 0 && prog.hasAnyToolCall {
