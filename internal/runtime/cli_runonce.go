@@ -21,6 +21,7 @@ type runOnceUsage struct {
 	InputTokens         int     `json:"input_tokens"`
 	OutputTokens        int     `json:"output_tokens"`
 	CacheReadTokens     int     `json:"cache_read_tokens"`
+	CacheMissTokens     int     `json:"cache_miss_tokens,omitempty"`
 	CacheCreationTokens int     `json:"cache_creation_tokens"`
 	CostUSD             float64 `json:"cost_usd"`
 	Error               string  `json:"error,omitempty"`
@@ -76,6 +77,7 @@ func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnce
 		InputTokens:         u.InputTokens,
 		OutputTokens:        u.OutputTokens,
 		CacheReadTokens:     u.CacheReadTokens,
+		CacheMissTokens:     eng.CacheMissTokens(),
 		CacheCreationTokens: u.CacheCreationTokens,
 		CostUSD:             u.CostUSD,
 	}
@@ -268,11 +270,17 @@ func (t *usageTracker) finish(runErr error) {
 }
 
 func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []string) int {
+	printThought := func(delta string) {
+		if delta != "" {
+			fmt.Fprintf(os.Stderr, "[thought] %s", delta)
+		}
+	}
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(req tools.ApprovalPrompt) tools.ApprovalChoice {
 			fmt.Fprintf(os.Stderr, i18n.T("[denied] 非交互模式拒绝 %s %s（自动授权请加 --yes）\n"), req.ToolName, req.Detail)
 			return tools.ChoiceNo
 		},
+		OnThought: printThought,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[error] %v\n", err)
@@ -287,9 +295,10 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		runCtx, tracker = startRunOnceUsageTracker(ctx, usagePath, eng)
 	}
 
+	eng.ResetProviderReasoning()
 	out, err := eng.RunTurn(runCtx, prompt, images,
 		func(tok string) { fmt.Print(tok) },
-		nil,
+		printThought,
 		func(kind, info string) {
 			if kind == "call" {
 				fmt.Fprintf(os.Stderr, "[tool] %s\n", info)
@@ -301,6 +310,13 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 	)
 	fmt.Println()
 	if out != nil {
+		if pr := eng.TakeProviderReasoning(); strings.TrimSpace(pr) != "" && !strings.Contains(out.Reasoning, pr) {
+			if strings.TrimSpace(out.Reasoning) == "" {
+				out.Reasoning = pr
+			} else {
+				out.Reasoning += "\n" + pr
+			}
+		}
 		for _, w := range out.Warnings {
 			fmt.Fprintf(os.Stderr, "[warn] %s\n", w)
 		}
