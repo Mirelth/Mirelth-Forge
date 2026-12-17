@@ -206,6 +206,31 @@ func renderBatchReadItem(guard *Guard, cwd string, req batchReadRequest, maxChar
 	return clipBatchReadLines(out, toolOutputMaxLineChars)
 }
 
+func batchReadGuard(guard *Guard, abs, disp, head string, req batchReadRequest) (blockMsg, note string) {
+	if guard == nil || guard.Files == nil {
+		return "", ""
+	}
+	var n int
+	scope := ""
+	if req.pattern != "" {
+		n = guard.Files.NotePatternRead(abs, req.pattern)
+		scope = fmt.Sprintf("pattern=%q", req.pattern)
+	} else {
+		n = guard.Files.NoteReadRange(abs, req.offset, req.limit)
+		scope = fmt.Sprintf("offset=%d, limit=%d", req.offset, req.limit)
+	}
+	if n >= repeatedReadBlockAt {
+		return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一内容（%s）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit 或更换 pattern。", head, n, disp, scope), ""
+	}
+	for _, step := range repeatedReadWarnSteps {
+		if n == step {
+			return "", fmt.Sprintf("\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一内容（%s，%s）。请复用上文内容；达到 %d 次将被直接拦截。",
+				n, repeatedReadBlockAt, n, disp, scope, repeatedReadBlockAt)
+		}
+	}
+	return "", ""
+}
+
 func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxChars int) (string, string) {
 	abs, err := security.ResolveWithin(cwd, req.path)
 	if err != nil {
@@ -221,50 +246,39 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 	disp := security.RelativeDisplay(cwd, abs)
 	head := fmt.Sprintf("=== %s ===", disp)
 
-	var guardNote string
-	if guard != nil && guard.Files != nil {
-		var n int
-		scope := ""
-		if req.pattern != "" {
-			n = guard.Files.NotePatternRead(abs, req.pattern)
-			scope = fmt.Sprintf("pattern=%q", req.pattern)
-		} else {
-			n = guard.Files.NoteReadRange(abs, req.offset, req.limit)
-			scope = fmt.Sprintf("offset=%d, limit=%d", req.offset, req.limit)
-		}
-		if n >= repeatedReadBlockAt {
-			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一内容（%s）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit 或更换 pattern。", head, n, disp, scope), ""
-		}
-		for _, step := range repeatedReadWarnSteps {
-			if n == step {
-				guardNote = fmt.Sprintf("\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一内容（%s，%s）。请复用上文内容；达到 %d 次将被直接拦截。",
-					n, repeatedReadBlockAt, n, disp, scope, repeatedReadBlockAt)
-				break
-			}
-		}
-	}
-
 	if info.Size() > batchReadStreamThreshold {
 		if req.pattern != "" {
 			return fmt.Sprintf("%s\n[error] 文件超过 %d MB，请缩小范围或改用 grep", head, batchReadStreamThreshold>>20), ""
 		}
-		page, serr := readFileStreamed(abs, req.offset, req.limit, maxChars)
-		if guard != nil && guard.Files != nil && page.sumValid {
-			guard.Files.RecordSum(abs, page.sum)
+		// 2-16 MB UTF-16 files keep the in-memory decode path (matching
+		// read_file); larger or non-UTF-16 files stream only the window.
+		if info.Size() > readFileStreamThreshold || !textutil.HasUTF16BOM(readFileHead(abs, 512)) {
+			block, guardNote := batchReadGuard(guard, abs, disp, head, req)
+			if block != "" {
+				return block, ""
+			}
+			page, serr := readFileStreamed(abs, req.offset, req.limit, maxChars)
+			if guard != nil && guard.Files != nil && page.sumValid {
+				guard.Files.RecordSum(abs, page.sum)
+			}
+			if serr != nil {
+				return fmt.Sprintf("%s\n[error] %s", head, serr.Error()), ""
+			}
+			if page.beyond {
+				return fmt.Sprintf("%s\n… 文件在 offset=%d 之前已结束（共 %d 行），没有更多内容", head, req.offset, page.total), guardNote
+			}
+			suffix := ""
+			if page.hasMore {
+				suffix = fmt.Sprintf("\n… Next Read: offset=%d, limit=%d", page.line+1, req.limit)
+			}
+			return fmt.Sprintf("%s lines %d-%d\n%s%s", head, req.offset, page.line, page.body, suffix), guardNote
 		}
-		if serr != nil {
-			return fmt.Sprintf("%s\n[error] %s", head, serr.Error()), ""
-		}
-		if page.beyond {
-			return fmt.Sprintf("%s\n… 文件在 offset=%d 之前已结束（共 %d 行），没有更多内容", head, req.offset, page.total), guardNote
-		}
-		suffix := ""
-		if page.hasMore {
-			suffix = fmt.Sprintf("\n… Next Read: offset=%d, limit=%d", page.line+1, req.limit)
-		}
-		return fmt.Sprintf("%s lines %d-%d\n%s%s", head, req.offset, page.line, page.body, suffix), guardNote
 	}
 
+	block, guardNote := batchReadGuard(guard, abs, disp, head, req)
+	if block != "" {
+		return block, ""
+	}
 	raw, err := os.ReadFile(abs)
 	if err != nil {
 		return fmt.Sprintf("%s\n[error] %s", head, err.Error()), ""
@@ -295,7 +309,7 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "batch_read",
-		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 50,000，与会话 50,000 字符治理上限一致）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
+		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500；>2 MB 文件自动流式读取窗口）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行；仅支持 ≤2 MB 文件，更大文件请用 grep）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 50,000，与会话 50,000 字符治理上限一致）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"requests":{"type":"array","description":"并发读取请求列表（1-24 项）","items":{"type":"object","properties":{

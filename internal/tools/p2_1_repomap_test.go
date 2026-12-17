@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -889,6 +890,63 @@ func TestP21BatchReadGuardNoteBudget(t *testing.T) {
 	}
 	if got := len([]rune(third.Content)); got > 160 {
 		t.Fatalf("tight-budget output %d runes exceeds max_chars=160", got)
+	}
+}
+
+func TestP21BatchReadUTF16MidSize(t *testing.T) {
+	exec, _, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	var buf bytes.Buffer
+	buf.Write([]byte{0xFF, 0xFE}) // UTF-16LE BOM
+	for i := 1; i <= 120000; i++ {
+		line := fmt.Sprintf("line %06d payload\n", i)
+		for j := 0; j < len(line); j++ {
+			buf.WriteByte(line[j])
+			buf.WriteByte(0)
+		}
+	}
+	abs := filepath.Join(cwd, "utf16.txt")
+	if err := os.WriteFile(abs, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() <= batchReadStreamThreshold || fi.Size() > readFileStreamThreshold {
+		t.Fatalf("fixture size %d should be between batchReadStreamThreshold and readFileStreamThreshold", fi.Size())
+	}
+	res := mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "utf16.txt", "offset": 5, "limit": 2}},
+	})
+	if res.IsError {
+		t.Fatalf("2-16MB UTF-16 fragment should decode in memory: %+v", res)
+	}
+	if !strings.Contains(res.Content, "lines 5-6") || !strings.Contains(res.Content, "line 000005") {
+		t.Fatalf("unexpected UTF-16 fragment output: %s", res.Content)
+	}
+}
+
+func TestP21BatchReadPatternLargeNotCounted(t *testing.T) {
+	_, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Files = NewFileReadTracker()
+	tool := newBatchReadTool(cwd, guard)
+	var big strings.Builder
+	for i := 1; i <= 200000; i++ {
+		fmt.Fprintf(&big, "line %06d padding-padding-padding\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "big.log"), []byte(big.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < repeatedReadBlockAt+2; i++ {
+		res, err := tool.fn(context.Background(), map[string]any{
+			"requests": []any{map[string]any{"path": "big.log", "pattern": "line"}},
+		})
+		if err != nil {
+			t.Fatalf("fn error: %v", err)
+		}
+		if !strings.Contains(res.Content, "文件超过 2 MB") || strings.Contains(res.Content, "已阻止本次 batch_read") {
+			t.Fatalf("call %d: rejected pattern should report size hint, not repeated-read block: %s", i, res.Content)
+		}
 	}
 }
 
