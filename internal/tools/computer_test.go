@@ -123,12 +123,16 @@ func newComputerTestRegistryWithOverrides(t *testing.T, confirm ConfirmFunc, ov 
 }
 
 func TestComputerToolsRegisteredAndConsentOnce(t *testing.T) {
-	prompts := 0
+	consentPrompts := 0
+	escalations := 0
 	var sawConsent bool
 	exec, _, fake, _ := newComputerTestGuard(t, func(req ApprovalPrompt) ApprovalChoice {
-		prompts++
 		if req.ToolName == "computer_use" {
+			consentPrompts++
 			sawConsent = true
+		}
+		if strings.Contains(req.Preview, "污点安全升级") {
+			escalations++
 		}
 		return ChoiceYes
 	})
@@ -137,27 +141,32 @@ func TestComputerToolsRegisteredAndConsentOnce(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content, "[screenshot]") {
 		t.Fatalf("截图工具失败: %+v", res)
 	}
-	if !sawConsent || prompts != 1 {
-		t.Fatalf("首次使用应触发一次授权，prompts=%d sawConsent=%v", prompts, sawConsent)
+	if !sawConsent || consentPrompts != 1 {
+		t.Fatalf("首次使用应触发一次授权，consentPrompts=%d sawConsent=%v", consentPrompts, sawConsent)
 	}
 
 	// Second screenshot must not prompt again (session consent).
 	if r := mustExec(t, exec, "computer_screenshot", map[string]any{}); r.IsError {
 		t.Fatalf("第二次截图失败: %+v", r)
 	}
-	if prompts != 1 {
-		t.Fatalf("会话内不应重复授权，prompts=%d", prompts)
+	if consentPrompts != 1 {
+		t.Fatalf("会话内不应重复授权，consentPrompts=%d", consentPrompts)
 	}
 
-	// Screenshot pixels are converted to native units (scale 2).
+	// Screenshot pixels are converted to native units (scale 2). The screenshot
+	// tainted the session, so the input action escalates to an explicit approval
+	// prompt instead of relying on session consent.
 	if r := mustExec(t, exec, "computer_click", map[string]any{"x": 100, "y": 50}); r.IsError {
 		t.Fatalf("点击失败: %+v", r)
 	}
 	if fake.clicks != 1 || fake.lastClickX != 50 || fake.lastClickY != 25 {
 		t.Fatalf("点击坐标 = (%d,%d) clicks=%d, 期望 (50,25) 1", fake.lastClickX, fake.lastClickY, fake.clicks)
 	}
-	if prompts != 1 {
-		t.Fatalf("点击不应再次授权，prompts=%d", prompts)
+	if consentPrompts != 1 {
+		t.Fatalf("点击不应再次请求会话授权，consentPrompts=%d", consentPrompts)
+	}
+	if escalations != 1 {
+		t.Fatalf("截图污点后的点击应触发一次审批升级，escalations=%d", escalations)
 	}
 }
 
