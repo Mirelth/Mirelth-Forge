@@ -212,7 +212,7 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 		Cfg:           e.Cfg,
 		Provider:      e.Provider,
 		Board:         e.TeamBoard,
-		BaseSysPrompt: BuildSystemPrompt(e.Cfg),
+		BaseSysPrompt: BuildSystemPrompt(e.Cfg) + "\n\n" + tools.SubagentConciseSummaryContract,
 		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
 			return tools.ScopedSubagentTools(&e.Cfg, e.Guard, targetCwd, readOnly)
 		},
@@ -221,7 +221,29 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 
 // DispatchSubagents dispatches specialized role-based subagents with live Board tracking.
 func (e *Engine) DispatchSubagents(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error) {
-	return e.TeamCoordinator().DispatchSubagents(ctx, "", tasks, false)
+	return e.TeamCoordinator().DispatchSubagents(ctx, "", withExplorerSummaryContracts(tasks), false)
+}
+
+// withExplorerSummaryContracts appends the concise read-only summary contract to
+// explorer tasks (including large-repo exploration agents) without mutating the
+// caller's slice. Writable roles keep their task text unchanged.
+func withExplorerSummaryContracts(tasks []team.SubagentTask) []team.SubagentTask {
+	out := make([]team.SubagentTask, len(tasks))
+	copy(out, tasks)
+	for i := range out {
+		role := strings.ToLower(strings.TrimSpace(out[i].Role))
+		if role == "" {
+			role = "explorer"
+		}
+		if role != "explorer" {
+			continue
+		}
+		if strings.Contains(out[i].Task, "只读探索子代理精简摘要规范") {
+			continue
+		}
+		out[i].Task = strings.TrimSpace(out[i].Task) + "\n\n" + tools.ExplorerSummaryContract
+	}
+	return out
 }
 
 // RunTeam launches a full multi-role agent team (plan -> parallel workers -> reviewer -> report).

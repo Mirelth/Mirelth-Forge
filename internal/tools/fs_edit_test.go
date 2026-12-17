@@ -129,3 +129,80 @@ func TestEditFileFuzzyStillWorksAndNotesWhitespace(t *testing.T) {
 		t.Fatalf("fuzzy edit did not update file: %q", string(got))
 	}
 }
+
+func TestEditFileMissDiagnoseClosestBlockAndIndentDifference(t *testing.T) {
+	dir := t.TempDir()
+	orig := "package x\n\nfunc calculate(a, b int) int {\n    total := a + b\n    return total\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "closest.go"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := newEditFileTool(dir, nil)
+	res := runSimpleTool(t, tool, map[string]any{
+		"path":    "closest.go",
+		"old_str": "func calculate(a, b int) int {\n\ttotal := a + b\n\treturn totel\n}",
+		"new_str": "func calculate(a, b int) int {\n\ttotal := a + b\n\treturn total * 2\n}",
+	})
+	if !res.IsError {
+		t.Fatalf("expected match failure for typo, got %+v", res)
+	}
+	for _, want := range []string{"最接近 old_str 的代码块", "文件第 3-6 行", "缩进差异", "Tab", "内容不完全一致", "read_file"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("hint missing %q:\n%s", want, res.Content)
+		}
+	}
+	if !strings.Contains(res.Content, "文件使用空格缩进") || !strings.Contains(res.Content, "old_str 使用 Tab") {
+		t.Fatalf("expected explicit Tab-vs-space indentation hint:\n%s", res.Content)
+	}
+	mustUnchanged(t, filepath.Join(dir, "closest.go"), orig)
+}
+
+func TestEditFileMissDiagnoseClosestSingleLineRange(t *testing.T) {
+	dir := t.TempDir()
+	orig := "alpha\nbeta\n    value := computeTotal(items)\ngamma\n"
+	path := filepath.Join(dir, "single.go")
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := newEditFileTool(dir, nil)
+	res := runSimpleTool(t, tool, map[string]any{
+		"path":    "single.go",
+		"old_str": "\tvalue := computeTotl(items)",
+		"new_str": "\tvalue := computeTotal(items) + 1",
+	})
+	if !res.IsError {
+		t.Fatalf("expected miss for typo line, got %+v", res)
+	}
+	for _, want := range []string{"最接近 old_str 的代码块", "文件第 3 行", "相似度", "缩进差异", "文件行首缩进为4 个空格", "old_str 为1 个 Tab", "read_file"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("hint missing %q:\n%s", want, res.Content)
+		}
+	}
+	mustUnchanged(t, path, orig)
+}
+
+func TestEditFileMissDiagnoseClosestBlockWithoutIndentHintsStillReportsRange(t *testing.T) {
+	dir := t.TempDir()
+	orig := "func first() int {\n\treturn 100\n}\n\nfunc second() int {\n\tcount := 0\n\tfor i := 0; i < 10; i++ {\n\t\tcount += i\n\t}\n\treturn count\n}\n"
+	path := filepath.Join(dir, "block.go")
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := newEditFileTool(dir, nil)
+	res := runSimpleTool(t, tool, map[string]any{
+		"path":    "block.go",
+		"old_str": "func second() int {\n\tcount := 0\n\tfor i := 0; i < 10; i++ {\n\t\tcount += j\n\t}\n\treturn count\n}",
+		"new_str": "func second() int {\n\tcount := 0\n\tfor i := 0; i < 10; i++ {\n\t\tcount += i\n\t}\n\treturn count + 1\n}",
+	})
+	if !res.IsError {
+		t.Fatalf("expected miss for changed variable, got %+v", res)
+	}
+	for _, want := range []string{"最接近 old_str 的代码块", "文件第 5-11 行", "old_str 第 4 行与文件第 8 行内容不完全一致", "read_file"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("hint missing %q:\n%s", want, res.Content)
+		}
+	}
+	if strings.Contains(res.Content, "缩进差异") {
+		t.Fatalf("matching indentation should not report indentation differences:\n%s", res.Content)
+	}
+	mustUnchanged(t, path, orig)
+}
