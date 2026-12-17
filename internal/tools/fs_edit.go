@@ -169,31 +169,28 @@ func compactWhitespace(s string) string {
 }
 
 // diagnoseEditMiss explains why old_str missed on a read-only basis. It never
-// changes matching behavior or file content; it only points at nearby lines
-// whose whitespace differs so the model can read_file and retry.
+// changes matching behavior or file content; it points at the closest code
+// block by line range and reports indentation/whitespace differences so the
+// model can read_file and retry instead of falling back to bash overwrites.
 func diagnoseEditMiss(original, oldStr string) string {
 	origNorm := strings.ReplaceAll(original, "\r\n", "\n")
 	oldNorm := strings.ReplaceAll(oldStr, "\r\n", "\n")
 	origLines := strings.Split(origNorm, "\n")
 	oldLines := strings.Split(oldNorm, "\n")
 
-	type compactLine struct {
-		line int
-		text string
-	}
-	var needle []compactLine
+	var needle []editBlockLine
 	for i, l := range oldLines {
 		if c := compactWhitespace(l); c != "" {
-			needle = append(needle, compactLine{line: i + 1, text: c})
+			needle = append(needle, editBlockLine{line: i + 1, text: c, raw: l})
 		}
 	}
 	if len(needle) == 0 {
 		return fmt.Sprintf("；提示：old_str 只包含空白字符。请调用 read_file 查看目标内容并复制原文（文件共 %d 行）。", len(origLines))
 	}
-	var content []compactLine
+	var content []editBlockLine
 	for i, l := range origLines {
 		if c := compactWhitespace(l); c != "" {
-			content = append(content, compactLine{line: i + 1, text: c})
+			content = append(content, editBlockLine{line: i + 1, text: c, raw: l})
 		}
 	}
 
@@ -210,10 +207,70 @@ func diagnoseEditMiss(original, oldStr string) string {
 		if matched {
 			startLine := content[i].line
 			endLine := content[i+len(needle)-1].line
+			indentHints := collectIndentDiffs(needle, content[i:i+len(needle)])
 			if startLine == endLine {
-				return fmt.Sprintf("；提示：文件第 %d 行在忽略缩进/空白后与 old_str 完全一致，可能是行内空格/Tab 或缩进与原文不同。请先 read_file 查看第 %d 行，复制原样文本（含缩进与行内空白）后重试。", startLine, startLine)
+				msg := fmt.Sprintf("；提示：文件第 %d 行在忽略缩进/空白后与 old_str 完全一致，可能是行内空格/Tab 或缩进与原文不同。", startLine)
+				if indentHints != "" {
+					msg += "缩进差异：" + indentHints + "。"
+				}
+				return msg + fmt.Sprintf("请先 read_file 查看第 %d 行，复制原样文本（含缩进与行内空白）后重试。", startLine)
 			}
-			return fmt.Sprintf("；提示：文件第 %d-%d 行在忽略缩进/空白/空行后与 old_str 一致，可能多了或少了空行，或每行缩进/制表符与空格不同。请先 read_file 查看第 %d 行附近，复制原样文本（含缩进、空行与行内空白）后重试。", startLine, endLine, startLine)
+			msg := fmt.Sprintf("；提示：文件第 %d-%d 行在忽略缩进/空白/空行后与 old_str 一致，可能多了或少了空行，或每行缩进/制表符与空格不同。", startLine, endLine)
+			if indentHints != "" {
+				msg += "缩进差异：" + indentHints + "。"
+			}
+			return msg + fmt.Sprintf("请先 read_file 查看第 %d 行附近，复制原样文本（含缩进、空行与行内空白）后重试。", startLine)
+		}
+	}
+
+	// No line contains the same compacted text: find the closest contiguous
+	// code block by bigram similarity and report its exact line range plus
+	// indentation differences for the lines that drifted.
+	closestHint := func() (string, bool) {
+		best, score, ok := closestCodeBlock(needle, content)
+		if !ok {
+			return "", false
+		}
+		startLine := content[best].line
+		endLine := content[best+len(needle)-1].line
+		rangeLabel := fmt.Sprintf("文件第 %d 行", startLine)
+		if startLine != endLine {
+			rangeLabel = fmt.Sprintf("文件第 %d-%d 行", startLine, endLine)
+		}
+		aligned := content[best : best+len(needle)]
+		var contentDiffs []string
+		for j := range needle {
+			if needle[j].text == aligned[j].text {
+				continue
+			}
+			detail := fmt.Sprintf("old_str 第 %d 行与文件第 %d 行内容不完全一致", needle[j].line, aligned[j].line)
+			if hint := describeIndentDiff(aligned[j].raw, needle[j].raw); hint != "" {
+				detail += "（" + hint + "）"
+			}
+			contentDiffs = append(contentDiffs, detail)
+		}
+		indentHints := collectIndentDiffs(needle, aligned)
+		percent := int(score*100 + 0.5)
+		msg := fmt.Sprintf("；提示：最接近 old_str 的代码块位于%s（相似度约 %d%%）", rangeLabel, percent)
+		if len(contentDiffs) > 0 {
+			if len(contentDiffs) > 3 {
+				contentDiffs = append(contentDiffs[:3], fmt.Sprintf("等共 %d 行不一致", len(contentDiffs)))
+			}
+			msg += "，差异：" + strings.Join(contentDiffs, "；")
+		}
+		if indentHints != "" {
+			msg += "。缩进差异：" + indentHints
+		}
+		msg += fmt.Sprintf("。请先 read_file 查看第 %d 行附近，按文件原文（含缩进、空白与行内空格）修正 old_str 后重试。", startLine)
+		return msg, true
+	}
+
+	// Multi-line blocks prefer the closest-block report (exact line range plus
+	// per-line/indent differences); single-line misses keep the targeted partial
+	// substring hint below, which is more specific for one-line old_str.
+	if len(needle) > 1 {
+		if hint, ok := closestHint(); ok {
+			return hint
 		}
 	}
 
@@ -234,13 +291,199 @@ func diagnoseEditMiss(original, oldStr string) string {
 		if trunc, ok := textutil.TruncateRunes(snippet, 40); ok {
 			snippet = trunc + "…"
 		}
-		if len(needle) == 1 {
-			return fmt.Sprintf("；提示：文件第 %d 行在忽略空白后包含相同片段「%s」，但整行并不完全一致。请用 read_file 查看第 %d 行，复制完整行或精确子串作为 old_str；若只是缩进/空白不同，请按文件原样复制。", i+1, snippet, i+1)
+		indentHint := describeIndentDiff(l, longest.raw)
+		indentSuffix := ""
+		if indentHint != "" {
+			indentSuffix = "缩进差异：" + indentHint + "。"
 		}
-		return fmt.Sprintf("；提示：old_str 中的「%s」在忽略空白后出现在文件第 %d 行，但整段未能按行对齐。请用 read_file 查看第 %d 行附近，核对是否缺行/多行、空行或缩进不同，再复制原样多行文本重试。", snippet, i+1, i+1)
+		if len(needle) == 1 {
+			return fmt.Sprintf("；提示：文件第 %d 行在忽略空白后包含相同片段「%s」，但整行并不完全一致。%s请用 read_file 查看第 %d 行，复制完整行或精确子串作为 old_str；若只是缩进/空白不同，请按文件原样复制。", i+1, snippet, indentSuffix, i+1)
+		}
+		return fmt.Sprintf("；提示：old_str 中的「%s」在忽略空白后出现在文件第 %d 行，但整段未能按行对齐。%s请用 read_file 查看第 %d 行附近，核对是否缺行/多行、空行或缩进不同，再复制原样多行文本重试。", snippet, i+1, indentSuffix, i+1)
+	}
+
+	if hint, ok := closestHint(); ok {
+		return hint
 	}
 
 	return fmt.Sprintf("；提示：文件共 %d 行，未发现近似片段。请调用 read_file 查看目标位置并复制原文（注意缩进、空行与换行），确认 old_str 来自当前文件内容后再重试。", len(origLines))
+}
+
+type editBlockLine struct {
+	line int
+	text string
+	raw  string
+}
+
+// lineBigrams holds the normalized text and rune-bigram counts of one line so
+// closestCodeBlock can reuse them across every aligned pair instead of
+// allocating maps inside the sliding window.
+type lineBigrams struct {
+	text  string
+	grams map[string]int
+	total int
+}
+
+func newLineBigrams(raw string) lineBigrams {
+	normalized := normalizeLine(raw)
+	lb := lineBigrams{text: normalized}
+	if normalized == "" {
+		return lb
+	}
+	runes := []rune(normalized)
+	if len(runes) == 1 {
+		lb.grams = map[string]int{string(runes): 1}
+		lb.total = 1
+		return lb
+	}
+	lb.grams = make(map[string]int, len(runes)-1)
+	for i := 0; i+1 < len(runes); i++ {
+		lb.grams[string(runes[i:i+2])]++
+	}
+	lb.total = len(runes) - 1
+	return lb
+}
+
+func bigramDice(a, b lineBigrams) float64 {
+	if a.text == b.text {
+		return 1
+	}
+	if a.text == "" || b.text == "" {
+		return 0
+	}
+	if len(a.grams) > len(b.grams) {
+		a, b = b, a
+	}
+	shared := 0
+	for g, ca := range a.grams {
+		if cb := b.grams[g]; cb > 0 {
+			if cb < ca {
+				shared += cb
+			} else {
+				shared += ca
+			}
+		}
+	}
+	if a.total+b.total == 0 {
+		return 0
+	}
+	return 2 * float64(shared) / float64(a.total+b.total)
+}
+
+// closestCodeBlock slides a window the size of needle over content and returns
+// the best-aligned block when its mean line similarity clears the threshold.
+// Per-line bigrams are computed once up front so large-file misses spend no
+// per-pair allocation in the window loop.
+func closestCodeBlock(needle, content []editBlockLine) (int, float64, bool) {
+	const threshold = 0.45
+	if len(needle) == 0 || len(content) < len(needle) {
+		return 0, 0, false
+	}
+	needleGrams := make([]lineBigrams, len(needle))
+	for j := range needle {
+		needleGrams[j] = newLineBigrams(needle[j].raw)
+	}
+	contentGrams := make([]lineBigrams, len(content))
+	for i := range content {
+		contentGrams[i] = newLineBigrams(content[i].raw)
+	}
+	bestIdx := -1
+	bestScore := 0.0
+	for i := 0; i+len(needle) <= len(content); i++ {
+		score := 0.0
+		for j := range needleGrams {
+			score += bigramDice(needleGrams[j], contentGrams[i+j])
+		}
+		score /= float64(len(needle))
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestScore < threshold {
+		return 0, 0, false
+	}
+	return bestIdx, bestScore, true
+}
+
+func leadingIndent(line string) string {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return line[:i]
+}
+
+func indentDescription(ws string) string {
+	if ws == "" {
+		return "无缩进"
+	}
+	spaces := strings.Count(ws, " ")
+	tabs := strings.Count(ws, "\t")
+	switch {
+	case tabs == 0:
+		return fmt.Sprintf("%d 个空格", spaces)
+	case spaces == 0:
+		return fmt.Sprintf("%d 个 Tab", tabs)
+	default:
+		return fmt.Sprintf("%d 个空格 + %d 个 Tab", spaces, tabs)
+	}
+}
+
+// describeIndentDiff explains how the leading whitespace of a file line differs
+// from the old_str line, calling out Tab-vs-space mismatches explicitly.
+func describeIndentDiff(fileLine, oldLine string) string {
+	fw, ow := leadingIndent(fileLine), leadingIndent(oldLine)
+	if fw == ow {
+		return ""
+	}
+	msg := fmt.Sprintf("文件行首缩进为%s，old_str 为%s", indentDescription(fw), indentDescription(ow))
+	ft, ot := strings.Contains(fw, "\t"), strings.Contains(ow, "\t")
+	if ft != ot {
+		if ft {
+			msg += "（文件使用 Tab 缩进，old_str 使用空格）"
+		} else {
+			msg += "（文件使用空格缩进，old_str 使用 Tab）"
+		}
+	}
+	return msg
+}
+
+// collectIndentDiffs summarizes indentation differences across an aligned
+// block, listing the first few differing line pairs and the Tab/space style.
+func collectIndentDiffs(needle, aligned []editBlockLine) string {
+	var parts []string
+	fileTabs, oldTabs := false, false
+	for j := range needle {
+		if j >= len(aligned) {
+			break
+		}
+		fw, ow := leadingIndent(aligned[j].raw), leadingIndent(needle[j].raw)
+		if strings.Contains(fw, "\t") {
+			fileTabs = true
+		}
+		if strings.Contains(ow, "\t") {
+			oldTabs = true
+		}
+		if fw == ow {
+			continue
+		}
+		if len(parts) < 3 {
+			parts = append(parts, fmt.Sprintf("old_str 第 %d 行与文件第 %d 行：%s", needle[j].line, aligned[j].line, describeIndentDiff(aligned[j].raw, needle[j].raw)))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	summary := strings.Join(parts, "；")
+	if fileTabs != oldTabs {
+		if fileTabs {
+			summary += "（文件使用 Tab 缩进，old_str 使用空格）"
+		} else {
+			summary += "（文件使用空格缩进，old_str 使用 Tab）"
+		}
+	}
+	return summary
 }
 
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {

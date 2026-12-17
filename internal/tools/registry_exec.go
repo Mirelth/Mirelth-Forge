@@ -123,8 +123,14 @@ type guardedTool struct {
 	guard    *Guard
 }
 
-func (g *guardedTool) Name() string                { return g.inner.Name() }
-func (g *guardedTool) Description() string         { return g.inner.Description() }
+func (g *guardedTool) Name() string { return g.inner.Name() }
+func (g *guardedTool) Description() string {
+	desc := g.inner.Description()
+	if g.inner.Name() == "spawn_agent" {
+		return desc + "\n" + LargeRepoExplorationGuidance
+	}
+	return desc
+}
 func (g *guardedTool) Parameters() json.RawMessage { return g.inner.Parameters() }
 
 func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
@@ -188,9 +194,27 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	startTime := time.Now()
 	args := map[string]any{}
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &args)
+		if uerr := json.Unmarshal(raw, &args); uerr != nil {
+			name := g.inner.Name()
+			if g.guard != nil {
+				g.guard.recordAudit(security.AuditEntry{
+					Tool: name, Target: "{}", ReadOnly: g.readOnly, Decision: "schema_invalid",
+					IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+				})
+			}
+			return synth.NewToolErrorResult(fmt.Sprintf("工具 %s 参数不是合法的 JSON 对象：%v。请检查参数 JSON 语法后重新调用。", name, uerr)), nil
+		}
 	}
 	name := g.inner.Name()
+	if validationErr := validateToolArguments(name, g.inner.Parameters(), args); validationErr != "" {
+		if g.guard != nil {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: g.readOnly, Decision: "schema_invalid",
+				IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+		}
+		return synth.NewToolErrorResult(validationErr), nil
+	}
 	effReadOnly := g.isEffectiveReadOnly(args)
 	tainted, taintSrc := g.guard.IsTainted()
 
@@ -285,6 +309,14 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				raw = encoded
 			}
 			effReadOnly = g.isEffectiveReadOnly(args)
+			if validationErr := validateToolArguments(name, g.inner.Parameters(), args); validationErr != "" {
+				g.guard.recordAudit(security.AuditEntry{
+					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+					Decision: "hook_invalid_input", Rule: joinAuditRule("", hookAuditTag(pre)),
+					IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+				})
+				return synth.NewToolErrorResult("hook 改写后的参数未通过 Schema 校验：" + validationErr), nil
+			}
 			if err := revalidateHookInput(g.guard.Cfg, name, args); err != nil {
 				g.guard.recordAudit(security.AuditEntry{
 					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
