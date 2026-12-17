@@ -295,12 +295,28 @@ func declLooksContinued(lines []string, startLine int) bool {
 		if next == "" || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/*") || strings.HasPrefix(next, "*") {
 			continue
 		}
-		if strings.HasPrefix(next, "{") || strings.HasPrefix(next, "extends ") ||
-			strings.HasPrefix(next, "implements ") || strings.HasPrefix(next, "where ") ||
+		if strings.HasPrefix(next, "{") || wordPrefix(next, "extends") ||
+			wordPrefix(next, "implements") || wordPrefix(next, "where") ||
 			strings.HasPrefix(next, ":") {
 			return true
 		}
 		break
+	}
+	return false
+}
+
+// wordPrefix reports whether s starts with keyword followed by a word boundary
+// (whitespace, brace, or end of line).
+func wordPrefix(s, keyword string) bool {
+	if !strings.HasPrefix(s, keyword) {
+		return false
+	}
+	if len(s) == len(keyword) {
+		return true
+	}
+	switch s[len(keyword)] {
+	case ' ', '\t', '{', '(', ':', '<':
+		return true
 	}
 	return false
 }
@@ -1070,7 +1086,7 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 			} else {
 				continue
 			}
-			matchedSyms += len(syms)
+			matchedSyms += len(filtered)
 		}
 		groups[f.group] = append(groups[f.group], formatRepoMapEntry(f, syms))
 		listed++

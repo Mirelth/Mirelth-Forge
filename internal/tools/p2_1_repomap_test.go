@@ -525,6 +525,12 @@ func TestP21RepoMapOptionsAndQuery(t *testing.T) {
 	if !strings.Contains(q.Content, "匹配符号 1 个") {
 		t.Fatalf("query repo_map missing match summary: %s", q.Content)
 	}
+	// A path-only match lists the file's declarations but must not count
+	// non-matching symbols in the matched-symbol footer.
+	pq := mustExec(t, exec, "repo_map", map[string]any{"query": "pkg"})
+	if pq.IsError || !strings.Contains(pq.Content, "pkg/a.go") || !strings.Contains(pq.Content, "匹配符号 0 个") {
+		t.Fatalf("path-match query footer should count only matching symbols: %+v", pq)
+	}
 
 	// path restricts the scan root.
 	p := mustExec(t, exec, "repo_map", map[string]any{"path": "pkg"})
@@ -704,6 +710,43 @@ func TestP21BatchReadStrictBudget(t *testing.T) {
 	}
 }
 
+func TestP21RustWhereClauseRange(t *testing.T) {
+	src := `pub fn f<T>(x: T) -> T
+where
+    T: Clone,
+{
+    x
+}
+
+pub trait Tr<T>
+where
+    T: Clone,
+{
+}
+
+impl<T> Foo<T>
+where
+    T: Clone,
+{
+}
+`
+	syms := extractSymbols("where.rs", []byte(src))
+	got := map[string]string{}
+	for _, s := range syms {
+		got[s.Kind+":"+s.Name] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+	}
+	want := map[string]string{
+		"fn:f":     "1-6",
+		"trait:Tr": "8-12",
+		"impl:Foo": "14-18",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("%s range = %q, want %q (all: %v, syms: %+v)", k, got[k], v, got, syms)
+		}
+	}
+}
+
 func TestP21BatchReadPatternGuardBuckets(t *testing.T) {
 	_, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
 	guard.Files = NewFileReadTracker()
@@ -769,6 +812,83 @@ func TestP21BatchReadStreamedErrorRecordsHash(t *testing.T) {
 	}
 	if !guard.Files.Known(abs) {
 		t.Fatalf("streamed batch_read error should record file fingerprint")
+	}
+}
+
+func TestP21BatchReadBeyondEOFAndLargeFragment(t *testing.T) {
+	exec, _, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	if err := os.WriteFile(filepath.Join(cwd, "small.txt"), []byte("a\nb\nc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "small.txt", "offset": 100, "limit": 5}},
+	})
+	if res.IsError {
+		t.Fatalf("batch_read beyond EOF failed: %+v", res)
+	}
+	if !strings.Contains(res.Content, "文件在 offset=100 之前已结束（共 3 行）") {
+		t.Fatalf("beyond-EOF response missing hint: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "lines 100-3") || strings.Contains(res.Content, "lines 100-0") {
+		t.Fatalf("beyond-EOF response rendered inverted range: %s", res.Content)
+	}
+
+	// Files above the batch_read stream threshold (2 MB) stream only the
+	// requested window instead of loading the whole file.
+	var big strings.Builder
+	for i := 1; i <= 200000; i++ {
+		fmt.Fprintf(&big, "line %06d padding-padding-padding\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "big.log"), []byte(big.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(cwd, "big.log")); err != nil || fi.Size() <= batchReadStreamThreshold {
+		t.Fatalf("fixture should exceed batchReadStreamThreshold: size=%v err=%v", fi, err)
+	}
+	res = mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{
+			map[string]any{"path": "big.log", "offset": 10, "limit": 3},
+			map[string]any{"path": "big.log", "pattern": "line"},
+		},
+	})
+	if res.IsError {
+		t.Fatalf("batch_read large file failed: %+v", res)
+	}
+	if !strings.Contains(res.Content, "=== big.log === lines 10-12") || !strings.Contains(res.Content, "line 000010") {
+		t.Fatalf("streamed fragment missing expected window: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "文件超过 2 MB") {
+		t.Fatalf("pattern request over stream threshold should suggest grep: %s", res.Content)
+	}
+}
+
+func TestP21BatchReadGuardNoteBudget(t *testing.T) {
+	_, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Files = NewFileReadTracker()
+	tool := newBatchReadTool(cwd, guard)
+	if err := os.WriteFile(filepath.Join(cwd, "warn.txt"), []byte("l1\nl2\nl3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	call := func() *synth.ToolResult {
+		t.Helper()
+		res, err := tool.fn(context.Background(), map[string]any{
+			"requests":  []any{map[string]any{"path": "warn.txt", "offset": 1, "limit": 2}},
+			"max_chars": 160,
+		})
+		if err != nil {
+			t.Fatalf("batch_read fn error: %v", err)
+		}
+		return res
+	}
+	var third *synth.ToolResult
+	for i := 0; i < 3; i++ {
+		third = call()
+	}
+	if !strings.Contains(third.Content, "重复读取警示 3/12") {
+		t.Fatalf("guard note should survive tight budget clipping: %s", third.Content)
+	}
+	if got := len([]rune(third.Content)); got > 160 {
+		t.Fatalf("tight-budget output %d runes exceeds max_chars=160", got)
 	}
 }
 

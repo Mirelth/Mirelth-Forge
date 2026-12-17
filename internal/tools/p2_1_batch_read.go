@@ -22,6 +22,9 @@ const (
 	batchReadDefaultLimit  = 120
 	batchReadMaxLimit      = 500
 	batchReadMaxMatches    = 50
+	// Fragment requests above this size stream the requested window instead of
+	// loading whole files across up to 16 concurrent workers.
+	batchReadStreamThreshold = 2 << 20
 )
 
 type batchReadRequest struct {
@@ -185,21 +188,35 @@ func clipBatchReadLines(s string, maxLineRunes int) string {
 }
 
 func renderBatchReadItem(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
-	out := clipRunesStrict(renderBatchReadItemRaw(guard, cwd, req, maxChars), maxChars)
+	body, guardNote := renderBatchReadItemRaw(guard, cwd, req, maxChars)
+	if guardNote != "" {
+		noteLen := utf8.RuneCountInString(guardNote)
+		bodyBudget := maxChars - noteLen
+		if bodyBudget < 0 {
+			bodyBudget = 0
+		}
+		body = clipRunesStrict(body, bodyBudget)
+		out := body + guardNote
+		if utf8.RuneCountInString(out) > maxChars {
+			out = clipRunesStrict(out, maxChars)
+		}
+		return clipBatchReadLines(out, toolOutputMaxLineChars)
+	}
+	out := clipRunesStrict(body, maxChars)
 	return clipBatchReadLines(out, toolOutputMaxLineChars)
 }
 
-func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
+func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxChars int) (string, string) {
 	abs, err := security.ResolveWithin(cwd, req.path)
 	if err != nil {
-		return fmt.Sprintf("=== %s ===\n[error] %s", req.path, err.Error())
+		return fmt.Sprintf("=== %s ===\n[error] %s", req.path, err.Error()), ""
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		return fmt.Sprintf("=== %s ===\n[error] %s", req.path, err.Error())
+		return fmt.Sprintf("=== %s ===\n[error] %s", req.path, err.Error()), ""
 	}
 	if info.IsDir() {
-		return fmt.Sprintf("=== %s ===\n[error] 这是一个目录，无法按文件读取", req.path)
+		return fmt.Sprintf("=== %s ===\n[error] 这是一个目录，无法按文件读取", req.path), ""
 	}
 	disp := security.RelativeDisplay(cwd, abs)
 	head := fmt.Sprintf("=== %s ===", disp)
@@ -216,7 +233,7 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 			scope = fmt.Sprintf("offset=%d, limit=%d", req.offset, req.limit)
 		}
 		if n >= repeatedReadBlockAt {
-			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一内容（%s）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit 或更换 pattern。", head, n, disp, scope)
+			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一内容（%s）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit 或更换 pattern。", head, n, disp, scope), ""
 		}
 		for _, step := range repeatedReadWarnSteps {
 			if n == step {
@@ -227,46 +244,52 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 		}
 	}
 
-	if info.Size() > readFileStreamThreshold {
+	if info.Size() > batchReadStreamThreshold {
 		if req.pattern != "" {
-			return fmt.Sprintf("%s\n[error] 文件超过 %d MB，请缩小范围或改用 grep", head, readFileStreamThreshold>>20)
+			return fmt.Sprintf("%s\n[error] 文件超过 %d MB，请缩小范围或改用 grep", head, batchReadStreamThreshold>>20), ""
 		}
 		page, serr := readFileStreamed(abs, req.offset, req.limit, maxChars)
 		if guard != nil && guard.Files != nil && page.sumValid {
 			guard.Files.RecordSum(abs, page.sum)
 		}
 		if serr != nil {
-			return fmt.Sprintf("%s\n[error] %s", head, serr.Error())
+			return fmt.Sprintf("%s\n[error] %s", head, serr.Error()), ""
+		}
+		if page.beyond {
+			return fmt.Sprintf("%s\n… 文件在 offset=%d 之前已结束（共 %d 行），没有更多内容", head, req.offset, page.total), guardNote
 		}
 		suffix := ""
 		if page.hasMore {
 			suffix = fmt.Sprintf("\n… Next Read: offset=%d, limit=%d", page.line+1, req.limit)
 		}
-		return fmt.Sprintf("%s lines %d-%d\n%s%s%s", head, req.offset, page.line, page.body, suffix, guardNote)
+		return fmt.Sprintf("%s lines %d-%d\n%s%s", head, req.offset, page.line, page.body, suffix), guardNote
 	}
 
 	raw, err := os.ReadFile(abs)
 	if err != nil {
-		return fmt.Sprintf("%s\n[error] %s", head, err.Error())
+		return fmt.Sprintf("%s\n[error] %s", head, err.Error()), ""
 	}
 	text, note, derr := decodeReadableText(abs, raw)
 	if derr != "" {
-		return fmt.Sprintf("%s\n[error] %s", head, derr)
+		return fmt.Sprintf("%s\n[error] %s", head, derr), ""
 	}
 	if guard != nil && guard.Files != nil {
 		guard.Files.MarkRead(abs, raw)
 	}
 	if req.pattern != "" {
-		return note + renderBatchReadPattern(cwd, req, text, maxChars) + guardNote
+		return note + renderBatchReadPattern(cwd, req, text, maxChars), guardNote
 	}
 	body, lastLine, totalLines, hasMore := pageReadLines(text, req.offset, req.limit, maxChars)
+	if req.offset > totalLines {
+		return fmt.Sprintf("%s\n… 文件在 offset=%d 之前已结束（共 %d 行），没有更多内容", head, req.offset, totalLines), guardNote
+	}
 	suffix := ""
 	if hasMore {
 		suffix = fmt.Sprintf("\n… 共 %d 行，已显示到第 %d 行；Next Read: offset=%d, limit=%d", totalLines, lastLine, lastLine+1, req.limit)
 	} else if totalLines > 0 {
 		suffix = fmt.Sprintf("\n… 共 %d 行", totalLines)
 	}
-	return fmt.Sprintf("%s lines %d-%d\n%s%s%s%s", head, req.offset, lastLine, note, body, suffix, guardNote)
+	return fmt.Sprintf("%s lines %d-%d\n%s%s%s", head, req.offset, lastLine, note, body, suffix), guardNote
 }
 
 func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
