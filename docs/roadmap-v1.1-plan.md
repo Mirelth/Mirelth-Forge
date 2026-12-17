@@ -305,7 +305,7 @@ python scripts/eval_l2_release.py --model openai/openkodo/deepseek-v4.1-flash-12
 
 ## 七、实施状态与验收附录（2026-12-18，`a9753cb..main`）
 
-> 本附录记录 20 个交付项在 `main`（截至 `7eff8f3`）的落地状态与可复核证据。**正文各交付项保留 `[ ]`**：多数 DoD 含真实 Docker Harbor、真实模型网关或真机桌面验证，未实测前不勾选；离线完成不等于线上指标达成。**v1.1.0 尚未发版**：`cmd/forge` 版本号未改、未打 tag、未产出全平台发布包、上游 Harbor PR 未提交；对外成绩仍为 v1.0.0 基线（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。
+> 本附录记录 19 个交付项在 `main`（截至 `7eff8f3`）的落地状态与可复核证据。**正文各交付项保留 `[ ]`**：多数 DoD 含真实 Docker Harbor、真实模型网关或真机桌面验证，未实测前不勾选；离线完成不等于线上指标达成。**v1.1.0 尚未发版**：`cmd/forge` 版本号未改、未打 tag、未产出全平台发布包、上游 Harbor PR 未提交；对外成绩仍为 v1.0.0 基线（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。
 >
 > 离线验证汇总见 [eval-baselines/v1.1.0-offline-verification.md](eval-baselines/v1.1.0-offline-verification.md)（由并行任务产出；若合并时该文件尚未落地，则视为待补项）。全部基线产物索引见 [eval-baselines/README.md](eval-baselines/README.md)。
 
@@ -319,7 +319,7 @@ python scripts/eval_l2_release.py --model openai/openkodo/deepseek-v4.1-flash-12
 | **P1-3** `task_output` 长等待与持久化 Shell | ✅ 代码完成（离线验证） | `65c4db6`、`206dd89`；`bg_wait_test.go`、`shell_persist_test.go`、`cmd/forge/p1_3_headless_test.go`；P2-5 守卫 `p2-5-task-output-long-wait` | `FORGE_SHELL_PERSIST` 小样本 A/B 未跑；`caffe`/`compcert` 轮询次数需 L1 实测 |
 | **P1-4** `tool_profile` 场景化裁剪 | ✅ 代码完成（离线验证） | `7b73446`、`6281e51`；`internal/tools/p1_4_profile_test.go`（headless ≤12 工具、schema 收缩、desktop/full 零退化）、`cmd/forge/main_flags_test.go`、`internal/config/config_test.go` | 真实评测 schema 接口体积与费用降幅未测 |
 | **P1-5** 缓存统计 + `reasoning_content` + 前缀稳定 | ⚠️ 代码完成（离线验证）；真实缓存命中未测 | `b7e70c2`、`c919623`；`internal/config/stream_openai_test.go`、`internal/runtime/harness_test.go`（`TestSystemPromptDateFrozenAtEngineInit`、`TestPromptPrefixBytesStableAcrossOpenAIAndAnthropic`）、`p1_5_reasoning_test.go`、`cli_runonce_test.go`；P2-5 守卫 `p2-5-openai-cache-reasoning-accounting` | **真实网关 `cache_read_tokens > 0` 与费用降幅未实测**（DoD 未满足） |
-| **P1-6** 评测去噪、版本门禁与 Multi-SWE 抽样 | ✅ 代码完成（离线验证） | `efe8921`、`84e9c71`、`c2f8d2d`；`scripts/test_classify_harbor_failures.py`（18 tests）、`scripts/test_eval_tiers.py`（26 tests）、`scripts/test_forge_agent.py` 版本/提交门禁用例；`docs/eval-baselines/multi-swe-l1-subset.json`（40 题 / 8 仓 + 14 题对比切片） | 对 `jobs/2026-12-17__00-19-11` 实跑重聚类与 L1 批次未执行 |
+| **P1-6** 评测去噪、版本门禁与 Multi-SWE 抽样 | ✅ 代码完成（离线验证） | `efe8921`、`84e9c71`、`c2f8d2d`；`scripts/test_classify_harbor_failures.py`（18 tests）、`scripts/test_eval_tiers.py`（26 tests）、`eval/harbor/test_forge_agent.py` 版本/提交门禁用例；`docs/eval-baselines/multi-swe-l1-subset.json`（40 题 / 8 仓 + 14 题对比切片） | 对 `jobs/2026-12-17__00-19-11` 实跑重聚类与 L1 批次未执行 |
 | **P1-7** Tool Image Sidecar 与图像滑动窗 | ✅ 代码完成（离线验证） | `8884c7a`、`944fb56`、`d6f7deb`；`internal/config/p1_7_tool_image_test.go`（含 10 次截屏仅保留最新 2 张、三协议序列化、伪造标记拒绝）、`internal/tools/p1_7_image_bridge_test.go`、`p1_7_images_test.go` | 真实视觉主模型与兼容网关端到端收图、TTFT 与费用未测 |
 | **P2-1** `repo_map` v2 与 `batch_read` | ✅ 代码完成（离线验证） | `3884b4a`、`f2e40cc`、`8f27c36`、`536db4b`、`135aa41`；`internal/tools/p2_1_repomap_test.go`（7 语言提取、10,000 文件 <500ms、budget/UTF-16 等） | 大仓真实修复收益需 Multi-SWE L1 实测 |
 | **P2-2** 参数自愈与编辑诊断 | ✅ 代码完成（离线验证） | `5fc08ba`、`aff366d`；`internal/tools/p2_2_tool_args_test.go`、`fs_edit_test.go`、`internal/runtime/p2_2_subagent_guidance_test.go`；P2-5 守卫 `p2-5-tool-arg-self-heal` | BFCL / Multi-SWE 真实通过率未测 |

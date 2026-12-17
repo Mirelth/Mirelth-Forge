@@ -19,7 +19,7 @@
 | --- | --- |
 | `eval/harbor/forge_agent.py`（上游路径通常为 `harbor/agents/installed/forge.py` 或对应内置 Agent 目录） | 适配器本体；保留条件导入，使无 Harbor 依赖时仍可在本仓库离线测试 |
 | `eval/harbor/test_forge_agent.py` | 33 个离线单测（provider/base_url/CLI 参数/`tool_profile`/版本与提交门禁/`FORGE_SANDBOX`/`FORGE_SHELL_PERSIST`/usage/ATIF 转换/会话重建/`run()` 导出），不依赖 Docker 与网络 |
-| `eval/harbor/README.md`（上游合入时并入 Harbor Agent 文档） | 安装、`--ak` 参数表（含 `tool_profile`、`expected_version`/`expected_commit`、`allow_dirty_binary`）、token 统计、ATIF 导出与限制说明 |
+| `eval/harbor/README.md`（上游合入时并入 Harbor Agent 文档） | 安装、`--ak` 参数表（当前已含 `expected_version`/`expected_commit`/`allow_dirty_binary`）、token 统计、ATIF 导出与限制说明；`tool_profile`、`FORGE_SHELL_PERSIST` 透传及上游新增参数的说明尚不在当前 README，需在上游合入时补入 |
 | `eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`scripts/test_compare_harbor_harnesses.py`（可选，放 Forge 仓库） | 同模型横向对比配置（harbor-index + Multi-SWE 14 题切片）、命令计划、聚合（Pass@1 / Input·Cache Tokens / 费用 / 中位耗时 / 异常 / 不完整目录排除）与离线单测，供上游复现实验 |
 | `docs/eval-baselines/multi-swe-l1-subset.json`、`docs/eval-baselines/harbor-harness-comparison.md`（可选，放 Forge 仓库） | Multi-SWE L1 固定子集与横向对比方案/结果模板（真实结果待具备 Docker+模型凭据后回填） |
 
@@ -29,7 +29,7 @@
 - `install()`：把本地上传的 Linux 二进制先过版本/提交门禁——校验内嵌 `vcs.revision` 匹配 `expected_commit`（默认读 `FORGE_EXPECTED_COMMIT`），默认拒绝 `vcs.modified=true` 的脏构建（仅 `allow_dirty_binary` / `FORGE_ALLOW_DIRTY_BINARY` 显式放行）；容器内解析 `forge --version` 填充 `_forge_version` 并校验格式/`expected_version`（默认读 `FORGE_EXPECTED_VERSION`），供轨迹 `agent.version` 使用；
 - `build_cli_args()`：`forge -p --yes --approval never --max-turns <N> --thinking <tier> --tool-profile <profile>`，可选追加 `--run-code`、`--defer-tools`；默认 `max_turns=128`、`thinking=medium`、`tool_profile=headless`（P1-4 场景化工具面裁剪）、`run_code=false`、`defer_tools=false`（`headless` 档位下 Forge 自身默认延迟加载，亦可 `--ak defer_tools=true` 显式开启）；
 - `build_container_env` 注入 `FORGE_PROVIDER`/`FORGE_BASE_URL`/`FORGE_MODEL`/`FORGE_API_KEY`/`FORGE_HOME=/tmp/forge-home`/`FORGE_USAGE_JSON=/logs/agent/forge-usage.json`/`FORGE_SANDBOX=0|1`，并在宿主设置时透传 `FORGE_SHELL_PERSIST`（P1-3 headless 模式默认启用持久化 Shell cwd，可用 `0` 关闭）；
-- 运行时能力随 Forge 二进制生效：P1-5 OpenAI/DeepSeek 缓存统计与 `reasoning_content` 回传、P1-7 跨协议 Tool Image Sidecar 与滑动窗、P2-3 独立 Verifier Pass（Forge 默认 `auto`；如需对照可用 `FORGE_VERIFY=off`）、P2-6 Computer Use 工具（`desktop` 档位或 `--ak tool_profile=desktop`）；
+- 运行时能力随 Forge 二进制生效：P1-5 OpenAI/DeepSeek 缓存统计与 `reasoning_content` 回传、P1-7 跨协议 Tool Image Sidecar 与滑动窗、P2-3 独立 Verifier Pass（Forge 默认 `auto`；`ForgeAgent` 暂无 `verify`/`auto_verify` 的 `--ak` 字段，`build_container_env` 也未转发 `FORGE_VERIFY`，如需关闭做对照须经 Harbor agent/容器环境（如 `config.env` extra_env）注入 `FORGE_VERIFY=off`，或后续补适配器开关）、P2-6 Computer Use 工具（`desktop` 档位或 `--ak tool_profile=desktop`）；
 - `run()` 在 `finally` 中先 `populate_context_post_run(context)` 再 `await _export_trajectory(environment)`；导出失败只 warning，不影响 trial 结果；
 - 默认 `max_turns=128`、`tool_profile=headless`、`thinking=medium`、`sandbox=false`、`sandbox_network=true`。
 

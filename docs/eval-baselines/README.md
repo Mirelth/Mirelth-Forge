@@ -48,6 +48,7 @@
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
 | [realworld-2026-12-12.md](realworld-2026-12-12.md) / [.json](realworld-2026-12-12.json) | 实测（v0.8，10 题版） | `deepseek-v4.1-flash-1017` 在 10 题版 `realworld` 10/10；早于 v0.9 扩题，不反映当前 18 题饱和性 |
+| [realworld-ptc-2026-12-12.json](realworld-ptc-2026-12-12.json) | 实测（v0.8，单题 PTC 对照） | `realworld-global-registry-flake` 单题开启 `--run-code` 的原始报告（37 次工具调用、错误率 21.6%、358,190 tokens）；与未启用 PTC 的 35 次 / 11.4% / 291,457 tokens 对比见 `realworld-2026-12-12.md`，PTC 未减少往返 |
 | [realworld-v0.9-pre.md](realworld-v0.9-pre.md) / [.json](realworld-v0.9-pre.json) | 离线（v0.9-pre） | `--eval-scripted --eval-runs 3` 管线自检：11/18、Pass@1 61.1%、0 错误/重复读/截断；**非模型能力分数** |
 | [realworld-v0.9-real.md](realworld-v0.9-real.md) / [.json](realworld-v0.9-real.json) | 实测（v0.9，18 题） | `deepseek-v4.1-flash-1017` 18/18（N=3）、错误率 10.1%、重复读率 1.2%、\$0.6016；套件对该模型已饱和 |
 | [realworld-v0.9-ptc.json](realworld-v0.9-ptc.json) | 实测（v0.9 PTC A/B） | 同 18 题开启 `--run-code`：Pass@1 无回归，但 Tokens/费用/耗时 +21.6%，`--run-code` 保持 opt-in 默认关闭 |

@@ -177,7 +177,7 @@ go test ./internal/eval -count=1
 
 ### 6.4 v1.1 工程演进与状态更新（2026-12-18，`a9753cb..main`）
 
-v1.1 路线图（[../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md)）在 `a9753cb..main` 完成了 20 个交付项中的全部离线工程实现，并新增独立验收、多模态、Computer Use 与横向对比能力。对照本文档第六节：
+v1.1 路线图（[../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md)）在 `a9753cb..main` 完成了 19 个交付项（P1-1..P1-8、P2-1..P2-6、P3-1..P3-5）中的全部离线工程实现，并新增独立验收、多模态、Computer Use 与横向对比能力。对照本文档第六节：
 
 - **已补齐**：OpenAI/DeepSeek `cached_tokens` + `reasoning_content` 解析与回传、系统提示日期冻结与双协议前缀稳定（P1-5，`b7e70c2`/`c919623`）；回合内观测折叠与阶段感知收敛守卫（P1-1/P1-2）；`task_output` 自适应长等待与 headless 持久化 Shell（P1-3）；`tool_profile` 裁剪（P1-4）；Tool Image Sidecar 与图像滑动窗（P1-7）；独立上下文 Verifier（P2-3）；超限检查点交接与 Synth ADR（P2-4）；`repo_map` v2 / `batch_read` / 参数自愈（P2-1/P2-2）；UI 控件树与 Goja 复合动作（P2-6）；评测去噪 `infra_verifier_error`、版本/提交门禁、Multi-SWE L1 40 题子集（P1-6）；离线守卫与垂直 Skill（P2-5）；横向对比离线套件（P3-1）；Computer Use 离线 OSWorld-lite 基线（P3-5，仅离线模拟）。
 - **仍未执行（live-blocked）**：真实 Docker Harbor L1-27 / L2-89 批次（P3-2/P3-3）、Multi-SWE 真实复测、InjecAgent/安全复跑、真实多 Harness 横向批次、真机 Computer Use 与官方 OSWorld 跑分、上游 Harbor PR（P3-4）。对外成绩仍为 v1.0.0 基线（62/89 = 69.7%）。
