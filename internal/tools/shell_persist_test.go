@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"golang.org/x/term"
 )
 
 func requirePersistShell(t *testing.T) {
@@ -36,9 +37,9 @@ func newPersistTestBash(t *testing.T) (*simpleTool, *config.Config, *Guard, stri
 	return tool, &cfg, guard, dir, home
 }
 
-func TestPersistentShellCwdDefaultOff(t *testing.T) {
+func TestShellPersistOptOutStaysStateless(t *testing.T) {
 	requirePersistShell(t)
-	t.Setenv(shellPersistEnv, "")
+	t.Setenv(shellPersistEnv, "0")
 	tool, _, _, dir, _ := newPersistTestBash(t)
 
 	if res := runSimpleTool(t, tool, map[string]any{"command": "cd sub"}); res.IsError {
@@ -48,10 +49,156 @@ func TestPersistentShellCwdDefaultOff(t *testing.T) {
 		t.Fatalf("touch failed: %s", res.Content)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "root-default.txt")); err != nil {
-		t.Fatalf("default mode must stay stateless in workspace root: %v", err)
+		t.Fatalf("opt-out mode must stay stateless in workspace root: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "sub", "root-default.txt")); err == nil {
-		t.Fatal("default mode unexpectedly persisted cd into sub")
+		t.Fatal("FORGE_SHELL_PERSIST=0 unexpectedly persisted cd into sub")
+	}
+}
+
+func TestShellPersistDefaultByMode(t *testing.T) {
+	cases := []struct {
+		env      string
+		headless bool
+		want     bool
+	}{
+		{"", false, false},
+		{"", true, true},
+		{"0", true, false},
+		{"false", true, false},
+		{"off", true, false},
+		{"no", true, false},
+		{"1", false, true},
+		{"true", false, true},
+		{"yes", false, true},
+		{"on", false, true},
+		{"unexpected", true, true},
+	}
+	for _, tc := range cases {
+		t.Setenv(shellPersistEnv, tc.env)
+		if got := shellPersistEnabledFor(tc.headless); got != tc.want {
+			t.Fatalf("shellPersistEnabledFor(headless=%v) with env=%q = %v, want %v", tc.headless, tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestShellPersistHeadlessMarkerDefaultAndOptOut(t *testing.T) {
+	t.Setenv(shellPersistEnv, "")
+	t.Setenv(HeadlessModeEnv, "")
+	t.Setenv(shellPersistHeadlessMarkerEnv, "/workspace/agent/forge-usage.json")
+	if !shellPersistEnabled() {
+		t.Fatal("headless Harbor marker should enable persistence by default")
+	}
+	t.Setenv(shellPersistEnv, "0")
+	if shellPersistEnabled() {
+		t.Fatal("FORGE_SHELL_PERSIST=0 must opt out of headless default")
+	}
+	t.Setenv(shellPersistEnv, "1")
+	if !shellPersistEnabled() {
+		t.Fatal("FORGE_SHELL_PERSIST=1 must enable persistence")
+	}
+}
+
+func withStdinTerminal(t *testing.T, terminal bool) {
+	t.Helper()
+	prev := shellPersistStdinIsTerminal
+	shellPersistStdinIsTerminal = func() bool { return terminal }
+	t.Cleanup(func() { shellPersistStdinIsTerminal = prev })
+}
+
+func TestShellPersistHeadlessModeEnvAndInteractiveDefault(t *testing.T) {
+	cases := []struct {
+		name       string
+		terminal   bool
+		persistEnv string
+		headless   string
+		marker     string
+		want       bool
+	}{
+		{name: "interactive TTY stays stateless", terminal: true, want: false},
+		{name: "piped stdin defaults on", terminal: false, want: true},
+		{name: "print/serve marker overrides TTY", terminal: true, headless: "1", want: true},
+		{name: "explicit headless off overrides TTY", terminal: true, headless: "0", want: false},
+		{name: "explicit headless off disables piped default", terminal: false, headless: "0", want: false},
+		{name: "persist opt-out beats headless marker", terminal: true, persistEnv: "0", headless: "1", want: false},
+		{name: "persist opt-in beats interactive default", terminal: true, persistEnv: "1", headless: "0", want: true},
+		{name: "Harbor marker overrides TTY", terminal: true, marker: "/tmp/forge-usage.json", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withStdinTerminal(t, tc.terminal)
+			t.Setenv(shellPersistEnv, tc.persistEnv)
+			t.Setenv(HeadlessModeEnv, tc.headless)
+			t.Setenv(shellPersistHeadlessMarkerEnv, tc.marker)
+			if got := shellPersistEnabled(); got != tc.want {
+				t.Fatalf("shellPersistEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShellPersistDevNullStdinIsNonInteractive(t *testing.T) {
+	prevIsTerminal := shellPersistStdinIsTerminal
+	shellPersistStdinIsTerminal = func() bool {
+		return term.IsTerminal(int(os.Stdin.Fd()))
+	}
+	t.Cleanup(func() { shellPersistStdinIsTerminal = prevIsTerminal })
+
+	oldStdin := os.Stdin
+	t.Cleanup(func() { os.Stdin = oldStdin })
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	t.Cleanup(func() { _ = devNull.Close() })
+	os.Stdin = devNull
+
+	t.Setenv(shellPersistEnv, "")
+	t.Setenv(HeadlessModeEnv, "")
+	t.Setenv(shellPersistHeadlessMarkerEnv, "")
+	if shellPersistStdinIsTerminal() {
+		t.Skip("term.IsTerminal reports os.DevNull as a terminal on this platform")
+	}
+	if !shellPersistEnabled() {
+		t.Fatal("stdin connected to os.DevNull must count as non-interactive and enable persistence by default")
+	}
+	t.Setenv(shellPersistEnv, "0")
+	if shellPersistEnabled() {
+		t.Fatal("FORGE_SHELL_PERSIST=0 must still opt out with DevNull stdin")
+	}
+}
+
+func TestMarkHeadlessModePreservesExplicitValue(t *testing.T) {
+	t.Run("sets when unset", func(t *testing.T) {
+		t.Setenv(HeadlessModeEnv, "")
+		MarkHeadlessMode()
+		if got := os.Getenv(HeadlessModeEnv); got != "1" {
+			t.Fatalf("%s = %q, want 1", HeadlessModeEnv, got)
+		}
+	})
+	t.Run("preserves explicit off", func(t *testing.T) {
+		t.Setenv(HeadlessModeEnv, "0")
+		MarkHeadlessMode()
+		if got := os.Getenv(HeadlessModeEnv); got != "0" {
+			t.Fatalf("%s = %q, want 0", HeadlessModeEnv, got)
+		}
+	})
+}
+
+func TestShellPersistHeadlessDefaultPersistsCwd(t *testing.T) {
+	requirePersistShell(t)
+	t.Setenv(shellPersistEnv, "")
+	t.Setenv(shellPersistHeadlessMarkerEnv, "/workspace/agent/forge-usage.json")
+	tool, _, _, dir, _ := newPersistTestBash(t)
+
+	if res := runSimpleTool(t, tool, map[string]any{"command": "cd sub"}); res.IsError {
+		t.Fatalf("cd sub failed: %s", res.Content)
+	}
+	if res := runSimpleTool(t, tool, map[string]any{"command": "touch headless-default.txt"}); res.IsError {
+		t.Fatalf("touch failed: %s", res.Content)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sub", "headless-default.txt")); err != nil {
+		t.Fatalf("headless default did not persist cwd: %v", err)
 	}
 }
 
@@ -140,10 +287,10 @@ func TestPersistentShellCwdNonPOSIXStaysStateless(t *testing.T) {
 func TestShellHintMentionsPersistState(t *testing.T) {
 	bashSpec := shellSpec{Kind: "bash", Path: "bash", Args: []string{"-lc"}}
 
-	t.Setenv(shellPersistEnv, "")
+	t.Setenv(shellPersistEnv, "0")
 	offHint := shellHint(bashSpec)
 	if !strings.Contains(offHint, "cd 不会保留") || !strings.Contains(offHint, "edit_file") {
-		t.Fatalf("default bash hint should explain stateless cwd and edit_file tip:\n%s", offHint)
+		t.Fatalf("disabled bash hint should explain stateless cwd and edit_file tip:\n%s", offHint)
 	}
 
 	t.Setenv(shellPersistEnv, "1")

@@ -56,7 +56,7 @@ func formatBashBody(guard *Guard, raw string) string {
 func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "bash",
-		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。前台命令达到超时仍在运行时会自动移交后台任务并返回 task_id，不会被杀掉；随后用 task_output(id=..., wait=true, timeout_ms=30000) 阻塞等待完成（最长 60000ms），不必反复 sleep 轮询。",
+		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。前台命令达到超时仍在运行时会自动移交后台任务并返回 task_id，不会被杀掉；随后用 task_output(id=...) 阻塞等待完成（默认等待 60000ms，最长 180000ms，任务结束立即返回；wait=false 可立即查看当前输出），不必反复 sleep 轮询。",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"network":{"type":"boolean"},"background":{"type":"boolean"}},"required":["command"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -82,7 +82,7 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				if err != nil {
 					return synth.NewToolErrorResult("启动后台任务失败：" + err.Error()), nil
 				}
-				return synth.NewToolResult(fmt.Sprintf("✓ 已在后台启动任务 %s：%s\n使用 task_output(id=%q, wait=true, timeout_ms=60000) 阻塞等待或查看实时输出，kill_task(id=%q) 终止任务。", info.ID, info.Command, info.ID, info.ID)), nil
+				return synth.NewToolResult(fmt.Sprintf("✓ 已在后台启动任务 %s：%s\n使用 task_output(id=%q, timeout_ms=60000) 阻塞等待完成（默认等待 60s，最长 180s），或传 wait=false 查看实时输出，kill_task(id=%q) 终止任务。", info.ID, info.Command, info.ID, info.ID)), nil
 			}
 
 			timeoutSec := clampTimeout(intArg(args, "timeout", defaultForegroundTimeout(cfg)))
@@ -200,7 +200,7 @@ func runForegroundBash(
 			logLine = "\n完整日志：" + res.Info.LogPath
 		}
 		return synth.NewToolResult(fmt.Sprintf(
-			"[前台超时 %ds，命令仍在运行，已移交后台任务 %s]\n%s\n\n使用 task_output(id=%q, wait=true, timeout_ms=60000) 阻塞等待任务结束并查看后续输出，kill_task(id=%q) 终止任务。%s",
+			"[前台超时 %ds，命令仍在运行，已移交后台任务 %s]\n%s\n\n使用 task_output(id=%q, timeout_ms=60000) 阻塞等待任务结束（默认等待 60s，最长 180s）并查看后续输出，kill_task(id=%q) 终止任务。%s",
 			timeoutSec, res.Info.ID, handoffBody, res.Info.ID, res.Info.ID, logLine,
 		)), nil
 	case res.Canceled:

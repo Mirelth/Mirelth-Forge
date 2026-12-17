@@ -10,8 +10,33 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"github.com/Mirelth/Mirelth-Forge/internal/tui"
 )
+
+// markHeadlessMode flags non-interactive CLI modes so tools default to
+// headless behavior even when stdin is attached to a terminal.
+func markHeadlessMode(opts cliOptions) {
+	if cliHeadlessMode(opts) {
+		tools.MarkHeadlessMode()
+	}
+}
+
+// cliHeadlessMode reports whether the selected CLI mode is non-interactive
+// regardless of stdin: print/run one-shots, eval, MCP stdio, and RPC/ACP/AGUI
+// servers.
+func cliHeadlessMode(opts cliOptions) bool {
+	if opts.printMode || opts.rpcMode || opts.acpMode || opts.serveAGUI != "" || opts.evalMode {
+		return true
+	}
+	if len(opts.positional) > 0 {
+		switch opts.positional[0] {
+		case "run", "mcp":
+			return true
+		}
+	}
+	return false
+}
 
 // runPrompt implements the default (non-headless) modes: `forge run`, one-shot
 // print mode, line-mode REPL, and the full-screen TUI.

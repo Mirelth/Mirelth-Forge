@@ -7,19 +7,69 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"golang.org/x/term"
 )
 
-// shellPersistEnv opts into session-level shell working-directory persistence.
-// It is off by default so every bash call stays stateless unless the user (or
-// an evaluation harness) explicitly enables it.
+// shellPersistEnv overrides session-level shell working-directory persistence.
+// Headless/non-interactive runs (Harbor/eval harnesses, piped prompts, print
+// one-shots, RPC/ACP/AGUI servers) enable it by default to avoid `cd ... &&`
+// fragmented calls; an interactive terminal keeps the stateless default.
+// 1/true/yes/on and 0/false/no/off always win over the mode default.
 const shellPersistEnv = "FORGE_SHELL_PERSIST"
 
-func shellPersistEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(shellPersistEnv))) {
+// shellPersistHeadlessMarkerEnv is exported into Harbor's container
+// environment (eval/harbor/forge_agent.py), so its presence identifies an
+// evaluation run even when stdin happens to look interactive.
+const shellPersistHeadlessMarkerEnv = "FORGE_USAGE_JSON"
+
+// HeadlessModeEnv marks a process launched for a non-interactive CLI mode
+// (print/run, eval, MCP stdio, RPC/ACP/AGUI servers). cmd/forge sets it via
+// MarkHeadlessMode so headless defaults apply even when stdin is a terminal.
+// An explicit FORGE_HEADLESS=0 is preserved.
+const HeadlessModeEnv = "FORGE_HEADLESS"
+
+// MarkHeadlessMode flags the current process as a headless/non-interactive run
+// mode. It leaves an explicit FORGE_HEADLESS value untouched.
+func MarkHeadlessMode() {
+	if strings.TrimSpace(os.Getenv(HeadlessModeEnv)) == "" {
+		_ = os.Setenv(HeadlessModeEnv, "1")
+	}
+}
+
+// shellPersistStdinIsTerminal is a test seam around real TTY detection.
+var shellPersistStdinIsTerminal = func() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+func shellPersistToggle(raw string) (enabled, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
+
+func shellPersistEnabled() bool {
+	return shellPersistEnabledFor(shellPersistHeadlessProcess())
+}
+
+func shellPersistEnabledFor(headless bool) bool {
+	if enabled, ok := shellPersistToggle(os.Getenv(shellPersistEnv)); ok {
+		return enabled
+	}
+	return headless
+}
+
+func shellPersistHeadlessProcess() bool {
+	if strings.TrimSpace(os.Getenv(shellPersistHeadlessMarkerEnv)) != "" {
 		return true
 	}
-	return false
+	if enabled, ok := shellPersistToggle(os.Getenv(HeadlessModeEnv)); ok {
+		return enabled
+	}
+	return !shellPersistStdinIsTerminal()
 }
 
 func shellSupportsCwdPersist(spec shellSpec) bool {
