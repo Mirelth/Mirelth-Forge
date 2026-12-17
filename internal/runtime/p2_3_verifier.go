@@ -64,13 +64,15 @@ type independentVerifyResult struct {
 // verifyLoopState is carried through the context of one top-level RunTurn. It
 // lets rework turns reuse the same budget instead of starting a new pass.
 type verifyLoopState struct {
-	requirement   string
-	verifications int
-	passStarted   bool
-	verifierTurns int
-	reworkRounds  int
-	reworkDepth   int
-	lastResult    *independentVerifyResult
+	requirement         string
+	verifications       int
+	passStarted         bool
+	verifierTurns       int
+	reworkRounds        int
+	reworkDepth         int
+	lastResult          *independentVerifyResult
+	mutationBaseline    int
+	mutationBaselineSet bool
 }
 
 type verifyContextKey struct{}
@@ -108,27 +110,46 @@ type verifyArtifacts struct {
 	Files    []string
 }
 
-func (e *Engine) collectVerifyArtifacts(ctx context.Context) verifyArtifacts {
+func (e *Engine) collectVerifyArtifacts(ctx context.Context, st *verifyLoopState) verifyArtifacts {
 	var art verifyArtifacts
-	mutations := 0
-	if e.Guard != nil {
-		mutations = e.Guard.WorkspaceMutations()
-	}
+	isGit := false
 	if e.Cfg.Cwd != "" {
 		if strings.TrimSpace(goalGitEvidence(ctx, e.Cfg.Cwd, "rev-parse", "--is-inside-work-tree")) == "true" {
+			isGit = true
 			prefix := strings.TrimSpace(goalGitEvidence(ctx, e.Cfg.Cwd, "rev-parse", "--show-prefix"))
 			rawStatus := verifyGitOutput(ctx, e.Cfg.Cwd, "-c", "core.quotePath=false", "status", "--porcelain", "-uall", "--", ".")
 			art.Status, art.Files = normalizeVerifyStatus(prefix, rawStatus)
 			// --relative plus the "." pathspec limit the diff to the workspace
 			// and print paths relative to cwd, matching the verifier sandbox.
-			art.Diff = goalGitEvidence(ctx, e.Cfg.Cwd, "diff", "--no-color", "--relative", "--", ".")
+			// Diff against HEAD includes both staged and unstaged changes; an
+			// unborn HEAD falls back to the staged diff.
+			if strings.TrimSpace(goalGitEvidence(ctx, e.Cfg.Cwd, "rev-parse", "--verify", "--quiet", "HEAD")) != "" {
+				art.Diff = goalGitEvidence(ctx, e.Cfg.Cwd, "diff", "--no-color", "--relative", "HEAD", "--", ".")
+			} else {
+				art.Diff = goalGitEvidence(ctx, e.Cfg.Cwd, "diff", "--cached", "--no-color", "--relative", "--", ".")
+			}
+		}
+	}
+	// In git workspaces Modified is keyed strictly off current git evidence.
+	// Only non-git workspaces fall back to this turn's workspace-mutation
+	// delta (the guard's counter is session-cumulative).
+	mutations := 0
+	if !isGit && e.Guard != nil {
+		total := e.Guard.WorkspaceMutations()
+		if st != nil && st.mutationBaselineSet {
+			mutations = total - st.mutationBaseline
+		} else {
+			mutations = total
+		}
+		if mutations < 0 {
+			mutations = 0
 		}
 	}
 	if len(art.Files) > 0 || strings.TrimSpace(art.Diff) != "" || mutations > 0 {
 		art.Modified = true
 	}
-	if strings.TrimSpace(art.Status) == "" && mutations > 0 {
-		art.Status = fmt.Sprintf("(no git status available; %d workspace write(s) recorded)", mutations)
+	if !isGit && strings.TrimSpace(art.Status) == "" && mutations > 0 {
+		art.Status = fmt.Sprintf("(no git status available; %d workspace write(s) recorded this turn)", mutations)
 	}
 	if strings.TrimSpace(art.Diff) == "" {
 		art.Diff = "(no tracked diff; see artifact list / inspect files directly)"
@@ -254,6 +275,10 @@ func (e *Engine) verifierSystemPrompt() string {
 	return prompt + "\n\n<environment>\n" + env + "\n</environment>"
 }
 
+func escapeVerifierInput(s string) string {
+	return strings.ReplaceAll(s, "</independent-verifier-input>", "&lt;/independent-verifier-input&gt;")
+}
+
 // buildVerifierUserPrompt passes only the original requirements, git diff and
 // artifact list. No main-agent transcript is included.
 func (e *Engine) buildVerifierUserPrompt(requirement string, art verifyArtifacts, goal string) string {
@@ -264,18 +289,18 @@ func (e *Engine) buildVerifierUserPrompt(requirement string, art verifyArtifacts
 	if req == "" {
 		req = "(no explicit requirement text captured)"
 	}
-	b.WriteString(req)
+	b.WriteString(escapeVerifierInput(req))
 	b.WriteString("\n\n")
 	if g := strings.TrimSpace(goal); g != "" {
 		b.WriteString("## Session goal\n")
-		b.WriteString(g)
+		b.WriteString(escapeVerifierInput(g))
 		b.WriteString("\n\n")
 	}
 	b.WriteString("## Artifact list (changed files / git status)\n")
-	b.WriteString(art.Status)
+	b.WriteString(escapeVerifierInput(art.Status))
 	b.WriteString("\n\n")
 	b.WriteString("## Git diff\n```diff\n")
-	b.WriteString(art.Diff)
+	b.WriteString(escapeVerifierInput(art.Diff))
 	b.WriteString("\n```\n")
 	b.WriteString("</independent-verifier-input>")
 	text := b.String()
@@ -418,7 +443,24 @@ func parseIndependentVerifyResult(text string) *independentVerifyResult {
 		value string
 	}
 	var matches []verdictMatch
+	inFence := false
+	fenceMark := ""
 	for i, line := range lines {
+		rawTrimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if strings.HasPrefix(rawTrimmed, "```") || strings.HasPrefix(rawTrimmed, "~~~") {
+			mark := rawTrimmed[:3]
+			if !inFence {
+				inFence = true
+				fenceMark = mark
+			} else if mark == fenceMark {
+				inFence = false
+				fenceMark = ""
+			}
+			continue
+		}
+		if inFence {
+			continue
+		}
 		norm := verifyNormalizeHeader(line)
 		if norm == "" {
 			continue
@@ -679,7 +721,7 @@ func (e *Engine) maybeRunIndependentVerifier(
 	if e.verifyMode() == config.VerifyOff {
 		return out
 	}
-	art := e.collectVerifyArtifacts(ctx)
+	art := e.collectVerifyArtifacts(ctx, st)
 	if !e.shouldRunIndependentVerify(ctx, st, out, art) {
 		return out
 	}
@@ -747,7 +789,7 @@ func (e *Engine) maybeRunIndependentVerifier(
 			return out
 		}
 		// Refresh artifacts for the re-check within the same verification pass.
-		art = e.collectVerifyArtifacts(ctx)
+		art = e.collectVerifyArtifacts(ctx, st)
 	}
 }
 
@@ -914,14 +956,24 @@ func validateVerifyCommand(argv []string) error {
 		switch sub {
 		case "test", "build", "vet", "version", "doc", "list", "env":
 			for _, a := range argv[2:] {
+				origFlag := a
+				if idx := strings.IndexByte(origFlag, '='); idx >= 0 {
+					origFlag = origFlag[:idx]
+				}
+				// Go flags are case-sensitive: -C changes directory, while
+				// -c is the test compile-binary flag. Check -C before
+				// lowercasing so it is reachable for every go subcommand.
+				if origFlag == "-C" || origFlag == "--C" {
+					return fmt.Errorf("go 参数 %q 不在受控白名单（禁止切换目录）", a)
+				}
 				lower := strings.ToLower(a)
 				flag := lower
 				if idx := strings.IndexByte(flag, '='); idx >= 0 {
 					flag = flag[:idx]
 				}
 				switch flag {
-				case "-o", "-exec", "-toolexec", "-vettool", "-C", "-outputdir":
-					return fmt.Errorf("go 参数 %q 不在受控白名单（禁止写文件/切换目录/外部执行）", a)
+				case "-o", "-exec", "-toolexec", "-vettool", "-outputdir":
+					return fmt.Errorf("go 参数 %q 不在受控白名单（禁止写文件/外部执行）", a)
 				}
 				if sub == "env" && (flag == "-w" || flag == "-u") {
 					return fmt.Errorf("go env 参数 %q 不允许修改用户 Go 环境配置", a)
