@@ -504,3 +504,117 @@ func TestManagedPolicyStillForcesSandboxWithNoSandbox(t *testing.T) {
 		t.Fatal("fail-closed managed policy must keep sandbox enabled")
 	}
 }
+
+func TestToolProfileDefaultsAndPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FORGE_TOOL_PROFILE", "")
+	t.Setenv("FORGE_DEFER_TOOLS", "")
+	base := Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true}
+
+	if got := NormalizeToolProfile(" Desktop "); got != ToolProfileDesktop {
+		t.Fatalf("NormalizeToolProfile(Desktop) = %q", got)
+	}
+	if got := NormalizeToolProfile("bogus"); got != "" {
+		t.Fatalf("NormalizeToolProfile(bogus) = %q, want empty", got)
+	}
+
+	interactive := Load(base)
+	if interactive.ToolProfile != ToolProfileFull || interactive.DeferTools {
+		t.Fatalf("interactive defaults: profile=%q defer=%v, want full/false", interactive.ToolProfile, interactive.DeferTools)
+	}
+
+	printCfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, PrintMode: true})
+	if printCfg.ToolProfile != ToolProfileHeadless {
+		t.Fatalf("print mode profile = %q, want headless", printCfg.ToolProfile)
+	}
+	if !printCfg.DeferTools {
+		t.Fatal("headless profile must default DeferTools to true")
+	}
+
+	explicit := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, PrintMode: true, ToolProfile: ToolProfileFull})
+	if explicit.ToolProfile != ToolProfileFull || explicit.DeferTools {
+		t.Fatalf("explicit full override: profile=%q defer=%v", explicit.ToolProfile, explicit.DeferTools)
+	}
+
+	t.Setenv("FORGE_TOOL_PROFILE", "coding")
+	envCfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, PrintMode: true})
+	if envCfg.ToolProfile != ToolProfileCoding {
+		t.Fatalf("FORGE_TOOL_PROFILE profile = %q, want coding", envCfg.ToolProfile)
+	}
+	flagCfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, ToolProfile: ToolProfileDesktop})
+	if flagCfg.ToolProfile != ToolProfileDesktop {
+		t.Fatalf("flag should beat env, got %q", flagCfg.ToolProfile)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"toolProfile":"desktop"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FORGE_TOOL_PROFILE", "")
+	fileCfg := Load(base)
+	if fileCfg.ToolProfile != ToolProfileDesktop {
+		t.Fatalf("config.json toolProfile = %q, want desktop", fileCfg.ToolProfile)
+	}
+
+	saveCfg := fileCfg
+	saveCfg.ToolProfile = ToolProfileCoding
+	if err := SaveNonSensitive(saveCfg); err != nil {
+		t.Fatalf("SaveNonSensitive: %v", err)
+	}
+	reloaded := Load(base)
+	if reloaded.ToolProfile != ToolProfileCoding {
+		t.Fatalf("reloaded toolProfile = %q, want coding", reloaded.ToolProfile)
+	}
+}
+
+func TestSaveNonSensitiveDoesNotPinDefaultProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FORGE_TOOL_PROFILE", "")
+	t.Setenv("FORGE_DEFER_TOOLS", "")
+	base := Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true}
+
+	interactive := Load(base)
+	if err := SaveNonSensitive(interactive); err != nil {
+		t.Fatalf("SaveNonSensitive: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"toolProfile"`) {
+		t.Fatalf("resolved default profile must not be persisted: %s", raw)
+	}
+	if strings.Contains(string(raw), `"deferTools": true`) {
+		t.Fatalf("deferTools must not be persisted by default: %s", raw)
+	}
+
+	printCfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, PrintMode: true})
+	if printCfg.ToolProfile != ToolProfileHeadless || !printCfg.DeferTools {
+		t.Fatalf("after saving defaults, print mode resolved profile=%q defer=%v, want headless/true", printCfg.ToolProfile, printCfg.DeferTools)
+	}
+
+	if err := SaveNonSensitive(printCfg); err != nil {
+		t.Fatalf("SaveNonSensitive(print): %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"toolProfile"`) {
+		t.Fatalf("PrintMode-derived headless profile must not be persisted: %s", raw)
+	}
+	if strings.Contains(string(raw), `"deferTools": true`) {
+		t.Fatalf("headless-derived deferTools must not be persisted: %s", raw)
+	}
+	reloaded := Load(base)
+	if reloaded.ToolProfile != ToolProfileFull || reloaded.DeferTools {
+		t.Fatalf("interactive reload after headless save: profile=%q defer=%v, want full/false", reloaded.ToolProfile, reloaded.DeferTools)
+	}
+
+	explicit := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, ToolProfile: ToolProfileCoding})
+	if err := SaveNonSensitive(explicit); err != nil {
+		t.Fatalf("SaveNonSensitive(explicit): %v", err)
+	}
+	if got := Load(base).ToolProfile; got != ToolProfileCoding {
+		t.Fatalf("explicit profile should round-trip, got %q", got)
+	}
+}

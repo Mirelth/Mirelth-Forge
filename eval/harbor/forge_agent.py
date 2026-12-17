@@ -108,6 +108,8 @@ _FORWARDED_API_KEY_VARS = (
 )
 
 _DEFAULT_MAX_TURNS = 128
+_DEFAULT_TOOL_PROFILE = "headless"
+_VALID_TOOL_PROFILES = {"full", "coding", "headless", "desktop"}
 _ATIF_SCHEMA_VERSION = "ATIF-v1.5"
 _VERSION_PATTERN = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?")
 
@@ -861,6 +863,7 @@ class ForgeAgent(BaseInstalledAgent):
         thinking: str = "medium",
         run_code: bool | str = False,
         defer_tools: bool | str = False,
+        tool_profile: str | None = _DEFAULT_TOOL_PROFILE,
         sandbox: bool | str = False,
         sandbox_network: bool | str = True,
         **kwargs: Any,
@@ -874,6 +877,13 @@ class ForgeAgent(BaseInstalledAgent):
         self._thinking = (thinking or "medium").strip().lower()
         self._run_code = _coerce_bool(run_code, default=False)
         self._defer_tools = _coerce_bool(defer_tools, default=False)
+        profile = str(tool_profile or _DEFAULT_TOOL_PROFILE).strip().lower()
+        if profile not in _VALID_TOOL_PROFILES:
+            raise ValueError(
+                f"Invalid tool_profile: {tool_profile!r}; expected one of "
+                f"{sorted(_VALID_TOOL_PROFILES)}"
+            )
+        self._tool_profile = profile
         self._sandbox = _coerce_bool(sandbox, default=False)
         self._sandbox_network = _coerce_bool(sandbox_network, default=True)
         self._forge_version = "unknown"
@@ -919,6 +929,8 @@ class ForgeAgent(BaseInstalledAgent):
             str(self._max_turns),
             "--thinking",
             self._thinking,
+            "--tool-profile",
+            self._tool_profile,
         ]
         if self._run_code:
             args.append("--run-code")

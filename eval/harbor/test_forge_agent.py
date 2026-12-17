@@ -159,6 +159,7 @@ class ForgeAgentUnitTests(unittest.TestCase):
             agent = ForgeAgent(logs_dir=Path(tmp))
             args = agent.build_cli_args()
             self.assertEqual(args[args.index("--max-turns") + 1], "128")
+            self.assertEqual(args[args.index("--tool-profile") + 1], "headless")
             env = agent.build_container_env(host_env={})
             self.assertEqual(env["FORGE_SANDBOX"], "0")
 
@@ -169,6 +170,28 @@ class ForgeAgentUnitTests(unittest.TestCase):
                 sandboxed.build_forge_config(),
                 {"sandbox": True, "sandboxNetwork": True},
             )
+
+    def test_tool_profile_default_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            default_agent = ForgeAgent(logs_dir=Path(tmp))
+            self.assertEqual(default_agent._tool_profile, "headless")
+            self.assertEqual(
+                default_agent.build_cli_args()[
+                    default_agent.build_cli_args().index("--tool-profile") + 1
+                ],
+                "headless",
+            )
+
+            full_agent = ForgeAgent(logs_dir=Path(tmp), tool_profile="Full")
+            self.assertEqual(full_agent._tool_profile, "full")
+            args = full_agent.build_cli_args()
+            self.assertEqual(args[args.index("--tool-profile") + 1], "full")
+
+            empty_agent = ForgeAgent(logs_dir=Path(tmp), tool_profile="")
+            self.assertEqual(empty_agent._tool_profile, "headless")
+
+            with self.assertRaises(ValueError):
+                ForgeAgent(logs_dir=Path(tmp), tool_profile="bogus")
 
     def test_populate_context_post_run(self):
         with tempfile.TemporaryDirectory() as tmp:
