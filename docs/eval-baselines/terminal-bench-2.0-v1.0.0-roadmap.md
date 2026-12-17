@@ -106,22 +106,26 @@
 
 ---
 
-## 六、P2 实施状态与验收指标（2026-12-16）
+## 六、P0 / P1 / P2 实施状态与验收指标（2026-12-16）
 
-本节记录 P2（以及 M40 范围内 P0 项）的落地状态与可复核证据。**原则：脚本与离线测试先行；需要 Docker / 真实模型 API Key 的 Harbor 真实批次尚未在本机执行，不把未运行的检查写成已完成。**
+本节记录 P0、P1、P2 在 `main` 分支（截至 `a9753cb`）的落地状态与可复核证据。**原则：代码、脚本与离线测试均已在最新二进制上验证通过；需要 Docker Desktop 与真实模型 API Key 的 Harbor L1/L2 实测批次尚未在本机执行，不把未运行的实测写成已完成。**
 
 ### 6.1 状态总览
 
 | 项 | 交付物 | 当前状态 | 未闭环 / 风险 |
 | --- | --- | --- | --- |
-| **P2-1** ATIF `trajectory.json` 导出 | `eval/harbor/forge_agent.py`（`AgentCapabilities(atif=True)`、`_export_trajectory`、`forge_session_to_atif`、`load_forge_session`、`write_trajectory`）；`eval/harbor/test_forge_agent.py` | **已完成离线实现与 25 个单测**（stub 无 Harbor 依赖亦可跑；已在真实 Harbor 0.28.0 环境复跑 25/25 通过，ATIF 输出经真实 `TrajectoryValidator` 校验通过）；输出 `ATIF-v1.5`，usage 写 `final_metrics` 与最后 agent step `metrics`，旧会话缺失 tool call 时从 `forge.log` `[tool]` 行合成 `forge-log-N` 并标注 `notes`，导出失败只 warning | `harbor view jobs` 界面回放未验证；真实模型 L1/L2 重跑未执行 |
-| **P2-1** 自动化失败归因 | `scripts/classify_harbor_failures.py`、`scripts/test_classify_harbor_failures.py`（15 tests） | **已完成**：8 类聚类 + 可选中/英文 Markdown 报告 + 可选 OpenAI 兼容 LLM Judge hook（`--llm-judge` 默认关闭）；trial 目录必须有 `result.json`，缺失的不完整目录单列为 `incomplete_dirs` 且不计入 Pass@1 分母；`exception.txt` 回退跳过 Traceback 标题行提取真实异常类型/消息；已在主仓库 `jobs/` 真实历史批次上验证：112 个完整 trial（跳过 5 个不完整目录），passed=62 / failed=50 / Pass@1=55.4%，7 个 `pass_with_max_turns` 与基线一致 | LLM Judge 真实调用未在本次验证（无 API key） |
-| **P2-2** 同模型横向对比 | `eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`docs/eval-baselines/harbor-harness-comparison.md` | **配置、命令计划、聚合脚本与结果模板已完成并有单测**（聚合跳过缺少 `result.json` 的不完整目录；Markdown 为汇总对比表，JSON 含逐 trial 明细） | 真实 `harbor-index` 横向批次未执行；需先确认数据集可用任务名并填入 `selection.tasks` |
-| **P2-3** 三级分层回归 | `scripts/harbor_eval_common.py`、`scripts/eval_l0_gate.py`、`scripts/eval_l1_errorset.py`、`scripts/eval_l2_release.py`、`scripts/test_eval_tiers.py`（18 tests）；文档 `eval/harbor/README.md`、`docs/eval.md` | **脚本、共享模块与文档已完成**；L1 错题集从 v1.0.0 基线自动提取 27 题；L0 默认即 fast PR 门禁（本机实测 30.1s，< 60s 目标），`--full` 跑完整 `go test ./internal/eval`（66.5s，发版前使用）；`latest_job_dir` 的相对 `--jobs-dir` 按仓库根解析，见 6.2 | L1（27 题）与 L2（89 题）需 Docker + API Key，尚未真实运行 |
-| **P2-4** 差异化定位与上游 PR | `docs/eval-baselines/harbor-upstream-pr.md` | **定位、PR 文件清单、ATIF capabilities、测试/许可证/安全审计材料与提交维护步骤已完成** | 上游 PR 尚未提交；需先完成真实 ATIF 合规验证与 P0/P1 收敛 |
-| **P0-2（部分）** `max_turns=128` | `ForgeAgent` 默认 `max_turns=128`（`eval/harbor/forge_agent.py`、L1/L2/对比配置统一口径） | **已落地**（适配器层面） | `forge -p` / `forge run` 等非交互入口默认轮数、剩余轮数软提醒、系统提示词命令合并引导仍是 Week 1 工作 |
-| **P0-3（部分）** `FORGE_SANDBOX=0` | `ForgeAgent.build_container_env` 始终显式注入 `FORGE_SANDBOX=0/1`，并保留 `config.json` 兼容旧二进制 | **已落地**（适配器层面） | 一等 CLI 参数 `--no-sandbox`、容器环境自动探测未实现 |
-| **P0-1 / P1-1..P1-4** | 流式退避重试与非流式降级、死循环打断、Head+Tail+Spill 与 Prompt Cache、后台等待语义、Shell 体验 | 未在本轮闭环 | 仅新增离线守卫 `regression-stream-empty-retry` 锁定“空 200 SSE 必须重试并显式报错”，不等于完整流式容错方案 |
+| **P0-1** 流式容错、退避重试、非流式降级与增量 usage 落盘 | `internal/config/stream_http.go`、`stream_openai.go`、`stream_anthropic.go`、`stream_vertex.go`、`streamtools.go`、`internal/runtime/cli_runonce.go`；离线守卫 `regression-stream-empty-retry`（`1870016`、`a9753cb`） | **已完成代码与离线单测**（含指数退避、非流式降级、截断检测与每轮增量刷新 `FORGE_USAGE_JSON`） | 需 L1 错题集实测验证 5 道流式中断题的挽回率 |
+| **P0-2** `max_turns=128` + 预算感知软提醒 + Prompt 命令合并 | `internal/config/config.go`（默认 `max_turns=128`）、`internal/runtime/engine_loop.go` & `engine_loop_guard.go`（剩余轮数软收尾提醒）、`internal/runtime/prompts/base.md` & `modes/build.md`、`eval/harbor/forge_agent.py`（`2c79553`） | **已完成代码与离线单测**（CLI/非交互入口、Loop 软提醒与 Harbor 适配器口径已统一） | 需 L1 实测验证 11 道超轮题的挽回情况 |
+| **P0-3** `--no-sandbox` / `FORGE_SANDBOX=0` 与容器环境探测 | `cmd/forge/main.go`、`cmd/forge/main_flags.go`、`internal/security/container.go`、`eval/harbor/forge_agent.py`（`9aa21d5`） | **已完成代码与离线单测**（一等 CLI 参数、环境变量及容器探测启动提示已落地） | 需在真实容器批次中观察降级提示行为 |
+| **P1-1** 死循环检测与反思打断 | `internal/runtime/engine_loop_guard.go` & `engine_loop_guard_test.go`（`2c79553`） | **已完成代码与离线单测**（连续报错与高频重复操作反思打断已接入主循环） | 需 L1 实测验证高消耗死循环题（如 `adaptive-rejection-sampler`、`filter-js-from-html`、`mailman`）的 Token 降幅 |
+| **P1-2** 输出 Head+Tail+Spill 与 Prompt Cache | `internal/tools/output_store.go`（输出落盘与截断）；`engine_loop.go` / `harness_test.go`（系统提示前缀字节稳定）；`internal/config/anthropic.go`、`providers.go`（Anthropic `cache_control: ephemeral` 与 `CacheReadTokens`/`CacheCreationTokens` 记账）（`a4f6f63`、`1870016`、`2c79553`） | **主体已完成（Anthropic 协议缓存已打通）** | OpenAI 兼容 / DeepSeek 协议的 `prompt_tokens_details.cached_tokens` 尚未在 `stream_openai.go` 中解析；使用 OpenAI 兼容网关跑 L1 时 `cache_read_tokens` 统计可能仍显示为 0（即使上游命中前缀缓存） |
+| **P1-3** 后台任务等待语义与交卷前自验纪律 | `internal/tools/bg.go` & `bg_wait_test.go`（`task_output` 等待窗口）、`internal/runtime/prompts/base.md`（交卷前自验约束）（`a4f6f63`、`2c79553`） | **已完成代码与离线单测** | 需 L1 实测验证超时与 Verifier 失败题改善 |
+| **P1-4** `edit_file` 容错提示与可选持久化 Shell cwd | `internal/tools/fs_edit.go`、`internal/tools/shell_persist.go`（`a4f6f63`） | **已完成代码与离线单测** | 需实测观察 `bash` 调用占比变化 |
+| **P2-1** ATIF `trajectory.json` 导出 | `eval/harbor/forge_agent.py`（`AgentCapabilities(atif=True)`、`_export_trajectory`、`forge_session_to_atif`、`load_forge_session`、`write_trajectory`）；`eval/harbor/test_forge_agent.py`（`6a5903a`） | **已完成离线实现与 25 个单测**（stub 无 Harbor 依赖亦可跑；已在真实 Harbor 0.28.0 环境复跑 25/25 通过，ATIF 输出经真实 `TrajectoryValidator` 校验通过）；输出 `ATIF-v1.5`，usage 写 `final_metrics` 与最后 agent step `metrics`，旧会话缺失 tool call 时从 `forge.log` `[tool]` 行合成 `forge-log-N` 并标注 `notes`，导出失败只 warning | `harbor view jobs` 界面回放未验证；真实模型 L1/L2 重跑未执行 |
+| **P2-1** 自动化失败归因 | `scripts/classify_harbor_failures.py`、`scripts/test_classify_harbor_failures.py`（15 tests）（`6a5903a`） | **已完成**：8 类聚类 + 可选中/英文 Markdown 报告 + 可选 OpenAI 兼容 LLM Judge hook（`--llm-judge` 默认关闭）；trial 目录必须有 `result.json`，缺失的不完整目录单列为 `incomplete_dirs` 且不计入 Pass@1 分母；`exception.txt` 回退跳过 Traceback 标题行提取真实异常类型/消息；已在主仓库 `jobs/` 真实历史批次上验证：112 个完整 trial（跳过 5 个不完整目录），passed=62 / failed=50 / Pass@1=55.4%，7 个 `pass_with_max_turns` 与基线一致 | LLM Judge 真实调用未在本次验证（无 API key） |
+| **P2-2** 同模型横向对比 | `eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`docs/eval-baselines/harbor-harness-comparison.md`（`6a5903a`） | **配置、命令计划、聚合脚本与结果模板已完成并有单测**（聚合跳过缺少 `result.json` 的不完整目录；Markdown 为汇总对比表，JSON 含逐 trial 明细） | 真实 `harbor-index` 横向批次未执行；需先确认数据集可用任务名并填入 `selection.tasks` |
+| **P2-3** 三级分层回归 | `scripts/harbor_eval_common.py`、`scripts/eval_l0_gate.py`、`scripts/eval_l1_errorset.py`、`scripts/eval_l2_release.py`、`scripts/test_eval_tiers.py`（18 tests）；文档 `eval/harbor/README.md`、`docs/eval.md`（`6a5903a`） | **脚本、共享模块与文档已完成**；L1 错题集从 v1.0.0 基线自动提取 27 题；L0 默认即 fast PR 门禁（最新二进制实测 31.9s，< 60s 目标），`--full` 跑完整 `go test ./internal/eval`（84.3s，发版前使用）；`latest_job_dir` 的相对 `--jobs-dir` 按仓库根解析，见 6.2 | L1（27 题）与 L2（89 题）需 Docker + API Key，尚未真实运行 |
+| **P2-4** 差异化定位与上游 PR | `docs/eval-baselines/harbor-upstream-pr.md`（`6a5903a`） | **定位、PR 文件清单、ATIF capabilities、测试/许可证/安全审计材料与提交维护步骤已完成** | 上游 PR 尚未提交；需先完成真实 ATIF 合规验证与 P0/P1 收敛 |
 
 ### 6.2 验收命令与实测结果
 
@@ -160,13 +164,13 @@ go test ./internal/eval -count=1
 
 验收指标：
 
-- **L0**：全部离线检查通过、$0；本机实测（2026-12-16，Windows，Go 构建缓存已热）：默认 fast 模式 `python scripts/eval_l0_gate.py` **约 28–30s**（最近一次 30.1s：Go 只跑 `TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline` 13.3s、`forge --eval --eval-scripted` 14–16s、Python 单测 ~1s），在 < 60s 目标内；`--full` 跑完整 `go test ./internal/eval -count=1` **约 66–70s**（最近一次 66.5s：Go 50–52s），用于发版前全量门禁；
+- **L0**：全部离线检查通过、$0；本机实测（2026-12-16，Windows，基于 `a9753cb` 重编 `bin/forge.exe` 与 `bin/forge-linux-amd64`）：默认 fast 模式 `python scripts/eval_l0_gate.py` **31.9s**（Python 单测 1.0s、`forge --eval --eval-scripted` 13.4s、`go test ./internal/eval` 子集 17.5s），满足 < 60s 目标；`--full` 跑完整 `go test ./internal/eval -count=1` **84.3s**（Go 65.4s），用于发版前全量门禁；
 - **L1**：27 题错题集（11 `max_turns_exceeded` + 5 流式/Agent 异常 + 8 正常退出未过 Verifier + 3 超时未出分），运行后自动产出聚类报告；目标挽回 12+ 题；
 - **L2**：全量 89 题、`1.0x` 超时、`max_turns=128`、ATIF 轨迹导出成功；产出 `eval-reports/l2-<tag>.json/.md` 与可发布成绩单；
 - **横向对比**：同一模型与同一任务列表下输出 Pass@1、Token、费用、耗时、异常数对比表；结果表回填至 `docs/eval-baselines/harbor-harness-comparison.md`。
 
 ### 6.3 下一步建议
 
-1. 在具备 Docker 与模型 API Key 的环境运行 `eval_l1_errorset.py --select 12`，先验证 P0-2（`max_turns=128`）的挽回题数，再补 P0-1/P0-3 一等支持后跑完整 27 题；
-2. 用真实 Harbor 依赖验证 `ForgeAgent` 条件导入与 `trajectory.json` 合规性（`harbor view jobs`），随后执行 `harbor-index` 同模型横向对比；
-3. 根据 L1 聚类结果把新暴露的 Harness 卡点沉淀为 `internal/eval` 的离线守卫或 `realworld` 用例。
+1. 启动 Docker Desktop 并设置 `OPENAI_API_KEY`（及 `OPENAI_BASE_URL`）后，运行 `eval_l1_errorset.py --select 12` 验证 P0/P1 合入后的 12 题抽样挽回率，随后跑完整 27 题错题集；
+2. 用真实 Harbor 批次检验 `trajectory.json` 合规性与 `harbor view jobs` 回放，随后执行 `harbor-index` 同模型横向对比与全量 89 题 L2 发版基线；
+3. 若使用 OpenAI 兼容 / DeepSeek 协议统计费用降幅，按需在 `stream_openai.go` 补齐 `prompt_tokens_details.cached_tokens` 解析，并根据 L1 聚类结果把新暴露的 Harness 卡点沉淀为 `internal/eval` 离线守卫。
