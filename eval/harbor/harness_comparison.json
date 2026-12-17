@@ -1,13 +1,28 @@
 {
-  "schema_version": 1,
-  "name": "harbor-index 同模型横向 Harness 对比",
-  "description": "使用完全相同的模型与题集，对比 Forge 与 Harbor 内置 Agent（Terminus-2 / OpenCode / Claude Code / Codex CLI）的 Pass@1、Token、费用与耗时。",
+  "schema_version": 2,
+  "name": "同模型横向 Harness 对比（harbor-index + Multi-SWE L1）",
+  "description": "使用完全相同的模型、题集与超时口径，对比 Forge v1.1 与 Harbor 内置 Agent（Terminus-2 / OpenCode / Codex CLI；可附 Claude Code）的 Pass@1、Input/Cache Tokens、单题费用与中位耗时。",
   "dataset": "harbor-index",
   "model": "openai/openkodo/deepseek-v4.1-flash-1017",
   "selection": {
-    "n_tasks": 12,
+    "n_tasks": 18,
+    "min_tasks": 15,
+    "max_tasks": 20,
     "tasks": [],
-    "note": "首次用 --dry-run 跑通后，把 harbor-index 实际选中的任务名填入 tasks（非空时优先于 n_tasks），确保每个 Harness 严格同题；也可在命令行用 --tasks a,b,c 覆盖。"
+    "note": "harbor-index 主赛道固定 15–20 题：首次用 --dry-run 跑通后，把 Harbor 实际选中的任务名填入 tasks（非空时优先于 n_tasks），确保每个 Harness 严格同题；也可在命令行用 --tasks a,b,c 覆盖。"
+  },
+  "multi_swe_l1": {
+    "id": "multi-swe-l1",
+    "label": "Multi-SWE L1 subset",
+    "dataset": "multi-swe-flash",
+    "subset_file": "docs/eval-baselines/multi-swe-l1-subset.json",
+    "selection": {
+      "tasks_key": "harness_comparison.tasks",
+      "task_count": 14,
+      "min_tasks": 8,
+      "max_tasks": 40
+    },
+    "note": "从 40 题 Multi-SWE L1 子集固化 14 题横向对比切片（覆盖 8 个仓库、7 道 PASS 对照 + 5 道 Forge 本体失败 + 2 道模型能力失败），题名以 docs/eval-baselines/multi-swe-l1-subset.json 的 harness_comparison.tasks 为准。"
   },
   "n_samples": 1,
   "n_concurrent": 4,
@@ -21,7 +36,9 @@
     "mean_cost_per_task_usd",
     "duration_sec",
     "mean_duration_sec",
-    "errors"
+    "median_duration_sec",
+    "errors",
+    "excluded_incomplete"
   ],
   "harnesses": [
     {
@@ -33,7 +50,7 @@
         "thinking": "medium",
         "sandbox": "false"
       },
-      "setup": "先构建 Linux 二进制：./eval/harbor/build_linux_binary.sh（Windows: .\\eval\\harbor\\build_linux_binary.ps1），默认使用 bin/forge-linux-<arch>",
+      "setup": "先构建 Linux 二进制：./eval/harbor/build_linux_binary.sh（Windows: .\\eval\\harbor\\build_linux_binary.ps1），默认使用 bin/forge-linux-<arch>；P3-1 对比口径为 Forge v1.1 分支/标签构建的二进制",
       "notes": "ATIF trajectory.json 自动导出到各 trial 的 agent/trajectory.json"
     },
     {
@@ -55,7 +72,7 @@
       "label": "Claude Code",
       "agent": "claude-code",
       "agent_kwargs": {},
-      "setup": "Harbor 内置 Agent，由 Harbor 在容器内安装"
+      "setup": "Harbor 内置 Agent，由 Harbor 在容器内安装；P3-1 要求的核心对比为 Forge / OpenCode / Codex CLI / Terminus-2，本项随 --suite 一并运行，可按 --harness 排除"
     },
     {
       "id": "codex",
@@ -69,6 +86,7 @@
     "所有 Harness 使用同一 --model、同一 --dataset、同一任务子集与同一 --n-samples/--timeout-multiplier",
     "各 Harness 使用自身默认工具与提示词；仅 Forge 显式设置 max_turns=128（与 L1/L2 口径一致）",
     "API Key 通过同一环境变量提供（OPENAI_API_KEY 等），费用以 Harbor agent_result.cost_usd 为准",
-    "每个 Harness 写入独立 --jobs-dir：<jobs-root>/<harness-id>"
+    "每个 Harness 写入独立 --jobs-dir：harbor-index 为 <jobs-root>/<harness-id>，Multi-SWE 与 --suite all 为 <jobs-root>/<suite-id>/<harness-id>",
+    "分母只统计包含完整可解析 result.json 的 trial 目录；运行中/崩溃残留的不完整目录被排除并单列计数"
   ]
 }

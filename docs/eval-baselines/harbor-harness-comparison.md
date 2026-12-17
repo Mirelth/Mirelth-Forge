@@ -1,103 +1,150 @@
-# Harbor 同模型横向 Harness 对比（P2-2 方案与结果）
+# Harbor 同模型横向 Harness 对比（P3-1 离线套件与实测模板）
 
-本文档说明如何在 `harbor-index` 上用**完全相同的模型与题集**横向比较 Forge 与 Harbor 内置 Agent（Terminus-2 / OpenCode / Claude Code / Codex CLI），并给出结果模板、指标口径与已知限制。
+本文档说明如何在 **harbor-index（15–20 题）** 与 **Multi-SWE L1 固定子集** 两条赛道上，用**完全相同的模型、题集与超时口径**横向比较 Forge v1.1 与 Harbor 内置 Agent（OpenCode / Codex CLI / Terminus-2；Claude Code 可选），并给出可复现命令、指标口径、结果模板与已知限制。
 
-> 状态（2026-12-16）：配置 `eval/harbor/harness_comparison.json`、脚本 `scripts/compare_harbor_harnesses.py` 与单元测试已完成；真实 Harbor 横向运行尚未执行（本机无 Docker 与可用 API Key）。下方结果表待真实运行后回填。
+> 状态（2026-12-18）：P3-1 离线对比套件已定稿——配置 `eval/harbor/harness_comparison.json`（schema_version 2）、脚本 `scripts/compare_harbor_harnesses.py`、独立离线单测 `scripts/test_compare_harbor_harnesses.py` 与 Multi-SWE 对比切片（`docs/eval-baselines/multi-swe-l1-subset.json` 的 `harness_comparison.tasks`）均已完成并通过离线验证。**真实多 Harness 横向批次尚未执行**：本机没有 Docker 与可用的模型凭据，需在具备 Docker + 模型 API Key 的机器上按下文命令回填下方结果表；不得把离线模板当作实测成绩。
 
 ## 1. 为什么要做同模型对比
 
-Terminal-Bench 2.0 的 69.7%（62/89）单模型成绩能证明可用性，但无法回答“Forge 作为 Harness 是否比内置 Agent 更高效”。只有固定模型与题集、只更换 Harness，才能把差异归因到：
+Terminal-Bench 2.0 的单模型成绩能证明可用性，但无法回答“Forge 作为 Harness 是否比内置 Agent 更高效”。只有固定模型与题集、只更换 Harness，才能把差异归因到：
 
 - 相同模型下谁的 **Pass@1** 更高；
-- 谁消耗的 **Token / 费用** 更低（包括 prompt cache 是否生效）；
-- 谁用时更短、异常更少；
-- 单二进制的部署成本（Forge 无需容器内 Node/Python 运行时）。
+- 谁消耗的 **Input / Cache Tokens 与费用** 更低（含 prompt cache 是否生效）；
+- 谁用时更短（均值与**中位耗时**）；
+- 谁异常更少、部署成本更低（Forge 是零 CGO 单二进制，无需容器内 Node/Python 运行时）。
 
-## 2. 配置与命令
+## 2. 固化配置
 
-配置在 `eval/harbor/harness_comparison.json`：
+配置在 `eval/harbor/harness_comparison.json`（`schema_version: 2`）：
 
-- `dataset`: `harbor-index`
-- `model`: `openai/openkodo/deepseek-v4.1-flash-1017`（可用 `--model` 覆盖）
-- `selection`: `n_tasks=12`，`tasks=[]`；**确定题集后把任务名填入 `tasks`**，非空时优先于 `n_tasks`
-- `n_samples=1`、`n_concurrent=4`、`timeout_multiplier=1.0`
-- `harnesses`：`forge`（`eval.harbor.forge_agent:ForgeAgent`，`max_turns=128`、`thinking=medium`、`sandbox=false`）、`terminus-2`、`opencode`、`claude-code`、`codex`（后四者为 Harbor 内置名，`agent_kwargs={}`）
+- **harbor-index 主赛道**：`dataset: harbor-index`，`selection.n_tasks: 18`，`min_tasks: 15`、`max_tasks: 20`；`selection.tasks: []` 表示首轮用 `--n-tasks 18` 抽样，**首次跑通后必须把 Harbor 实际选中的任务名填入 `tasks`**（非空时优先于 `n_tasks`，且配置校验要求 pinned 题数落在 15–20）。
+- **Multi-SWE L1 赛道**：`multi_swe_l1.dataset: multi-swe-flash`，从 `docs/eval-baselines/multi-swe-l1-subset.json` 的 `harness_comparison.tasks` 读取固化 14 题切片（覆盖 8 个仓库，含全部 7 道 PASS 对照 + 5 道 Forge 本体失败 + 2 道模型能力失败），`task_count: 14`、`min_tasks: 8`、`max_tasks: 40`；配置校验会核对题名全部来自 40 题 L1 池。
+- **公共口径**：`model: openai/openkodo/deepseek-v4.1-flash-1017`（可用 `--model` 覆盖）、`n_samples=1`、`n_concurrent=4`、`timeout_multiplier=1.0`。
+- **Harness**：`forge`（`eval.harbor.forge_agent:ForgeAgent`，`max_turns=128`、`thinking=medium`、`sandbox=false`，P3-1 口径为 Forge v1.1 构建产物）、`terminus-2`、`opencode`、`codex`（Harbor 内置名，`agent_kwargs={}`），并保留 `claude-code` 作为可选第 5 项（可用 `--harness` 只跑核心四项：`forge` / `opencode` / `codex` / `terminus-2`）。
+- 配置校验（`validate_config`）会拒绝：缺 `model`/`dataset`、缺少必需 Harness（`forge`、`opencode`、`codex`、`terminus-2`）、Harness id 重复、非法并发/采样/超时、harbor-index 题数不在 15–20、`tasks` 与 `n_tasks` 冲突、Multi-SWE 子集计数/题名与池不一致。
 
-每个 Harness 写入独立目录 `<jobs-root>/<harness-id>`，job 名为 `cmp-<harness-id>`；每个 Harness 的 Harbor 命令由同一份 `build_plan` 生成，共享 `--model`/`--dataset`/任务列表/`--n-concurrent`/`--n-samples`/`--timeout-multiplier`。
+目录布局：每个 Harness 写入独立目录，互不覆盖：
+
+- `--suite harbor-index`（默认）：`<jobs-root>/<harness-id>/<job>/<trial>/result.json`；
+- `--suite multi-swe-l1`：`<jobs-root>/multi-swe-l1/<harness-id>/...`；
+- `--suite all`：harbor-index 写 `<jobs-root>/harbor-index/<harness-id>/...`，Multi-SWE 写 `<jobs-root>/multi-swe-l1/<harness-id>/...`。聚合器会自动发现这两种布局，并在标签中标注 `(suite)`。
+
+## 3. 可复现命令
+
+前置条件（真实运行）：
+
+1. **Docker 可用**（Harbor 在容器内跑 task/verifier）；
+2. **模型凭据**：同一组环境变量（如 `OPENAI_API_KEY`，本地网关再设 `OPENAI_BASE_URL`）供所有 Harness 使用；本地网关场景 `ForgeAgent` 自动把 `127.0.0.1` 改写为 `host.docker.internal`；
+3. **Forge v1.1 Linux 二进制已构建**：`./eval/harbor/build_linux_binary.sh`（Windows：`.\eval\harbor\build_linux_binary.ps1`），生成 `bin/forge-linux-<arch>`（或设置 `FORGE_LINUX_BIN`）；
+4. `PYTHONPATH` 指向仓库根（脚本为子进程自动注入），Harbor CLI 在 `PATH` 或用 `--harbor-bin`/`HARBOR_BIN` 指定。
 
 ```bash
-# 预览全部命令（默认行为，不执行）
-python scripts/compare_harbor_harnesses.py --dry-run --model openai/gpt-4o-mini
+# 0) 离线验证套件（无需 Docker/API Key）
+PYTHONPATH=. python -m unittest scripts.test_compare_harbor_harnesses -v
+PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent
+PYTHONPATH=. python scripts/test_eval_tiers.py
 
-# 固定任务名，导出命令计划
-python scripts/compare_harbor_harnesses.py --dry-run \
-  --tasks task-a,task-b,task-c --plan-out eval-reports/harness-plan.json
+# 1) 校验配置并预览命令计划（不执行）
+python scripts/compare_harbor_harnesses.py --dry-run --model openai/<model>
+python scripts/compare_harbor_harnesses.py --dry-run --suite multi-swe-l1 --model openai/<model>
+python scripts/compare_harbor_harnesses.py --dry-run --suite all --model openai/<model> \
+  --plan-out eval-reports/harness-plan.json
 
-# 依次执行（单个 Harness 失败不中断；需已配置 API Key 且 Docker 可用）
-python scripts/compare_harbor_harnesses.py --run --continue-on-error --model openai/gpt-4o-mini
+# 1b) 首次运行后固定 harbor-index 同题任务名（示例；任务名以 Harbor 实际选中为准）
+python scripts/compare_harbor_harnesses.py --dry-run --suite harbor-index \
+  --tasks task-a,task-b,task-c --model openai/<model>
 
-# 只跑某个 Harness
-python scripts/compare_harbor_harnesses.py --run --harness forge --model openai/gpt-4o-mini
+# 2) 真实运行（需 Docker + 模型凭据；单个 Harness 失败不中断）
+python scripts/compare_harbor_harnesses.py --run --suite harbor-index \
+  --model openai/<model> --continue-on-error --jobs-root jobs/harness-compare
+python scripts/compare_harbor_harnesses.py --run --suite multi-swe-l1 \
+  --model openai/<model> --continue-on-error --jobs-root jobs/harness-compare
+# 或一次生成/执行两条赛道：
+python scripts/compare_harbor_harnesses.py --run --suite all \
+  --model openai/<model> --continue-on-error --jobs-root jobs/harness-compare
 
-# 聚合已有结果（不调用 Docker/Harbor）
+# 只跑某个 Harness / 只跑核心四项（逐项重复 --harness）
+python scripts/compare_harbor_harnesses.py --run --suite all \
+  --harness forge --harness opencode --harness codex --harness terminus-2 \
+  --model openai/<model> --continue-on-error
+
+# 3) 聚合已有结果（不调用 Docker/Harbor；支持直接布局与 suite 嵌套布局）
 python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
   --json-out eval-reports/harness-compare.json --md-out eval-reports/harness-compare.md
 ```
 
-前置条件：
+> 若环境没有 Docker 或模型凭据：只执行第 0、1 步并保留 `eval-reports/harness-plan.json` 作为可复现计划；在结果表中如实标注“未执行”，不得填写估算数字。
 
-1. Forge 二进制已构建：`./eval/harbor/build_linux_binary.sh`（Windows：`.\eval\harbor\build_linux_binary.ps1`），生成 `bin/forge-linux-<arch>`；
-2. `PYTHONPATH` 指向仓库根（脚本会为子进程自动注入）；
-3. `OPENAI_API_KEY` 等模型环境变量已设置；本地网关场景 `ForgeAgent` 自动改写 `127.0.0.1` → `host.docker.internal`。
+## 4. 指标口径
 
-## 3. 指标口径
-
-聚合器读取 `<jobs-root>/<harness-id>/<job>/<trial>/result.json`，对每个试点计算：
+聚合器读取每个完整 trial 的 `<job>/<trial>/result.json`（Harbor job 级汇总 `result.json` 会忽略），对每个 Harness 计算：
 
 | 指标 | 来源 / 计算 |
 | --- | --- |
-| `n_trials` / `passed` / `failed` / `errors` | trial 数；`reward >= 1` 记为 passed；`exception_info` 非空计 errors |
-| `pass_at_1` | `passed / n_trials`（无 trial 时为 0） |
-| `input_tokens` / `output_tokens` / `cache_tokens` / `total_tokens` | `agent_result` 优先，缺失时回退 `agent/forge-usage.json`；按 trial 求和 |
-| `cost_usd` / `mean_cost_per_task_usd` | `agent_result.cost_usd` 求和与均值；`cost_usd` 越小越优 |
-| `duration_sec` / `mean_duration_sec` | 优先 `agent_execution` 起止时间，回退 trial 起止时间 |
+| `n_trials` / `passed` / `failed` / `errors` | **仅完整 trial** 计入分母；`verifier_result.rewards.reward >= 1` 记为 passed；`exception_info` 非空计 errors |
+| `pass_at_1` | `passed / n_trials`（百分比，1 位小数；无完整 trial 时为 0） |
+| `input_tokens` / `output_tokens` / `cache_tokens` / `total_tokens` | `agent_result` 优先，缺失时回退 `agent/forge-usage.json`（`input_tokens`/`output_tokens`/`cache_read_tokens + cache_create_tokens`/`cost_usd`）；按 trial 求和 |
+| `cost_usd` / `mean_cost_per_task_usd` | `agent_result.cost_usd` 求和与**单题均费**；费用越小越优 |
+| `duration_sec` / `mean_duration_sec` / **`median_duration_sec`** | 优先 `agent_execution` 起止时间，回退 trial 起止时间；同时报告均值与**中位耗时** |
 | `tool_calls` / `mean_tool_calls` | 优先统计 `agent/trajectory.json` 中 agent step 的 `tool_calls` 数，回退 `agent/forge.log` 的 `[tool]` 行；非 Forge Harness 无此数据时为 0 |
-| `trials[]` | 每个 trial 的 task、reward、异常类型、token、cost、duration |
+| `excluded_incomplete` | 被排除出分母的不完整 trial 目录数（见下） |
+| `trials[]` | 每个完整 trial 的 task、reward、异常类型、token、cost、duration、tool_calls |
 
-Markdown 报告输出汇总对比表（标题、口径说明与每个 Harness 一行的汇总指标）；原始 JSON 保留每个 Harness 与逐 trial 明细便于复核。缺少 `result.json` 的不完整 trial 目录会被跳过，不计入任何指标。`scripts/test_eval_tiers.py` 覆盖 `aggregate_harness` 的 reward/token/cost/duration/tool-call 统计、异常计数、空目录（输出“无结果”）与不完整目录跳过场景。
+**不完整目录排除规则（DoD 分母一致性）**：以下 trial 目录会被排除出 `n_trials` 与所有比率/均值分母，并计入 `excluded_incomplete`：
 
-## 4. 结果表模板（待真实运行回填）
+- 缺少 `result.json`（仍在运行或崩溃残留的目录，例如只有 `agent/` 与 `exception.txt`）；
+- `result.json` 不可读、不是合法 JSON、不是对象或为空对象 `{}`；
+- `result.json` 的 `status` 为 `running` / `pending` / `in_progress` / `queued`。
 
-模型：`<provider>/<model>`；数据集：`harbor-index`（`<N>` 题，首次运行日期 `<YYYY-MM-DD>`）；`n_samples=1`、`timeout_multiplier=1.0`。
+Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲染 `aggregate_root` 的字段），确保逐 trial JSON 与对比表口径一致；JSON 保留每个 Harness 与逐 trial 明细便于复核。`scripts/test_compare_harbor_harnesses.py` 覆盖：默认配置与校验拒绝路径、两条赛道及 `all` 的命令计划、Pass@1/Input/Cache Token/费用/中位耗时/异常/工具调用统计、job 级汇总忽略、四类不完整目录排除与计数、空目录“无结果”、suite 嵌套布局与 CLI 落盘；`scripts/test_eval_tiers.py` 保留 P2-2 兼容断言。
 
-| Harness | Pass@1 | Passed/Trials | Input Tokens | Output Tokens | Cache Tokens | Cost (USD) | Mean Cost/Task | Mean Duration (s) | Mean Tool Calls | Errors |
-| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Forge | — | — | — | — | — | — | — | — | — | — |
-| Terminus-2 | — | — | — | — | — | — | — | — | — | — |
-| OpenCode | — | — | — | — | — | — | — | — | — | — |
-| Claude Code | — | — | — | — | — | — | — | — | — | — |
-| Codex CLI | — | — | — | — | — | — | — | — | — | — |
+## 5. 结果表模板（待真实运行回填）
 
-结论模板：
+运行元数据：模型 `<provider>/<model>`；Forge 版本/commit `<v1.1.0 / commit>`；`n_samples=1`、`timeout_multiplier=1.0`；运行日期 `<YYYY-MM-DD>`；Docker 版本 `<...>`。
 
-- 同模型下 Forge 的 Pass@1 相对最佳内置 Harness：`<±X 个百分点>`；
-- 费用 / Token：`<倍数或百分比>`；
-- 耗时：`<均值对比>`；
-- 异常：`<异常类型与数量>`；
+### 5.1 harbor-index（`<N>` 题，要求 15–20；`--n-tasks 18` 或 pinned `tasks` 列表）
+
+已固定任务列表：`<task-1>, <task-2>, ...`（来自 first run 后回填的 `selection.tasks`）。
+
+| Harness | Pass@1 | Passed/Trials | Input Tokens | Output Tokens | Cache Tokens | Cost (USD) | Mean Cost/Task | Median Duration (s) | Mean Duration (s) | Errors | Excluded Incomplete |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| Forge v1.1 | — | — | — | — | — | — | — | — | — | — | — |
+| Terminus-2 | — | — | — | — | — | — | — | — | — | — | — |
+| OpenCode | — | — | — | — | — | — | — | — | — | — | — |
+| Codex CLI | — | — | — | — | — | — | — | — | — | — | — |
+| Claude Code（可选） | — | — | — | — | — | — | — | — | — | — | — |
+
+### 5.2 Multi-SWE L1 对比切片（14 题，来自 `multi-swe-l1-subset.json` 的 `harness_comparison.tasks`）
+
+| Harness | Pass@1 | Passed/Trials | Input Tokens | Output Tokens | Cache Tokens | Cost (USD) | Mean Cost/Task | Median Duration (s) | Mean Duration (s) | Errors | Excluded Incomplete |
+| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| Forge v1.1 | — | — | — | — | — | — | — | — | — | — | — |
+| Terminus-2 | — | — | — | — | — | — | — | — | — | — | — |
+| OpenCode | — | — | — | — | — | — | — | — | — | — | — |
+| Codex CLI | — | — | — | — | — | — | — | — | — | — | — |
+| Claude Code（可选） | — | — | — | — | — | — | — | — | — | — | — |
+
+### 5.3 结论模板
+
+- 同模型下 Forge v1.1 的 Pass@1 相对最佳内置 Harness：`<±X 个百分点>`（harbor-index / Multi-SWE 分列）；
+- Input / Cache Tokens 与单题费用：`<倍数或百分比>`，cache 命中率 `<X%>`；
+- 中位耗时：`<秒数对比>`；
+- 异常与不完整目录：`<异常类型、数量、Excluded Incomplete>`；
 - 归因与后续动作：`<链接到失败聚类报告与沉淀的离线回归>`。
 
-## 5. 控制变量与公平性
+## 6. 控制变量与公平性
 
-- **同题**：固定 `tasks` 列表后，所有 Harness 使用逐条 `--include-task-name`，不依赖 `--n-tasks` 的随机抽样；
+- **同题**：harbor-index 固定 `selection.tasks`（或相同的 `--n-tasks` 抽样计划）；Multi-SWE 切片逐条 `--include-task-name`，不依赖随机抽样；
 - **同模型**：`--model` 字符串完全一致；API Key 由同一环境变量提供；
 - **同超时**：共享 `--timeout-multiplier`、`--n-concurrent`、`--n-samples`；
 - **保留各自默认**：不篡改内置 Harness 的提示词与工具集；Forge 仅显式设置 `max_turns=128`、`thinking=medium`、`sandbox=false`，与 L1/L2 发版口径一致；
-- **独立目录**：每个 Harness 写 `<jobs-root>/<id>`，互不覆盖，便于单独重跑与增量聚合。
+- **独立目录**：每个 Harness 写独立目录，支持单独重跑与增量聚合；聚合结果口径与逐 trial JSON 同源。
 
-## 6. 限制与风险
+## 7. 限制与风险
 
-- 首次运行前必须确认 `harbor-index` 的真实任务名与题量（配置中 `selection.n_tasks=12` 仅作为 `--n-tasks` 提示）；若 Harbor 版本不支持 `harbor-index` 数据集，需改用 `terminal-bench@2.0` 子集并通过 `--tasks` 固定同题；
-- 内置 Harness（Claude Code / Codex 等）可能要求各自模型族或额外环境变量，跨模型混跑会导致口径不一致，应在报告中注明实际可用组合；
-- 内置 Harness 的 Token/费用统计来自 Harbor `agent_result`，部分 Harness 可能不含 cache 分项，缺项按 0 处理并在结论中说明；
-- 任务数 12 的 Pass@1 粒度约为 8.3 个百分点，适合方向性对比，不宜当作统计显著结论；正式宣传应配合更大的题量或多次采样（`--n-samples`）；
-- 聚合器只读取 Harbor 标准 `result.json` 结构，字段缺失时以 `forge-usage.json` 与 `trajectory.json`/`forge.log` 回退；非标准目录布局会被忽略。
+- **未执行真实多 Harness 批次**：本机无 Docker 与可用模型凭据；上方结果表必须由具备环境者在真实 Harbor 上运行后回填，离线单测只验证配置/计划/聚合逻辑；
+- **harbor-index 实际任务名**：配置当前 `selection.tasks=[]`、`n_tasks=18` 作为 15–20 题提示；首次真实运行前需确认当前 Harbor 版本支持 `harbor-index` 数据集，并在跑通后用实际选中的 18 题写入 `selection.tasks`（若 Harbor 无该数据集，改用 `terminal-bench@2.0` 子集并通过 `--tasks` 固定同题）；
+- **内置 Harness 的模型族/凭据差异**：Claude Code / Codex 等可能要求各自模型族或额外环境变量，跨模型混跑会破坏同模型口径；实际不可用组合应在报告中注明并只用共同可用模型对比；
+- **Token/费用统计来源**：内置 Harness 的 Token/费用来自 Harbor `agent_result`，部分 Harness 可能不含 cache 分项，缺项按 0 处理并在结论中说明；
+- **统计粒度**：harbor-index 18 题的 Pass@1 粒度约 5.6 个百分点，Multi-SWE 14 题约 7.1 个百分点，适合方向性对比，不宜当作统计显著结论；正式宣传应配合更大题量或 `--n-samples > 1`；
+- **目录布局**：聚合器只读取 Harbor 标准 `result.json` 结构，字段缺失时以 `forge-usage.json` 与 `trajectory.json`/`forge.log` 回退；非标准布局或只有不完整 trial 的目录不会进入分母（后者会在 `excluded_incomplete` 中体现）。
