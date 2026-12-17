@@ -33,3 +33,6 @@ func (b *unsupportedBackend) Key(context.Context, KeyCombo) error { return ErrUn
 func (b *unsupportedBackend) Scroll(context.Context, int, int, int, int) error {
 	return ErrUnavailable
 }
+func (b *unsupportedBackend) UITree(context.Context, int) ([]Control, error) {
+	return nil, ErrUnavailable
+}

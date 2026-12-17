@@ -64,6 +64,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --no-sandbox             关闭文件系统沙箱（亦可 FORGE_SANDBOX=0 或 config.json sandbox:false；managed policy 强制沙箱时仍开启）
   --computer-use       启用桌面控制工具（截屏 / 鼠标 / 键盘；首次使用需本会话授权）
   --browser            启用无头浏览器工具（公网 http/https，内网地址自动拦截）
+  --browser-allow-loopback  显式允许无头浏览器访问回环地址（localhost/127.0.0.1/::1）用于本地 Web 自验；云元数据 169.254.169.254 与私有网段仍永久拦截（亦可 FORGE_BROWSER_ALLOW_LOOPBACK=1）
   --computer-use-scope <范围>      capture（仅截屏/枚举）| control（+鼠标）| full（默认，+键盘）
   --computer-use-confirm <模式>    session（默认，一次授权）| always（每次动作都确认）
   --image <路径>       附加图片（可多次传入，支持 png/jpg/webp/gif）
@@ -518,6 +519,8 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.ov.ComputerUse = true
 		case "--browser":
 			opts.ov.BrowserUse = true
+		case "--browser-allow-loopback":
+			opts.ov.BrowserAllowLoopback = true
 		case "--computer-use-scope":
 			v, ni, err := take(i, arg)
 			if err != nil {

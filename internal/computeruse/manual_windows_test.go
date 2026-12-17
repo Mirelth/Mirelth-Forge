@@ -213,3 +213,37 @@ $form.Add_Shown({
 
 [System.Windows.Forms.Application]::Run($form)
 `
+
+// TestManualWindowsUITree exercises the real PowerShell UIAutomation ui_tree
+// op against the current foreground window.
+//
+// Run with: go test -tags manual -run TestManualWindowsUITree -v ./internal/computeruse
+func TestManualWindowsUITree(t *testing.T) {
+	sess := New(t.TempDir())
+	defer sess.Close()
+	if !sess.Available() {
+		t.Skip("PowerShell backend unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	controls, err := sess.UITree(ctx, 20)
+	if err != nil {
+		t.Fatalf("UITree: %v", err)
+	}
+	t.Logf("backend=%s controls=%d", sess.BackendName(), len(controls))
+	for i, c := range controls {
+		if i >= 5 {
+			break
+		}
+		t.Logf("#%d role=%s text=%q value=%q center=(%d,%d) size=%dx%d focused=%v disabled=%v",
+			i+1, c.Role, c.Text, c.Value, c.X, c.Y, c.Width, c.Height, c.Focused, c.Disabled)
+	}
+	if len(controls) == 0 {
+		t.Log("no interactive controls in the current foreground window")
+	}
+	for _, c := range controls {
+		if c.Role == "" || c.Width <= 0 || c.Height <= 0 {
+			t.Fatalf("invalid control: %+v", c)
+		}
+	}
+}

@@ -692,3 +692,37 @@ func TestAutoVerifyConfigResolutionAndPersistence(t *testing.T) {
 		t.Fatalf("reloaded AutoVerify = %q, want off", cfg.AutoVerify)
 	}
 }
+
+func TestBrowserAllowLoopbackConfigLoadSaveEnv(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FORGE_BROWSER_ALLOW_LOOPBACK", "")
+	base := Overrides{Provider: "demo", Cwd: dir, DataDir: dir}
+	if cfg := Load(base); cfg.BrowserAllowLoopback {
+		t.Fatal("BrowserAllowLoopback should default to false")
+	}
+	cfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, BrowserAllowLoopback: true})
+	if !cfg.BrowserAllowLoopback {
+		t.Fatal("override should enable BrowserAllowLoopback")
+	}
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatalf("SaveNonSensitive: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"browserAllowLoopback": true`) {
+		t.Fatalf("saved config missing browserAllowLoopback: %s", raw)
+	}
+	if reloaded := Load(base); !reloaded.BrowserAllowLoopback {
+		t.Fatal("saved browserAllowLoopback should survive reload")
+	}
+	t.Setenv("FORGE_BROWSER_ALLOW_LOOPBACK", "0")
+	if disabled := Load(base); disabled.BrowserAllowLoopback {
+		t.Fatal("FORGE_BROWSER_ALLOW_LOOPBACK=0 should override saved true")
+	}
+	t.Setenv("FORGE_BROWSER_ALLOW_LOOPBACK", "1")
+	if enabled := Load(base); !enabled.BrowserAllowLoopback {
+		t.Fatal("FORGE_BROWSER_ALLOW_LOOPBACK=1 should enable loopback")
+	}
+}

@@ -254,6 +254,11 @@ type Session struct {
 	hostCache   map[string]bool
 	lastURL     string
 
+	// allowLoopback is the explicit --browser-allow-loopback opt-in. It only
+	// relaxes loopback hosts; cloud metadata, link-local and private ranges stay
+	// permanently blocked in isPublicIP/CheckOpenURL.
+	allowLoopback atomic.Bool
+
 	// Ref registry for observe. refs is keyed by backendDOMNodeId; refInfo is
 	// keyed by the public @eN ref. Both are cleared when the document changes.
 	refMu    sync.Mutex
@@ -439,8 +444,14 @@ func isPublicIP(ip net.IP) bool {
 
 func (s *Session) hostPublic(host string) bool {
 	h := strings.ToLower(strings.Trim(host, "[]"))
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+	if h == "" {
 		return false
+	}
+	allowLoopback := s.allowLoopback.Load()
+	if IsLoopbackHost(h) {
+		// localhost / *.localhost / 127.0.0.0/8 / ::1 are only reachable after
+		// an explicit loopback opt-in; metadata and private ranges never are.
+		return allowLoopback
 	}
 	s.mu.Lock()
 	if v, ok := s.hostCache[h]; ok {
@@ -450,7 +461,7 @@ func (s *Session) hostPublic(host string) bool {
 	s.mu.Unlock()
 	allowed := false
 	if ip := net.ParseIP(h); ip != nil {
-		allowed = isPublicIP(ip)
+		allowed = hostIPAllowed(ip, allowLoopback)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -458,7 +469,7 @@ func (s *Session) hostPublic(host string) bool {
 		if err == nil && len(ips) > 0 {
 			allowed = true
 			for _, ip := range ips {
-				if !isPublicIP(ip) {
+				if !hostIPAllowed(ip, allowLoopback) {
 					allowed = false
 					break
 				}
@@ -466,9 +477,45 @@ func (s *Session) hostPublic(host string) bool {
 		}
 	}
 	s.mu.Lock()
-	s.hostCache[h] = allowed
+	if s.hostCache != nil {
+		s.hostCache[h] = allowed
+	}
 	s.mu.Unlock()
 	return allowed
+}
+
+// hostIPAllowed accepts public unicast addresses always, loopback only when the
+// operator explicitly opted in, and keeps metadata/link-local/private/reserved
+// ranges permanently blocked.
+func hostIPAllowed(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return allowLoopback
+	}
+	return isPublicIP(ip)
+}
+
+// SetAllowLoopback opts navigation and subresource requests into loopback hosts
+// (localhost, *.localhost, 127.0.0.0/8, ::1). Cloud metadata 169.254.169.254,
+// link-local, private RFC1918/ULA and other reserved ranges stay permanently
+// blocked regardless of this switch.
+func (s *Session) SetAllowLoopback(allow bool) {
+	if s == nil {
+		return
+	}
+	s.allowLoopback.Store(allow)
+	s.mu.Lock()
+	if s.hostCache != nil {
+		s.hostCache = map[string]bool{}
+	}
+	s.mu.Unlock()
+}
+
+// AllowLoopback reports whether loopback navigation is currently permitted.
+func (s *Session) AllowLoopback() bool {
+	return s != nil && s.allowLoopback.Load()
 }
 
 func (s *Session) urlAllowed(raw string, navigation bool) bool {
@@ -510,7 +557,10 @@ func (s *Session) handlePaused(raw json.RawMessage) {
 // Navigate loads a URL and waits briefly for the load event.
 func (s *Session) Navigate(ctx context.Context, rawURL string) error {
 	if !s.urlAllowed(rawURL, true) {
-		return fmt.Errorf("拒绝访问：仅允许公网 http/https 地址（不允许内网、回环、IP 字面量内网或非 http 协议）")
+		if err := CheckOpenURL(rawURL, s.allowLoopback.Load()); err != nil {
+			return err
+		}
+		return fmt.Errorf("拒绝访问：仅允许公网 http/https 地址（不允许内网、回环、IP 字面量内网或非 http 协议；本地回环可用 --browser-allow-loopback 显式授权）")
 	}
 	loaded := s.cdp.waitEvent(ctx, "Page.loadEventFired")
 	res, err := s.cdp.call(ctx, "Page.navigate", map[string]any{"url": rawURL})

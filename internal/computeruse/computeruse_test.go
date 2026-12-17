@@ -25,10 +25,20 @@ type fakeBackend struct {
 	lastType   string
 	lastKey    KeyCombo
 	lastScroll [4]int
+
+	uiControls []Control
+	uiErr      error
 }
 
 func (f *fakeBackend) Name() string    { return "fake" }
 func (f *fakeBackend) Available() bool { return f.available }
+
+func (f *fakeBackend) UITree(context.Context, int) ([]Control, error) {
+	if f.uiErr != nil {
+		return nil, f.uiErr
+	}
+	return f.uiControls, nil
+}
 
 func (f *fakeBackend) ScreenSize(context.Context) (int, int, float64, error) {
 	return f.width, f.height, f.scale, nil

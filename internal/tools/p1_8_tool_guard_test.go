@@ -61,7 +61,7 @@ func TestP18RepeatedClickAndScreenshotNotBlocked(t *testing.T) {
 
 func TestP18LiveObservationToolsExemptFromDuplicateBlocking(t *testing.T) {
 	for _, name := range []string{
-		"task_output", "computer_screenshot", "computer_windows",
+		"task_output", "computer_screenshot", "computer_windows", "computer_ui_tree",
 		"browser_screenshot", "browser_observe", "diagnostics",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -204,6 +204,7 @@ func TestP18TaintEscalatesComputerTypeAfterWindows(t *testing.T) {
 func TestP18ExfilSensitiveToolCoverage(t *testing.T) {
 	shouldEscalate := []string{
 		"computer_click", "computer_type", "computer_key", "computer_drag", "computer_focus",
+		"computer_act", "computer_program",
 		"browser_click", "browser_type", "browser_program",
 	}
 	for _, name := range shouldEscalate {
@@ -217,7 +218,7 @@ func TestP18ExfilSensitiveToolCoverage(t *testing.T) {
 	if isExfilSensitiveTool("mcp__filesystem__read_file", map[string]any{}, true) {
 		t.Error("read-only mcp__ tool should not be exfil-sensitive")
 	}
-	for _, name := range []string{"computer_screenshot", "computer_windows", "browser_observe", "browser_screenshot"} {
+	for _, name := range []string{"computer_screenshot", "computer_windows", "computer_ui_tree", "browser_observe", "browser_screenshot"} {
 		if isExfilSensitiveTool(name, map[string]any{}, true) {
 			t.Errorf("%s should not be exfil-sensitive", name)
 		}

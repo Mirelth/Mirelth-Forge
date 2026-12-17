@@ -318,6 +318,194 @@ func (b *linuxBackend) Scroll(ctx context.Context, x, y, dx, dy int) error {
 	return err
 }
 
+// UITree enumerates the focused window's controls via AT-SPI (python3 +
+// pyatspi, no CGO). When pyatspi is unavailable it falls back to xdotool,
+// which can only report the active window itself as a single control.
+func (b *linuxBackend) UITree(ctx context.Context, maxControls int) ([]Control, error) {
+	if maxControls <= 0 {
+		maxControls = DefaultUITreeMaxControls
+	}
+	if maxControls > MaxUITreeMaxControls {
+		maxControls = MaxUITreeMaxControls
+	}
+	if _, err := exec.LookPath("python3"); err == nil {
+		if out, err := runLinuxCmd(ctx, nil, "python3", "-c", linuxATSPIScript, strconv.Itoa(maxControls)); err == nil {
+			return parseUITreeRows(out, maxControls), nil
+		}
+	}
+	if b.input == "xdotool" {
+		return b.xdotoolUITree(ctx)
+	}
+	if _, err := exec.LookPath("xdotool"); err == nil {
+		b.input = "xdotool"
+		return b.xdotoolUITree(ctx)
+	}
+	return nil, errors.New("Linux UI 控件树需要 AT-SPI（安装 python3-pyatspi）或 xdotool")
+}
+
+func (b *linuxBackend) xdotoolUITree(ctx context.Context) ([]Control, error) {
+	idOut, err := runLinuxCmd(ctx, nil, "xdotool", "getactivewindow")
+	if err != nil {
+		idOut, err = runLinuxCmd(ctx, nil, "xdotool", "getwindowfocus")
+	}
+	if err != nil {
+		return nil, err
+	}
+	ids := strings.Fields(idOut)
+	if len(ids) == 0 {
+		return nil, errors.New("xdotool 未返回活动窗口 ID")
+	}
+	id := ids[0]
+	title, _ := runLinuxCmd(ctx, nil, "xdotool", "getwindowname", id)
+	title = strings.Join(strings.Fields(strings.ReplaceAll(title, "\t", " ")), " ")
+	geo, err := runLinuxCmd(ctx, nil, "xdotool", "getwindowgeometry", "--shell", id)
+	if err != nil {
+		return nil, err
+	}
+	x, y, w, h := 0, 0, 0, 0
+	for _, line := range strings.Split(geo, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		n, _ := strconv.Atoi(value)
+		switch key {
+		case "X":
+			x = n
+		case "Y":
+			y = n
+		case "WIDTH":
+			w = n
+		case "HEIGHT":
+			h = n
+		}
+	}
+	if w <= 0 || h <= 0 {
+		return []Control{}, nil
+	}
+	row := fmt.Sprintf("window\t%s\t\t%d\t%d\t%d\t%d\tfocused", title, x, y, w, h)
+	return parseUITreeRows(row, 1), nil
+}
+
+const linuxATSPIScript = `import sys
+try:
+    import pyatspi
+except Exception:
+    sys.exit(3)
+
+max_controls = 120
+try:
+    if len(sys.argv) > 1:
+        max_controls = max(1, min(400, int(sys.argv[1])))
+except Exception:
+    pass
+
+ROLE_MAP = {
+    'push button': 'button', 'toggle button': 'togglebutton', 'check box': 'checkbox',
+    'radio button': 'radiobutton', 'text': 'edit', 'entry': 'edit', 'password text': 'edit',
+    'combo box': 'combobox', 'list item': 'listitem', 'menu item': 'menuitem',
+    'check menu item': 'menuitem', 'radio menu item': 'menuitem', 'link': 'hyperlink',
+    'slider': 'slider', 'spin button': 'spinner', 'page tab': 'tabitem', 'tree item': 'treeitem',
+    'menu': 'menu', 'menu bar': 'menubar',
+}
+INTERACTIVE = set(ROLE_MAP.keys()) | {'menu list'}
+
+def state_has(acc, state):
+    try:
+        return acc.getState().contains(state)
+    except Exception:
+        return False
+
+def clean(v):
+    if v is None:
+        return ''
+    return ' '.join(str(v).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').split())
+
+try:
+    desktop = pyatspi.Registry.getDesktop(0)
+except Exception:
+    sys.exit(4)
+
+active = None
+fallback = None
+for app in desktop:
+    if app is None:
+        continue
+    try:
+        for win in app:
+            if win is None:
+                continue
+            if fallback is None:
+                fallback = win
+            if state_has(win, pyatspi.STATE_ACTIVE) or state_has(win, pyatspi.STATE_FOCUSED):
+                active = win
+                break
+    except Exception:
+        continue
+    if active is not None:
+        break
+root = active or fallback
+if root is None:
+    sys.exit(4)
+
+lines = []
+visited = [0]
+
+def walk(acc, depth):
+    if len(lines) >= max_controls or depth > 12 or visited[0] > 800:
+        return
+    visited[0] += 1
+    try:
+        role = acc.getRoleName() or ''
+    except Exception:
+        role = ''
+    focused = state_has(acc, pyatspi.STATE_FOCUSED)
+    showing = state_has(acc, pyatspi.STATE_SHOWING)
+    if (role in INTERACTIVE or focused) and showing:
+        x = y = w = h = 0
+        try:
+            ext = acc.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+            x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+        except Exception:
+            w = h = 0
+        if w > 0 and h > 0:
+            text = clean(getattr(acc, 'name', '') or '')
+            val = ''
+            if role == 'password text':
+                val = '[REDACTED]'
+            else:
+                try:
+                    t = acc.queryText()
+                    val = clean(t.getText(0, t.characterCount))
+                except Exception:
+                    try:
+                        val = clean(acc.queryValue().currentValue)
+                    except Exception:
+                        val = ''
+            flags = []
+            if focused:
+                flags.append('focused')
+            if not state_has(acc, pyatspi.STATE_ENABLED):
+                flags.append('disabled')
+            lines.append('\t'.join([ROLE_MAP.get(role, role.replace(' ', '')), text, val, str(x), str(y), str(w), str(h), ','.join(flags)]))
+    try:
+        child_count = acc.childCount
+    except Exception:
+        child_count = 0
+    for i in range(child_count):
+        if len(lines) >= max_controls:
+            break
+        try:
+            child = acc.getChildAtIndex(i)
+        except Exception:
+            continue
+        if child is not None:
+            walk(child, depth + 1)
+
+walk(root, 0)
+print('\n'.join(lines))
+`
+
 var xdotoolKeys = map[string]string{
 	"enter": "Return", "tab": "Tab", "esc": "Escape", "space": "space",
 	"backspace": "BackSpace", "delete": "Delete", "insert": "Insert",
