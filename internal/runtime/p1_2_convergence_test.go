@@ -348,3 +348,116 @@ func TestBashReadOnlyCompoundsKeepCheckpointAndAvoidVerifyReminder(t *testing.T)
 			state.editsCount, state.hasMutatingCall, state.hasVerifyAfterLastEdit)
 	}
 }
+
+func TestApplyPatchUnifiedDiffRecordsModifiedPaths(t *testing.T) {
+	cwd := t.TempDir()
+	unified := "--- a/src/app.go\n+++ b/src/app.go\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+	cls := classifyGuardCall("apply_patch", map[string]any{"patch": unified}, cwd)
+	if !cls.mutating || !cls.editsWorkspace {
+		t.Fatalf("apply_patch unified diff class = mutating:%v edits:%v", cls.mutating, cls.editsWorkspace)
+	}
+	found := false
+	for _, p := range cls.modifiedPaths {
+		if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), "src/app.go") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("apply_patch unified diff modifiedPaths = %v, want src/app.go", cls.modifiedPaths)
+	}
+	prog := scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("p1", "apply_patch", map[string]any{"patch": unified}),
+		obsTestResult("p1", "patched", false),
+	}, cwd)
+	if prog.editsCount != 1 || !prog.hasMutatingCall {
+		t.Fatalf("apply_patch progress edits=%d mutating=%v", prog.editsCount, prog.hasMutatingCall)
+	}
+	if _, ok := prog.modifiedFiles["src/app.go"]; !ok {
+		t.Fatalf("apply_patch modifiedFiles = %v, want src/app.go", prog.modifiedFiles)
+	}
+	// The *** Update File: format remains supported.
+	markerPatch := "*** Begin Patch\n*** Update File: src/other.go\n@@\n-a\n+b\n*** End Patch\n"
+	cls = classifyGuardCall("apply_patch", map[string]any{"patch": markerPatch}, cwd)
+	markerOK := false
+	for _, p := range cls.modifiedPaths {
+		if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), "src/other.go") {
+			markerOK = true
+		}
+	}
+	if !markerOK {
+		t.Fatalf("apply_patch marker modifiedPaths = %v, want src/other.go", cls.modifiedPaths)
+	}
+}
+
+func TestBashPhaseClassificationSkipsCommentSegments(t *testing.T) {
+	cwd := t.TempDir()
+	readOnly := []string{
+		"# inspect repo\ncd src && ls",
+		"# don't run edits\nrg foo | head",
+		"ls 2>&1 # trailing comment with && and quotes '",
+		"cd src && ls\n# comment line only",
+		"# only a comment",
+	}
+	for _, cmd := range readOnly {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if cls.mutating || cls.editsWorkspace || cls.verify {
+			t.Errorf("commented read-only %q classified mutating=%v edits=%v verify=%v",
+				cmd, cls.mutating, cls.editsWorkspace, cls.verify)
+		}
+	}
+	prog := scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("c1", "bash", map[string]any{"command": "# inspect\ncd src && ls"}),
+		obsTestResult("c1", "ok", false),
+		obsTestCall("c2", "bash", map[string]any{"command": "# notes\nrg foo | head"}),
+		obsTestResult("c2", "ok", false),
+	}, cwd)
+	if prog.hasMutatingCall || prog.editsCount != 0 || prog.readOnlyStreak != 2 || prog.hasVerifyAfterEdit {
+		t.Fatalf("commented read-only progress mutating=%v edits=%d streak=%d verify=%v",
+			prog.hasMutatingCall, prog.editsCount, prog.readOnlyStreak, prog.hasVerifyAfterEdit)
+	}
+
+	cmd := "# inspect state\nsed -i 's/a/b/' src/calc.go && go test ./... # run tests\n"
+	cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+	if !cls.mutating || !cls.editsWorkspace || !cls.verify || !cls.verifyAfterEdit {
+		t.Fatalf("commented edit+verify class = mutating:%v edits:%v verify:%v verifyAfter:%v",
+			cls.mutating, cls.editsWorkspace, cls.verify, cls.verifyAfterEdit)
+	}
+	pathOK := false
+	for _, p := range cls.modifiedPaths {
+		if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), "src/calc.go") {
+			pathOK = true
+		}
+	}
+	if !pathOK {
+		t.Fatalf("commented edit+verify modifiedPaths = %v, want src/calc.go", cls.modifiedPaths)
+	}
+	prog = scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("c1", "bash", map[string]any{"command": cmd}),
+		obsTestResult("c1", "ok", false),
+	}, cwd)
+	if !prog.hasMutatingCall || prog.editsCount != 1 || !prog.hasVerifyAfterEdit {
+		t.Fatalf("commented edit+verify progress mutating=%v edits=%d verify=%v",
+			prog.hasMutatingCall, prog.editsCount, prog.hasVerifyAfterEdit)
+	}
+}
+
+func TestBashPhaseClassificationCommandSubstitutions(t *testing.T) {
+	cwd := t.TempDir()
+	readOnly := classifyGuardCall("bash", map[string]any{"command": `echo "$(ls)"`}, cwd)
+	if readOnly.mutating || readOnly.verify {
+		t.Fatalf("read-only substitution classified mutating=%v verify=%v", readOnly.mutating, readOnly.verify)
+	}
+	edit := classifyGuardCall("bash", map[string]any{"command": `echo "$(sed -i 's/a/b/' src/calc.go)"`}, cwd)
+	if !edit.mutating || !edit.editsWorkspace {
+		t.Fatalf("edit substitution classified mutating=%v edits=%v", edit.mutating, edit.editsWorkspace)
+	}
+	pathOK := false
+	for _, p := range edit.modifiedPaths {
+		if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), "src/calc.go") {
+			pathOK = true
+		}
+	}
+	if !pathOK {
+		t.Fatalf("edit substitution modifiedPaths = %v, want src/calc.go", edit.modifiedPaths)
+	}
+}

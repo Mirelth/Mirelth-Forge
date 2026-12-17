@@ -46,6 +46,7 @@ type promptGuardState struct {
 	obsNextAdvance   int
 	obsMaskWatermark int
 	obsMaskCache     map[string]string
+	obsMaskIDs       map[string]string
 
 	hasMutatingCall        bool
 	readOnlyStreak         int
@@ -55,7 +56,7 @@ type promptGuardState struct {
 }
 
 func newPromptGuardState(maxTurns int) *promptGuardState {
-	s := &promptGuardState{obsCfg: obsMaskConfigFromEnv(), obsMaskCache: map[string]string{}}
+	s := &promptGuardState{obsCfg: obsMaskConfigFromEnv(), obsMaskCache: map[string]string{}, obsMaskIDs: map[string]string{}}
 	s.setMaxTurns(maxTurns)
 	return s
 }
@@ -110,6 +111,7 @@ func (s *promptGuardState) reset(maxTurns int) {
 	s.obsNextAdvance = 0
 	s.obsMaskWatermark = 0
 	s.obsMaskCache = map[string]string{}
+	s.obsMaskIDs = map[string]string{}
 	s.hasMutatingCall = false
 	s.readOnlyStreak = 0
 	s.editsCount = 0

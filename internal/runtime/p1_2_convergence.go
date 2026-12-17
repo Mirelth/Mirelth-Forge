@@ -282,46 +282,72 @@ type shellHeredoc struct {
 	stripTabs bool
 }
 
+type guardShellEvent struct {
+	edit   bool
+	verify bool
+	paths  []string
+}
+
 func classifyGuardShellCommand(cmd, cwd string) guardCallClass {
+	events := collectGuardShellEvents(cmd, cwd, 0)
+	var cls guardCallClass
+	lastEdit := -1
+	lastVerify := -1
+	for i, ev := range events {
+		if ev.edit {
+			cls.mutating = true
+			cls.editsWorkspace = true
+			lastEdit = i
+			cls.modifiedPaths = append(cls.modifiedPaths, ev.paths...)
+		}
+		if ev.verify {
+			cls.verify = true
+			lastVerify = i
+		}
+	}
+	if cls.verify && (lastEdit < 0 || lastVerify > lastEdit) {
+		cls.verifyAfterEdit = true
+	}
+	return cls
+}
+
+func collectGuardShellEvents(cmd, cwd string, depth int) []guardShellEvent {
+	if depth > 4 {
+		return nil
+	}
 	if cwd == "" {
 		cwd = "."
 	}
-	segs := splitShellSegments(cmd)
-	var cls guardCallClass
-	lastEditSeg := -1
-	lastVerifySeg := -1
-	for idx, seg := range segs {
+	var events []guardShellEvent
+	for _, seg := range splitShellSegments(cmd) {
+		// Command substitutions nested in this segment are analysed
+		// recursively and execute before the outer command.
+		for _, sub := range extractShellSubstitutions(seg.text) {
+			events = append(events, collectGuardShellEvents(sub, cwd, depth+1)...)
+		}
 		tokens := guardSegmentTokens(seg.text)
 		if len(tokens) == 0 {
 			if len(seg.writeTargets) > 0 {
-				cls.mutating = true
-				cls.editsWorkspace = true
-				lastEditSeg = idx
-				cls.modifiedPaths = append(cls.modifiedPaths, seg.writeTargets...)
+				events = append(events, guardShellEvent{edit: true, paths: append([]string(nil), seg.writeTargets...)})
 			}
 			continue
 		}
+		if strings.HasPrefix(cleanShellWord(tokens[0]), "#") {
+			continue
+		}
 		if guardTokensAreVerify(tokens) {
-			cls.verify = true
-			lastVerifySeg = idx
+			events = append(events, guardShellEvent{verify: true})
 			continue
 		}
 		readOnly := guardSegmentIsReadOnly(tokens, cwd)
 		if readOnly && len(seg.writeTargets) == 0 {
 			continue
 		}
-		cls.mutating = true
-		cls.editsWorkspace = true
-		lastEditSeg = idx
-		cls.modifiedPaths = append(cls.modifiedPaths, seg.writeTargets...)
-		cls.modifiedPaths = append(cls.modifiedPaths, inferGuardSegmentEditPaths(tokens)...)
+		paths := append([]string(nil), seg.writeTargets...)
+		paths = append(paths, inferGuardSegmentEditPaths(tokens)...)
+		events = append(events, guardShellEvent{edit: true, paths: paths})
 	}
-	if cls.verify {
-		if lastEditSeg < 0 || lastVerifySeg > lastEditSeg {
-			cls.verifyAfterEdit = true
-		}
-	}
-	return cls
+	return events
 }
 
 // splitShellSegments tokenizes a shell command into simple command segments,
@@ -498,6 +524,12 @@ func splitShellSegments(cmd string) []shellSegment {
 			pending = nil
 			continue
 		}
+		if c == '#' && shellCommentStart(cur) {
+			for i < n && cmd[i] != '\n' && cmd[i] != '\r' {
+				i++
+			}
+			continue
+		}
 		if c == '<' {
 			if strings.HasPrefix(cmd[i:], "<<<") {
 				i += 3
@@ -584,6 +616,137 @@ func splitShellSegments(cmd string) []shellSegment {
 	}
 	flush()
 	return segs
+}
+
+func shellCommentStart(cur []byte) bool {
+	if len(cur) == 0 {
+		return true
+	}
+	last := cur[len(cur)-1]
+	return last == ' ' || last == '\t'
+}
+
+func extractShellSubstitutions(text string) []string {
+	var out []string
+	i, n := 0, len(text)
+	for i < n {
+		c := text[i]
+		switch c {
+		case '\'':
+			i++
+			for i < n && text[i] != '\'' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+		case '"':
+			i++
+			for i < n {
+				ch := text[i]
+				if ch == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if ch == '$' && i+1 < n && text[i+1] == '(' {
+					sub, next := readShellSubstitution(text, i)
+					if strings.TrimSpace(sub) != "" {
+						out = append(out, sub)
+					}
+					i = next
+					continue
+				}
+				if ch == '`' {
+					end := strings.IndexByte(text[i+1:], '`')
+					if end >= 0 {
+						if sub := text[i+1 : i+1+end]; strings.TrimSpace(sub) != "" {
+							out = append(out, sub)
+						}
+						i = i + 1 + end + 1
+						continue
+					}
+				}
+				if ch == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		case '$':
+			if i+1 < n && text[i+1] == '(' {
+				sub, next := readShellSubstitution(text, i)
+				if strings.TrimSpace(sub) != "" {
+					out = append(out, sub)
+				}
+				i = next
+				continue
+			}
+			i++
+		case '`':
+			end := strings.IndexByte(text[i+1:], '`')
+			if end >= 0 {
+				if sub := text[i+1 : i+1+end]; strings.TrimSpace(sub) != "" {
+					out = append(out, sub)
+				}
+				i = i + 1 + end + 1
+				continue
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+func readShellSubstitution(text string, i int) (string, int) {
+	// text[i] == '$', text[i+1] == '('
+	start := i + 2
+	i = start
+	depth := 1
+	n := len(text)
+	for i < n && depth > 0 {
+		switch text[i] {
+		case '\'':
+			i++
+			for i < n && text[i] != '\'' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+		case '"':
+			i++
+			for i < n {
+				if text[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if text[i] == '$' && i+1 < n && text[i+1] == '(' {
+					_, next := readShellSubstitution(text, i)
+					i = next
+					continue
+				}
+				if text[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		case '(':
+			depth++
+			i++
+		case ')':
+			depth--
+			i++
+		default:
+			i++
+		}
+	}
+	if depth != 0 {
+		return "", i
+	}
+	return text[start : i-1], i
 }
 
 // readShellWord consumes one shell word starting at i (skipping leading
@@ -796,7 +959,7 @@ func extractGuardModifiedPaths(name string, args map[string]any) []string {
 	}
 	if name == "apply_patch" {
 		for _, k := range []string{"patch", "input", "diff", "content"} {
-			if v, ok := args[k].(string); ok && strings.Contains(v, "File:") {
+			if v, ok := args[k].(string); ok {
 				paths = append(paths, parseGuardPatchPaths(v)...)
 			}
 		}
@@ -812,11 +975,15 @@ var (
 
 func parseGuardPatchPaths(patch string) []string {
 	var out []string
+	seen := map[string]bool{}
 	for _, re := range []*regexp.Regexp{guardPatchHeaderRe, guardPatchPlusRe, guardPatchMinusRe} {
 		for _, m := range re.FindAllStringSubmatch(patch, -1) {
-			if len(m) == 2 && strings.TrimSpace(m[1]) != "" {
-				out = append(out, strings.TrimSpace(m[1]))
+			p := strings.TrimSpace(m[1])
+			if len(m) != 2 || p == "" || p == "/dev/null" || seen[p] {
+				continue
 			}
+			seen[p] = true
+			out = append(out, p)
 		}
 	}
 	return out

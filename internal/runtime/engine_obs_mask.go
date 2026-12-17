@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -132,15 +133,23 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 		if toolName == "" {
 			toolName = "tool"
 		}
-		cacheKey := m.ToolCallID + "|" + shortGuardHash(m.Content)
-		replacement, ok := s.obsMaskCache[cacheKey]
-		if !ok {
-			id := s.obsOutputs.EnsureSaved(toolName, m.Content)
+		baseKey := m.ToolCallID + "|" + shortGuardHash(m.Content)
+		id := s.obsMaskIDs[baseKey]
+		if id == "" {
+			id = s.obsOutputs.EnsureSaved(toolName, m.Content)
 			if id == "" {
 				// Without an OutputStore id there is no retrieval path for the
 				// full output, so keep the original observation intact.
 				continue
 			}
+			s.obsMaskIDs[baseKey] = id
+		}
+		// Critical-frame applicability depends on recently edited files and
+		// their edit rounds (so incrementally folded summaries can upgrade to
+		// critical excerpts after an edit, and stale excerpts expire).
+		cacheKey := baseKey + "|" + obsCriticalCacheSignature(prog)
+		replacement, ok := s.obsMaskCache[cacheKey]
+		if !ok {
 			if excerpt, matched := s.criticalFrameExcerpt(m.Content, prog); matched {
 				replacement = buildObsMaskedCriticalExcerpt(toolName, m.Content, m.IsToolError, id, excerpt)
 			} else {
@@ -158,6 +167,21 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 		return messages
 	}
 	return out
+}
+
+func obsCriticalCacheSignature(prog guardProgress) string {
+	if len(prog.modifiedFiles) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(prog.modifiedFiles))
+	for path, editRound := range prog.modifiedFiles {
+		if prog.totalToolRounds-editRound > obsRecentEditWindow {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s@%d", path, editRound))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
 }
 
 func criticalLineReferencesModifiedFile(line string, prog guardProgress) bool {

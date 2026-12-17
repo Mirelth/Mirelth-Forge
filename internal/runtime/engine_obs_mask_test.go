@@ -376,3 +376,78 @@ func TestObservationMaskingSkipsFoldWithoutOutputStore(t *testing.T) {
 		}
 	}
 }
+
+func TestObservationMaskingCacheUpgradesAndExpiresCriticalFramesIncrementally(t *testing.T) {
+	state, store := newObsMaskTestState(t, 256)
+	msgs := []synth.ChatMessage{{Role: "system", Content: "p"}, {Role: "user", Content: "u"}}
+	toolContents := func(all []synth.ChatMessage) []string {
+		var out []string
+		for _, m := range all {
+			if m.Role == "tool" {
+				out = append(out, m.Content)
+			}
+		}
+		return out
+	}
+	var critContent, plainContent, critID, plainID string
+	for round := 1; round <= 40; round++ {
+		out := state.prepare(msgs)
+		switch round {
+		case 20:
+			toolMsgs := toolContents(out)
+			critContent = toolMsgs[1]
+			if !strings.Contains(critContent, obsMaskCriticalTag) || !strings.Contains(critContent, "src/calc.go:7:2: error") {
+				t.Fatalf("round 20 round-2 output should upgrade to critical excerpt: %q", critContent)
+			}
+			if strings.Contains(critContent, "FAR_MIDDLE_FILLER_MARKER") {
+				t.Fatal("incremental critical excerpt retained unbounded filler")
+			}
+			critID = tools.InlineOutputID(critContent)
+		case 37:
+			toolMsgs := toolContents(out)
+			plainContent = toolMsgs[1]
+			if strings.Contains(plainContent, obsMaskCriticalTag) {
+				t.Fatalf("round 37 critical excerpt should expire once edit leaves recent window: %q", plainContent)
+			}
+			if !strings.Contains(plainContent, obsMaskTag) || !strings.Contains(plainContent, "exit=1") {
+				t.Fatalf("round 37 should be a plain summary: %q", plainContent)
+			}
+			plainID = tools.InlineOutputID(plainContent)
+		}
+		id := fmt.Sprintf("call-%02d", round)
+		switch round {
+		case 2:
+			var b strings.Builder
+			b.WriteString("src/calc.go:7:2: error: cannot find symbol add\n")
+			for i := 0; i < 8; i++ {
+				b.WriteString("nearby context line 0123456789 abcdefghijklmnopqrstuvwxyz\n")
+			}
+			b.WriteString("FAR_MIDDLE_FILLER_MARKER not part of the critical frame\n")
+			for b.Len() < 4000 {
+				b.WriteString("build log filler line 0123456789 abcdefghijklmnopqrstuvwxyz\n")
+			}
+			b.WriteString("exit status 1\n")
+			msgs = append(msgs,
+				obsTestCall(id, "bash", map[string]any{"command": "go build ./..."}),
+				obsTestResult(id, b.String(), true),
+			)
+		case 19:
+			msgs = append(msgs,
+				obsTestCall(id, "apply_patch", map[string]any{"patch": "--- a/src/calc.go\n+++ b/src/calc.go\n@@ -1 +1 @@\n-old\n+new\n"}),
+				obsTestResult(id, "patched src/calc.go", false),
+			)
+		default:
+			call, result := obsTestReadRound(round)
+			msgs = append(msgs, call, result)
+		}
+	}
+	if critContent == "" || plainContent == "" {
+		t.Fatalf("incremental projections not captured (crit=%d plain=%d)", len(critContent), len(plainContent))
+	}
+	if critID == "" || critID != plainID {
+		t.Fatalf("output id changed across critical upgrade/expiry: crit=%q plain=%q", critID, plainID)
+	}
+	if page, err := store.Read(critID, 1, 0, "FAR_MIDDLE_FILLER_MARKER"); err != nil || !strings.Contains(page, "FAR_MIDDLE_FILLER_MARKER") {
+		t.Fatalf("full output not readable after cache transitions: err=%v page=%q", err, page)
+	}
+}
