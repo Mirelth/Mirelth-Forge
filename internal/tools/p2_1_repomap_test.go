@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 func TestP21SymbolExtractionSevenLanguages(t *testing.T) {
@@ -216,6 +217,93 @@ primitive None
 	}
 }
 
+func TestP21OneLineAndBracelessRanges(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		src := `package p
+type ID string
+
+func Short() {}
+
+const Max = 1
+
+type Multi struct {
+	A int
+}
+
+func MultiLine(
+	a int,
+) int {
+	return a
+}
+`
+		syms := extractSymbols("p.go", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Kind+":"+s.Name] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		want := map[string]string{
+			"type:ID":        "2-2",
+			"func:Short":     "4-4",
+			"const:Max":      "6-6",
+			"type:Multi":     "8-10",
+			"func:MultiLine": "12-16",
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("%s range = %q, want %q (all: %v, syms: %+v)", k, got[k], v, got, syms)
+			}
+		}
+	})
+
+	t.Run("java one-line enum before class", func(t *testing.T) {
+		src := `public enum Mode { A, B }
+public class Service {
+    void run() {}
+}
+`
+		syms := extractSymbols("S.java", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Kind+":"+s.Name] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		if got["enum:Mode"] != "1-1" || got["class:Service"] != "2-4" {
+			t.Fatalf("unexpected Java ranges: %v (syms: %+v)", got, syms)
+		}
+	})
+
+	t.Run("ts one-line interface before class", func(t *testing.T) {
+		src := `export interface Opts { x: number }
+export class Widget {
+  run() {}
+}
+`
+		syms := extractSymbols("w.ts", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Kind+":"+s.Name] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		if got["interface:Opts"] != "1-1" || got["class:Widget"] != "2-4" {
+			t.Fatalf("unexpected TS ranges: %v (syms: %+v)", got, syms)
+		}
+	})
+
+	t.Run("java allman class", func(t *testing.T) {
+		src := `public class Allman
+{
+    void run() {}
+}
+`
+		syms := extractSymbols("A.java", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Kind+":"+s.Name] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		if got["class:Allman"] != "1-4" {
+			t.Fatalf("unexpected Allman class ranges: %v (syms: %+v)", got, syms)
+		}
+	})
+}
+
 func TestP21LongDeclarationRange(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString("package long\n\nfunc LongFunction(a int) int {\n")
@@ -293,8 +381,18 @@ func Real() {
 		if _, ok := got["Commented:func"]; ok {
 			t.Fatalf("declaration inside block comment should not be emitted: %+v", syms)
 		}
-		if got["Reader:type"] != "13-15" {
-			t.Fatalf("Reader range = %s, want 13-15", got["Reader:type"])
+		exact := map[string]string{
+			"MaxSize:const": "4-4",
+			"MinSize:const": "5-5",
+			"Global:var":    "9-9",
+			"Reader:type":   "13-15",
+			"Writer:type":   "16-18",
+			"Real:func":     "26-27",
+		}
+		for k, want := range exact {
+			if got[k] != want {
+				t.Fatalf("%s range = %q, want %q (all: %v)", k, got[k], want, got)
+			}
 		}
 	})
 
@@ -339,6 +437,38 @@ struct Real {
 		}
 		if got["exported:func"] != "5-7" {
 			t.Fatalf("exported range = %s, want 5-7", got["exported:func"])
+		}
+	})
+
+	t.Run("c allman and qualified namespace", func(t *testing.T) {
+		src := `namespace demo
+{
+int exported(int x) {
+    return x;
+}
+}
+
+namespace a::b {
+struct Inner {
+    int x;
+};
+}
+`
+		syms := extractSymbols("allman.h", []byte(src))
+		got := map[string]string{}
+		for _, s := range syms {
+			got[s.Name+":"+s.Kind] = fmt.Sprintf("%d-%d", s.StartLine, s.EndLine)
+		}
+		want := map[string]string{
+			"demo:namespace": "1-6",
+			"exported:func":  "3-5",
+			"a::b:namespace": "8-12",
+			"Inner:struct":   "9-11",
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("%s range = %q, want %q (all: %v, syms: %+v)", k, got[k], v, got, syms)
+			}
 		}
 	})
 }
@@ -571,6 +701,74 @@ func TestP21BatchReadStrictBudget(t *testing.T) {
 	}
 	if got := len([]rune(res.Content)); got > 1000 {
 		t.Fatalf("batch_read output %d runes exceeds max_chars=1000", got)
+	}
+}
+
+func TestP21BatchReadPatternGuardBuckets(t *testing.T) {
+	_, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Files = NewFileReadTracker()
+	// Call the tool directly so the test exercises the batch_read read tracker
+	// rather than the outer identical-call duplicate guard.
+	tool := newBatchReadTool(cwd, guard)
+	call := func(pattern string) *synth.ToolResult {
+		t.Helper()
+		res, err := tool.fn(context.Background(), map[string]any{
+			"requests": []any{map[string]any{"path": "words.txt", "pattern": pattern}},
+		})
+		if err != nil {
+			t.Fatalf("batch_read fn error: %v", err)
+		}
+		return res
+	}
+	words := make([]string, 0, 16)
+	for i := 0; i < 16; i++ {
+		words = append(words, fmt.Sprintf("word%d", i))
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "words.txt"), []byte(strings.Join(words, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Distinct patterns on the same file must not share a repeated-read bucket.
+	for i := 0; i < 16; i++ {
+		res := call(fmt.Sprintf("word%d", i))
+		if res.IsError || strings.Contains(res.Content, "已阻止本次 batch_read") {
+			t.Fatalf("distinct pattern %d unexpectedly blocked: %+v", i, res)
+		}
+	}
+	// Repeating the same pattern still trips the loop guard, with a pattern note.
+	var last string
+	for i := 0; i < repeatedReadBlockAt; i++ {
+		last = call("word3").Content
+	}
+	if !strings.Contains(last, "已阻止本次 batch_read") {
+		t.Fatalf("repeated pattern should be blocked: %s", last)
+	}
+	if !strings.Contains(last, `pattern="word3"`) || strings.Contains(last, "offset=0") {
+		t.Fatalf("blocked pattern note should show pattern instead of offset=0: %s", last)
+	}
+}
+
+func TestP21BatchReadStreamedErrorRecordsHash(t *testing.T) {
+	exec, guard, cwd, _ := newTestExecutor(t, config.ModeBuild, true, nil, nil)
+	guard.Files = NewFileReadTracker()
+	// UTF-16 BOM > 16 MB takes the streamed path and returns an error, but the
+	// file fingerprint must still be recorded so write_file can overwrite it.
+	big := make([]byte, 0, readFileStreamThreshold+1024)
+	big = append(big, 0xFF, 0xFE)
+	for len(big) < readFileStreamThreshold+1024 {
+		big = append(big, 'a', 0x00)
+	}
+	abs := filepath.Join(cwd, "huge.txt")
+	if err := os.WriteFile(abs, big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := mustExec(t, exec, "batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "huge.txt", "offset": 1, "limit": 10}},
+	})
+	if !res.IsError && !strings.Contains(res.Content, "UTF-16") {
+		t.Fatalf("expected UTF-16 streamed error, got: %+v", res)
+	}
+	if !guard.Files.Known(abs) {
+		t.Fatalf("streamed batch_read error should record file fingerprint")
 	}
 }
 

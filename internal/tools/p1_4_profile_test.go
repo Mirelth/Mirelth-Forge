@@ -168,8 +168,8 @@ func TestHeadlessExposesAtMost12ToolsAndShrinksSchema(t *testing.T) {
 	for _, name := range exposed {
 		exposedSet[name] = true
 	}
-	if !exposedSet["batch_read"] || !exposedSet["repo_map"] {
-		t.Fatalf("headless deferred surface must expose batch_read and repo_map, got %v", exposed)
+	if !exposedSet["batch_read"] || !exposedSet["repo_map"] || !exposedSet["task_output"] {
+		t.Fatalf("headless deferred surface must expose batch_read, repo_map and task_output, got %v", exposed)
 	}
 
 	_, fullReg := registerProfileTools(t, config.ToolProfileFull, false)

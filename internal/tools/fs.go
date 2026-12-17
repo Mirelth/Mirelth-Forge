@@ -110,6 +110,23 @@ func (ft *FileReadTracker) Known(abs string) bool {
 // NoteReadRange counts how many times this session has read the same file
 // range. The counter never resets so a loop cannot dodge it by interleaving
 // reads of other ranges.
+// NotePatternRead counts repeated pattern-location reads for one file; each
+// distinct pattern gets its own bucket so different searches do not collide.
+func (ft *FileReadTracker) NotePatternRead(abs, pattern string) int {
+	if ft == nil || abs == "" {
+		return 0
+	}
+	key := fmt.Sprintf("%s\x00pattern\x00%s", filepath.Clean(abs), pattern)
+	ft.mu.Lock()
+	if ft.ranges == nil {
+		ft.ranges = map[string]int{}
+	}
+	ft.ranges[key]++
+	n := ft.ranges[key]
+	ft.mu.Unlock()
+	return n
+}
+
 func (ft *FileReadTracker) NoteReadRange(abs string, offset, limit int) int {
 	if ft == nil || abs == "" {
 		return 0

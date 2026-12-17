@@ -83,7 +83,7 @@ var (
 	pyDeclRe       = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(|^class\s+([A-Za-z_]\w*)\b`)
 	javaDeclRe     = regexp.MustCompile(`^(?:class|interface|record|enum)\s+([A-Za-z_$][\w$]*)\b`)
 	cTypeDeclRe    = regexp.MustCompile(`^(?:typedef\s+)?(?:class|struct|union)\s+([A-Za-z_]\w*)\b|^enum\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)\b`)
-	cNamespaceRe   = regexp.MustCompile(`^namespace\s+([A-Za-z_]\w*)?`)
+	cNamespaceRe   = regexp.MustCompile(`^namespace\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)?`)
 	cUsingRe       = regexp.MustCompile(`^using\s+([A-Za-z_]\w*)\s*=`)
 	ponyTypeRe     = regexp.MustCompile(`^(actor|class|primitive|struct|trait|interface)\s+([A-Za-z_]\w*)|^type\s+([A-Za-z_]\w*)\s+is\b`)
 	ponyMemberRe   = regexp.MustCompile(`^(fun|be|new)\s+(?:(?:iso|trn|ref|val|box|tag|bare|recover)\s+)?([A-Za-z_]\w*)`)
@@ -125,10 +125,15 @@ type braceScanState struct {
 }
 
 // braceDelta returns the net `{`/`}` balance of one line while ignoring
-// comments and string literals. It is deliberately lightweight (no full lexer)
-// but avoids counting braces inside common literals.
+// comments and string literals.
 func braceDelta(line string, st *braceScanState) int {
-	delta := 0
+	delta, _, _ := scanBraceCounts(line, st)
+	return delta
+}
+
+// scanBraceCounts returns the net brace balance plus whether any opening or
+// closing brace token was seen, ignoring comments and string literals.
+func scanBraceCounts(line string, st *braceScanState) (delta int, sawOpen, sawClose bool) {
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if st.rawString {
@@ -147,7 +152,7 @@ func braceDelta(line string, st *braceScanState) int {
 		switch c {
 		case '/':
 			if i+1 < len(line) && line[i+1] == '/' {
-				return delta
+				return delta, sawOpen, sawClose
 			}
 			if i+1 < len(line) && line[i+1] == '*' {
 				st.blockComment = true
@@ -164,11 +169,13 @@ func braceDelta(line string, st *braceScanState) int {
 			}
 		case '{':
 			delta++
+			sawOpen = true
 		case '}':
 			delta--
+			sawClose = true
 		}
 	}
-	return delta
+	return delta, sawOpen, sawClose
 }
 
 func skipQuoted(line string, start int, quote byte) int {
@@ -210,48 +217,142 @@ func braceDepthBefore(lines []string) ([]int, []bool) {
 	return depths, opaque
 }
 
-// findDeclEnd locates the last line of a declaration by brace matching. It
-// returns braceStartLine when the declaration has no block or no block opens
-// within a short grace window (multi-line signatures); once a block opens, the
-// scan runs until the brace balance returns to zero or EOF, so long
-// declarations keep their real end line.
+// findDeclEnd locates the last line of a declaration by brace matching.
+//   - A block that opens and closes on the start line ends on the start line.
+//   - A block that opens on the start line runs until its brace balance returns
+//     to zero (or EOF), so long declarations keep their real end line.
+//   - A brace-less declaration (e.g. `type ID string`, `const Max = 1`) ends on
+//     the start line unless it is visibly continued (unclosed parens/brackets,
+//     continuation suffix, or a block opener on the next significant line).
+//   - Only genuinely continued declarations use the 16-line grace window while
+//     searching for their opening brace.
 func findDeclEnd(lines []string, braceStartLine int) int {
 	if braceStartLine >= len(lines) {
 		return len(lines) - 1
 	}
-	st := braceScanState{}
-	balance := 0
-	opened := false
-	openGraceLimit := braceStartLine + 16
-	for i := braceStartLine; i < len(lines); i++ {
-		if !opened && i > openGraceLimit {
+	st := &braceScanState{}
+	delta, sawOpen, sawClose := scanBraceCounts(lines[braceStartLine], st)
+	if sawOpen {
+		if delta <= 0 && sawClose {
 			return braceStartLine
 		}
-		d := braceDelta(lines[i], &st)
-		if !opened {
-			if d > 0 {
-				opened = true
-				balance = d
-				if balance <= 0 {
-					return i
-				}
-				continue
-			}
-			if strings.TrimSpace(stripLineComment(lines[i])) != "" && strings.HasSuffix(strings.TrimSpace(lines[i]), ";") {
+		if delta > 0 {
+			return scanBraceSpanEnd(lines, braceStartLine, delta, st)
+		}
+	}
+	if !declLooksContinued(lines, braceStartLine) {
+		return braceStartLine
+	}
+	openGraceLimit := braceStartLine + 16
+	for i := braceStartLine + 1; i < len(lines); i++ {
+		if i > openGraceLimit {
+			return braceStartLine
+		}
+		d, opened, closed := scanBraceCounts(lines[i], st)
+		if opened {
+			if d <= 0 && closed {
 				return i
 			}
-			continue
+			if d > 0 {
+				return scanBraceSpanEnd(lines, i, d, st)
+			}
 		}
+		if strings.HasSuffix(strings.TrimSpace(stripLineComment(lines[i])), ";") {
+			return i
+		}
+	}
+	return braceStartLine
+}
+
+func scanBraceSpanEnd(lines []string, from, balance int, st *braceScanState) int {
+	for i := from + 1; i < len(lines); i++ {
+		d := braceDelta(lines[i], st)
 		balance += d
 		if balance <= 0 {
 			return i
 		}
 	}
-	if opened {
-		// Unbalanced braces: clamp to the end of the file.
-		return len(lines) - 1
+	return len(lines) - 1
+}
+
+// declLooksContinued reports whether a brace-less declaration line continues
+// onto following lines (multi-line signature, Allman opener, base clause, ...).
+func declLooksContinued(lines []string, startLine int) bool {
+	line := strings.TrimSpace(stripLineComment(lines[startLine]))
+	if line == "" {
+		return false
 	}
-	return braceStartLine
+	if delimiterUnclosed(lines[startLine]) {
+		return true
+	}
+	for _, suf := range []string{",", "=>", "->", "=", "|", "&", "+", "\\", ":", "("} {
+		if strings.HasSuffix(line, suf) {
+			return true
+		}
+	}
+	for j := startLine + 1; j < len(lines); j++ {
+		next := strings.TrimSpace(stripLineComment(lines[j]))
+		if next == "" || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/*") || strings.HasPrefix(next, "*") {
+			continue
+		}
+		if strings.HasPrefix(next, "{") || strings.HasPrefix(next, "extends ") ||
+			strings.HasPrefix(next, "implements ") || strings.HasPrefix(next, "where ") ||
+			strings.HasPrefix(next, ":") {
+			return true
+		}
+		break
+	}
+	return false
+}
+
+// delimiterUnclosed reports an unmatched opening paren or bracket on one line,
+// ignoring comments and string literals.
+func delimiterUnclosed(line string) bool {
+	st := &braceScanState{}
+	paren, bracket := 0, 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if st.rawString {
+			if c == '`' {
+				st.rawString = false
+			}
+			continue
+		}
+		if st.blockComment {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				st.blockComment = false
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '/':
+			if i+1 < len(line) && line[i+1] == '/' {
+				return paren > 0 || bracket > 0
+			}
+			if i+1 < len(line) && line[i+1] == '*' {
+				st.blockComment = true
+				i++
+			}
+		case '`':
+			st.rawString = true
+		case '"':
+			i = skipQuoted(line, i, '"')
+		case '\'':
+			if end, ok := charLiteralEnd(line, i); ok {
+				i = end
+			}
+		case '(':
+			paren++
+		case ')':
+			paren--
+		case '[':
+			bracket++
+		case ']':
+			bracket--
+		}
+	}
+	return paren > 0 || bracket > 0
 }
 
 func stripLineComment(line string) string {
@@ -634,6 +735,12 @@ func cNamespaceScope(lines []string) []bool {
 				} else if _, isFn := matchCFunction(trimmed); isFn {
 					label = 'f'
 				}
+			}
+			// Allman-style `namespace demo` + next-line `{`: carry the scope
+			// label forward so the following line's opener inherits it.
+			if label == 'n' && !strings.Contains(trimmed, "{") {
+				pendingLabel = 'n'
+				label = 0
 			}
 		}
 		labelUsed := false

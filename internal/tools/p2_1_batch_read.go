@@ -18,7 +18,7 @@ import (
 const (
 	batchReadMaxRequests   = 24
 	batchReadDefaultBudget = 24000
-	batchReadMaxBudget     = 60000
+	batchReadMaxBudget     = toolOutputMaxChars
 	batchReadDefaultLimit  = 120
 	batchReadMaxLimit      = 500
 	batchReadMaxMatches    = 50
@@ -174,8 +174,19 @@ func clipRunesStrict(s string, maxRunes int) string {
 	return s
 }
 
+func clipBatchReadLines(s string, maxLineRunes int) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if utf8.RuneCountInString(line) > maxLineRunes {
+			lines[i] = clipRunesStrict(line, maxLineRunes)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func renderBatchReadItem(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
-	return clipRunesStrict(renderBatchReadItemRaw(guard, cwd, req, maxChars), maxChars)
+	out := clipRunesStrict(renderBatchReadItemRaw(guard, cwd, req, maxChars), maxChars)
+	return clipBatchReadLines(out, toolOutputMaxLineChars)
 }
 
 func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxChars int) string {
@@ -195,18 +206,22 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 
 	var guardNote string
 	if guard != nil && guard.Files != nil {
-		off, lim := req.offset, req.limit
+		var n int
+		scope := ""
 		if req.pattern != "" {
-			off, lim = 0, 0
+			n = guard.Files.NotePatternRead(abs, req.pattern)
+			scope = fmt.Sprintf("pattern=%q", req.pattern)
+		} else {
+			n = guard.Files.NoteReadRange(abs, req.offset, req.limit)
+			scope = fmt.Sprintf("offset=%d, limit=%d", req.offset, req.limit)
 		}
-		n := guard.Files.NoteReadRange(abs, off, lim)
 		if n >= repeatedReadBlockAt {
-			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一区间（offset=%d, limit=%d）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit/pattern。", head, n, disp, off, lim)
+			return fmt.Sprintf("%s\n[error] 已阻止本次 batch_read：本会话已 %d 次读取 %s 的同一内容（%s）。上文已返回相同内容，请直接复用；若要查看别处请修改 offset/limit 或更换 pattern。", head, n, disp, scope)
 		}
 		for _, step := range repeatedReadWarnSteps {
 			if n == step {
-				guardNote = fmt.Sprintf("\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一区间（%s，offset=%d, limit=%d）。请复用上文内容；达到 %d 次将被直接拦截。",
-					n, repeatedReadBlockAt, n, disp, off, lim, repeatedReadBlockAt)
+				guardNote = fmt.Sprintf("\n[重复读取警示 %d/%d] 本会话已第 %d 次读取该文件同一内容（%s，%s）。请复用上文内容；达到 %d 次将被直接拦截。",
+					n, repeatedReadBlockAt, n, disp, scope, repeatedReadBlockAt)
 				break
 			}
 		}
@@ -217,11 +232,11 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 			return fmt.Sprintf("%s\n[error] 文件超过 %d MB，请缩小范围或改用 grep", head, readFileStreamThreshold>>20)
 		}
 		page, serr := readFileStreamed(abs, req.offset, req.limit, maxChars)
-		if serr != nil {
-			return fmt.Sprintf("%s\n[error] %s", head, serr.Error())
-		}
 		if guard != nil && guard.Files != nil && page.sumValid {
 			guard.Files.RecordSum(abs, page.sum)
+		}
+		if serr != nil {
+			return fmt.Sprintf("%s\n[error] %s", head, serr.Error())
 		}
 		suffix := ""
 		if page.hasMore {
@@ -257,7 +272,7 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "batch_read",
-		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 60,000）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
+		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 50,000，与会话 50,000 字符治理上限一致）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"requests":{"type":"array","description":"并发读取请求列表（1-24 项）","items":{"type":"object","properties":{
@@ -268,7 +283,7 @@ func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
 				"query":{"type":"string","description":"pattern 的别名"},
 				"context":{"type":"integer","description":"pattern 匹配行的前后上下文行数（0-5）"}
 			},"required":["path"]}},
-			"max_chars":{"type":"integer","description":"所有请求严格共享的总字符预算，默认 24000，上限 60000"}
+			"max_chars":{"type":"integer","description":"所有请求严格共享的总字符预算，默认 24000，上限 50000（会话治理上限）"}
 		},"required":["requests"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			reqs, errMsg := parseBatchReadRequests(args)
