@@ -28,16 +28,36 @@ func TestBuiltinSkillsLibrary(t *testing.T) {
 		}
 		seen[s.Name] = true
 	}
-	for _, want := range []string{"code-review", "test-generation", "security-audit", "git-hygiene", "mcp-config"} {
+	for _, want := range []string{
+		"code-review", "test-generation", "security-audit", "git-hygiene", "mcp-config",
+		"multi-repo-debug", "devops-sre-runbook",
+	} {
 		if !seen[want] {
 			t.Errorf("missing bundled skill %q", want)
 		}
 	}
 	for _, s := range skills {
-		if s.Name == "mcp-config" {
+		switch s.Name {
+		case "mcp-config":
 			for _, needle := range []string{"/mcp login", "mcp_add_server", "mcp.json", "PKCE"} {
 				if !strings.Contains(s.Body, needle) {
 					t.Errorf("mcp-config skill is missing %q", needle)
+				}
+			}
+		case "multi-repo-debug":
+			for _, needle := range []string{
+				"reproduce", "repo_map", "LSP", "path:line", "smallest", "targeted", "generated",
+			} {
+				if !strings.Contains(s.Body, needle) && !strings.Contains(strings.ToLower(s.Body), strings.ToLower(needle)) {
+					t.Errorf("multi-repo-debug skill is missing %q", needle)
+				}
+			}
+		case "devops-sre-runbook":
+			for _, needle := range []string{
+				"topology", "blast radius", "runbook", "evidence", "rollback", "Redact secrets",
+			} {
+				if !strings.Contains(s.Body, needle) && !strings.Contains(strings.ToLower(s.Body), strings.ToLower(needle)) {
+					t.Errorf("devops-sre-runbook skill is missing %q", needle)
 				}
 			}
 		}
@@ -60,6 +80,12 @@ func TestInstallBuiltinSkills(t *testing.T) {
 	}
 	if !strings.Contains(SkillIndexText(loaded), "code-review") {
 		t.Fatal("skill index does not mention code-review")
+	}
+	index := SkillIndexText(loaded)
+	for _, want := range []string{"multi-repo-debug", "devops-sre-runbook"} {
+		if !strings.Contains(index, want) {
+			t.Fatalf("skill index does not mention %s", want)
+		}
 	}
 
 	// A second run must not overwrite without force.

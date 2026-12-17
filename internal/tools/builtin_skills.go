@@ -12,6 +12,9 @@ import (
 // Bundled skill packs ship inside the binary so a fresh install has useful
 // Agent Skills without downloading anything. `forge skills init` writes them
 // into the global (~/.forge/skills) or project (.forge/skills) library.
+// Directory packs under builtin_skills/<name>/SKILL.md (including the vertical
+// multi-repo-debug and devops-sre-runbook packs) are registered automatically
+// by the embed glob below and sorted by their frontmatter name.
 //
 //go:embed builtin_skills/*/SKILL.md
 var builtinSkillsFS embed.FS
