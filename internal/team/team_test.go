@@ -44,6 +44,17 @@ func TestRolesAndCustomAgentMarkdown(t *testing.T) {
 	if len(listed) < 6 || listed[0].Name != "explorer" {
 		t.Fatalf("unexpected ListRoles order: %+v", listed)
 	}
+
+	for name, spec := range BuiltinRoles() {
+		if !spec.ReadOnly {
+			continue
+		}
+		for _, want := range []string{"batch_read", "read_file", "grep"} {
+			if !strings.Contains(spec.SystemPrompt, want) {
+				t.Errorf("readonly role %s prompt missing %q:\n%s", name, want, spec.SystemPrompt)
+			}
+		}
+	}
 }
 
 func TestWorktreeIsolationCaptureAndApply(t *testing.T) {

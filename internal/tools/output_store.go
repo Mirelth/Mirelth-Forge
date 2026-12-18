@@ -91,37 +91,112 @@ var (
 	inlineReadIDRe  = regexp.MustCompile(`read_tool_output\(\s*id=(?:"(out-[A-Za-z0-9_-]+)"|(out-[A-Za-z0-9_-]+))`)
 )
 
-// InlineOutputID returns the OutputStore id referenced by an actual
-// governance marker (完整输出已落盘 id=... or read_tool_output(id=...)),
-// ignoring incidental id="out-..." literals in arbitrary tool output.
-func InlineOutputID(text string) string {
-	for _, re := range []*regexp.Regexp{inlineSpillIDRe, inlineReadIDRe} {
-		if m := re.FindStringSubmatch(text); len(m) == 3 {
-			if m[1] != "" {
-				return m[1]
-			}
-			if m[2] != "" {
-				return m[2]
-			}
-		}
+// trailingGovernanceFooter returns the trailing governance marker region of
+// text: the final bracketed [提示：...] footnote, or a standalone
+// read_tool_output(id=...) expression. Marker-shaped literals embedded in
+// arbitrary tool output are not governance markers and must not be treated as
+// retrievable output ids.
+func trailingGovernanceFooter(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
 	}
-	return ""
+	if strings.HasSuffix(trimmed, "]") {
+		candidate := trimmed
+		if idx := strings.LastIndexByte(trimmed, '['); idx >= 0 {
+			candidate = trimmed[idx:]
+		} else if !strings.Contains(trimmed, "完整输出已落盘") {
+			return "", false
+		}
+		if utf8.RuneCountInString(candidate) > 512 {
+			return "", false
+		}
+		if strings.Contains(candidate, "提示：") || strings.Contains(candidate, "提示:") ||
+			strings.Contains(candidate, "完整输出已落盘") {
+			return candidate, true
+		}
+		return "", false
+	}
+	if !strings.ContainsAny(trimmed, "\r\n") && utf8.RuneCountInString(trimmed) <= 256 &&
+		strings.HasPrefix(trimmed, "read_tool_output(") && strings.HasSuffix(trimmed, ")") {
+		return trimmed, true
+	}
+	return "", false
 }
 
-// EnsureSaved returns the id already embedded in text when that id exists in
-// this store, or stores text and returns the newly assigned id. It returns ""
-// for a nil store or a failed write.
+// governanceMarker returns the bounded region that may contain a governance
+// id: a trailing footer, the header line of an observation-masking summary
+// (optionally followed by its generated critical-frame block), or a standalone
+// read_tool_output expression.
+func governanceMarker(text string) (string, bool) {
+	if footer, ok := trailingGovernanceFooter(text); ok {
+		return footer, true
+	}
+	trimmed := strings.TrimSpace(text)
+	firstLine, rest, _ := strings.Cut(trimmed, "\n")
+	if strings.HasPrefix(firstLine, "[obs-masked]") || strings.HasPrefix(firstLine, "[obs-masked-critical]") {
+		rest = strings.TrimSpace(rest)
+		if (rest == "" || strings.HasPrefix(rest, "--- critical frames")) && strings.Contains(firstLine, "read_tool_output(") {
+			return firstLine, true
+		}
+	}
+	return "", false
+}
+
+func inlineMarkerID(re *regexp.Regexp, region string) string {
+	m := re.FindStringSubmatch(region)
+	if len(m) != 3 {
+		return ""
+	}
+	if m[1] != "" {
+		return m[1]
+	}
+	return m[2]
+}
+
+func parseInlineMarkerID(region string) string {
+	spillID := inlineMarkerID(inlineSpillIDRe, region)
+	readID := inlineMarkerID(inlineReadIDRe, region)
+	switch {
+	case spillID != "" && readID != "":
+		if spillID == readID {
+			return spillID
+		}
+		return ""
+	case spillID != "":
+		return spillID
+	default:
+		return readID
+	}
+}
+
+// InlineOutputID returns the OutputStore id referenced by a governance marker
+// (trailing footer, obs-masked summary header, or standalone read_tool_output
+// expression), ignoring incidental marker-shaped literals in output bodies.
+func InlineOutputID(text string) string {
+	region, ok := governanceMarker(text)
+	if !ok {
+		return ""
+	}
+	return parseInlineMarkerID(region)
+}
+
+// EnsureSaved returns the id referenced by a trailing governance footer when
+// that id exists in this store, or stores text and returns the newly assigned
+// id. It returns "" for a nil store or a failed write.
 func (s *OutputStore) EnsureSaved(toolName, text string) string {
 	if s == nil {
 		return ""
 	}
-	if id := InlineOutputID(text); id != "" {
-		s.mu.Lock()
-		path := s.files[id]
-		s.mu.Unlock()
-		if path != "" {
-			if _, err := os.Stat(path); err == nil {
-				return id
+	if footer, ok := trailingGovernanceFooter(text); ok {
+		if id := parseInlineMarkerID(footer); id != "" {
+			s.mu.Lock()
+			path := s.files[id]
+			s.mu.Unlock()
+			if path != "" {
+				if _, err := os.Stat(path); err == nil {
+					return id
+				}
 			}
 		}
 	}

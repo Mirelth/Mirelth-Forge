@@ -62,6 +62,7 @@ var guardShellTools = map[string]bool{
 
 var guardReadOnlyTools = map[string]bool{
 	"read_file":           true,
+	"batch_read":          true,
 	"read_tool_output":    true,
 	"list_dir":            true,
 	"grep":                true,
@@ -359,10 +360,35 @@ func collectGuardShellEvents(cmd, cwd string, depth int) []guardShellEvent {
 
 func isGuardGroupingToken(t string) bool {
 	switch t {
-	case "(", ")", "{", "}", "((", "))", "[[", "]]", ";;", ";":
+	case "(", ")", "()", "{", "}", "((", "))", "[[", "]]", ";;", ";":
 		return true
 	}
 	return false
+}
+
+// isGuardFunctionName reports whether name is a valid shell function identifier.
+func isGuardFunctionName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isGuardFunctionDefToken recognizes a POSIX function definition head such as
+// "f()" or "f(){" that appears embedded in a one-line function segment.
+func isGuardFunctionDefToken(tok string) bool {
+	t := strings.TrimRight(strings.TrimSpace(tok), "{")
+	t = strings.TrimSpace(t)
+	if !strings.HasSuffix(t, "()") {
+		return false
+	}
+	return isGuardFunctionName(strings.TrimSuffix(t, "()"))
 }
 
 // normalizeGuardShellTokens strips shell syntax that is not a command:
@@ -405,6 +431,15 @@ func normalizeGuardShellTokens(tokens []string) ([]string, bool) {
 			cleaned[0] = trimmedLeft
 			first = trimmedLeft
 		}
+		if isGuardFunctionDefToken(first) {
+			cleaned = cleaned[1:]
+			continue
+		}
+		if len(cleaned) > 1 && cleaned[1] == "()" && isGuardFunctionName(first) {
+			// `f () { cmd; }` keeps the empty parens as a separate token.
+			cleaned = cleaned[2:]
+			continue
+		}
 		if strings.HasSuffix(first, ")") && !strings.HasPrefix(first, "(") && len(first) > 1 {
 			// case-pattern label such as "*.go)" introduces the following command.
 			cleaned = cleaned[1:]
@@ -415,8 +450,37 @@ func normalizeGuardShellTokens(tokens []string) ([]string, bool) {
 			return nil, true
 		}
 		switch lower {
-		case "for", "select", "case", "function":
+		case "for", "select":
 			return nil, true
+		case "case":
+			// `case WORD in` introduces pattern labels on the same or following
+			// segments; strip the header so an embedded one-line command is
+			// still classified instead of discarding the whole segment.
+			cleaned = cleaned[1:]
+			foundIn := false
+			for i, t := range cleaned {
+				if strings.EqualFold(t, "in") {
+					cleaned = cleaned[i+1:]
+					foundIn = true
+					break
+				}
+			}
+			if !foundIn || len(cleaned) == 0 {
+				return nil, true
+			}
+			continue
+		case "function":
+			// Strip `function` and an optional bare function name so a one-line
+			// `function f { cmd; }` segment still classifies cmd.
+			cleaned = cleaned[1:]
+			if len(cleaned) > 0 && !isGuardGroupingToken(cleaned[0]) &&
+				!strings.HasPrefix(cleaned[0], "{") && !isGuardFunctionDefToken(cleaned[0]) {
+				cleaned = cleaned[1:]
+			}
+			if len(cleaned) == 0 {
+				return nil, true
+			}
+			continue
 		case "do", "then", "else", "elif", "if", "while", "until", "!", "builtin", "nohup":
 			cleaned = cleaned[1:]
 			continue
@@ -1010,11 +1074,17 @@ func guardPhaseLocalReadOnly(tokens []string) bool {
 	}
 	first := strings.ToLower(cleanShellWord(tokens[0]))
 	switch first {
-	case "grep", "egrep", "fgrep", "uniq", "cut", "tr", "nl", "jq",
+	case "grep", "egrep", "fgrep", "cut", "tr", "nl", "jq",
 		"basename", "dirname", "realpath", "readlink", "md5sum", "sha256sum",
-		"xxd", "od", "strings", "printenv", "id", "hostname", "ps",
+		"od", "strings", "printenv", "id", "hostname", "ps",
 		"test", "[", "[[":
 		return true
+	case "sed":
+		return !guardSedInPlace(tokens)
+	case "uniq":
+		return guardPositionalOutputPath(tokens, guardUniqValueFlags) == ""
+	case "xxd":
+		return guardPositionalOutputPath(tokens, guardXxdValueFlags) == ""
 	case "diff", "tree", "sort":
 		return !guardCommandWritesOutputFile(tokens)
 	case "go":
@@ -1028,6 +1098,87 @@ func guardPhaseLocalReadOnly(tokens []string) bool {
 		return false
 	}
 	return false
+}
+
+// guardSedInPlace reports whether sed arguments request in-place editing
+// (-i / -i.bak / --in-place / combined short clusters such as -Ei).
+func guardSedInPlace(tokens []string) bool {
+	skipNext := false
+	for _, raw := range tokens[1:] {
+		t := cleanShellWord(raw)
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if t == "--" {
+			return false
+		}
+		if t == "-e" || t == "-f" || t == "--expression" || t == "--file" {
+			skipNext = true
+			continue
+		}
+		if t == "--in-place" || strings.HasPrefix(t, "--in-place=") {
+			return true
+		}
+		if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 1 {
+			for _, c := range t[1:] {
+				if c == 'i' {
+					return true
+				}
+				if c == 'e' || c == 'f' {
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
+var guardUniqValueFlags = map[string]bool{
+	"-f": true, "-s": true, "-w": true,
+	"--skip-fields": true, "--skip-chars": true, "--check-chars": true,
+}
+
+var guardXxdValueFlags = map[string]bool{
+	"-c": true, "-g": true, "-l": true, "-o": true, "-s": true, "-n": true,
+	"--cols": true, "--groupsize": true, "--len": true, "--offset": true,
+	"--seek": true, "--name": true,
+}
+
+// guardPositionalOutputPath returns the output file argument of commands that
+// accept an optional second positional operand (uniq INPUT OUTPUT, xxd INFILE
+// OUTFILE), or "" when only reads are requested.
+func guardPositionalOutputPath(tokens []string, valueFlags map[string]bool) string {
+	var positional []string
+	afterDoubleDash := false
+	for i := 1; i < len(tokens); i++ {
+		t := cleanShellWord(tokens[i])
+		if afterDoubleDash {
+			positional = append(positional, t)
+			continue
+		}
+		if t == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if strings.HasPrefix(t, "-") && t != "-" {
+			if strings.HasPrefix(t, "--") {
+				if !strings.Contains(t, "=") && valueFlags[t] && i+1 < len(tokens) {
+					i++
+				}
+				continue
+			}
+			if len(t) == 2 && valueFlags[t] && i+1 < len(tokens) {
+				i++
+			}
+			continue
+		}
+		positional = append(positional, t)
+	}
+	if len(positional) >= 2 {
+		return positional[1]
+	}
+	return ""
 }
 
 func guardCommandWritesOutputFile(tokens []string) bool {
@@ -1052,6 +1203,9 @@ func inferGuardSegmentEditPaths(tokens []string) []string {
 	switch cmd {
 	case "sed", "perl":
 		inPlace := false
+		if cmd == "sed" {
+			inPlace = guardSedInPlace(tokens)
+		}
 		hasScriptFlag := false
 		skipNext := false
 		var args []string
@@ -1092,6 +1246,14 @@ func inferGuardSegmentEditPaths(tokens []string) []string {
 				continue
 			}
 			out = append(out, t)
+		}
+	case "uniq":
+		if p := guardPositionalOutputPath(tokens, guardUniqValueFlags); p != "" {
+			out = append(out, p)
+		}
+	case "xxd":
+		if p := guardPositionalOutputPath(tokens, guardXxdValueFlags); p != "" {
+			out = append(out, p)
 		}
 	default:
 		// Best-effort fallback: record path-like non-flag arguments from
