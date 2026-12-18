@@ -55,11 +55,12 @@ python packaging/harbor-pr/stage_bundle.py --help
 python packaging/harbor-pr/stage_bundle.py --dry-run        # 只打印映射/改写/哈希，不写文件
 python packaging/harbor-pr/stage_bundle.py                  # 输出到 dist-release/harbor-pr/（已 gitignore）
 python packaging/harbor-pr/stage_bundle.py --out /tmp/harbor-pr --agent-dest harbor/agents/installed/forge.py
-python packaging/harbor-pr/test_stage_bundle.py             # 7 个离线单测
+python packaging/harbor-pr/test_stage_bundle.py             # 8 个离线单测
 ```
 
 - 产物在 `dist-release/harbor-pr/`（可用 `--out` 改目录，不提交）：`files/harbor/agents/installed/forge.py`、`files/tests/agents/installed/test_forge.py`、`files/docs/agents/forge.md`、`manifest.json`、`MANIFEST.txt`、`PATCH_INSTRUCTIONS.md`、`PR_BODY.md`。目标路径可用 `--agent-dest` / `--test-dest` / `--docs-dest` 覆盖，以匹配 Harbor 上游实际目录结构。
-- 自动改写（记录在 manifest 每条文件的 `transformations` 中）：适配器 `_REPO_ROOT = Path(__file__).resolve().parents[2]` → `parents[3]`（上游 `harbor/agents/installed/forge.py` 深度）；测试 `from eval.harbor.forge_agent import ...` 与 mock patch 目标 `"eval.harbor.forge_agent.read_forge_build_info"` → `harbor.agents.installed.forge`（按 `--agent-dest` 推导模块名）；README 中 `eval.harbor.forge_agent` 改为对应上游模块路径。若源文件结构变化导致匹配数量不符，脚本直接报错而不是产出半成品。
+- 自动改写（记录在 manifest 每条文件的 `transformations` 中）：适配器 `_REPO_ROOT = Path(__file__).resolve().parents[2]` → `parents[3]`（上游 `harbor/agents/installed/forge.py` 深度）；测试 `from eval.harbor.forge_agent import ...` 与 mock patch 目标 `"eval.harbor.forge_agent.read_forge_build_info"` → `harbor.agents.installed.forge`（按 `--agent-dest` 推导模块名）；README（staged 为 `docs/agents/forge.md`）把 `eval.harbor.forge_agent` 改为对应上游模块路径、二进制构建段改为 Forge releases / `--ak binary_path` 指引、移除 Forge 仓库的 `PYTHONPATH` 命令（标题与 2 处 PowerShell 环境变量）并把离线单测命令改为 `python -m pytest <test_dest> -q`、把 `eval/harbor/harness_comparison.json` 与 Forge 基线相对链接改为 Forge 仓库引用/GitHub URL。任一步骤匹配数量不符，或 staged 测试/文档仍残留 `eval.harbor`（文档还检查 `eval/harbor` 与 `PYTHONPATH`）时，脚本直接报错而不是产出半成品。
+- destination 校验拒绝绝对路径、`..`、Windows 盘符路径（`C:/...`、`C:...`）、UNC 路径（`//server/share/...`）与含冒号的路径段，防止写入 `<out>/files/` 之外。
 - `manifest.json` 记录源提交（`git rev-parse HEAD`）、工作树是否 dirty、每个源/目标文件的字节数、SHA-256 与改写说明；`PATCH_INSTRUCTIONS.md` 给出 fork 分支、复制、校验（`compileall`、`unittest`/`pytest`）、提交步骤，并重申 live 门禁未完成前不得提 PR；`PR_BODY.md` 只含带占位符的模板，明确禁止填写未实测分数。
 - **离线边界**：`stage_bundle.py` 不访问网络、不执行 `git commit`/`git push`、不提交上游 PR，也不生成或伪造任何成绩单；默认上游二进制路径 `bin/forge-linux-<arch>` 在 Harbor 仓库并不存在，提交与测试时需通过 `--ak binary_path=...` 或 `FORGE_LINUX_BIN` 指定。
 

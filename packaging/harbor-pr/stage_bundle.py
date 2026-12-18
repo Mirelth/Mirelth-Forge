@@ -22,7 +22,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 DEFAULT_AGENT_DEST = "harbor/agents/installed/forge.py"
@@ -49,7 +49,14 @@ def _sha256(data: bytes) -> str:
 
 
 def _validate_dest(dest: str, label: str) -> str:
-    pure = PurePosixPath(dest.replace("\\", "/"))
+    normalized = dest.replace("\\", "/")
+    if normalized.startswith("/"):
+        raise BundleError(f"invalid {label} destination (absolute or UNC): {dest}")
+    if PureWindowsPath(dest).drive or PureWindowsPath(dest).root:
+        raise BundleError(f"invalid {label} destination (drive-qualified): {dest}")
+    if ":" in normalized:
+        raise BundleError(f"invalid {label} destination (colon in path): {dest}")
+    pure = PurePosixPath(normalized)
     if pure.is_absolute() or ".." in pure.parts or not pure.parts or not pure.name:
         raise BundleError(f"invalid {label} destination: {dest}")
     if pure.suffix == "":
@@ -127,12 +134,98 @@ def transform_test(text: str, agent_dest: str) -> tuple[str, list[str]]:
     return updated, notes
 
 
-def transform_docs(text: str, agent_dest: str) -> tuple[str, list[str]]:
+DOCS_BUILD_SECTION_OLD = """## 第一步：交叉编译 Linux 二进制
+
+在仓库根目录执行：
+
+```powershell
+.\\eval\\harbor\\build_linux_binary.ps1
+```
+
+Linux / macOS 可使用：
+
+```bash
+./eval/harbor/build_linux_binary.sh
+```
+
+默认生成 `bin/forge-linux-amd64`（若容器为 ARM64 可传 `-Arch arm64`）。
+"""
+
+DOCS_BUILD_SECTION_NEW = """## 第一步：准备 Linux 二进制
+
+请从 [Forge releases](https://github.com/Mirelth/Mirelth-Forge/releases) 获取 Linux 二进制，或按 Forge 仓库的交叉编译脚本自行构建，并通过 `--ak binary_path=<path>` 或 `FORGE_LINUX_BIN` 指向该文件（默认 `bin/forge-linux-amd64`；ARM64 容器使用 `arm64`）。
+"""
+
+
+def transform_docs(
+    text: str, agent_dest: str, test_dest: str = DEFAULT_TEST_DEST
+) -> tuple[str, list[str]]:
     module = _module_from_dest(agent_dest)
-    updated, n = re.subn(r"eval\.harbor\.forge_agent", module, text)
     notes: list[str] = []
-    if n:
-        notes.append(f"README agent module: eval.harbor.forge_agent -> {module} ({n} replacement(s))")
+
+    updated, n = re.subn(r"eval\.harbor\.forge_agent", module, text)
+    if n == 0:
+        raise BundleError(
+            "expected at least one `eval.harbor.forge_agent` reference in eval/harbor/README.md"
+        )
+    notes.append(f"README agent module: eval.harbor.forge_agent -> {module} ({n} replacement(s))")
+
+    if DOCS_BUILD_SECTION_OLD not in updated:
+        raise BundleError(
+            "eval/harbor/README.md binary build section changed; update DOCS_BUILD_SECTION_OLD/NEW in stage_bundle.py"
+        )
+    updated = updated.replace(DOCS_BUILD_SECTION_OLD, DOCS_BUILD_SECTION_NEW, 1)
+    notes.append("README binary build section: Forge repo build scripts -> releases/binary_path guidance")
+
+    pythonpath_heading = "在仓库根目录执行（需设置 `PYTHONPATH` 使 `harbor` 能导入 `eval.harbor`）："
+    if pythonpath_heading not in updated:
+        raise BundleError(
+            "eval/harbor/README.md PYTHONPATH heading changed; update transform_docs() in stage_bundle.py"
+        )
+    updated = updated.replace(pythonpath_heading, "在 Harbor 仓库根目录执行：", 1)
+    notes.append("README smoke-test heading: removed Forge-repo PYTHONPATH instruction")
+
+    updated, n_env = re.subn(
+        r"^\$env:PYTHONPATH = \(Get-Location\)\.Path\n(?:\n)?", "", updated, flags=re.M
+    )
+    if n_env != 2:
+        raise BundleError(
+            f"expected 2 `$env:PYTHONPATH = (Get-Location).Path` lines in eval/harbor/README.md, found {n_env}"
+        )
+    notes.append(f"README PowerShell command blocks: removed {n_env} PYTHONPATH lines")
+
+    unittest_cmd = "PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent"
+    if unittest_cmd not in updated:
+        raise BundleError(
+            "eval/harbor/README.md offline unit-test command changed; update transform_docs() in stage_bundle.py"
+        )
+    updated = updated.replace(
+        unittest_cmd, f"python -m pytest {test_dest} -q", 1
+    )
+    notes.append(f"README unit-test command: {unittest_cmd} -> python -m pytest {test_dest} -q")
+
+    harness_config = "配置见 `eval/harbor/harness_comparison.json`"
+    if harness_config not in updated:
+        raise BundleError(
+            "eval/harbor/README.md harness-comparison config reference changed; update transform_docs() in stage_bundle.py"
+        )
+    updated = updated.replace(harness_config, "配置见 Forge 仓库的 `harness_comparison.json`", 1)
+    notes.append("README harness-comparison config: eval/harbor path -> Forge repository reference")
+
+    link_prefix = "../../docs/eval-baselines/"
+    n_links = updated.count(link_prefix)
+    if n_links:
+        updated = updated.replace(
+            link_prefix,
+            "https://github.com/Mirelth/Mirelth-Forge/blob/main/docs/eval-baselines/",
+        )
+        notes.append(f"README Forge-baseline doc links: relative -> GitHub URLs ({n_links} link(s))")
+
+    for leftover in ("eval.harbor", "eval/harbor", "PYTHONPATH"):
+        if leftover in updated:
+            raise BundleError(
+                f"staged docs still mention {leftover!r}; extend transform_docs() for the new reference"
+            )
     return updated, notes
 
 
@@ -188,7 +281,7 @@ def stage_bundle(
 
     agent_text, agent_notes = transform_agent(agent_raw, agent_dest)
     test_text, test_notes = transform_test(test_raw, agent_dest)
-    docs_text, docs_notes = transform_docs(docs_raw, agent_dest)
+    docs_text, docs_notes = transform_docs(docs_raw, agent_dest, test_dest)
 
     entries = [
         {
@@ -392,9 +485,11 @@ Notes:
   root (`bin/forge-linux-<arch>`). Harbor does not vendor Forge binaries; in
   practice pass `--ak binary_path=...` or set `FORGE_LINUX_BIN` when running
   the agent.
-- `{docs_dest}` rewrites the `eval.harbor.forge_agent` module path to `{module}`;
-  adjust any repository-specific installation wording to Harbor's docs layout
-  during review.
+- `{docs_dest}` rewrites `eval.harbor.forge_agent` to `{module}`, replaces
+  the Forge-repo `PYTHONPATH` commands and unit-test path with upstream-layout
+  equivalents (`python -m pytest {test_dest} -q`), and drops Forge-only
+  `eval.harbor`/`eval/harbor` references; Forge-specific benchmark scripts
+  referenced later in the document live in the Forge repository.
 - The test's mock patch target was rewritten to `{module}.read_forge_build_info`.
 
 ## 4. Validate locally

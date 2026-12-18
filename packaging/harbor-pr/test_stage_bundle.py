@@ -34,7 +34,12 @@ class StageBundleTest(unittest.TestCase):
             self.assertIn('"harbor.agents.installed.forge.read_forge_build_info"', test)
             self.assertNotIn("eval.harbor", test)
             self.assertIn("harbor.agents.installed.forge:ForgeAgent", docs)
-            self.assertNotIn("eval.harbor.forge_agent", docs)
+            self.assertNotIn("eval.harbor", docs)
+            self.assertNotIn("eval/harbor", docs)
+            self.assertNotIn("PYTHONPATH", docs)
+            self.assertIn("python -m pytest tests/agents/installed/test_forge.py -q", docs)
+            self.assertIn("--ak binary_path=<path>", docs)
+            self.assertNotIn("build_linux_binary.ps1", docs)
 
             self.assertEqual(manifest_json["schema_version"], 1)
             self.assertFalse(manifest_json["live_pr_submitted"])
@@ -83,11 +88,34 @@ class StageBundleTest(unittest.TestCase):
             self.assertIn("PR_BODY.md", result["bundle_files"])
 
     def test_rejects_unsafe_destination(self):
+        unsafe = [
+            "../evil.py",
+            "/abs/test.py",
+            "C:/tmp/evil.py",
+            "C:\\tmp\\evil.py",
+            "C:evil.py",
+            "c:relative.py",
+            "//server/share/evil.py",
+            "\\\\server\\share\\evil.py",
+            "harbor/agents/installed/C:evil.py",
+        ]
         with tempfile.TemporaryDirectory() as tmp:
+            for bad in unsafe:
+                with self.subTest(dest=bad):
+                    with self.assertRaises(stage_bundle.BundleError):
+                        stage_bundle.stage_bundle(REPO_ROOT, Path(tmp) / "b", agent_dest=bad)
             with self.assertRaises(stage_bundle.BundleError):
-                stage_bundle.stage_bundle(REPO_ROOT, Path(tmp) / "b", agent_dest="../evil.py")
-            with self.assertRaises(stage_bundle.BundleError):
-                stage_bundle.stage_bundle(REPO_ROOT, Path(tmp) / "b", test_dest="/abs/test.py")
+                stage_bundle.stage_bundle(REPO_ROOT, Path(tmp) / "b", test_dest="C:/test.py")
+
+    def test_transform_docs_rejects_leftover_or_changed_source(self):
+        with self.assertRaises(stage_bundle.BundleError):
+            stage_bundle.transform_docs("no adapter reference here", stage_bundle.DEFAULT_AGENT_DEST)
+        readme = (REPO_ROOT / "eval/harbor/README.md").read_text(encoding="utf-8")
+        with self.assertRaises(stage_bundle.BundleError):
+            stage_bundle.transform_docs(
+                readme + "\nleftover eval.harbor reference\n",
+                stage_bundle.DEFAULT_AGENT_DEST,
+            )
 
     def test_missing_source_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:
