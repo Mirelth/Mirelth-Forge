@@ -205,3 +205,64 @@ func TestNativeAnthropicStreamCacheStatsBookedOnlyOnSuccess(t *testing.T) {
 		t.Fatalf("cache stats = %+v, want creation=30 read=500", cs)
 	}
 }
+
+func TestAnthropicStreamCapturesMessageDeltaCacheStatsAndMaxTokens(t *testing.T) {
+	if defaultAnthropicMaxTokens < 32768 {
+		t.Fatalf("defaultAnthropicMaxTokens = %d, want >= 32768 for reasoning models", defaultAnthropicMaxTokens)
+	}
+	var gotMaxTokens float64
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if v, ok := body["max_tokens"].(float64); ok {
+			gotMaxTokens = v
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(strings.Join([]string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":1022,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":19,"cache_creation_input_tokens":12,"cache_read_input_tokens":512},"delta":{"stop_reason":"end_turn"}}`,
+			`data: {"type":"message_stop"}`,
+		}, "\n\n") + "\n\n"))
+	}))
+	defer sseSrv.Close()
+
+	sp, err := newAnthropicProvider(synth.Config{APIKey: "sk-ant-test", BaseURL: sseSrv.URL, Model: "openkodo/deepseek-v4.1-flash-1214"})
+	if err != nil {
+		t.Fatalf("newAnthropicProvider: %v", err)
+	}
+	ch, err := sp.Stream(context.Background(), &synth.CompletionRequest{
+		Messages: []synth.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for range ch {
+	}
+	if int(gotMaxTokens) != defaultAnthropicMaxTokens {
+		t.Fatalf("Stream max_tokens = %v, want %d", gotMaxTokens, defaultAnthropicMaxTokens)
+	}
+	if cs := sp.(CacheStatsProvider).CacheStats(); cs.CacheCreationTokens != 12 || cs.CacheReadTokens != 512 {
+		t.Fatalf("native Stream delta cache stats = %+v, want creation=12 read=512", cs)
+	}
+
+	gotMaxTokens = 0
+	tsp := &toolStreamProvider{
+		Provider: sp,
+		cfg:      Config{Provider: "anthropic", APIKey: "sk-ant-test", BaseURL: sseSrv.URL, Model: "openkodo/deepseek-v4.1-flash-1214"},
+	}
+	tch, err := tsp.openAnthropicTools(context.Background(), &synth.CompletionRequest{
+		Messages: []synth.ChatMessage{{Role: "user", Content: "hi"}},
+	}, nil, newStreamBudget(1))
+	if err != nil {
+		t.Fatalf("openAnthropicTools: %v", err)
+	}
+	for range tch {
+	}
+	if int(gotMaxTokens) != defaultAnthropicMaxTokens {
+		t.Fatalf("tool stream max_tokens = %v, want %d", gotMaxTokens, defaultAnthropicMaxTokens)
+	}
+	if cs := tsp.CacheStats(); cs.CacheCreationTokens != 24 || cs.CacheReadTokens != 1024 {
+		t.Fatalf("tool stream delta cache stats = %+v, want creation=24 read=1024", cs)
+	}
+}

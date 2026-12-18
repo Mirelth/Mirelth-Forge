@@ -18,7 +18,7 @@ import (
 
 const (
 	defaultAnthropicBaseURL   = "https://api.anthropic.com"
-	defaultAnthropicMaxTokens = 8192
+	defaultAnthropicMaxTokens = 32768
 	anthropicAPIVersionHeader = "2023-06-01"
 )
 
@@ -505,7 +505,9 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 					StopReason string `json:"stop_reason"`
 				} `json:"delta"`
 				Usage struct {
-					OutputTokens int `json:"output_tokens"`
+					OutputTokens             int `json:"output_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 				} `json:"usage"`
 				Error struct {
 					Type    string `json:"type"`
@@ -531,6 +533,12 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			case "message_delta":
 				if evt.Delta.StopReason != "" {
 					sawStop = true
+				}
+				if evt.Usage.CacheCreationInputTokens > 0 {
+					cacheCreate = evt.Usage.CacheCreationInputTokens
+				}
+				if evt.Usage.CacheReadInputTokens > 0 {
+					cacheRead = evt.Usage.CacheReadInputTokens
 				}
 				if evt.Usage.OutputTokens > 0 || inputTokens > 0 {
 					if !send(synth.Chunk{Usage: &synth.Usage{

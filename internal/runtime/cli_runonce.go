@@ -123,7 +123,11 @@ func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnce
 		}
 		payload.InputTokens += r.PromptTokens
 		payload.OutputTokens += r.CompletionTokens
-		payload.CostUSD += r.CostUSD
+		cost := r.CostUSD
+		if cost == 0 && (r.PromptTokens > 0 || r.CompletionTokens > 0) {
+			cost = config.EstimateCostUSD(eng.Cfg.Model, r.PromptTokens, r.CompletionTokens, 0)
+		}
+		payload.CostUSD += cost
 	}
 	return payload
 }

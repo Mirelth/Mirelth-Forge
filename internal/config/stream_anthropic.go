@@ -46,7 +46,9 @@ type anthropicStreamPayload struct {
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
 	Usage struct {
-		OutputTokens int `json:"output_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 	Error struct {
 		Type    string `json:"type"`
@@ -178,6 +180,12 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				}
 			case "message_delta":
 				outputTokens = ev.Usage.OutputTokens
+				if ev.Usage.CacheCreationInputTokens > 0 {
+					cacheCreate = ev.Usage.CacheCreationInputTokens
+				}
+				if ev.Usage.CacheReadInputTokens > 0 {
+					cacheRead = ev.Usage.CacheReadInputTokens
+				}
 				if ev.Delta.StopReason != "" {
 					sawStop = true
 				}

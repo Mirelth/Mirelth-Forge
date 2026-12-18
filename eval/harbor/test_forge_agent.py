@@ -846,7 +846,10 @@ class ForgeAgentInstallGateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(agent.version(), "1.1.0")
         self.assertTrue(any(dst == "/usr/local/bin/forge" for _, dst in env.uploads))
-        self.assertIn("/usr/local/bin/forge --version", env.commands)
+        self.assertTrue(
+            any("/usr/local/bin/forge --version" in cmd for cmd in env.commands),
+            f"expected version check command in {env.commands!r}",
+        )
 
     async def test_install_rejects_version_mismatch(self):
         build_info = {"vcs.revision": "a" * 40, "vcs.modified": "false"}
