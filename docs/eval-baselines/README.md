@@ -16,7 +16,7 @@
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
 | [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) | 计划 + 状态 | v1.1 深度演进路线图（6 主线 × 3 阶段 19 项）；第七节为 2026-12-18 实施状态与验收附录（离线完成项、live-blocked 项与发版前剩余步骤） |
-| [v1.1.0-offline-verification.md](v1.1.0-offline-verification.md) | 待补（并行任务） | v1.1 离线验证汇总，由并行任务产出；若合并时尚未落地则待补 |
+| [v1.1.0-offline-verification.md](v1.1.0-offline-verification.md) | 离线（P3-2 / P3-3） | P3-2/P3-3 离线可验证项验收报告：零 CGO 构建与 6 个 Go 包测试全绿、129 项 Python 单测通过、L0 门禁 fast 28.4s / full 65.8s、Linux 静态二进制重建与版本/提交门禁、L1-27/12 与 L2-89/compare dry-run 及发版策略 14 项校验均通过；Docker daemon 与模型凭据缺失，真实 L1-27、Multi-SWE 40/170、L2-89 与 InjecAgent/AgentDojo 均未执行，不含任何基准分数 |
 
 ## Terminal-Bench 2.0（Harbor）
 
