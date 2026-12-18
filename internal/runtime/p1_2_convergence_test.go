@@ -547,3 +547,128 @@ func TestBashPhaseClassificationPhaseLocalReadOnlyAndSyntax(t *testing.T) {
 			compound.mutating, compound.editsWorkspace, compound.verify, compound.verifyAfterEdit)
 	}
 }
+
+func TestGuardBatchReadIsReadOnly(t *testing.T) {
+	if !guardReadOnlyTools["batch_read"] {
+		t.Fatal("guardReadOnlyTools must include batch_read")
+	}
+	cwd := t.TempDir()
+	cls := classifyGuardCall("batch_read", map[string]any{
+		"requests": []any{map[string]any{"path": "src/app.go", "offset": 1, "limit": 20}},
+	}, cwd)
+	if cls.mutating || cls.editsWorkspace || cls.verify {
+		t.Fatalf("batch_read class = mutating:%v edits:%v verify:%v, want read-only",
+			cls.mutating, cls.editsWorkspace, cls.verify)
+	}
+	prog := scanGuardProgress([]synth.ChatMessage{
+		obsTestCall("br1", "batch_read", map[string]any{"requests": []any{}}),
+		obsTestResult("br1", "ok", false),
+	}, cwd)
+	if prog.hasMutatingCall || prog.editsCount != 0 || prog.readOnlyStreak != 1 || prog.hasVerifyAfterEdit {
+		t.Fatalf("batch_read progress mutating=%v edits=%d streak=%d verify=%v",
+			prog.hasMutatingCall, prog.editsCount, prog.readOnlyStreak, prog.hasVerifyAfterEdit)
+	}
+}
+
+func TestBashPhaseClassificationOneLineCaseAndFunction(t *testing.T) {
+	cwd := t.TempDir()
+	readOnlyCases := []string{
+		`case x in a) grep -q foo file ;; esac`,
+		`case "$x" in *.go) ls src ;; esac`,
+		`function f { grep -q foo file; }`,
+		`function scan() { grep -q foo file; }`,
+		`scan() { grep -q foo file; }`,
+		`scan () { grep -q foo file; }`,
+	}
+	for _, cmd := range readOnlyCases {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if cls.mutating || cls.editsWorkspace || cls.verify {
+			t.Errorf("one-line case/function read-only %q classified mutating=%v edits=%v verify=%v",
+				cmd, cls.mutating, cls.editsWorkspace, cls.verify)
+		}
+	}
+
+	mutating := []struct {
+		name     string
+		cmd      string
+		wantPath string
+	}{
+		{"case edit", `case x in a) sed -i 's/a/b/' src/calc.go ;; esac`, "src/calc.go"},
+		{"case function edit", `case x in a) function f { rm -f src/x.go; } ;; esac`, "src/x.go"},
+		{"function edit", `function f { sed -i 's/a/b/' src/calc.go; }`, "src/calc.go"},
+		{"function paren edit", `function f() { sed -i 's/a/b/' src/calc.go; }`, "src/calc.go"},
+		{"compact function edit", `f(){ sed -i 's/a/b/' src/calc.go; }`, "src/calc.go"},
+		{"spaced function edit", `f () { sed -i 's/a/b/' src/calc.go; }`, "src/calc.go"},
+	}
+	for _, tc := range mutating {
+		cls := classifyGuardCall("bash", map[string]any{"command": tc.cmd}, cwd)
+		if !cls.mutating || !cls.editsWorkspace {
+			t.Errorf("%s: class mutating=%v edits=%v, want edit", tc.name, cls.mutating, cls.editsWorkspace)
+			continue
+		}
+		found := false
+		for _, p := range cls.modifiedPaths {
+			if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), tc.wantPath) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: modifiedPaths = %v, want %q", tc.name, cls.modifiedPaths, tc.wantPath)
+		}
+	}
+}
+
+func TestBashPhaseClassificationSedUniqXxdOutputs(t *testing.T) {
+	cwd := t.TempDir()
+	readOnlyCases := []string{
+		`sed -n '1,20p' src/calc.go`,
+		`sed -n 's/a/b/p' src/calc.go`,
+		`sed 's/a/b/' src/calc.go`,
+		`sed -e 's/a/b/' src/calc.go`,
+		`sed --quiet -f script.sed src/calc.go`,
+		`uniq file.txt`,
+		`uniq -c file.txt`,
+		`uniq -f 1 -s 2 file.txt`,
+		`xxd file.bin`,
+		`xxd -l 16 file.bin`,
+		`xxd -p file.bin`,
+		`xxd -c 16 -g 2 file.bin`,
+	}
+	for _, cmd := range readOnlyCases {
+		cls := classifyGuardCall("bash", map[string]any{"command": cmd}, cwd)
+		if cls.mutating || cls.editsWorkspace || cls.verify {
+			t.Errorf("read-only cmd %q classified mutating=%v edits=%v verify=%v",
+				cmd, cls.mutating, cls.editsWorkspace, cls.verify)
+		}
+	}
+
+	mutating := []struct {
+		name     string
+		cmd      string
+		wantPath string
+	}{
+		{"sed in-place", `sed -i 's/a/b/' src/calc.go`, "src/calc.go"},
+		{"sed combined in-place", `sed -ni 's/a/b/p' src/calc.go`, "src/calc.go"},
+		{"sed long in-place", `sed --in-place=.bak 's/a/b/' src/calc.go`, "src/calc.go"},
+		{"uniq positional output", `uniq in.txt out.txt`, "out.txt"},
+		{"uniq flags output", `uniq -c -f 1 in.txt out.txt`, "out.txt"},
+		{"xxd positional output", `xxd in.bin out.txt`, "out.txt"},
+		{"xxd flags output", `xxd -l 16 in.bin out.txt`, "out.txt"},
+	}
+	for _, tc := range mutating {
+		cls := classifyGuardCall("bash", map[string]any{"command": tc.cmd}, cwd)
+		if !cls.mutating || !cls.editsWorkspace {
+			t.Errorf("%s: class mutating=%v edits=%v, want edit", tc.name, cls.mutating, cls.editsWorkspace)
+			continue
+		}
+		found := false
+		for _, p := range cls.modifiedPaths {
+			if strings.HasSuffix(strings.ReplaceAll(p, "\\", "/"), tc.wantPath) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: modifiedPaths = %v, want %q", tc.name, cls.modifiedPaths, tc.wantPath)
+		}
+	}
+}

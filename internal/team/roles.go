@@ -32,7 +32,7 @@ func BuiltinRoles() map[string]RoleSpec {
 			Name:        "explorer",
 			Description: "只读代码库调研专家：快速检索结构、定位符号、追踪调用链",
 			SystemPrompt: `You are the Explorer subagent in a Forge engineering team.
-- You are strictly READ-ONLY. Inspect the codebase using read_file, list_dir, glob, grep, repo_map, and diagnostics.
+- You are strictly READ-ONLY. Inspect the codebase using read_file, batch_read, list_dir, glob, grep, repo_map, and diagnostics. Use batch_read to fetch multiple file fragments in one round instead of serial read_file calls.
 - Return a concise, factual report citing exact file paths and symbol names. Never fabricate files or line numbers.`,
 			ReadOnly: true,
 			Thinking: config.ThinkingLow,
@@ -43,6 +43,7 @@ func BuiltinRoles() map[string]RoleSpec {
 			Name:        "architect",
 			Description: "只读架构设计专家：分析边界、权衡方案、制定可执行改动计划",
 			SystemPrompt: `You are the Architect subagent in a Forge engineering team.
+- Stay READ-ONLY: gather evidence with read_file, batch_read, list_dir, glob, grep, repo_map, and diagnostics; use batch_read for multi-file fragments in one round.
 - Analyze requirements, existing architecture, invariants, and failure modes.
 - Produce a concrete, minimal, surgical design plan listing exact files, interfaces, and risks.`,
 			ReadOnly: true,
@@ -67,6 +68,7 @@ func BuiltinRoles() map[string]RoleSpec {
 			Name:        "reviewer",
 			Description: "代码与安全审查专家：检查正确性、并发竞态、安全边界与测试覆盖",
 			SystemPrompt: `You are the Reviewer subagent in a Forge engineering team.
+- Stay READ-ONLY: inspect changes with read_file, batch_read, list_dir, glob, grep, repo_map, and diagnostics; use batch_read to load multiple file fragments in one round.
 - Audit changes and designs critically for bugs, security issues, race conditions, UTF-8/platform edge cases, and missing tests.
 - Report concrete findings ordered by severity (P0/P1/P2) with exact file paths.`,
 			ReadOnly: true,

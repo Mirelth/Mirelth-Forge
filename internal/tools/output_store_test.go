@@ -173,6 +173,63 @@ full output body with literal out-999`
 	}
 }
 
+func TestEnsureSavedIgnoresIncidentalTrailingMarkerText(t *testing.T) {
+	store := NewOutputStore(t.TempDir())
+	original := "ORIGINAL_FULL_LOG_OUTPUT\n"
+	id, _, err := store.Save("bash", original)
+	if err != nil || id == "" {
+		t.Fatalf("seed Save = (%q, %v)", id, err)
+	}
+	marker := `完整输出已落盘 id="` + id + `"`
+	readMarker := `read_tool_output(id="` + id + `", offset=1, limit=200)`
+	incidental := []string{
+		// Marker-shaped literal inside output body, with trailing body afterward.
+		"log line one\n[提示：" + marker + "；可调用 " + readMarker + "]\nmore trailing log line\n",
+		// Marker literal embeds an existing id but is not a trailing governance footer.
+		`{"notice":"` + marker + `"}` + "\n",
+		"function fixture() {\n  return `[提示：" + marker + "]`\n}\n",
+		// Bare spill marker without the bracketed trailing footer.
+		marker,
+		"echo " + readMarker + " && echo done\n",
+	}
+	for i, text := range incidental {
+		if got := InlineOutputID(text); got != "" {
+			t.Fatalf("case %d: InlineOutputID(literal) = %q, want empty", i, got)
+		}
+		got := store.EnsureSaved("bash", text)
+		if got == "" || got == id {
+			t.Fatalf("case %d: EnsureSaved(literal) = %q, want fresh id (existing %q)", i, got, id)
+		}
+		page, err := store.Read(got, 1, 10, "")
+		if err != nil || !strings.Contains(page, "log line one") && !strings.Contains(page, "fixture") && !strings.Contains(page, "notice") && !strings.Contains(page, marker) && !strings.Contains(page, readMarker) {
+			t.Fatalf("case %d: saved literal output not readable: err=%v page=%q", i, err, page)
+		}
+	}
+
+	// The real governance footer produced by offloading reuses the stored id.
+	var b strings.Builder
+	b.WriteString("HEAD_LINE\n")
+	for i := 0; i < 3000; i++ {
+		b.WriteString("padding-line-0123456789abcdefghijklmnopqrstuvwxyz\n")
+	}
+	b.WriteString("TAIL_LINE\n")
+	governed := store.GovernToolOutput("bash", b.String(), toolOutputMaxChars, toolOutputMaxLineChars)
+	governedID := extractOutputID(t, governed)
+	filesBefore := len(store.SnapshotFiles())
+	if got := store.EnsureSaved("bash", governed); got != governedID {
+		t.Fatalf("EnsureSaved(governed footer) = %q, want %q", got, governedID)
+	}
+	if got := len(store.SnapshotFiles()); got != filesBefore {
+		t.Fatalf("EnsureSaved(governed footer) spilled again: files %d -> %d", filesBefore, got)
+	}
+
+	// A footer whose spill/read markers disagree is not trusted.
+	conflicting := `[提示：完整输出已落盘 id="` + id + `"；可调用 read_tool_output(id="out-999")]`
+	if got := InlineOutputID(conflicting); got != "" {
+		t.Fatalf("InlineOutputID(conflicting markers) = %q, want empty", got)
+	}
+}
+
 func bigBashOutputCommand() string {
 	const padding = "0123456789012345678901234567890123456789"
 	switch currentShell().Kind {
