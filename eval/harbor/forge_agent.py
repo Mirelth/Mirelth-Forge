@@ -115,6 +115,7 @@ _FORWARDED_API_KEY_VARS = (
 _DEFAULT_MAX_TURNS = 128
 _DEFAULT_TOOL_PROFILE = "headless"
 _VALID_TOOL_PROFILES = {"full", "coding", "headless", "desktop"}
+_VALID_VERIFY_MODES = {"off", "auto", "always"}
 _ATIF_SCHEMA_VERSION = "ATIF-v1.5"
 _VERSION_PATTERN = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?")
 _FORGE_VERSION_OUTPUT_RE = re.compile(
@@ -140,6 +141,19 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
     if s in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"Invalid boolean value: {value!r}")
+
+
+def _coerce_verify_mode(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text not in _VALID_VERIFY_MODES:
+        raise ValueError(
+            f"Invalid verify: {value!r}; expected one of {sorted(_VALID_VERIFY_MODES)}"
+        )
+    return text
 
 
 def _coerce_int(value: Any, default: int) -> int:
@@ -1018,6 +1032,7 @@ class ForgeAgent(BaseInstalledAgent):
         expected_version: str | None = None,
         expected_commit: str | None = None,
         allow_dirty_binary: bool | str | None = None,
+        verify: str | None = None,
         **kwargs: Any,
     ):
         super().__init__(logs_dir=logs_dir, **kwargs)
@@ -1048,6 +1063,10 @@ class ForgeAgent(BaseInstalledAgent):
             else os.environ.get("FORGE_ALLOW_DIRTY_BINARY", False)
         )
         self._allow_dirty_binary = _coerce_bool(raw_allow_dirty, default=False)
+        raw_verify = (
+            verify if verify not in (None, "") else os.environ.get("FORGE_VERIFY", "")
+        )
+        self._verify = _coerce_verify_mode(raw_verify)
         self._forge_version = "unknown"
 
     @staticmethod
@@ -1136,6 +1155,9 @@ class ForgeAgent(BaseInstalledAgent):
         shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
         if shell_persist:
             container_env["FORGE_SHELL_PERSIST"] = shell_persist
+        verify_mode = self._verify or _coerce_verify_mode(env_map.get("FORGE_VERIFY"))
+        if verify_mode:
+            container_env["FORGE_VERIFY"] = verify_mode
         if model:
             container_env["FORGE_MODEL"] = model
 
