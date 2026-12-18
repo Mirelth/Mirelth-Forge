@@ -89,6 +89,7 @@ harbor run `
 | `expected_version` | 读 `FORGE_EXPECTED_VERSION`（默认空） | 版本强校验：容器 `forge --version` 必须匹配该版本（空值仅校验语义格式） |
 | `expected_commit` | 读 `FORGE_EXPECTED_COMMIT`（默认空） | 提交强校验：本地上传二进制的内嵌 `vcs.revision` 必须匹配该 commit/短 SHA；L1/L2 入口默认校验为仓库 HEAD |
 | `allow_dirty_binary` | 读 `FORGE_ALLOW_DIRTY_BINARY`（默认 `false`） | 是否允许 `vcs.modified=true` 的脏构建二进制；默认拒绝，仅用于显式对照实验 |
+| `verify` | 空（读 `FORGE_VERIFY`，未设置则不注入） | 独立上下文 Verifier Pass：`off` / `auto` / `always`；显式传入优先于宿主机 `FORGE_VERIFY`，并通过容器环境变量 `FORGE_VERIFY` 注入。留空时容器内沿用 Forge 默认 `auto`（仅在有实际文件修改且工具调用 ≥5 次时触发）；非法值会直接报 `ValueError` |
 
 评测入口（`scripts/eval_l1_errorset.py` / `scripts/eval_l2_release.py`）在真正调用 Harbor 前会执行版本/提交门禁：校验二进制内嵌 `vcs.revision` 与仓库 HEAD 一致、拒绝脏构建，并在宿主机可执行时校验 `forge --version` 格式与 `--expect-version`。可用 `--forge-bin` / `FORGE_LINUX_BIN` 指定二进制，`--expect-version` / `FORGE_EXPECTED_VERSION` 与 `--expect-commit` / `FORGE_EXPECTED_COMMIT` 覆盖期望值，`--allow-dirty-binary` 或 `FORGE_ALLOW_DIRTY_BINARY=1` 显式放行脏构建（`--no-allow-dirty-binary` 可覆盖环境变量）。
 
@@ -121,7 +122,7 @@ python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge 
 
 | 层级 | 脚本 | 触发时机 | 内容 | 目标 |
 | --- | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（25+33）、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval` 约 66.5s（发版前使用） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（25+34）、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval` 约 66.5s（发版前使用） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 每次优化引擎/工具/Prompt | 从 v1.0.0 基线提取 27 道非 PASS 错题，按类别轮询采样或显式任务运行 Harbor，结束后自动聚类 | 15–30 分钟；`--list` 查看题目，`--select 12 --dry-run --model openai/x` 预览命令 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md` | 4–5 小时；产出发版 Pass@1 |
 

@@ -328,6 +328,68 @@ class ForgeAgentUnitTests(unittest.TestCase):
             default_env = agent.build_container_env(host_env={})
             self.assertNotIn("FORGE_SHELL_PERSIST", default_env)
 
+    def test_verify_default_env_forwarding_and_validation(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FORGE_VERIFY", None)
+
+                default_agent = ForgeAgent(logs_dir=Path(tmp))
+                self.assertIsNone(default_agent._verify)
+                self.assertNotIn(
+                    "FORGE_VERIFY", default_agent.build_container_env(host_env={})
+                )
+
+                for mode in ("off", "auto", "always"):
+                    agent = ForgeAgent(logs_dir=Path(tmp), verify=mode)
+                    env = agent.build_container_env(host_env={})
+                    self.assertEqual(env["FORGE_VERIFY"], mode)
+
+                normalized = ForgeAgent(logs_dir=Path(tmp), verify=" ALWAYS ")
+                self.assertEqual(normalized._verify, "always")
+                self.assertEqual(
+                    normalized.build_container_env(host_env={})["FORGE_VERIFY"],
+                    "always",
+                )
+
+                forwarded = ForgeAgent(logs_dir=Path(tmp))
+                env = forwarded.build_container_env(
+                    host_env={"FORGE_VERIFY": "off"}
+                )
+                self.assertEqual(env["FORGE_VERIFY"], "off")
+
+                override = ForgeAgent(logs_dir=Path(tmp), verify="always")
+                env = override.build_container_env(
+                    host_env={"FORGE_VERIFY": "off"}
+                )
+                self.assertEqual(env["FORGE_VERIFY"], "always")
+
+                self.assertIsNone(ForgeAgent(logs_dir=Path(tmp), verify="")._verify)
+                self.assertNotIn(
+                    "FORGE_VERIFY",
+                    forwarded.build_container_env(host_env={"FORGE_VERIFY": ""}),
+                )
+
+                with self.assertRaises(ValueError):
+                    ForgeAgent(logs_dir=Path(tmp), verify="bogus")
+                with self.assertRaises(ValueError):
+                    ForgeAgent(logs_dir=Path(tmp)).build_container_env(
+                        host_env={"FORGE_VERIFY": "sometimes"}
+                    )
+
+            with mock.patch.dict(os.environ, {"FORGE_VERIFY": "off"}):
+                self.assertEqual(
+                    ForgeAgent(logs_dir=Path(tmp)).build_container_env(
+                        host_env={}
+                    )["FORGE_VERIFY"],
+                    "off",
+                )
+            with mock.patch.dict(os.environ, {"FORGE_VERIFY": "bogus"}):
+                with self.assertRaises(ValueError):
+                    ForgeAgent(logs_dir=Path(tmp))
+
     def test_allow_dirty_binary_defaults_to_env_and_explicit_kwarg_overrides(self):
         import os
         from unittest import mock
