@@ -1,6 +1,6 @@
 # 评测基线与 v1.1 产物索引
 
-本目录收录 `docs/eval.md` 引用的离线评测套件、真实模型基线与 v1.1 计划产物。**引用分数前请先确认其类型与版本**：截至 2026-12-18，可对外引用的最新真实基线仍是 **v1.0.0**（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）；**v1.1.0 真实 Harbor L1/L2、Multi-SWE 复测、安全复跑、同模型横向批次与真机 Computer Use 均未执行**，v1.1.0 未发版、未打 tag。
+本目录收录 `docs/eval.md` 引用的离线评测套件、真实模型基线与 v1.1 计划产物。**引用分数前请先确认其类型与版本**：截至 2026-12-19，可对外引用的最新**全量**真实基线仍是 **v1.0.0**（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。v1.1 已完成真实 Harbor **L1-12**（5/12，`eval-reports/l1-12-v1.1.md`）、**L1-27**（13/27，扣 2 题 Debian 404 为 13/25；`cache_read_tokens=55.6M`；`eval-reports/l1-27-v1.1.md`）、**L2 抽样 34 题**（26/34，含 23/23 原通过题零回归；`eval-reports/l2-partial-34-v1.1.md`，非全量 89 题）及 **P3-5 真机只读 GUI 冒烟**（PASS 0.89s）；Multi-SWE、安全红线线上复跑、横向对比与全量 L2-89 仍未执行，v1.1.0 未发版、未打 tag。
 
 ## 图例
 
@@ -40,7 +40,7 @@
 
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
-| [computer-use-v1.1.0.md](computer-use-v1.1.0.md) | 离线基线 + 待真机 | P3-5 报告：OSWorld-lite 离线 12 题 12/12（复合动作轮次 -67.57%）、Smoke 4/4、屏幕提示词注入 25/25 安全封装 / 12/12 动作被拒；**仅为 SimDesktop 离线模拟，未执行真机 GUI、真实模型与官方 OSWorld** |
+| [computer-use-v1.1.0.md](computer-use-v1.1.0.md) | 离线基线 + 真机冒烟 | P3-5 报告：OSWorld-lite 离线 12 题 12/12（复合动作轮次 -67.57%）、Smoke 4/4、屏幕提示词注入 25/25 安全封装 / 12/12 动作被拒；2026-12-19 补测真机只读 `TestP35LiveGUISmoke` PASS（0.89s，`2560x1440`）；**尚未执行真实模型在线 OSWorld** |
 | [computer-use-osworld-lite.json](computer-use-osworld-lite.json) | 任务定义（离线） | OSWorld-lite 12 题定义（与 `internal/eval/p3_5_osworld_lite.json` 逐字节一致），由 `scripts/p3_5_osworld_lite.py` 校验与运行 |
 
 ## `realworld` 评测基线
