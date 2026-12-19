@@ -279,42 +279,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 	}()
 
-	// Keyboard reader goroutine
-	go func() {
-		buf := make([]byte, 4096)
-		var leftover []byte
-		for {
-			n, rerr := os.Stdin.Read(buf)
-			if n > 0 {
-				combined := append(leftover, buf[:n]...)
-				if text, partial, isPaste := detectPasteBurst(combined, leftover); isPaste {
-					// Terminals without bracketed-paste support deliver a paste as
-					// one raw burst. Insert it verbatim so pasted newlines cannot
-					// submit the prompt or fire shortcuts; an incomplete trailing
-					// UTF-8 rune is carried into the next read.
-					select {
-					case msgCh <- keyBatchMsg{events: []KeyEvent{{Kind: KeyPaste, Text: text}}}:
-					case <-loopCtx.Done():
-						return
-					}
-					leftover = partial
-				} else {
-					evs, rem := ParseKeys(combined)
-					leftover = rem
-					if len(evs) > 0 {
-						select {
-						case msgCh <- keyBatchMsg{events: evs}:
-						case <-loopCtx.Done():
-							return
-						}
-					}
-				}
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
+	// Keyboard reader goroutine (ReadConsoleInputW on Windows, VT stream elsewhere)
+	go startInputReader(loopCtx, inFD, msgCh)
 
 	// Terminal resize watcher
 	go WatchResize(loopCtx, outFD, func(nw, nh int) {
