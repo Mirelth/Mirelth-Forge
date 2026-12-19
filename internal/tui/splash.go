@@ -32,6 +32,9 @@ func detectColorLevel() colorLevel {
 	if strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
 		return colorNone
 	}
+	if strings.TrimSpace(os.Getenv("WT_SESSION")) != "" {
+		return colorTrue
+	}
 	ct := strings.ToLower(strings.TrimSpace(os.Getenv("COLORTERM")))
 	if ct == "truecolor" || ct == "24bit" {
 		return colorTrue
