@@ -198,6 +198,50 @@ func handleKeyEvent(
 				case "skills":
 					m.Input.Set(fmt.Sprintf(i18n.T("请使用 %s 技能："), sel.ID))
 					m.StatusNote = fmt.Sprintf(i18n.T("✓ 已选用技能 %s（补充需求后按 Enter 发送，或直接回车执行）"), sel.ID)
+				case "provider":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/provider "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "tools":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/tools "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "language":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/language "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "theme":
+					handleTUICommand("/theme "+sel.ID, "/theme", []string{"/theme", sel.ID}, m, eng)
+					refreshBanner()
+				case "statusline":
+					handleTUICommand("/statusline "+sel.ID, "/statusline", []string{"/statusline", sel.ID}, m, eng)
+					refreshBanner()
+				case "agents":
+					if strings.HasPrefix(sel.ID, "preset:") {
+						name := strings.TrimPrefix(sel.ID, "preset:")
+						if out, _ := runtime.ExecuteSlash(ctx, eng, "/agent "+name, &m.PendingImages); out != "" {
+							m.AppendEntry(RoleNotice, "", out)
+						}
+						syncModeFromEngine(m, eng)
+						refreshBanner()
+					} else if strings.HasPrefix(sel.ID, "role:") {
+						name := strings.TrimPrefix(sel.ID, "role:")
+						m.Input.Set(fmt.Sprintf(i18n.T("请派发 %s 子代理："), name))
+						m.StatusNote = fmt.Sprintf(i18n.T("✓ 已选用子代理角色 %s（补充任务后按 Enter 发送）"), name)
+					}
+				case "checkpoints":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/undo "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					hydrateFromTree(eng, m)
+					refreshBanner()
+				case "tasks":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks output "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
 				case "resume":
 					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
 					if err != nil {
@@ -219,7 +263,7 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if (m.Picker.Kind == "model" || m.Picker.Kind == "skills") && len(m.Picker.Filter) > 0 {
+			if (m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents") && len(m.Picker.Filter) > 0 {
 				rs := []rune(m.Picker.Filter)
 				m.Picker.Filter = string(rs[:len(rs)-1])
 				filterModelPicker(m.Picker)
@@ -247,9 +291,17 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" {
+			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" {
 				m.Picker.Filter += string(k.Rune)
 				filterModelPicker(m.Picker)
+				return false
+			}
+			if m.Picker.Kind == "tasks" && (k.Rune == 'k' || k.Rune == 'K') && len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks kill "+sel.ID, &m.PendingImages); out != "" {
+					m.AppendEntry(RoleNotice, "", out)
+				}
+				m.Picker = buildTasksPicker(eng)
 				return false
 			}
 			if m.Picker.Kind == "worktree" {
@@ -504,9 +556,53 @@ func handleKeyEvent(
 				toggleMouseCapture(m)
 				return false
 			}
-			if firstCmd == "/model" && len(fields) == 1 {
+			if (firstCmd == "/model" || firstCmd == "/models") && len(fields) == 1 {
 				m.Picker = buildModelPicker(eng.Cfg)
 				return false
+			}
+			if firstCmd == "/checkout" && len(fields) == 1 && eng.Tree != nil && eng.Tree.NodeCount() > 0 {
+				m.Picker = buildTreePicker(eng.Tree)
+				return false
+			}
+			if firstCmd == "/provider" && len(fields) == 1 {
+				m.Picker = buildProviderPicker(eng.Cfg)
+				return false
+			}
+			if firstCmd == "/tools" && len(fields) == 1 {
+				if config.NormalizeToolProfile(eng.Cfg.ToolProfile) == config.ToolProfileMinimal {
+					m.StatusNote = i18n.T("当前为 minimal 精简模式（仅 6 个核心工具），无需切换延迟加载")
+					return false
+				}
+				m.Picker = buildToolsPicker(eng.Cfg)
+				return false
+			}
+			if firstCmd == "/language" && len(fields) == 1 {
+				m.Picker = buildLanguagePicker()
+				return false
+			}
+			if firstCmd == "/theme" && len(fields) == 1 {
+				m.Picker = buildThemePicker(m)
+				return false
+			}
+			if firstCmd == "/statusline" && len(fields) == 1 {
+				m.Picker = buildStatuslinePicker(m)
+				return false
+			}
+			if (firstCmd == "/agents" || firstCmd == "/agent") && len(fields) == 1 {
+				m.Picker = buildAgentsPicker(eng)
+				return false
+			}
+			if firstCmd == "/checkpoints" && len(fields) == 1 {
+				if p := buildCheckpointsPicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
+			if firstCmd == "/tasks" && len(fields) == 1 {
+				if p := buildTasksPicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
 			}
 			if firstCmd == "/thinking" && len(fields) == 1 {
 				m.Picker = buildThinkingPicker(eng.Cfg)
@@ -631,7 +727,10 @@ func handleKeyEvent(
 
 func isInstantPickerCommand(cmd string) bool {
 	switch strings.ToLower(cmd) {
-	case "/thinking", "/skills", "/model", "/context", "/resume", "/tree", "/worktree":
+	case "/thinking", "/skills", "/model", "/models", "/context",
+		"/resume", "/tree", "/checkout", "/worktree",
+		"/provider", "/tools", "/language", "/theme", "/statusline",
+		"/agents", "/agent", "/checkpoints", "/tasks":
 		return true
 	}
 	return false

@@ -1019,3 +1019,129 @@ func TestThinkingAndSkillsPickers(t *testing.T) {
 		t.Fatalf("expected status note mentioning demo-skill, got %q", m.StatusNote)
 	}
 }
+
+func TestAllInteractiveSlashPickers(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		PromptAgent:    config.AgentDefault,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+		DeferTools:     true,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	m.Mode = eng.Cfg.Mode
+	m.BaseApproval = eng.Cfg.Approval
+	var turnCancel context.CancelFunc
+	refreshComp := func() {
+		kind, items := ComputeCompletions(cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+	sendKey := func(k KeyEvent) {
+		handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+	}
+	openCmd := func(cmd, wantKind string) {
+		m.Input.Set(cmd)
+		sendKey(KeyEvent{Kind: KeyEnter})
+		if m.Picker == nil || m.Picker.Kind != wantKind {
+			t.Fatalf("%s expected picker %q, got %+v", cmd, wantKind, m.Picker)
+		}
+	}
+
+	// /provider opens filterable picker and switches provider on Enter
+	openCmd("/provider", "provider")
+	for _, r := range "openai" {
+		sendKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	if len(m.Picker.Items) == 0 || m.Picker.Items[0].ID != "openai" {
+		t.Fatalf("expected openai filtered in provider picker, got %+v", m.Picker.Items)
+	}
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker != nil {
+		t.Fatal("expected provider picker closed")
+	}
+
+	// /tools opens picker and switches defer -> full
+	openCmd("/tools", "tools")
+	sendKey(KeyEvent{Kind: KeyDown})
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if eng.Cfg.DeferTools {
+		t.Fatal("expected DeferTools=false after picking full")
+	}
+
+	// /language opens picker (pre-selected on current)
+	openCmd("/language", "language")
+	sendKey(KeyEvent{Kind: KeyEsc})
+
+	// /theme switches color -> mono
+	openCmd("/theme", "theme")
+	sendKey(KeyEvent{Kind: KeyDown})
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if !m.Mono {
+		t.Fatal("expected Mono=true after selecting mono theme")
+	}
+
+	// /statusline switches full -> compact
+	openCmd("/statusline", "statusline")
+	sendKey(KeyEvent{Kind: KeyDown})
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if !m.CompactStatus {
+		t.Fatal("expected CompactStatus=true after selecting compact")
+	}
+
+	// /agents: switch preset (explore -> Plan mode) and select subagent role (pre-fill prompt)
+	openCmd("/agents", "agents")
+	for _, r := range "explore" {
+		sendKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	if len(m.Picker.Items) == 0 || !strings.HasPrefix(m.Picker.Items[0].ID, "preset:explore") {
+		t.Fatalf("expected preset:explore in agents picker, got %+v", m.Picker.Items)
+	}
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if eng.Cfg.PromptAgent != config.AgentExplore || m.Mode != config.ModePlan {
+		t.Fatalf("expected explore preset + Plan mode, got agent=%s mode=%s", eng.Cfg.PromptAgent, m.Mode)
+	}
+
+	openCmd("/agent", "agents")
+	for _, r := range "reviewer" {
+		sendKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	if len(m.Picker.Items) == 0 || !strings.HasPrefix(m.Picker.Items[0].ID, "role:reviewer") {
+		t.Fatalf("expected role:reviewer in agents picker, got %+v", m.Picker.Items)
+	}
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if !strings.Contains(m.Input.Text(), "reviewer") {
+		t.Fatalf("expected reviewer pre-filled in input, got %q", m.Input.Text())
+	}
+
+	// /models opens model picker; /context opens context picker and applies 64k
+	m.Input.Set("")
+	openCmd("/models", "model")
+	sendKey(KeyEvent{Kind: KeyEsc})
+
+	openCmd("/context", "context")
+	m.Picker.Idx = 1 // 64k
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if eng.Cfg.ContextLength != 64000 {
+		t.Fatalf("expected ContextLength=64000, got %d", eng.Cfg.ContextLength)
+	}
+
+	// /checkout opens tree picker when session has nodes
+	eng.Tree.Append("user", "hello", "", 0)
+	openCmd("/checkout", "tree")
+	sendKey(KeyEvent{Kind: KeyEsc})
+}

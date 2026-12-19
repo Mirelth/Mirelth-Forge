@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -556,8 +558,217 @@ func buildContextPicker(cfg config.Config) *PickerState {
 	return p
 }
 
+func buildProviderPicker(cfg config.Config) *PickerState {
+	p := &PickerState{
+		Kind:  "provider",
+		Title: fmt.Sprintf(i18n.T("选择模型服务商（当前: %s）"), cfg.Provider),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 切换 · Esc 关闭"),
+	}
+	for i, name := range config.ProviderOrder {
+		detail := ""
+		if name == cfg.Provider {
+			detail = i18n.T("当前")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: name, Label: name, Detail: detail})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func buildToolsPicker(cfg config.Config) *PickerState {
+	cur := "full"
+	if cfg.DeferTools {
+		cur = "defer"
+	}
+	opts := []struct {
+		id     string
+		label  string
+		detail string
+	}{
+		{"defer", "defer", i18n.T("延迟加载：仅核心 12 工具，按需 tool_search")},
+		{"full", "full", i18n.T("展开全部工具")},
+	}
+	p := &PickerState{
+		Kind:  "tools",
+		Title: fmt.Sprintf(i18n.T("选择工具加载模式（当前: %s）"), cur),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, o := range opts {
+		detail := o.detail
+		if o.id == cur {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: o.id, Label: o.label, Detail: detail})
+	}
+	return p
+}
+
+func buildLanguagePicker() *PickerState {
+	cur := string(i18n.Current())
+	opts := []struct {
+		id     string
+		detail string
+	}{
+		{"zh", i18n.T("简体中文")},
+		{"en", i18n.T("English")},
+		{"auto", i18n.T("跟随系统语言")},
+	}
+	p := &PickerState{
+		Kind:  "language",
+		Title: fmt.Sprintf(i18n.T("选择界面语言（当前: %s）"), cur),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, o := range opts {
+		detail := o.detail
+		if o.id == cur {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: o.id, Label: o.id, Detail: detail})
+	}
+	return p
+}
+
+func buildThemePicker(m *Model) *PickerState {
+	cur := "color"
+	if m != nil && m.Mono {
+		cur = "mono"
+	}
+	opts := []struct {
+		id     string
+		detail string
+	}{
+		{"color", i18n.T("彩色 TrueColor 主题")},
+		{"mono", i18n.T("单色无 ANSI 主题")},
+	}
+	p := &PickerState{
+		Kind:  "theme",
+		Title: fmt.Sprintf(i18n.T("选择主题（当前: %s）"), cur),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, o := range opts {
+		detail := o.detail
+		if o.id == cur {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: o.id, Label: o.id, Detail: detail})
+	}
+	return p
+}
+
+func buildStatuslinePicker(m *Model) *PickerState {
+	cur := "full"
+	if m != nil && m.CompactStatus {
+		cur = "compact"
+	}
+	opts := []struct {
+		id     string
+		detail string
+	}{
+		{"full", i18n.T("完整状态栏：含费用与思考强度")},
+		{"compact", i18n.T("紧凑状态栏")},
+	}
+	p := &PickerState{
+		Kind:  "statusline",
+		Title: fmt.Sprintf(i18n.T("选择状态栏密度（当前: %s）"), cur),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, o := range opts {
+		detail := o.detail
+		if o.id == cur {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: o.id, Label: o.id, Detail: detail})
+	}
+	return p
+}
+
+func buildAgentsPicker(eng *runtime.Engine) *PickerState {
+	p := &PickerState{
+		Kind:  "agents",
+		Title: fmt.Sprintf(i18n.T("选择 Agent 预设或子代理角色（当前预设: %s）"), eng.Cfg.PromptAgent),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 切换/选用 · Esc 关闭"),
+	}
+	for i, preset := range config.AgentPresets {
+		detail := i18n.T("顶层 Agent 预设")
+		if preset == eng.Cfg.PromptAgent {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     "preset:" + preset,
+			Label:  preset + " [preset]",
+			Detail: detail,
+		})
+	}
+	for _, r := range team.ListRoles(eng.Cfg.Cwd, eng.Cfg.DataDir) {
+		mode := i18n.T("可写")
+		if r.ReadOnly {
+			mode = i18n.T("只读")
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     "role:" + r.Name,
+			Label:  fmt.Sprintf("%s [%s|%s]", r.Name, r.Source, mode),
+			Detail: r.Description,
+		})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func buildCheckpointsPicker(eng *runtime.Engine) *PickerState {
+	if eng == nil || eng.Snapshots == nil {
+		return nil
+	}
+	list := eng.Snapshots.List()
+	if len(list) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "checkpoints",
+		Title: fmt.Sprintf(i18n.T("选择快照检查点回滚（共 %d 个）"), len(list)),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 回滚 · Esc 关闭"),
+	}
+	for i := len(list) - 1; i >= 0; i-- {
+		snap := list[i]
+		p.Items = append(p.Items, PickerItem{
+			ID:     strconv.Itoa(snap.ID),
+			Label:  fmt.Sprintf("#%d %s", snap.ID, time.UnixMilli(snap.CreatedAt).Format("01-02 15:04:05")),
+			Detail: snap.Label,
+		})
+	}
+	return p
+}
+
+func buildTasksPicker(eng *runtime.Engine) *PickerState {
+	if eng == nil || eng.Tasks == nil {
+		return nil
+	}
+	list := eng.Tasks.List()
+	if len(list) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "tasks",
+		Title: fmt.Sprintf(i18n.T("后台任务（共 %d 个）"), len(list)),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 查看日志 · k 终止 · Esc 关闭"),
+	}
+	for _, t := range list {
+		p.Items = append(p.Items, PickerItem{
+			ID:     t.ID,
+			Label:  fmt.Sprintf("%s [%s]", t.ID, t.Status),
+			Detail: t.Command,
+		})
+	}
+	return p
+}
+
 func filterModelPicker(p *PickerState) {
-	if p == nil || (p.Kind != "model" && p.Kind != "skills") {
+	if p == nil || (p.Kind != "model" && p.Kind != "skills" && p.Kind != "provider" && p.Kind != "agents") {
 		return
 	}
 	needle := strings.ToLower(strings.TrimSpace(p.Filter))

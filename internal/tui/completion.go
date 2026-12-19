@@ -19,6 +19,7 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/team", Label: "/team <目标|board|apply|steer>", Detail: "启动蚁群多子代理协作、查看看板、合回改动或注入纠偏（别名 /colony、/ants）"},
 	{Insert: "/worktree", Label: "/worktree [list|create|switch|cleanup]", Detail: "Worktree 管理面板：列表、创建、切换、清理（退出时询问保留或删除）"},
 	{Insert: "/agents", Label: "/agents", Detail: "列出内置与 .forge/agents/*.md 自定义子代理角色"},
+	{Insert: "/agent", Label: "/agent [预设]", Detail: "切换顶层 Agent 预设（default / explore / worker / verifier）"},
 	{Insert: "/tools", Label: "/tools [defer|full]", Detail: "查看或切换延迟加载工具（Ctrl+F 快捷切换）"},
 	{Insert: "/debate", Label: "/debate <议题>", Detail: "启动 Synth v8.0 多代理正反辩论架构方案"},
 	{Insert: "/setup", Label: "/setup", Detail: "打开环境引导向导（API Key / 地址 / 上下文长度 / 思考强度）"},
