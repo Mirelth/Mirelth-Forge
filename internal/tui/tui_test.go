@@ -667,3 +667,170 @@ func TestSlashCompletionSearchNavigationAndConfirm(t *testing.T) {
 		t.Fatalf("expected aligned detail column, got col1=%d (%q) col2=%d (%q)", col1, plain1, col2, plain2)
 	}
 }
+
+func TestAllKeybindingsParseAndDispatch(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	refreshComp := func() {
+		kind, items := ComputeCompletions(cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+	sendRaw := func(raw string) bool {
+		evs, rem := ParseKeys([]byte(raw))
+		if len(rem) != 0 || len(evs) == 0 {
+			t.Fatalf("ParseKeys(%q) got evs=%+v rem=%q", raw, evs, rem)
+		}
+		quit := false
+		for _, k := range evs {
+			if handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner) {
+				quit = true
+			}
+		}
+		return quit
+	}
+
+	// ? opens shortcut cheat-sheet when input is empty
+	sendRaw("?")
+	if len(m.Entries) == 0 || !strings.Contains(m.Entries[len(m.Entries)-1].Body, "Ctrl+F") {
+		t.Fatalf("expected '?' to append shortcut cheat-sheet, got %+v", m.Entries)
+	}
+
+	// Ctrl+G opens setup wizard, Esc closes it
+	sendRaw("\x07")
+	if m.Setup == nil {
+		t.Fatal("expected Ctrl+G to open setup wizard")
+	}
+	sendRaw("\x1b")
+	if m.Setup != nil {
+		t.Fatal("expected Esc to close setup wizard")
+	}
+
+	// Ctrl+F toggles DeferTools
+	origDefer := eng.Cfg.DeferTools
+	sendRaw("\x06")
+	if eng.Cfg.DeferTools == origDefer {
+		t.Fatal("expected Ctrl+F to toggle DeferTools")
+	}
+	sendRaw("\x06")
+	if eng.Cfg.DeferTools != origDefer {
+		t.Fatal("expected second Ctrl+F to restore DeferTools")
+	}
+
+	// Ctrl+P and Shift+Tab toggle Plan/Build
+	sendRaw("\x10")
+	if m.Mode != config.ModePlan {
+		t.Fatalf("expected Ctrl+P to enter Plan mode, got %s", m.Mode)
+	}
+	sendRaw("\x1b[Z")
+	if m.Mode != config.ModeBuild {
+		t.Fatalf("expected Shift+Tab to return to Build mode, got %s", m.Mode)
+	}
+
+	// Ctrl+T toggles thoughts; Ctrl+O toggles tool outputs
+	sendRaw("\x14")
+	if !m.ShowThoughts {
+		t.Fatal("expected Ctrl+T to enable ShowThoughts")
+	}
+	sendRaw("\x0f")
+	if !m.ShowToolOutput {
+		t.Fatal("expected Ctrl+O to enable ShowToolOutput")
+	}
+
+	// Ctrl+L clears transcript
+	sendRaw("\x0c")
+	if len(m.Entries) != 0 {
+		t.Fatalf("expected Ctrl+L to clear transcript, got %d entries", len(m.Entries))
+	}
+
+	// Alt+M toggles mouse capture
+	origMouse := m.MouseCapture
+	sendRaw("\x1bm")
+	if m.MouseCapture == origMouse {
+		t.Fatal("expected Alt+M to toggle MouseCapture")
+	}
+
+	// PgUp / PgDn scroll transcript offset
+	sendRaw("\x1b[5~")
+	if m.ScrollOffset != 5 {
+		t.Fatalf("expected PgUp ScrollOffset=5, got %d", m.ScrollOffset)
+	}
+	sendRaw("\x1b[6~")
+	if m.ScrollOffset != 0 {
+		t.Fatalf("expected PgDn ScrollOffset=0, got %d", m.ScrollOffset)
+	}
+
+	// Shift+Enter (CSI u) and Alt+Enter insert newlines
+	sendRaw("a")
+	sendRaw("\x1b[13;2u")
+	sendRaw("b")
+	sendRaw("\x1b\r")
+	sendRaw("c")
+	if got := m.Input.Text(); got != "a\nb\nc" {
+		t.Fatalf("expected multiline input 'a\\nb\\nc', got %q", got)
+	}
+
+	// Line editing: Ctrl+A, Ctrl+K, Ctrl+E, Ctrl+W, Ctrl+U
+	m.Input.Set("one two three")
+	sendRaw("\x01") // Ctrl+A -> start
+	if m.Input.Cursor() != 0 {
+		t.Fatalf("expected Ctrl+A cursor=0, got %d", m.Input.Cursor())
+	}
+	sendRaw("\x05") // Ctrl+E -> end
+	if m.Input.Cursor() != m.Input.Len() {
+		t.Fatalf("expected Ctrl+E cursor at end, got %d", m.Input.Cursor())
+	}
+	sendRaw("\x17") // Ctrl+W -> delete "three"
+	if got := m.Input.Text(); got != "one two " {
+		t.Fatalf("expected Ctrl+W -> 'one two ', got %q", got)
+	}
+	sendRaw("\x01") // start
+	sendRaw("\x0b") // Ctrl+K -> kill to end
+	if got := m.Input.Text(); got != "" {
+		t.Fatalf("expected Ctrl+K -> empty, got %q", got)
+	}
+	m.Input.Set("hello world")
+	sendRaw("\x15") // Ctrl+U -> kill to start
+	if got := m.Input.Text(); got != "" {
+		t.Fatalf("expected Ctrl+U -> empty, got %q", got)
+	}
+
+	// Ctrl+C clears non-empty input, then requires double press on empty input to quit
+	m.Input.Set("draft")
+	if sendRaw("\x03") {
+		t.Fatal("Ctrl+C on non-empty input must not quit")
+	}
+	if m.Input.Text() != "" {
+		t.Fatalf("expected Ctrl+C to clear draft, got %q", m.Input.Text())
+	}
+	m.LastCtrlC = m.LastCtrlC.Add(-2_000_000_000)
+	if sendRaw("\x03") {
+		t.Fatal("first Ctrl+C on empty input must not quit")
+	}
+	if !sendRaw("\x03") {
+		t.Fatal("second Ctrl+C on empty input must quit")
+	}
+
+	// Ctrl+D quits on empty input
+	if !sendRaw("\x04") {
+		t.Fatal("Ctrl+D on empty input must quit")
+	}
+}

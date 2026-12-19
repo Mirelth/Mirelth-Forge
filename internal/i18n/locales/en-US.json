@@ -40,7 +40,7 @@
   "\u001b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\u001b[0m": "\u001b[90m└─ ↑/↓ select · Enter accept · Esc close\u001b[0m",
   "\u001b[90m✓ 已建快照 #%d（/undo %d 可回滚文件与对话）\u001b[0m\n": "\u001b[90m✓ Snapshot #%d created (/undo %d rolls back files and chat)\u001b[0m\n",
   " \u001b[35m🖼 待发送图片 (%d):\u001b[0m %s": " \u001b[35m🖼 Pending images (%d):\u001b[0m %s",
-  " \u001b[38;2;120;128;145m? 快捷键 · /setup 配置环境 · Tab 补全\u001b[0m": " \u001b[38;2;120;128;145m? shortcuts · /setup configure · Tab complete\u001b[0m",
+  " \u001b[38;2;120;128;145m? 快捷键 · /setup · Tab 补全\u001b[0m": " \u001b[38;2;120;128;145m? shortcuts · /setup · Tab complete\u001b[0m",
   " \u001b[38;2;255;162;54m⟳ 实时输出 %d 行\u001b[0m": " \u001b[38;2;255;162;54m⟳ live output · %d lines\u001b[0m",
   " \u001b[38;2;255;162;54m配置向导中\u001b[0m \u001b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\u001b[0m": " \u001b[38;2;255;162;54mSetup wizard\u001b[0m \u001b[90m(↑/↓ select · ←/→ cycle · Enter save · Esc cancel)\u001b[0m",
   " \u001b[38;2;255;180;70m⏳ 已排队 %d 条追问\u001b[0m \u001b[90m(本轮结束后自动发送；下一条: %s)\u001b[0m": " \u001b[38;2;255;180;70m⏳ %d follow-ups queued\u001b[0m \u001b[90m(sent after this turn; next: %s)\u001b[0m",

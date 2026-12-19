@@ -112,7 +112,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	bottomLines = append(bottomLines, rule)
 
 	// Bottom status bar (left shortcuts / streaming spinner; right mode · model · thinking · ctx)
-	leftStatus := i18n.T(" \x1b[38;2;120;128;145m? 快捷键 · /setup 配置环境 · Tab 补全\x1b[0m")
+	leftStatus := i18n.T(" \x1b[38;2;120;128;145m? 快捷键 · /setup · Tab 补全\x1b[0m")
 	if m.StatusNote != "" {
 		leftStatus = fmt.Sprintf(" \x1b[38;2;92;156;255m%s\x1b[0m", m.StatusNote)
 	}
@@ -237,7 +237,24 @@ func joinLeftRight(left, right string, width int) string {
 		if availLeft == 0 {
 			return TruncateVisual(right, width)
 		}
-		tLeft := TruncateVisual(left, availLeft)
+		tLeft := ""
+		if strings.Contains(left, " · ") {
+			hasReset := strings.HasSuffix(left, "\x1b[0m")
+			parts := strings.Split(left, " · ")
+			for k := len(parts) - 1; k >= 1; k-- {
+				cand := strings.Join(parts[:k], " · ")
+				if hasReset && !strings.HasSuffix(cand, "\x1b[0m") {
+					cand += "\x1b[0m"
+				}
+				if DisplayWidth(StripANSI(cand)) <= availLeft {
+					tLeft = cand
+					break
+				}
+			}
+		}
+		if tLeft == "" {
+			tLeft = TruncateVisual(left, availLeft)
+		}
 		pad := max(1, width-DisplayWidth(StripANSI(tLeft))-rw)
 		return tLeft + strings.Repeat(" ", pad) + right
 	}

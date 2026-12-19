@@ -179,3 +179,33 @@ func TestRenderNarrowTerminalStaysWithinWidth(t *testing.T) {
 		t.Fatalf("cursor out of bounds on narrow terminal: row=%d col=%d", row, col)
 	}
 }
+
+func TestStatusBarDropsHintSegmentsCleanly(t *testing.T) {
+	m := NewModel(100, 24)
+	meta := statusTestMeta()
+	meta.Model = "deepseek-v4.1-flash-1017"
+	meta.ContextLength = 1000000
+	meta.ContextTokens = 1000
+
+	frame, _, _ := Render(m, meta)
+	lines := strings.Split(frame, "\r\n")
+	footer := StripANSI(lines[len(lines)-1])
+	label := "sb:" + security.SandboxStatusLabel()
+	if !strings.Contains(footer, label) {
+		t.Fatalf("footer must keep sandbox badge %q:\n%q", label, footer)
+	}
+	if strings.Contains(footer, "/setup 配") || strings.Contains(footer, "Tab 补\x1b") {
+		t.Fatalf("footer must not chop hint text mid-phrase:\n%q", footer)
+	}
+	// Segment-based drop directly tested at tight widths where full hint overflows.
+	left := " \x1b[38;2;120;128;145m? 快捷键 · /setup · Tab 补全\x1b[0m"
+	right := "sb:appcontainer (shell: jobobject-only) · build · deepseek-v4.1-flash-1017 · medium · 1k/1M (0%) "
+	tightW := DisplayWidth(right) + 20 // availLeft = 19: fits "? 快捷键 · /setup" (18), not full (28)
+	got := StripANSI(joinLeftRight(left, right, tightW))
+	if !strings.HasPrefix(got, " ? 快捷键 · /setup  ") {
+		t.Fatalf("expected clean drop to '? 快捷键 · /setup', got %q", got)
+	}
+	if !strings.Contains(got, right) {
+		t.Fatalf("expected right badge preserved, got %q", got)
+	}
+}
