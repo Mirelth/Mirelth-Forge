@@ -15,6 +15,7 @@ type CompletionItem struct {
 
 var SlashCatalog = []CompletionItem{
 	{Insert: "/colony", Label: "/colony <目标|board|apply|steer>", Detail: "启动蚁群多子代理协作、查看看板、合回改动或注入纠偏（别名 /ants、/team）"},
+	{Insert: "/ants", Label: "/ants <目标|board|apply>", Detail: "Colony 蚁群命令别名（同 /colony）"},
 	{Insert: "/team", Label: "/team <目标|board|apply|steer>", Detail: "启动蚁群多子代理协作、查看看板、合回改动或注入纠偏（别名 /colony、/ants）"},
 	{Insert: "/worktree", Label: "/worktree [list|create|switch|cleanup]", Detail: "Worktree 管理面板：列表、创建、切换、清理（退出时询问保留或删除）"},
 	{Insert: "/agents", Label: "/agents", Detail: "列出内置与 .forge/agents/*.md 自定义子代理角色"},
@@ -83,25 +84,47 @@ func ComputeCompletionsWithExtras(cwd string, ed *InputEditor, extraSlash []Comp
 	}
 	if prefix, ok := ed.ActiveSlashPrefix(); ok {
 		low := strings.ToLower(prefix)
+		query := strings.TrimPrefix(low, "/")
 		seen := map[string]bool{}
+		all := make([]CompletionItem, 0, len(SlashCatalog)+len(extraSlash))
 		for _, item := range SlashCatalog {
-			if strings.HasPrefix(strings.ToLower(item.Insert), low) {
-				seen[strings.ToLower(item.Insert)] = true
-				item.Label = i18n.T(item.Label)
-				item.Detail = i18n.T(item.Detail)
-				items = append(items, item)
+			key := strings.ToLower(item.Insert)
+			if seen[key] {
+				continue
 			}
+			seen[key] = true
+			item.Label = i18n.T(item.Label)
+			item.Detail = i18n.T(item.Detail)
+			all = append(all, item)
 		}
 		for _, item := range extraSlash {
 			key := strings.ToLower(item.Insert)
-			if !seen[key] && strings.HasPrefix(key, low) {
+			if !seen[key] {
 				seen[key] = true
-				items = append(items, item)
+				all = append(all, item)
 			}
 		}
-		if len(items) > 8 {
-			items = items[:8]
+		if query == "" {
+			return "slash", all
 		}
+		var tier1, tier2, tier3 []CompletionItem
+		for _, item := range all {
+			insLow := strings.ToLower(item.Insert)
+			labelLow := strings.ToLower(item.Label)
+			detailLow := strings.ToLower(item.Detail)
+			switch {
+			case strings.HasPrefix(insLow, low):
+				tier1 = append(tier1, item)
+			case strings.Contains(insLow, query) || strings.Contains(labelLow, query):
+				tier2 = append(tier2, item)
+			case strings.Contains(detailLow, query):
+				tier3 = append(tier3, item)
+			}
+		}
+		items = make([]CompletionItem, 0, len(tier1)+len(tier2)+len(tier3))
+		items = append(items, tier1...)
+		items = append(items, tier2...)
+		items = append(items, tier3...)
 		return "slash", items
 	}
 	if query, _, _, ok := ed.ActiveAtToken(); ok && cwd != "" {

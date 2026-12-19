@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -526,5 +527,143 @@ func TestEntryRenderCacheHitAndInvalidation(t *testing.T) {
 	_, _, _ = Render(m, meta)
 	if m.Entries[0].cachedW != 98 {
 		t.Fatalf("expected cache width updated to 98, got %d", m.Entries[0].cachedW)
+	}
+}
+
+func TestSlashCompletionSearchNavigationAndConfirm(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	refreshComp := func() {
+		kind, items := ComputeCompletions(cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+	sendKey := func(k KeyEvent) {
+		handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+	}
+	containsInsert := func(items []CompletionItem, want string) bool {
+		for _, it := range items {
+			if it.Insert == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Prefix filtering: /th -> /thinking and /theme (not /colony)
+	m.Input.Set("/th")
+	refreshComp()
+	if !m.CompOpen || !containsInsert(m.CompItems, "/thinking") || !containsInsert(m.CompItems, "/theme") {
+		t.Fatalf("expected /thinking and /theme for /th, got %#v", m.CompItems)
+	}
+	if containsInsert(m.CompItems, "/colony") {
+		t.Fatalf("did not expect /colony for /th, got %#v", m.CompItems)
+	}
+
+	// 2. Substring & Chinese description search
+	m.Input.Set("/ants")
+	refreshComp()
+	if !containsInsert(m.CompItems, "/ants") || !containsInsert(m.CompItems, "/colony") {
+		t.Fatalf("expected /ants and /colony for /ants, got %#v", m.CompItems)
+	}
+	m.Input.Set("/trust")
+	refreshComp()
+	for _, want := range []string{"/mcp-trust", "/hooks-trust", "/wasm-trust"} {
+		if !containsInsert(m.CompItems, want) {
+			t.Fatalf("expected %s for /trust, got %#v", want, m.CompItems)
+		}
+	}
+	m.Input.Set("/蚁群")
+	refreshComp()
+	if !containsInsert(m.CompItems, "/colony") {
+		t.Fatalf("expected /colony for Chinese query /蚁群, got %#v", m.CompItems)
+	}
+
+	// 3. Full catalog & sliding-window navigation via Up/Down/Left/Right
+	m.Input.Set("/")
+	refreshComp()
+	total := len(m.CompItems)
+	if total <= 8 {
+		t.Fatalf("expected all slash commands (>8) for '/', got %d", total)
+	}
+	for i := 0; i < 10; i++ {
+		sendKey(KeyEvent{Kind: KeyDown})
+	}
+	if m.CompIdx != 10 {
+		t.Fatalf("expected CompIdx=10 after 10 KeyDown, got %d", m.CompIdx)
+	}
+	sendKey(KeyEvent{Kind: KeyRight})
+	if m.CompIdx != 11 {
+		t.Fatalf("expected CompIdx=11 after KeyRight, got %d", m.CompIdx)
+	}
+	scrolled := strings.Join(renderCompletionPopup(m, 100), "\n")
+	if !strings.Contains(StripANSI(scrolled), fmt.Sprintf("12/%d", total)) {
+		t.Fatalf("expected header position 12/%d, got:\n%s", total, StripANSI(scrolled))
+	}
+	if !strings.Contains(StripANSI(scrolled), m.CompItems[11].Insert) {
+		t.Fatalf("expected scrolled window to include selected item %s, got:\n%s", m.CompItems[11].Insert, StripANSI(scrolled))
+	}
+	sendKey(KeyEvent{Kind: KeyUp})
+	sendKey(KeyEvent{Kind: KeyLeft})
+	if m.CompIdx != 9 {
+		t.Fatalf("expected CompIdx=9 after KeyUp+KeyLeft, got %d", m.CompIdx)
+	}
+
+	// 4. Single Enter executes zero-arg /help immediately; arg-taking /thinking fills without executing
+	m.Entries = nil
+	m.Input.Set("/hel")
+	refreshComp()
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if len(m.Entries) == 0 {
+		t.Fatal("expected single Enter on zero-arg /help completion to execute immediately")
+	}
+	if m.Input.Text() != "" {
+		t.Fatalf("expected input cleared after /help execution, got %q", m.Input.Text())
+	}
+
+	entriesBefore := len(m.Entries)
+	m.Input.Set("/thinkin")
+	refreshComp()
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Input.Text() != "/thinking " {
+		t.Fatalf("expected arg-taking /thinking completion to fill input, got %q", m.Input.Text())
+	}
+	if len(m.Entries) != entriesBefore {
+		t.Fatal("expected arg-taking /thinking completion not to execute on first Enter")
+	}
+
+	// 5. CJK/ASCII column alignment in rendered popup
+	m.SetCompletions("slash", []CompletionItem{
+		{Insert: "/help", Label: "/help", Detail: "帮助信息"},
+		{Insert: "/thinking", Label: "/thinking <级别>", Detail: "切换思考强度"},
+	})
+	rows := renderCompletionPopup(m, 90)
+	if len(rows) != 3 {
+		t.Fatalf("expected header + 2 rows, got %d", len(rows))
+	}
+	plain1 := StripANSI(rows[1])
+	plain2 := StripANSI(rows[2])
+	col1 := DisplayWidth(plain1[:strings.Index(plain1, "帮助信息")])
+	col2 := DisplayWidth(plain2[:strings.Index(plain2, "切换思考强度")])
+	if col1 != col2 {
+		t.Fatalf("expected aligned detail column, got col1=%d (%q) col2=%d (%q)", col1, plain1, col2, plain2)
 	}
 }

@@ -357,10 +357,10 @@ func handleKeyEvent(
 	// 3. Completion popup navigation
 	if m.CompOpen {
 		switch k.Kind {
-		case KeyUp:
+		case KeyUp, KeyLeft:
 			m.CycleCompletion(-1)
 			return false
-		case KeyDown:
+		case KeyDown, KeyRight:
 			m.CycleCompletion(1)
 			return false
 		case KeyTab:
@@ -374,8 +374,15 @@ func handleKeyEvent(
 			m.CycleCompletion(-1)
 			return false
 		case KeyEnter:
+			var selected CompletionItem
+			kind := m.CompKind
+			if m.CompIdx >= 0 && m.CompIdx < len(m.CompItems) {
+				selected = m.CompItems[m.CompIdx]
+			}
 			m.AcceptCompletion()
-			return false
+			if kind != "slash" || selected.Label != selected.Insert {
+				return false
+			}
 		case KeyRune:
 			if k.Rune == ' ' {
 				m.AcceptCompletion()
@@ -549,8 +556,10 @@ func handleKeyEvent(
 		refreshComp()
 	case KeyLeft:
 		m.Input.MoveLeft()
+		refreshComp()
 	case KeyRight:
 		m.Input.MoveRight()
+		refreshComp()
 	case KeyHome, KeyCtrlA:
 		m.Input.MoveLineHome()
 	case KeyEnd, KeyCtrlE:

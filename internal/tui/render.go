@@ -463,10 +463,23 @@ func renderPickerModal(p *PickerState, w int) []string {
 
 func renderCompletionPopup(m *Model, w int) []string {
 	var out []string
-	header := i18n.T("\x1b[90m┌─ 自动补全（↑/↓ 选择 · Tab 切换 · Enter/Space 确认 · Esc 关闭）\x1b[0m")
+	total := len(m.CompItems)
+	header := fmt.Sprintf(i18n.T("\x1b[90m┌─ 自动补全 %d/%d（↑/↓/←/→ 选择 · Tab 填充 · Enter 确认 · Esc 关闭）\x1b[0m"), m.CompIdx+1, total)
 	out = append(out, TruncateVisual(header, w))
-	maxItems := min(len(m.CompItems), 8)
-	for i := 0; i < maxItems; i++ {
+	const maxVisible = 8
+	start := 0
+	if total > maxVisible {
+		start = m.CompIdx - maxVisible/2
+		if start < 0 {
+			start = 0
+		}
+		if start+maxVisible > total {
+			start = total - maxVisible
+		}
+	}
+	end := min(total, start+maxVisible)
+	labelW := min(30, max(18, w/3))
+	for i := start; i < end; i++ {
 		it := m.CompItems[i]
 		marker := "  "
 		styleStart, styleEnd := "\x1b[37m", "\x1b[0m"
@@ -474,8 +487,9 @@ func renderCompletionPopup(m *Model, w int) []string {
 			marker = "\x1b[38;2;92;156;255m▸ \x1b[0m"
 			styleStart, styleEnd = "\x1b[1;38;2;92;156;255m", "\x1b[0m"
 		}
-		line := fmt.Sprintf("\x1b[90m│ \x1b[0m%s%s%-22s%s \x1b[90m%s\x1b[0m",
-			marker, styleStart, it.Label, styleEnd, it.Detail)
+		pad := strings.Repeat(" ", max(1, labelW-DisplayWidth(it.Label)))
+		line := fmt.Sprintf("\x1b[90m│ \x1b[0m%s%s%s%s%s\x1b[90m%s\x1b[0m",
+			marker, styleStart, it.Label, styleEnd, pad, it.Detail)
 		out = append(out, TruncateVisual(line, w))
 	}
 	return out
