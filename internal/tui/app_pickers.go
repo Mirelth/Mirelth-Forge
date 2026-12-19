@@ -477,14 +477,94 @@ func buildModelPicker(cfg config.Config) *PickerState {
 	return p
 }
 
+func buildThinkingPicker(cfg config.Config) *PickerState {
+	cur := cfg.ThinkingEffort
+	if cur == "" {
+		cur = config.ThinkingMedium
+	}
+	levels := []struct {
+		id     config.ThinkingEffort
+		detail string
+	}{
+		{config.ThinkingOff, i18n.T("关闭（最快直接输出）")},
+		{config.ThinkingLow, i18n.T("轻度思考（简明推理）")},
+		{config.ThinkingMedium, i18n.T("均衡（推荐日常编程）")},
+		{config.ThinkingHigh, i18n.T("深度思考（复杂架构与排错）")},
+	}
+	p := &PickerState{
+		Kind:  "thinking",
+		Title: fmt.Sprintf(i18n.T("选择思考强度（当前: %s）"), cur),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, lv := range levels {
+		detail := lv.detail
+		if lv.id == cur {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: string(lv.id), Label: string(lv.id), Detail: detail})
+	}
+	return p
+}
+
+func buildSkillsPicker(eng *runtime.Engine) *PickerState {
+	skills := tools.LoadSkills(eng.Cfg.Cwd, eng.Cfg.DataDir)
+	if len(skills) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "skills",
+		Title: fmt.Sprintf(i18n.T("选择 Agent Skill（共 %d 个）"), len(skills)),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 使用 · Esc 关闭"),
+	}
+	for _, s := range skills {
+		p.Items = append(p.Items, PickerItem{
+			ID:     s.Name,
+			Label:  fmt.Sprintf("%s [%s]", s.Name, s.Source),
+			Detail: s.Description,
+		})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func buildContextPicker(cfg config.Config) *PickerState {
+	presets := []struct {
+		id  string
+		tok int
+	}{
+		{"32k", 32000},
+		{"64k", 64000},
+		{"128k", 128000},
+		{"200k", 200000},
+		{"1M", 1000000},
+	}
+	cur := cfg.ContextLength
+	p := &PickerState{
+		Kind:  "context",
+		Title: fmt.Sprintf(i18n.T("选择上下文长度（当前: %s）"), config.FormatContextLength(cur)),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 应用 · Esc 关闭"),
+	}
+	for i, pr := range presets {
+		detail := fmt.Sprintf("%d tokens", pr.tok)
+		if cur > 0 && (cur == pr.tok || (pr.id == "1M" && cur >= 1000000) || (pr.id == "128k" && cur == 131072) || (pr.id == "64k" && cur == 65536) || (pr.id == "32k" && cur == 32768)) {
+			detail += i18n.T(" (当前)")
+			p.Idx = i
+		}
+		p.Items = append(p.Items, PickerItem{ID: pr.id, Label: pr.id, Detail: detail})
+	}
+	return p
+}
+
 func filterModelPicker(p *PickerState) {
-	if p == nil || p.Kind != "model" {
+	if p == nil || (p.Kind != "model" && p.Kind != "skills") {
 		return
 	}
 	needle := strings.ToLower(strings.TrimSpace(p.Filter))
 	p.Items = p.All[:0:0]
 	for _, it := range p.All {
 		if needle == "" || strings.Contains(strings.ToLower(it.ID), needle) ||
+			strings.Contains(strings.ToLower(it.Label), needle) ||
 			strings.Contains(strings.ToLower(it.Detail), needle) {
 			p.Items = append(p.Items, it)
 		}

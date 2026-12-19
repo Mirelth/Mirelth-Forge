@@ -184,6 +184,20 @@ func handleKeyEvent(
 						m.AppendEntry(RoleNotice, "", out)
 					}
 					refreshBanner()
+				case "thinking":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/thinking "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					m.StatusNote = fmt.Sprintf(i18n.T("已切换思考强度为 %s"), sel.ID)
+					refreshBanner()
+				case "context":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/context "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "skills":
+					m.Input.Set(fmt.Sprintf(i18n.T("请使用 %s 技能："), sel.ID))
+					m.StatusNote = fmt.Sprintf(i18n.T("✓ 已选用技能 %s（补充需求后按 Enter 发送，或直接回车执行）"), sel.ID)
 				case "resume":
 					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
 					if err != nil {
@@ -205,7 +219,7 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if m.Picker.Kind == "model" && len(m.Picker.Filter) > 0 {
+			if (m.Picker.Kind == "model" || m.Picker.Kind == "skills") && len(m.Picker.Filter) > 0 {
 				rs := []rune(m.Picker.Filter)
 				m.Picker.Filter = string(rs[:len(rs)-1])
 				filterModelPicker(m.Picker)
@@ -233,7 +247,7 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if m.Picker.Kind == "model" {
+			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" {
 				m.Picker.Filter += string(k.Rune)
 				filterModelPicker(m.Picker)
 				return false
@@ -390,7 +404,7 @@ func handleKeyEvent(
 				selected = m.CompItems[m.CompIdx]
 			}
 			m.AcceptCompletion()
-			if kind != "slash" || selected.Label != selected.Insert {
+			if kind != "slash" || (selected.Label != selected.Insert && !isInstantPickerCommand(selected.Insert)) {
 				return false
 			}
 		case KeyRune:
@@ -493,6 +507,20 @@ func handleKeyEvent(
 			if firstCmd == "/model" && len(fields) == 1 {
 				m.Picker = buildModelPicker(eng.Cfg)
 				return false
+			}
+			if firstCmd == "/thinking" && len(fields) == 1 {
+				m.Picker = buildThinkingPicker(eng.Cfg)
+				return false
+			}
+			if firstCmd == "/context" && len(fields) == 1 {
+				m.Picker = buildContextPicker(eng.Cfg)
+				return false
+			}
+			if firstCmd == "/skills" && len(fields) == 1 {
+				if p := buildSkillsPicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
 			}
 			if (firstCmd == "/resume" || firstCmd == "/sessions") && len(fields) == 1 {
 				if p := buildResumePicker(eng); p != nil {
@@ -597,6 +625,14 @@ func handleKeyEvent(
 			m.Input.HistoryNext()
 		}
 		m.CloseCompletions()
+	}
+	return false
+}
+
+func isInstantPickerCommand(cmd string) bool {
+	switch strings.ToLower(cmd) {
+	case "/thinking", "/skills", "/model", "/context", "/resume", "/tree", "/worktree":
+		return true
 	}
 	return false
 }

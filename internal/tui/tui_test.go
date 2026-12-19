@@ -639,15 +639,24 @@ func TestSlashCompletionSearchNavigationAndConfirm(t *testing.T) {
 		t.Fatalf("expected input cleared after /help execution, got %q", m.Input.Text())
 	}
 
-	entriesBefore := len(m.Entries)
+	// /thinking opens picker immediately on single Enter; arg-taking /debate fills without executing
 	m.Input.Set("/thinkin")
 	refreshComp()
 	sendKey(KeyEvent{Kind: KeyEnter})
-	if m.Input.Text() != "/thinking " {
-		t.Fatalf("expected arg-taking /thinking completion to fill input, got %q", m.Input.Text())
+	if m.Picker == nil || m.Picker.Kind != "thinking" {
+		t.Fatalf("expected /thinking completion Enter to open thinking picker, got %+v", m.Picker)
+	}
+	sendKey(KeyEvent{Kind: KeyEsc})
+
+	entriesBefore := len(m.Entries)
+	m.Input.Set("/debat")
+	refreshComp()
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Input.Text() != "/debate " {
+		t.Fatalf("expected arg-taking /debate completion to fill input, got %q", m.Input.Text())
 	}
 	if len(m.Entries) != entriesBefore {
-		t.Fatal("expected arg-taking /thinking completion not to execute on first Enter")
+		t.Fatal("expected arg-taking /debate completion not to execute on first Enter")
 	}
 
 	// 5. CJK/ASCII column alignment in rendered popup
@@ -925,5 +934,88 @@ func TestFourModeCycleAndFirstTimeAutoConfirm(t *testing.T) {
 	sendKey(KeyEvent{Kind: KeyShiftTab}) // Auto directly
 	if m.Picker != nil || m.Mode != config.ModeAuto || eng.Guard.Policy.Mode() != config.ApprovalNever {
 		t.Fatalf("second entry into Auto should skip modal, picker=%+v mode=%s approval=%s", m.Picker, m.Mode, eng.Guard.Policy.Mode())
+	}
+}
+
+func TestThinkingAndSkillsPickers(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	skillDir := filepath.Join(cwd, ".forge", "skills", "demo-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+	skillContent := "---\nname: demo-skill\ndescription: Custom alpha workflow for testing\n---\nFollow demo steps.\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	refreshComp := func() {
+		kind, items := ComputeCompletions(cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+	sendKey := func(k KeyEvent) {
+		handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+	}
+
+	// /thinking opens picker pre-selected on medium; Down + Enter applies high
+	m.Input.Set("/thinkin")
+	refreshComp()
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker == nil || m.Picker.Kind != "thinking" {
+		t.Fatalf("expected thinking picker, got %+v", m.Picker)
+	}
+	if got := m.Picker.Items[m.Picker.Idx].ID; got != string(config.ThinkingMedium) {
+		t.Fatalf("expected medium pre-selected, got %q", got)
+	}
+	sendKey(KeyEvent{Kind: KeyDown})
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if eng.Cfg.ThinkingEffort != config.ThinkingHigh {
+		t.Fatalf("expected ThinkingHigh after Down+Enter, got %s", eng.Cfg.ThinkingEffort)
+	}
+	if !strings.Contains(m.StatusNote, "high") {
+		t.Fatalf("expected status note to mention high, got %q", m.StatusNote)
+	}
+
+	// /skills opens picker, filters by typing, Enter pre-fills prompt
+	m.Input.Set("/skills")
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker == nil || m.Picker.Kind != "skills" {
+		t.Fatalf("expected skills picker, got %+v", m.Picker)
+	}
+	for _, r := range "alpha" {
+		sendKey(KeyEvent{Kind: KeyRune, Rune: r})
+	}
+	if len(m.Picker.Items) != 1 || m.Picker.Items[0].ID != "demo-skill" {
+		t.Fatalf("expected demo-skill after filtering 'alpha', got %+v", m.Picker.Items)
+	}
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker != nil {
+		t.Fatal("expected skills picker closed after Enter")
+	}
+	if m.Input.Text() != "请使用 demo-skill 技能：" {
+		t.Fatalf("expected prefilled skill prompt, got %q", m.Input.Text())
+	}
+	if !strings.Contains(m.StatusNote, "demo-skill") {
+		t.Fatalf("expected status note mentioning demo-skill, got %q", m.StatusNote)
 	}
 }
