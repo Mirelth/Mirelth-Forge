@@ -67,6 +67,8 @@ func streamIdleTimeout() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+const maxStreamRetryAfter = 60 * time.Second
+
 func retryableStatus(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusTooManyRequests,
@@ -236,7 +238,7 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error), b
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 		lastErr = httpErr
-		if !retryableStatus(resp.StatusCode) || !budget.remaining() {
+		if !retryableStatus(resp.StatusCode) || permanentStreamErrorText(httpErr.Body) || httpErr.RetryAfter > maxStreamRetryAfter || !budget.remaining() {
 			return nil, httpErr
 		}
 		wait := httpErr.RetryAfter
@@ -417,6 +419,8 @@ func permanentStreamErrorText(msg string) bool {
 		"request_too_large", "context_length", "context length", "maximum context",
 		"too many tokens", "invalid api key", "invalid x-api-key", "api key not valid", "x-api-key",
 		"insufficient_quota", "insufficient quota", "billing",
+		"weekly_credit_limit", "monthly_credit_limit", "daily_credit_limit",
+		"used 100% of your", "credit balance is too low", "exceeded your current quota",
 		"content_policy", "content policy", "safety",
 	} {
 		if strings.Contains(lower, marker) {
@@ -442,6 +446,9 @@ func streamErrorFallbackAllowed(err error) bool {
 	}
 	var httpErr *streamHTTPError
 	if errors.As(err, &httpErr) {
+		if permanentStreamErrorText(httpErr.Body) || httpErr.RetryAfter > maxStreamRetryAfter {
+			return false
+		}
 		return retryableStatus(httpErr.Status)
 	}
 	return !permanentStreamErrorText(err.Error())

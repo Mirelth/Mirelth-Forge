@@ -88,6 +88,53 @@ func TestStreamRetries429ThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestStreamFailsFastOnQuota429AndLongRetryAfter(t *testing.T) {
+	cases := []struct {
+		name       string
+		retryAfter string
+		body       string
+	}{
+		{
+			name: "weekly_credit_limit",
+			body: `{"error":{"type":"rate_limit_error","message":"You've used 100% of your 7-day allowance (weekly_credit_limit)"}}`,
+		},
+		{
+			name:       "long_retry_after",
+			retryAfter: "279108",
+			body:       `{"error":{"message":"slow down"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FORGE_STREAM_TOOLS", "")
+			t.Setenv("FORGE_STREAM_RETRIES", "3")
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			_, err := doStreamRequest(context.Background(), func() (*http.Request, error) {
+				return http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, nil)
+			}, newStreamBudget(3))
+			if err == nil {
+				t.Fatal("expected HTTP 429 error")
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("attempts = %d, want 1 (fail fast without retry/sleep)", attempts.Load())
+			}
+			if streamErrorFallbackAllowed(err) {
+				t.Fatalf("expected non-streaming fallback disallowed for %v", err)
+			}
+		})
+	}
+}
+
 func TestStreamRetryExhaustedReturnsError(t *testing.T) {
 	t.Setenv("FORGE_STREAM_TOOLS", "")
 	t.Setenv("FORGE_STREAM_RETRIES", "2")
