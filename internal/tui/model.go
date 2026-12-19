@@ -135,6 +135,8 @@ type Model struct {
 	Mono          bool
 	CompactStatus bool
 	MouseCapture  bool
+	AutoConfirmed bool
+	BaseApproval  config.ApprovalMode
 	StatusNote    string
 	LastCtrlC     time.Time
 }

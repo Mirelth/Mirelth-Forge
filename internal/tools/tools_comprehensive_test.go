@@ -453,6 +453,11 @@ func TestSpawnAgentApprovalAndWorktreeBashGating(t *testing.T) {
 	if !resPlanResume.IsError || !strings.Contains(resPlanResume.Content, "Plan") {
 		t.Fatalf("expected Plan mode to block resume_id=coder-1, got %+v", resPlanResume)
 	}
+	guard.Cfg.Mode = config.ModeAsk
+	resAskResume := mustExec(t, exec, "spawn_agent", map[string]any{"task": "continue edit", "resume_id": "coder-1"})
+	if !resAskResume.IsError || !strings.Contains(resAskResume.Content, "Ask") {
+		t.Fatalf("expected Ask mode to block resume_id=coder-1, got %+v", resAskResume)
+	}
 	guard.Cfg.Mode = config.ModeBuild
 
 	// 4. Stale-read guard blocks overwriting externally modified file

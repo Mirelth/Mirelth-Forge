@@ -172,8 +172,8 @@ func BuildSystemPrompt(cfg config.Config) string {
 	}, "\n")
 
 	modeName := "build"
-	if cfg.Mode == config.ModePlan {
-		modeName = "plan"
+	if cfg.Mode.IsValid() {
+		modeName = string(cfg.Mode)
 	}
 	parts := []string{basePrompt}
 	if f := promptFragment("modes", modeName, "build"); f != "" {

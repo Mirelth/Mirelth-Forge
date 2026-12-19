@@ -100,6 +100,8 @@ func acpModesPayload(mode config.Mode) map[string]any {
 		"availableModes": []map[string]any{
 			{"id": string(config.ModeBuild), "name": "Build", "description": "Full read/write & tool execution with snapshots"},
 			{"id": string(config.ModePlan), "name": "Plan", "description": "Read-only analysis and planning mode"},
+			{"id": string(config.ModeAsk), "name": "Ask", "description": "Read-only Q&A mode"},
+			{"id": string(config.ModeAuto), "name": "Auto", "description": "Autonomous read/write mode with auto-approved tools and snapshots"},
 		},
 	}
 }
@@ -367,11 +369,27 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				ModeID    string `json:"modeId"`
 			}
 			_ = json.Unmarshal(frame.Params, &p)
-			if p.ModeID != string(config.ModeBuild) && p.ModeID != string(config.ModePlan) {
+			if !config.Mode(p.ModeID).IsValid() {
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32602, Message: "invalid modeId"}})
 				continue
 			}
+			prevMode := eng.Cfg.Mode
 			eng.Cfg.Mode = config.Mode(p.ModeID)
+			if eng.Cfg.Mode == config.ModeAuto {
+				if eng.Guard != nil && eng.Guard.Policy != nil {
+					eng.Guard.Policy.SetMode(config.ApprovalNever)
+					eng.Cfg.Approval = eng.Guard.Policy.Mode()
+				} else {
+					eng.Cfg.Approval = config.ApprovalNever
+				}
+			} else if prevMode == config.ModeAuto {
+				if eng.Guard != nil && eng.Guard.Policy != nil {
+					eng.Guard.Policy.SetMode(config.ApprovalWrites)
+					eng.Cfg.Approval = eng.Guard.Policy.Mode()
+				} else {
+					eng.Cfg.Approval = config.ApprovalWrites
+				}
+			}
 			_ = eng.RebuildAgent()
 			sid := eng.Tree.ID
 			if p.SessionID != "" {

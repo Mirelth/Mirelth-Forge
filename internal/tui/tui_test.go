@@ -326,14 +326,14 @@ func TestHandleKeyEventInteractiveFlows(t *testing.T) {
 	}
 	refreshBanner := func() {}
 
-	// 1. Ctrl+P / Shift+Tab toggle Plan/Build, Ctrl+T toggles thinking, Alt+M toggles mouse
+	// 1. Ctrl+P / Shift+Tab cycle Build -> Plan -> Ask, Ctrl+T toggles thinking, Ctrl+F toggles DeferTools
 	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlP}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
 	if eng.Cfg.Mode != config.ModePlan {
 		t.Fatalf("expected Plan mode after Ctrl+P, got %s", eng.Cfg.Mode)
 	}
 	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyShiftTab}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
-	if eng.Cfg.Mode != config.ModeBuild {
-		t.Fatalf("expected Build mode after Shift+Tab, got %s", eng.Cfg.Mode)
+	if eng.Cfg.Mode != config.ModeAsk {
+		t.Fatalf("expected Ask mode after Shift+Tab from Plan, got %s", eng.Cfg.Mode)
 	}
 	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlT}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
 	if !m.ShowThoughts {
@@ -735,14 +735,14 @@ func TestAllKeybindingsParseAndDispatch(t *testing.T) {
 		t.Fatal("expected second Ctrl+F to restore DeferTools")
 	}
 
-	// Ctrl+P and Shift+Tab toggle Plan/Build
+	// Ctrl+P and Shift+Tab cycle Build -> Plan -> Ask
 	sendRaw("\x10")
 	if m.Mode != config.ModePlan {
 		t.Fatalf("expected Ctrl+P to enter Plan mode, got %s", m.Mode)
 	}
 	sendRaw("\x1b[Z")
-	if m.Mode != config.ModeBuild {
-		t.Fatalf("expected Shift+Tab to return to Build mode, got %s", m.Mode)
+	if m.Mode != config.ModeAsk {
+		t.Fatalf("expected Shift+Tab from Plan to enter Ask mode, got %s", m.Mode)
 	}
 
 	// Ctrl+T toggles thoughts; Ctrl+O toggles tool outputs
@@ -832,5 +832,98 @@ func TestAllKeybindingsParseAndDispatch(t *testing.T) {
 	// Ctrl+D quits on empty input
 	if !sendRaw("\x04") {
 		t.Fatal("Ctrl+D on empty input must quit")
+	}
+}
+
+func TestFourModeCycleAndFirstTimeAutoConfirm(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	m.Mode = eng.Cfg.Mode
+	m.BaseApproval = eng.Cfg.Approval
+	var turnCancel context.CancelFunc
+	refreshComp := func() {}
+	refreshBanner := func() {}
+	sendKey := func(k KeyEvent) {
+		handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+	}
+
+	// Build -> Plan -> Ask -> Auto (first-time confirmation modal)
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Mode != config.ModePlan {
+		t.Fatalf("expected Plan, got %s", m.Mode)
+	}
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Mode != config.ModeAsk {
+		t.Fatalf("expected Ask, got %s", m.Mode)
+	}
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Picker == nil || m.Picker.Kind != "auto_confirm" {
+		t.Fatalf("expected auto_confirm picker, got %+v", m.Picker)
+	}
+	if m.Mode != config.ModeAsk || m.AutoConfirmed {
+		t.Fatalf("must stay in Ask before confirmation, mode=%s confirmed=%v", m.Mode, m.AutoConfirmed)
+	}
+
+	// Cancel with Esc -> stays Ask, still unconfirmed
+	sendKey(KeyEvent{Kind: KeyEsc})
+	if m.Picker != nil || m.Mode != config.ModeAsk || m.AutoConfirmed {
+		t.Fatalf("Esc cancel failed: picker=%+v mode=%s confirmed=%v", m.Picker, m.Mode, m.AutoConfirmed)
+	}
+
+	// Trigger again via /auto and choose Cancel option -> stays Ask, still unconfirmed
+	m.Input.Set("/auto")
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker == nil || m.Picker.Kind != "auto_confirm" {
+		t.Fatalf("expected /auto to open auto_confirm picker, got %+v", m.Picker)
+	}
+	sendKey(KeyEvent{Kind: KeyDown})
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Picker != nil || m.Mode != config.ModeAsk || m.AutoConfirmed {
+		t.Fatalf("Cancel option failed: picker=%+v mode=%s confirmed=%v", m.Picker, m.Mode, m.AutoConfirmed)
+	}
+
+	// Trigger via Shift+Tab and confirm -> Auto + ApprovalNever + AutoConfirmed
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Picker == nil || m.Picker.Kind != "auto_confirm" {
+		t.Fatal("expected auto_confirm picker before confirm")
+	}
+	sendKey(KeyEvent{Kind: KeyEnter})
+	if m.Mode != config.ModeAuto || !m.AutoConfirmed {
+		t.Fatalf("expected ModeAuto + AutoConfirmed, got mode=%s confirmed=%v", m.Mode, m.AutoConfirmed)
+	}
+	if eng.Guard.Policy.Mode() != config.ApprovalNever {
+		t.Fatalf("expected ApprovalNever in Auto mode, got %s", eng.Guard.Policy.Mode())
+	}
+
+	// Auto -> Build restores ApprovalWrites
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Mode != config.ModeBuild || eng.Guard.Policy.Mode() != config.ApprovalWrites {
+		t.Fatalf("expected Build + ApprovalWrites, got mode=%s approval=%s", m.Mode, eng.Guard.Policy.Mode())
+	}
+
+	// Second time entering Auto skips confirmation modal
+	sendKey(KeyEvent{Kind: KeyShiftTab}) // Plan
+	sendKey(KeyEvent{Kind: KeyShiftTab}) // Ask
+	sendKey(KeyEvent{Kind: KeyShiftTab}) // Auto directly
+	if m.Picker != nil || m.Mode != config.ModeAuto || eng.Guard.Policy.Mode() != config.ApprovalNever {
+		t.Fatalf("second entry into Auto should skip modal, picker=%+v mode=%s approval=%s", m.Picker, m.Mode, eng.Guard.Policy.Mode())
 	}
 }

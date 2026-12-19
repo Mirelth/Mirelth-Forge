@@ -119,6 +119,9 @@ func handleKeyEvent(
 				resolveAskUser(m, pending, tools.AskUserResponse{SelectedIndex: -1}, err)
 				return false
 			}
+			if m.Picker.Kind == "auto_confirm" {
+				m.StatusNote = i18n.T("已取消切换到 Auto 模式")
+			}
 			m.Picker = nil
 		case KeyUp:
 			if m.Picker.Kind == "ask_user" {
@@ -149,6 +152,13 @@ func handleKeyEvent(
 				filter := m.Picker.Filter
 				m.Picker = nil
 				switch kind {
+				case "auto_confirm":
+					if sel.ID == "confirm" {
+						m.AutoConfirmed = true
+						applyMode(eng, m, config.ModeAuto)
+					} else {
+						m.StatusNote = i18n.T("已取消切换到 Auto 模式")
+					}
 				case "worktree":
 					if handleWorktreeSelection(ctx, eng, m, sel.ID, filter) {
 						return true
@@ -532,7 +542,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""

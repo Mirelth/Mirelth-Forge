@@ -18,8 +18,10 @@ import (
 
 const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /plan                       切换到 Plan（只读规划）模式
+  /ask                        切换到 Ask（纯问答只读）模式
   /agent <预设>               切换顶层 Agent 预设（default / explore / worker / verifier）
   /build                      切换到 Build（可读写执行）模式
+  /auto                       切换到 Auto（全自动免审批）模式
   /tree                       查看非线性会话分支树
   /fork <分支> [节点id]        从当前或指定节点分叉新分支
   /checkout <分支|节点>        切换活跃对话分支/节点

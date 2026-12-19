@@ -173,13 +173,51 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 			fmt.Fprintf(&sc.out, "\n  /%-14s [%s] %s", c.Name, c.Source, c.Description)
 		}
 	case "plan":
+		if sc.eng.Cfg.Mode == config.ModeAuto {
+			if sc.eng.Guard != nil && sc.eng.Guard.Policy != nil {
+				sc.eng.Guard.Policy.SetMode(config.ApprovalWrites)
+				sc.eng.Cfg.Approval = sc.eng.Guard.Policy.Mode()
+			} else {
+				sc.eng.Cfg.Approval = config.ApprovalWrites
+			}
+		}
 		sc.eng.Cfg.Mode = config.ModePlan
 		_ = sc.eng.RebuildAgent()
 		sc.out.WriteString(i18n.T("已切换到 Plan 模式（只读分析与规划，拦截写操作）。"))
+	case "ask":
+		if sc.eng.Cfg.Mode == config.ModeAuto {
+			if sc.eng.Guard != nil && sc.eng.Guard.Policy != nil {
+				sc.eng.Guard.Policy.SetMode(config.ApprovalWrites)
+				sc.eng.Cfg.Approval = sc.eng.Guard.Policy.Mode()
+			} else {
+				sc.eng.Cfg.Approval = config.ApprovalWrites
+			}
+		}
+		sc.eng.Cfg.Mode = config.ModeAsk
+		_ = sc.eng.RebuildAgent()
+		sc.out.WriteString(i18n.T("已切换到 Ask 模式（纯问答只读，拦截写操作）。"))
 	case "build":
+		if sc.eng.Cfg.Mode == config.ModeAuto {
+			if sc.eng.Guard != nil && sc.eng.Guard.Policy != nil {
+				sc.eng.Guard.Policy.SetMode(config.ApprovalWrites)
+				sc.eng.Cfg.Approval = sc.eng.Guard.Policy.Mode()
+			} else {
+				sc.eng.Cfg.Approval = config.ApprovalWrites
+			}
+		}
 		sc.eng.Cfg.Mode = config.ModeBuild
 		_ = sc.eng.RebuildAgent()
 		sc.out.WriteString(i18n.T("已切换到 Build 模式（允许读写与命令执行）。"))
+	case "auto":
+		sc.eng.Cfg.Mode = config.ModeAuto
+		if sc.eng.Guard != nil && sc.eng.Guard.Policy != nil {
+			sc.eng.Guard.Policy.SetMode(config.ApprovalNever)
+			sc.eng.Cfg.Approval = sc.eng.Guard.Policy.Mode()
+		} else {
+			sc.eng.Cfg.Approval = config.ApprovalNever
+		}
+		_ = sc.eng.RebuildAgent()
+		sc.out.WriteString(i18n.T("已切换到 Auto 模式（自动放行写操作与命令，保留快照与安全黑名单）。"))
 	case "goal":
 		if len(sc.args) == 0 {
 			if g := sc.eng.Guard.Goal(); g != "" {

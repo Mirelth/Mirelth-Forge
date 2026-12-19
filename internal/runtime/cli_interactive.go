@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
@@ -39,7 +38,7 @@ func CanRunIdleTurn(eng *Engine, lastTurnOK bool, pendingImages int) bool {
 	if eng == nil || !lastTurnOK || pendingImages > 0 {
 		return false
 	}
-	return eng.Cfg.Mode != config.ModePlan
+	return !eng.Cfg.Mode.IsReadOnly()
 }
 
 // FormatIdleNotifications renders a notification block for plain CLI output:

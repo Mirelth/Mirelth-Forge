@@ -147,6 +147,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 	}
 	m.Mode = eng.Cfg.Mode
+	m.BaseApproval = eng.Cfg.Approval
+	if m.BaseApproval == "" {
+		m.BaseApproval = config.ApprovalWrites
+	}
+	if eng.Cfg.Mode == config.ModeAuto {
+		m.AutoConfirmed = true
+		m.BaseApproval = config.ApprovalWrites
+	}
 	m.Mono = strings.EqualFold(eng.Cfg.Theme, "mono")
 	m.CompactStatus = eng.Cfg.StatuslineCompact
 	m.IntroActive = true
@@ -513,7 +521,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		case idleTickMsg:
 			needRender = false
-			planMode := m.Mode == config.ModePlan
+			planMode := m.Mode.IsReadOnly()
 			if !CanWakeIdle(m, planMode) {
 				break
 			}

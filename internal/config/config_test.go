@@ -749,3 +749,21 @@ func TestBrowserAllowLoopbackConfigLoadSaveEnv(t *testing.T) {
 		t.Fatal("FORGE_BROWSER_ALLOW_LOOPBACK=1 should enable loopback")
 	}
 }
+
+func TestAutoAndAskModesLoadAndHelpers(t *testing.T) {
+	tmp := t.TempDir()
+	ask := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp, Mode: ModeAsk})
+	if ask.Mode != ModeAsk || !ask.Mode.IsReadOnly() || ask.Approval != ApprovalWrites {
+		t.Fatalf("unexpected ask config: mode=%s ro=%v approval=%s", ask.Mode, ask.Mode.IsReadOnly(), ask.Approval)
+	}
+	auto := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp, Mode: ModeAuto})
+	if auto.Mode != ModeAuto || auto.Mode.IsReadOnly() || auto.Approval != ApprovalNever {
+		t.Fatalf("unexpected auto config: mode=%s ro=%v approval=%s", auto.Mode, auto.Mode.IsReadOnly(), auto.Approval)
+	}
+	if !ModeBuild.IsValid() || !ModePlan.IsValid() || !ModeAsk.IsValid() || !ModeAuto.IsValid() || Mode("bogus").IsValid() {
+		t.Fatal("Mode.IsValid mismatch")
+	}
+	if !ModePlan.IsReadOnly() || !ModeAsk.IsReadOnly() || ModeBuild.IsReadOnly() || ModeAuto.IsReadOnly() {
+		t.Fatal("Mode.IsReadOnly mismatch")
+	}
+}

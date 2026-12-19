@@ -298,16 +298,25 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		}
 	}
 
-	// 1. Plan/Build Mode Gate
-	if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
-		g.guard.recordAudit(security.AuditEntry{
-			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
-			Decision: "plan_blocked", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
-		})
-		return synth.NewToolErrorResult(fmt.Sprintf(
+	// 1. Plan/Ask/Build/Auto Mode Gate
+	if g.guard.Cfg.Mode.IsReadOnly() && !effReadOnly {
+		decision := "plan_blocked"
+		msg := fmt.Sprintf(
 			"当前处于 Plan（只读规划）模式，禁止执行写操作或有副作用命令 %s。请先调用 exit_plan_mode 提交分步计划并请求用户批准；批准后会自动切换到 Build 模式执行。",
 			name,
-		)), nil
+		)
+		if g.guard.Cfg.Mode == config.ModeAsk {
+			decision = "ask_blocked"
+			msg = fmt.Sprintf(
+				"当前处于 Ask（纯问答只读）模式，禁止执行写操作或有副作用命令 %s。如需修改代码请提示用户切换到 Build 或 Auto 模式。",
+				name,
+			)
+		}
+		g.guard.recordAudit(security.AuditEntry{
+			Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+			Decision: decision, IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+		})
+		return synth.NewToolErrorResult(msg), nil
 	}
 
 	// 1.5 One-time desktop-control consent for computer_* tools.
@@ -357,13 +366,19 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				})
 				return synth.NewToolErrorResult("hook updatedInput 未通过重新校验：" + err.Error()), nil
 			}
-			if g.guard.Cfg.Mode == config.ModePlan && !effReadOnly {
+			if g.guard.Cfg.Mode.IsReadOnly() && !effReadOnly {
+				decision := "plan_blocked"
+				msg := "hook 改写的参数在 Plan 模式下产生副作用，已拒绝。"
+				if g.guard.Cfg.Mode == config.ModeAsk {
+					decision = "ask_blocked"
+					msg = "hook 改写的参数在 Ask 模式下产生副作用，已拒绝。"
+				}
 				g.guard.recordAudit(security.AuditEntry{
 					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
-					Decision: "plan_blocked", Rule: joinAuditRule("", hookAuditTag(pre)),
+					Decision: decision, Rule: joinAuditRule("", hookAuditTag(pre)),
 					IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
 				})
-				return synth.NewToolErrorResult("hook 改写的参数在 Plan 模式下产生副作用，已拒绝。"), nil
+				return synth.NewToolErrorResult(msg), nil
 			}
 			if denial := managedToolDenial(g.guard.Cfg, name); denial != "" {
 				g.guard.recordAudit(security.AuditEntry{

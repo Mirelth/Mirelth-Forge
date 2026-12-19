@@ -168,7 +168,23 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		return true
+	case "/plan", "/ask", "/build", "/auto":
+		if m.Streaming {
+			m.StatusNote = i18n.T("当前回合进行中，结束后再切换模式")
+			return true
+		}
+		switch firstCmd {
+		case "/plan":
+			applyMode(eng, m, config.ModePlan)
+		case "/ask":
+			applyMode(eng, m, config.ModeAsk)
+		case "/build":
+			applyMode(eng, m, config.ModeBuild)
+		case "/auto":
+			requestAutoMode(eng, m)
+		}
 		return true
 	case "/statusline":
 		mode := ""
@@ -238,23 +254,88 @@ func syncModeFromEngine(m *Model, eng *runtime.Engine) {
 	m.Mode = eng.Cfg.Mode
 }
 
+func applyMode(eng *runtime.Engine, m *Model, target config.Mode) {
+	if !target.IsValid() {
+		target = config.ModeBuild
+	}
+	m.Mode = target
+	eng.Cfg.Mode = target
+	if target == config.ModeAuto {
+		if eng.Guard != nil && eng.Guard.Policy != nil {
+			eng.Guard.Policy.SetMode(config.ApprovalNever)
+			eng.Cfg.Approval = eng.Guard.Policy.Mode()
+		} else {
+			eng.Cfg.Approval = config.ApprovalNever
+		}
+		m.StatusNote = i18n.T("已切换到 Auto（全自动免审批）模式")
+	} else {
+		base := m.BaseApproval
+		if base == "" {
+			base = config.ApprovalWrites
+		}
+		if eng.Guard != nil && eng.Guard.Policy != nil {
+			eng.Guard.Policy.SetMode(base)
+			eng.Cfg.Approval = eng.Guard.Policy.Mode()
+		} else {
+			eng.Cfg.Approval = base
+		}
+		switch target {
+		case config.ModePlan:
+			m.StatusNote = i18n.T("已切换到 Plan（只读规划）模式")
+		case config.ModeAsk:
+			m.StatusNote = i18n.T("已切换到 Ask（纯问答只读）模式")
+		default:
+			m.StatusNote = i18n.T("已切换到 Build（读写执行）模式")
+		}
+	}
+	_ = eng.RebuildAgent()
+}
+
+func requestAutoMode(eng *runtime.Engine, m *Model) {
+	if m.AutoConfirmed {
+		applyMode(eng, m, config.ModeAuto)
+		return
+	}
+	m.CloseCompletions()
+	m.Picker = &PickerState{
+		Kind:  "auto_confirm",
+		Title: i18n.T("确认切换到 Auto（全自动免审批）模式？"),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 确认 · Esc 取消"),
+		Items: []PickerItem{
+			{
+				ID:     "confirm",
+				Label:  i18n.T("确认开启 Auto 模式"),
+				Detail: i18n.T("写文件与执行命令将自动放行（保留快照与安全黑名单），本会话不再重复确认"),
+			},
+			{
+				ID:     "cancel",
+				Label:  i18n.T("取消（保持当前模式）"),
+				Detail: i18n.T("继续使用当前模式（按 Esc 也可取消）"),
+			},
+		},
+	}
+}
+
 func togglePlanBuild(eng *runtime.Engine, m *Model) {
 	if m.Streaming {
-		m.StatusNote = i18n.T("当前回合进行中，结束后再切换 Plan/Build 模式")
+		m.StatusNote = i18n.T("当前回合进行中，结束后再切换模式")
 		return
 	}
 	if m.Mode == "" {
 		m.Mode = eng.Cfg.Mode
 	}
-	if m.Mode == config.ModePlan {
-		m.Mode = config.ModeBuild
-		m.StatusNote = i18n.T("已切换到 Build 模式")
-	} else {
-		m.Mode = config.ModePlan
-		m.StatusNote = i18n.T("已切换到 Plan（只读规划）模式")
+	switch m.Mode {
+	case config.ModeBuild:
+		applyMode(eng, m, config.ModePlan)
+	case config.ModePlan:
+		applyMode(eng, m, config.ModeAsk)
+	case config.ModeAsk:
+		requestAutoMode(eng, m)
+	case config.ModeAuto:
+		applyMode(eng, m, config.ModeBuild)
+	default:
+		applyMode(eng, m, config.ModePlan)
 	}
-	eng.Cfg.Mode = m.Mode
-	_ = eng.RebuildAgent()
 }
 
 func toggleDeferTools(eng *runtime.Engine, m *Model) {

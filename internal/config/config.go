@@ -14,7 +14,22 @@ type Mode string
 const (
 	ModeBuild Mode = "build"
 	ModePlan  Mode = "plan"
+	ModeAuto  Mode = "auto"
+	ModeAsk   Mode = "ask"
 )
+
+func (m Mode) IsValid() bool {
+	switch m {
+	case ModeBuild, ModePlan, ModeAuto, ModeAsk:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m Mode) IsReadOnly() bool {
+	return m == ModePlan || m == ModeAsk
+}
 
 // Agent presets map directly to the embedded prompt packs in
 // internal/runtime/prompts/agents. "explore" is paired with Plan mode so the
@@ -969,10 +984,10 @@ func Load(ov Overrides) Config {
 	}
 
 	mode := ModeBuild
-	if fc.Mode == ModePlan || fc.Mode == ModeBuild {
+	if fc.Mode.IsValid() {
 		mode = fc.Mode
 	}
-	if ov.Mode == ModePlan || ov.Mode == ModeBuild {
+	if ov.Mode.IsValid() {
 		mode = ov.Mode
 	}
 	agent := NormalizeAgentPreset(firstNonEmpty(ov.PromptAgent, fc.Agent, AgentDefault))
@@ -992,7 +1007,7 @@ func Load(ov Overrides) Config {
 	if ov.Approval == ApprovalAll || ov.Approval == ApprovalWrites || ov.Approval == ApprovalNever {
 		approval = ov.Approval
 	}
-	if ov.Yes {
+	if ov.Yes || mode == ModeAuto {
 		approval = ApprovalNever
 	}
 

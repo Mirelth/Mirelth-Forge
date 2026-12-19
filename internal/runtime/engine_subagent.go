@@ -276,7 +276,10 @@ func (e *Engine) RunDebate(ctx context.Context, topic string) (string, error) {
 // ApplyTeamWorkerPatch creates a safety snapshot and applies the captured diff
 // from an isolated coder/tester worktree back into the main working directory.
 func (e *Engine) ApplyTeamWorkerPatch(ctx context.Context, workerQuery string) (string, int, error) {
-	if e.Cfg.Mode == config.ModePlan {
+	if e.Cfg.Mode.IsReadOnly() {
+		if e.Cfg.Mode == config.ModeAsk {
+			return "", 0, fmt.Errorf("%s", i18n.T("当前处于 Ask 只读模式，请先执行 /build 再合回子代理改动"))
+		}
 		return "", 0, fmt.Errorf("%s", i18n.T("当前处于 Plan 只读模式，请先执行 /build 再合回子代理改动"))
 	}
 	w, ok := e.TeamBoard.WorkerByNameOrID(workerQuery)

@@ -60,7 +60,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --cwd <目录>             工作目录（文件沙箱根目录）
   -w, --worktree [名称]    在命名 git worktree（分支 forge/<名称>）中启动，自动安全复用
   --worktree-base <目录>   worktree 根目录（默认 <数据目录>/worktrees）
-  --mode <模式>        build（默认）| plan（只读规划）
+  --mode <模式>        build（默认）| plan（只读规划）| ask（纯问答只读）| auto（全自动免审批）
   --agent <预设>       default（默认）| explore（只读）| worker | verifier
   --approval <模式>    all | writes（默认）| never
   --sandbox-egress-allow <主机>  沙箱出口白名单（逗号分隔的 host[:port]，支持 *.example.com；空=全部拒绝；亦可 FORGE_SANDBOX_EGRESS_ALLOW）
@@ -158,7 +158,7 @@ Flags:
   --cwd <dir>              Working directory (file sandbox root)
   -w, --worktree [name]    Start in a named git worktree (branch forge/<name>)
   --worktree-base <dir>    Root directory for worktrees (default <dataDir>/worktrees)
-  --mode <mode>            build (default) | plan (read-only planning)
+  --mode <mode>            build (default) | plan (read-only) | ask (Q&A read-only) | auto (auto-approve)
   --agent <preset>         default (default) | explore (read-only) | worker | verifier
   --approval <mode>        all | writes (default) | never
   --sandbox-egress-allow <hosts>  Comma-separated egress allowlist (host[:port], supports *.example.com; empty = deny all; or FORGE_SANDBOX_EGRESS_ALLOW)
@@ -588,8 +588,8 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				fmt.Fprintln(os.Stderr, err)
 				return opts, 1, true
 			}
-			if v != string(config.ModePlan) && v != string(config.ModeBuild) {
-				fmt.Fprintf(os.Stderr, "无效的 --mode: %s（支持 plan / build）\n", v)
+			if !config.Mode(v).IsValid() {
+				fmt.Fprintf(os.Stderr, "无效的 --mode: %s（支持 build / plan / ask / auto）\n", v)
 				return opts, 1, true
 			}
 			opts.ov.Mode, i = config.Mode(v), ni

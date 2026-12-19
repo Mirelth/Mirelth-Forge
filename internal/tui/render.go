@@ -84,8 +84,13 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 
 	if m.Input.Len() == 0 && !m.Streaming && m.Setup == nil && m.Modal == nil {
 		placeholder := fmt.Sprintf(i18n.T("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换 · Shift+Enter 换行 · Ctrl+V 贴图）"), strings.ToUpper(string(meta.Mode)))
-		if meta.Mode == config.ModePlan {
-			placeholder = i18n.T("PLAN 只读规划模式：分析与制定方案，拦截写入（Shift+Tab 切回 Build）")
+		switch meta.Mode {
+		case config.ModePlan:
+			placeholder = i18n.T("PLAN 只读规划模式：分析与制定方案，拦截写入（Shift+Tab 切换）")
+		case config.ModeAsk:
+			placeholder = i18n.T("ASK 纯问答只读模式：仅解答与检索，拦截写入（Shift+Tab 切换）")
+		case config.ModeAuto:
+			placeholder = i18n.T("AUTO 全自动模式：自动放行写入与命令，保留快照（Shift+Tab 切换）")
 		}
 		inputLine := promptPrefixStyled + "\x1b[38;2;104;112;128m" + TruncateVisual(placeholder, availInputW) + "\x1b[0m"
 		bottomLines = append(bottomLines, TruncateVisual(inputLine, w))
@@ -123,9 +128,14 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		leftStatus = i18n.T(" \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m")
 	}
 
-	modeColor := "\x1b[1;38;2;255;156;54m" // warm amber for build (like agy's "auto")
-	if meta.Mode == config.ModePlan {
+	modeColor := "\x1b[1;38;2;255;156;54m" // warm amber for build
+	switch meta.Mode {
+	case config.ModePlan:
 		modeColor = "\x1b[1;38;2;64;214;178m" // mint cyan for plan
+	case config.ModeAsk:
+		modeColor = "\x1b[1;38;2;92;156;255m" // sky blue for ask
+	case config.ModeAuto:
+		modeColor = "\x1b[1;38;2;255;105;97m" // coral red-orange for auto
 	}
 	thinking := meta.ThinkingEffort
 	if thinking == "" {

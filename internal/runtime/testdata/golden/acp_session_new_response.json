@@ -13,6 +13,16 @@
           "description": "Read-only analysis and planning mode",
           "id": "plan",
           "name": "Plan"
+        },
+        {
+          "description": "Read-only Q&A mode",
+          "id": "ask",
+          "name": "Ask"
+        },
+        {
+          "description": "Autonomous read/write mode with auto-approved tools and snapshots",
+          "id": "auto",
+          "name": "Auto"
         }
       ],
       "currentModeId": "build"
