@@ -207,7 +207,7 @@ func TestStartupAnimationAndSetupWizard(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("COLORTERM", "truecolor")
 	animFrame, _, _ := Render(m, meta)
-	if !strings.Contains(animFrame, "\x1b[38;2;") || !strings.Contains(StripANSI(animFrame), "██") {
+	if !strings.Contains(animFrame, "\x1b[38;2;") || !strings.ContainsAny(StripANSI(animFrame), "▀▄█") {
 		t.Fatalf("expected TrueColor pixel logo in splash frame")
 	}
 

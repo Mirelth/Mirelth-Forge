@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	introMaxFrames = 14
+	introMaxFrames = 24
 	narrowBannerW  = 72
 )
 
@@ -25,9 +25,8 @@ const (
 	colorTrue
 )
 
-// detectColorLevel respects NO_COLOR (https://no-color.org) and degrades
-// cleanly on dumb or legacy 16-color terminals while defaulting to TrueColor on
-// modern terminal emulators.
+// detectColorLevel respects NO_COLOR (https://no-color.org) and prefers
+// Windows Terminal TrueColor even when an ancestor shell sets TERM=dumb.
 func detectColorLevel() colorLevel {
 	if strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
 		return colorNone
@@ -55,15 +54,22 @@ func detectColorLevel() colorLevel {
 	return colorTrue
 }
 
-// 6x9 pixel grid for the Forge emblem ("F" anvil + glowing forge spark).
-// Each '#' renders as two full-block cells ("██") in TrueColor or basic ANSI fallback.
-var forgeLogoGrid = []string{
-	"  #######",
-	" ########",
-	" ###     ",
-	" ####### ",
-	" ###   ##",
-	" ###     ",
+// 12x16 double-resolution pixel grid rendered into 6 terminal rows using
+// Unicode half-blocks (▀ / ▄ / █) for near-square, crisp geometry.
+// '#' forms the beveled Forge "F" emblem; '*' forms the electric cyan spark.
+var forgeLogoHiRes = []string{
+	"   #############",
+	"  ##############",
+	"  ####          ",
+	"  ####          ",
+	"  ####          ",
+	"  ###########   ",
+	"  ##########    ",
+	"  ####      *   ",
+	"  ####     ***  ",
+	"  ####      *   ",
+	"  ####          ",
+	"  ###           ",
 }
 
 type rgb struct{ r, g, b int }
@@ -82,66 +88,145 @@ func lerpRGB(a, b rgb, t float64) rgb {
 	}
 }
 
-// logoColor computes a smooth warm-forge-to-electric-blue TrueColor gradient
-// across the emblem, with an optional diagonal shimmer pulse during startup.
-func logoColor(row, col, frame int, active bool) rgb {
-	stops := []rgb{
-		{255, 162, 54}, // amber gold
-		{255, 96, 118}, // coral rose
-		{64, 214, 178}, // forge teal
-		{79, 146, 255}, // electric blue
+// pixelVisible reports whether pixel (py, px) is forged yet and whether it is
+// on the hot leading edge during stage 1 of the startup animation.
+func pixelReveal(py, px, frame int, active bool) (visible, leading bool) {
+	if !active || frame > 8 {
+		return true, false
 	}
-	t := (float64(row)*0.75 + float64(col)*0.28) / 6.2
-	if t < 0 {
-		t = 0
+	diag := (py + px) / 2
+	threshold := frame + 1
+	if diag > threshold {
+		return false, false
 	}
-	if t > 1 {
-		t = 1
-	}
-	scaled := t * float64(len(stops)-1)
-	idx := int(scaled)
-	if idx >= len(stops)-1 {
-		idx = len(stops) - 2
-	}
-	base := lerpRGB(stops[idx], stops[idx+1], scaled-float64(idx))
+	return true, diag >= threshold-1
+}
 
-	if active && frame >= 6 {
-		diag := row + col
-		wavePos := (frame - 6) * 2
+// logoPixelColor computes the TrueColor value for one pixel in forgeLogoHiRes:
+//   - '#' uses a warm Molten Ember gradient (gold -> forge orange -> crimson).
+//   - '*' uses an Electric Cyan-Blue gradient matching the Forge CLI title.
+func logoPixelColor(ch byte, py, px, frame int, active, leading bool) rgb {
+	var base rgb
+	if ch == '*' {
+		t := float64(py-7)/2.0*0.6 + float64(px-11)/2.0*0.4
+		base = lerpRGB(rgb{110, 232, 255}, rgb{79, 146, 255}, t)
+		// Stage 3 (frames 18..23): cyan spark pulse.
+		if active && frame >= 18 && frame < introMaxFrames {
+			dist := frame - 20
+			if dist < 0 {
+				dist = -dist
+			}
+			switch dist {
+			case 0:
+				base = lerpRGB(base, rgb{240, 252, 255}, 0.78)
+			case 1:
+				base = lerpRGB(base, rgb{210, 245, 255}, 0.48)
+			case 2:
+				base = lerpRGB(base, rgb{180, 235, 255}, 0.22)
+			}
+		}
+	} else {
+		stops := []rgb{
+			{255, 206, 94}, // molten gold
+			{255, 118, 66}, // forge orange
+			{214, 62, 108}, // deep crimson
+		}
+		t := (float64(py)/11.0)*0.72 + (float64(px)/15.0)*0.28
+		if t < 0 {
+			t = 0
+		}
+		if t > 1 {
+			t = 1
+		}
+		if t < 0.5 {
+			base = lerpRGB(stops[0], stops[1], t*2.0)
+		} else {
+			base = lerpRGB(stops[1], stops[2], (t-0.5)*2.0)
+		}
+	}
+
+	if leading {
+		return lerpRGB(base, rgb{255, 248, 220}, 0.72)
+	}
+	// Stage 2 (frames 9..17): diagonal specular shimmer across the emblem.
+	if active && frame >= 9 && frame <= 17 {
+		diag := (py + px) / 2
+		wavePos := (frame - 9) * 2
 		dist := diag - wavePos
 		if dist < 0 {
 			dist = -dist
 		}
-		if dist <= 1 {
-			boost := 0.55
-			if dist == 1 {
-				boost = 0.25
-			}
-			base = lerpRGB(base, rgb{255, 255, 255}, boost)
+		if dist == 0 {
+			base = lerpRGB(base, rgb{255, 248, 230}, 0.52)
+		} else if dist == 1 {
+			base = lerpRGB(base, rgb{255, 236, 200}, 0.24)
 		}
 	}
 	return base
 }
 
-func basicRowColorCode(row int) string {
-	switch row {
-	case 0, 1:
-		return "\x1b[33m" // yellow/amber
-	case 2, 3:
-		return "\x1b[36m" // cyan
+func basicPixelColorCode(ch byte, py int) string {
+	if ch == '*' {
+		return "\x1b[96m" // bright cyan spark
+	}
+	switch {
+	case py < 4:
+		return "\x1b[93m" // bright yellow/gold
+	case py < 8:
+		return "\x1b[33m" // amber/orange
 	default:
-		return "\x1b[34m" // blue
+		return "\x1b[31m" // crimson
 	}
 }
 
-func renderBlockCell(lvl colorLevel, row int, col rgb) string {
+func renderHalfBlockPair(lvl colorLevel, topCh, botCh byte, topY, px, frame int, animating bool) string {
+	topOn := topCh == '#' || topCh == '*'
+	botOn := botCh == '#' || botCh == '*'
+	var topLead, botLead bool
+	if topOn {
+		topOn, topLead = pixelReveal(topY, px, frame, animating)
+	}
+	if botOn {
+		botOn, botLead = pixelReveal(topY+1, px, frame, animating)
+	}
+	if !topOn && !botOn {
+		return " "
+	}
+
 	switch lvl {
 	case colorNone:
-		return "##"
+		if (topOn && topCh == '#') || (botOn && botCh == '#') {
+			return "#"
+		}
+		return "*"
 	case colorBasic:
-		return basicRowColorCode(row) + "██\x1b[0m"
+		if topOn && botOn {
+			tc := basicPixelColorCode(topCh, topY)
+			bc := basicPixelColorCode(botCh, topY+1)
+			if tc == bc {
+				return tc + "█\x1b[0m"
+			}
+			return tc + "▀\x1b[0m"
+		}
+		if topOn {
+			return basicPixelColorCode(topCh, topY) + "▀\x1b[0m"
+		}
+		return basicPixelColorCode(botCh, topY+1) + "▄\x1b[0m"
 	default:
-		return fmt.Sprintf("\x1b[38;2;%d;%d;%dm██\x1b[0m", col.r, col.g, col.b)
+		if topOn && botOn {
+			tc := logoPixelColor(topCh, topY, px, frame, animating, topLead)
+			bc := logoPixelColor(botCh, topY+1, px, frame, animating, botLead)
+			if tc == bc {
+				return fmt.Sprintf("\x1b[38;2;%d;%d;%dm█\x1b[0m", tc.r, tc.g, tc.b)
+			}
+			return fmt.Sprintf("\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀\x1b[0m", tc.r, tc.g, tc.b, bc.r, bc.g, bc.b)
+		}
+		if topOn {
+			tc := logoPixelColor(topCh, topY, px, frame, animating, topLead)
+			return fmt.Sprintf("\x1b[38;2;%d;%d;%dm▀\x1b[0m", tc.r, tc.g, tc.b)
+		}
+		bc := logoPixelColor(botCh, topY+1, px, frame, animating, botLead)
+		return fmt.Sprintf("\x1b[38;2;%d;%d;%dm▄\x1b[0m", bc.r, bc.g, bc.b)
 	}
 }
 
@@ -170,9 +255,10 @@ func clipDisplayWidth(s string, maxW int) string {
 	return sb.String()
 }
 
-// renderHeroBanner builds the agy-inspired top hero header: a 6-row pixel emblem
-// on the left paired with concise environment metadata on the right, gracefully
-// adapting to narrow terminals (< 72 cols) and NO_COLOR / non-TrueColor terminals.
+// renderHeroBanner builds the top hero header: a crisp double-resolution
+// half-block Forge emblem on the left, a subtle vertical divider, and concise
+// environment metadata on the right. Degrades cleanly on narrow terminals
+// (< 72 cols) and NO_COLOR / non-TrueColor terminals.
 func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []string {
 	lvl := detectColorLevel()
 	ver := meta.Version
@@ -208,7 +294,7 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 		}
 	}
 
-	maxMetaW := max(24, width-26)
+	maxMetaW := max(24, width-24)
 	if DisplayWidth(cwdDisp) > maxMetaW {
 		rs := []rune(cwdDisp)
 		if len(rs) > maxMetaW-2 {
@@ -233,36 +319,35 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 	statusPlain := fmt.Sprintf("Sandbox:%s · Audit:ON · Prompt:%s", sbKind, runtime.PromptVersion)
 	statusStyled := styleBannerText(lvl, "\x1b[38;2;64;214;178m●\x1b[0m \x1b[90m"+statusPlain+"\x1b[0m", "* "+statusPlain)
 
-	out := make([]string, 0, len(forgeLogoGrid)+1)
-	for r, rowStr := range forgeLogoGrid {
+	sep := styleBannerText(lvl, "  \x1b[38;2;68;74;88m│\x1b[0m  ", "  |  ")
+	if lvl == colorBasic {
+		sep = "  \x1b[90m│\x1b[0m  "
+	}
+
+	rows := len(forgeLogoHiRes) / 2
+	colW := len(forgeLogoHiRes[0])
+	out := make([]string, 0, rows)
+	for r := 0; r < rows; r++ {
+		topRow := forgeLogoHiRes[r*2]
+		botRow := forgeLogoHiRes[r*2+1]
 		var lb strings.Builder
-		for c, ch := range rowStr {
-			if ch != '#' {
-				lb.WriteString("  ")
-				continue
-			}
-			if animating && frame < 7 {
-				revealDiag := r + c/2
-				if revealDiag > frame+1 {
-					lb.WriteString("  ")
-					continue
-				}
-			}
-			col := logoColor(r, c, frame, animating)
-			lb.WriteString(renderBlockCell(lvl, r, col))
+		for c := 0; c < colW; c++ {
+			lb.WriteString(renderHalfBlockPair(lvl, topRow[c], botRow[c], r*2, c, frame, animating))
 		}
 
 		metaText := ""
 		if r < len(infoLines) {
-			if animating && frame < r+2 {
+			revealStart := 6 + r*2
+			if animating && frame < revealStart {
 				metaText = ""
-			} else if animating && frame == r+2 {
-				metaText = styleBannerText(lvl, "\x1b[90m"+StripANSI(infoLines[r])+"\x1b[0m", StripANSI(infoLines[r]))
+			} else if animating && frame <= revealStart+1 {
+				plain := StripANSI(infoLines[r])
+				metaText = styleBannerText(lvl, "\x1b[90m"+plain+"\x1b[0m", plain)
 			} else {
 				metaText = infoLines[r]
 			}
 		} else if r == 4 {
-			if animating {
+			if animating && frame < 18 {
 				sp := spinnerFrames[frame%len(spinnerFrames)]
 				initPlain := fmt.Sprintf(i18n.T("%s 正在初始化 Mirelth-Synth v8.0 运行时..."), sp)
 				metaText = styleBannerText(lvl, fmt.Sprintf(i18n.T("\x1b[38;2;79;146;255m%s\x1b[0m \x1b[90m正在初始化 Mirelth-Synth v8.0 运行时...\x1b[0m"), sp), initPlain)
@@ -271,7 +356,7 @@ func renderHeroBanner(meta HeaderMeta, width int, frame int, animating bool) []s
 			}
 		}
 		if metaText != "" {
-			out = append(out, lb.String()+"    "+metaText)
+			out = append(out, lb.String()+sep+metaText)
 		} else {
 			out = append(out, lb.String())
 		}
