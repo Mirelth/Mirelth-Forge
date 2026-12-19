@@ -263,7 +263,15 @@ func joinLeftRight(left, right string, width int) string {
 			}
 		}
 		if tLeft == "" {
-			tLeft = TruncateVisual(left, availLeft)
+			if availLeft >= 2 && lw > availLeft {
+				hasReset := strings.HasSuffix(left, "\x1b[0m")
+				tLeft = TruncateVisual(left, availLeft-1) + "…"
+				if hasReset && !strings.HasSuffix(tLeft, "\x1b[0m") {
+					tLeft += "\x1b[0m"
+				}
+			} else {
+				tLeft = TruncateVisual(left, availLeft)
+			}
 		}
 		pad := max(1, width-DisplayWidth(StripANSI(tLeft))-rw)
 		return tLeft + strings.Repeat(" ", pad) + right
@@ -484,7 +492,11 @@ func renderPickerModal(p *PickerState, w int) []string {
 	if len(p.Items) == 0 {
 		out = append(out, i18n.T("\x1b[90m│  (空列表)\x1b[0m"))
 	}
-	out = append(out, i18n.T("\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m"))
+	if len(p.Items) > 10 {
+		out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[90m└─ %d/%d · ↑/↓/PgUp/PgDn 选择 · Enter 确认 · Esc 关闭\x1b[0m"), p.Idx+1, len(p.Items)), w))
+	} else {
+		out = append(out, i18n.T("\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m"))
+	}
 	return out
 }
 

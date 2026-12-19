@@ -1165,3 +1165,109 @@ func TestAllInteractiveSlashPickers(t *testing.T) {
 		t.Fatalf("expected wheel up to restore picker selection to %d, got %d", startIdx, m.Picker.Idx)
 	}
 }
+
+func TestPickerErgonomicsAndCompletionWheel(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider:       "demo",
+		Model:          "synth-demo",
+		Cwd:            cwd,
+		DataDir:        t.TempDir(),
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		PromptAgent:    config.AgentDefault,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	refreshComp := func() {
+		kind, items := ComputeCompletions(cwd, m.Input)
+		m.SetCompletions(kind, items)
+	}
+	refreshBanner := func() {}
+	sendKey := func(k KeyEvent) {
+		handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+	}
+
+	// 1. Mouse wheel cycles completion popup when open, scrolls transcript when closed
+	m.Input.Set("/")
+	refreshComp()
+	if !m.CompOpen || m.CompIdx != 0 {
+		t.Fatalf("expected completion open at 0, open=%v idx=%d", m.CompOpen, m.CompIdx)
+	}
+	sendKey(KeyEvent{Kind: KeyMouseWheelDown})
+	if m.CompIdx != 1 || m.ScrollOffset != 0 {
+		t.Fatalf("wheel down in completion should advance CompIdx without scrolling transcript: idx=%d scroll=%d", m.CompIdx, m.ScrollOffset)
+	}
+	sendKey(KeyEvent{Kind: KeyMouseWheelUp})
+	if m.CompIdx != 0 {
+		t.Fatalf("wheel up in completion should move CompIdx back to 0, got %d", m.CompIdx)
+	}
+	sendKey(KeyEvent{Kind: KeyEsc})
+	sendKey(KeyEvent{Kind: KeyMouseWheelUp})
+	if m.ScrollOffset != 5 {
+		t.Fatalf("wheel up with completion closed should scroll transcript to 5, got %d", m.ScrollOffset)
+	}
+
+	// 2. Picker Tab/Shift+Tab/PgUp/PgDn/Left/Right/Paste/Ctrl+U and >10 item footer counter
+	var items []PickerItem
+	for i := 0; i < 15; i++ {
+		items = append(items, PickerItem{
+			ID:     fmt.Sprintf("item-%02d", i),
+			Label:  fmt.Sprintf("item-%02d", i),
+			Detail: "desc",
+		})
+	}
+	m.Picker = &PickerState{
+		Kind:  "skills",
+		Title: "Skills",
+		Hint:  "hint",
+		Items: append([]PickerItem(nil), items...),
+		All:   append([]PickerItem(nil), items...),
+	}
+	sendKey(KeyEvent{Kind: KeyTab})
+	if m.Picker.Idx != 1 {
+		t.Fatalf("Tab expected idx=1, got %d", m.Picker.Idx)
+	}
+	sendKey(KeyEvent{Kind: KeyShiftTab})
+	if m.Picker.Idx != 0 {
+		t.Fatalf("Shift+Tab expected idx=0, got %d", m.Picker.Idx)
+	}
+	sendKey(KeyEvent{Kind: KeyRight})
+	if m.Picker.Idx != 1 {
+		t.Fatalf("Right expected idx=1, got %d", m.Picker.Idx)
+	}
+	sendKey(KeyEvent{Kind: KeyLeft})
+	if m.Picker.Idx != 0 {
+		t.Fatalf("Left expected idx=0, got %d", m.Picker.Idx)
+	}
+	sendKey(KeyEvent{Kind: KeyPgDn})
+	if m.Picker.Idx != 5 {
+		t.Fatalf("PgDn expected idx=5, got %d", m.Picker.Idx)
+	}
+	footer := StripANSI(strings.Join(renderPickerModal(m.Picker, 100), "\n"))
+	if !strings.Contains(footer, "6/15") {
+		t.Fatalf("expected picker footer counter 6/15, got:\n%s", footer)
+	}
+	sendKey(KeyEvent{Kind: KeyPgUp})
+	if m.Picker.Idx != 0 {
+		t.Fatalf("PgUp expected idx=0, got %d", m.Picker.Idx)
+	}
+	sendKey(KeyEvent{Kind: KeyPaste, Text: "item-12\n"})
+	if len(m.Picker.Items) != 1 || m.Picker.Items[0].ID != "item-12" {
+		t.Fatalf("Paste filter expected [item-12], got %+v", m.Picker.Items)
+	}
+	sendKey(KeyEvent{Kind: KeyCtrlU})
+	if m.Picker.Filter != "" || len(m.Picker.Items) != 15 {
+		t.Fatalf("Ctrl+U expected cleared filter and 15 items, filter=%q len=%d", m.Picker.Filter, len(m.Picker.Items))
+	}
+}

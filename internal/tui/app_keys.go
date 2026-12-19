@@ -123,7 +123,7 @@ func handleKeyEvent(
 				m.StatusNote = i18n.T("已取消切换到 Auto 模式")
 			}
 			m.Picker = nil
-		case KeyUp, KeyMouseWheelUp:
+		case KeyUp, KeyShiftTab, KeyMouseWheelUp:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Prev()
@@ -132,7 +132,7 @@ func handleKeyEvent(
 			} else if len(m.Picker.Items) > 0 {
 				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
 			}
-		case KeyDown, KeyMouseWheelDown:
+		case KeyDown, KeyTab, KeyMouseWheelDown:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Next()
@@ -140,6 +140,32 @@ func handleKeyEvent(
 				}
 			} else if len(m.Picker.Items) > 0 {
 				m.Picker.Idx = (m.Picker.Idx + 1) % len(m.Picker.Items)
+			}
+		case KeyLeft:
+			if m.Picker.Kind != "ask_user" && len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
+			}
+		case KeyRight:
+			if m.Picker.Kind != "ask_user" && len(m.Picker.Items) > 0 {
+				m.Picker.Idx = (m.Picker.Idx + 1) % len(m.Picker.Items)
+			}
+		case KeyPgUp:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Prev()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = max(0, m.Picker.Idx-5)
+			}
+		case KeyPgDn:
+			if m.Picker.Kind == "ask_user" {
+				if pending := pendingAskFor(m); pending != nil {
+					pending.ui.Next()
+					m.Picker.Idx = pending.ui.Index()
+				}
+			} else if len(m.Picker.Items) > 0 {
+				m.Picker.Idx = min(len(m.Picker.Items)-1, m.Picker.Idx+5)
 			}
 		case KeyEnter:
 			if m.Picker.Kind == "ask_user" {
@@ -272,18 +298,20 @@ func handleKeyEvent(
 				rs := []rune(m.Picker.Filter)
 				m.Picker.Filter = string(rs[:len(rs)-1])
 			}
-		case KeyPaste:
-			if m.Picker.Kind == "ask_user" {
-				if pending := pendingAskFor(m); pending != nil {
-					for _, r := range strings.TrimRight(k.Text, "\r\n") {
-						if !pending.ui.TypeRune(r) {
-							break
-						}
-					}
-					m.Picker.Filter = pending.ui.Text()
-				}
-				return false
+		case KeyCtrlU:
+			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" {
+				m.Picker.Filter = ""
+				filterModelPicker(m.Picker)
 			}
+		case KeyCtrlV:
+			if txt, terr := readClipboardText(); terr == nil {
+				pasteIntoPicker(m, txt)
+			} else {
+				m.StatusNote = terr.Error()
+			}
+		case KeyPaste:
+			pasteIntoPicker(m, k.Text)
+			return false
 		case KeyRune:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil && pending.ui.TypeRune(k.Rune) {
@@ -404,9 +432,17 @@ func handleKeyEvent(
 		toggleMouseCapture(m)
 		return false
 	case KeyPgUp, KeyMouseWheelUp:
+		if k.Kind == KeyMouseWheelUp && m.CompOpen {
+			m.CycleCompletion(-1)
+			return false
+		}
 		m.ScrollBy(5)
 		return false
 	case KeyPgDn, KeyMouseWheelDown:
+		if k.Kind == KeyMouseWheelDown && m.CompOpen {
+			m.CycleCompletion(1)
+			return false
+		}
 		m.ScrollBy(-5)
 		return false
 	case KeyEsc:
@@ -723,6 +759,32 @@ func handleKeyEvent(
 		m.CloseCompletions()
 	}
 	return false
+}
+
+func pasteIntoPicker(m *Model, raw string) {
+	if m == nil || m.Picker == nil {
+		return
+	}
+	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", " "), "\n", " "))
+	clean = strings.ReplaceAll(clean, "\r", " ")
+	if clean == "" {
+		return
+	}
+	if m.Picker.Kind == "ask_user" {
+		if pending := pendingAskFor(m); pending != nil {
+			for _, r := range clean {
+				if !pending.ui.TypeRune(r) {
+					break
+				}
+			}
+			m.Picker.Filter = pending.ui.Text()
+		}
+		return
+	}
+	if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" {
+		m.Picker.Filter += clean
+		filterModelPicker(m.Picker)
+	}
 }
 
 func isInstantPickerCommand(cmd string) bool {

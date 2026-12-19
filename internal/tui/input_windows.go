@@ -221,7 +221,7 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 	case winVKEscape:
 		return emit(KeyEvent{Kind: KeyEsc})
 	case winVKBack:
-		if alt {
+		if alt || ctrl {
 			return emit(KeyEvent{Kind: KeyCtrlW})
 		}
 		return emit(KeyEvent{Kind: KeyBackspace})

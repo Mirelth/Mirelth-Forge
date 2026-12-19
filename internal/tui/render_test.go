@@ -208,4 +208,10 @@ func TestStatusBarDropsHintSegmentsCleanly(t *testing.T) {
 	if !strings.Contains(got, right) {
 		t.Fatalf("expected right badge preserved, got %q", got)
 	}
+	// Single-segment long status note truncates with clean ellipsis.
+	note := " \x1b[38;2;92;156;255m已切换到 Plan（只读规划）模式非常长的提示信息\x1b[0m"
+	gotNote := StripANSI(joinLeftRight(note, right, tightW))
+	if !strings.Contains(gotNote, "…") {
+		t.Fatalf("expected ellipsis on overflowing single-segment note, got %q", gotNote)
+	}
 }

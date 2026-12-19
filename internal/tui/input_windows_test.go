@@ -87,6 +87,9 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKBack, UnicodeChar: '\b', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlW {
 		t.Fatalf("Alt+Backspace got %+v", evs)
 	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKBack, UnicodeChar: 0x7f, ControlKeyState: winLeftCtrlPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlW {
+		t.Fatalf("Ctrl+Backspace got %+v", evs)
+	}
 
 	// Arrow and navigation keys.
 	navCases := []struct {
