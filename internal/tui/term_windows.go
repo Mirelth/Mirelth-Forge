@@ -4,6 +4,7 @@ package tui
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -71,4 +72,24 @@ func WatchResize(ctx context.Context, outFD int, onResize func(cols, rows int)) 
 			}
 		}
 	}
+}
+
+// configureMouseCapture keeps ConPTY/Windows Terminal out of VT SGR mouse mode
+// so ReadConsoleInputW receives native MOUSE_WHEELED records, and toggles
+// ENABLE_MOUSE_INPUT vs ENABLE_QUICK_EDIT_MODE cleanly for Alt+M.
+func configureMouseCapture(inFD int, out *os.File, enable bool) {
+	if out != nil {
+		_, _ = out.WriteString("\x1b[?1006l\x1b[?1000l")
+	}
+	inHandle := windows.Handle(inFD)
+	var mode uint32
+	if windows.GetConsoleMode(inHandle, &mode) != nil {
+		return
+	}
+	if enable {
+		mode = (mode | windows.ENABLE_MOUSE_INPUT | windows.ENABLE_EXTENDED_FLAGS) &^ windows.ENABLE_QUICK_EDIT_MODE
+	} else {
+		mode = (mode | windows.ENABLE_QUICK_EDIT_MODE | windows.ENABLE_EXTENDED_FLAGS) &^ windows.ENABLE_MOUSE_INPUT
+	}
+	_ = windows.SetConsoleMode(inHandle, mode)
 }

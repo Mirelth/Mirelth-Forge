@@ -132,6 +132,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		}
 	})
 	defer cleanupTerm.restoreOnPanic()
+	configureMouseCapture(inFD, os.Stdout, true)
 
 	w, h := GetSize(outFD)
 	m := NewModel(w, h)

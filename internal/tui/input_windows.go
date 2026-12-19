@@ -166,7 +166,7 @@ func readFallbackStdin(ctx context.Context, msgCh chan<- tuiMsg) {
 }
 
 func decodeWindowsMouseEvent(ev winMouseEvent) (KeyEvent, bool) {
-	if ev.EventFlags != winMouseWheeled {
+	if ev.EventFlags&winMouseWheeled == 0 {
 		return KeyEvent{}, false
 	}
 	delta := int16(ev.ButtonState >> 16)

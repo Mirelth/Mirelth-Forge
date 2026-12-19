@@ -46,3 +46,14 @@ func WatchResize(ctx context.Context, outFD int, onResize func(cols, rows int)) 
 		}
 	}
 }
+
+func configureMouseCapture(_ int, out *os.File, enable bool) {
+	if out == nil {
+		return
+	}
+	if enable {
+		_, _ = out.WriteString("\x1b[?1000h\x1b[?1006h")
+	} else {
+		_, _ = out.WriteString("\x1b[?1000l\x1b[?1006l")
+	}
+}

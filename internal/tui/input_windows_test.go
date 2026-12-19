@@ -137,6 +137,9 @@ func TestDecodeWindowsMouseAndPasteBurst(t *testing.T) {
 	if ev, ok := decodeWindowsMouseEvent(winMouseEvent{EventFlags: winMouseWheeled, ButtonState: uint32(120) << 16}); !ok || ev.Kind != KeyMouseWheelUp {
 		t.Fatalf("wheel up got (%+v, %v)", ev, ok)
 	}
+	if ev, ok := decodeWindowsMouseEvent(winMouseEvent{EventFlags: winMouseWheeled | 0x0001, ButtonState: uint32(120) << 16}); !ok || ev.Kind != KeyMouseWheelUp {
+		t.Fatalf("wheel up with combined flags got (%+v, %v)", ev, ok)
+	}
 	neg := int16(-120)
 	if ev, ok := decodeWindowsMouseEvent(winMouseEvent{EventFlags: winMouseWheeled, ButtonState: uint32(uint16(neg)) << 16}); !ok || ev.Kind != KeyMouseWheelDown {
 		t.Fatalf("wheel down got (%+v, %v)", ev, ok)

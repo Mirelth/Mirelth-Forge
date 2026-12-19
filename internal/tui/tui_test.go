@@ -1144,4 +1144,24 @@ func TestAllInteractiveSlashPickers(t *testing.T) {
 	eng.Tree.Append("user", "hello", "", 0)
 	openCmd("/checkout", "tree")
 	sendKey(KeyEvent{Kind: KeyEsc})
+
+	// Mouse wheel scrolls transcript and picker
+	sendKey(KeyEvent{Kind: KeyMouseWheelUp})
+	if m.ScrollOffset != 5 {
+		t.Fatalf("expected wheel up ScrollOffset=5, got %d", m.ScrollOffset)
+	}
+	sendKey(KeyEvent{Kind: KeyMouseWheelDown})
+	if m.ScrollOffset != 0 {
+		t.Fatalf("expected wheel down ScrollOffset=0, got %d", m.ScrollOffset)
+	}
+	openCmd("/thinking", "thinking")
+	startIdx := m.Picker.Idx
+	sendKey(KeyEvent{Kind: KeyMouseWheelDown})
+	if m.Picker.Idx == startIdx {
+		t.Fatalf("expected wheel down to move picker selection from %d", startIdx)
+	}
+	sendKey(KeyEvent{Kind: KeyMouseWheelUp})
+	if m.Picker.Idx != startIdx {
+		t.Fatalf("expected wheel up to restore picker selection to %d, got %d", startIdx, m.Picker.Idx)
+	}
 }

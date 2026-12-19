@@ -123,7 +123,7 @@ func handleKeyEvent(
 				m.StatusNote = i18n.T("已取消切换到 Auto 模式")
 			}
 			m.Picker = nil
-		case KeyUp:
+		case KeyUp, KeyMouseWheelUp:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Prev()
@@ -132,7 +132,7 @@ func handleKeyEvent(
 			} else if len(m.Picker.Items) > 0 {
 				m.Picker.Idx = (m.Picker.Idx - 1 + len(m.Picker.Items)) % len(m.Picker.Items)
 			}
-		case KeyDown:
+		case KeyDown, KeyMouseWheelDown:
 			if m.Picker.Kind == "ask_user" {
 				if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Next()
@@ -738,11 +738,10 @@ func isInstantPickerCommand(cmd string) bool {
 
 func toggleMouseCapture(m *Model) {
 	m.MouseCapture = !m.MouseCapture
+	configureMouseCapture(int(os.Stdin.Fd()), os.Stdout, m.MouseCapture)
 	if m.MouseCapture {
-		_, _ = os.Stdout.WriteString("\x1b[?1000h\x1b[?1006h")
 		m.StatusNote = i18n.T("已开启鼠标滚轮捕获（Alt+M 可切回终端原生划选复制）")
 	} else {
-		_, _ = os.Stdout.WriteString("\x1b[?1000l\x1b[?1006l")
 		m.StatusNote = i18n.T("已关闭鼠标捕获（可直接拖选复制文本，Alt+M 恢复滚轮）")
 	}
 }
@@ -788,6 +787,7 @@ func openExternalEditor(m *Model, initial string) (string, bool, error) {
 	} else {
 		_, _ = os.Stdout.WriteString(enterScreenSequence)
 	}
+	configureMouseCapture(int(os.Stdin.Fd()), os.Stdout, m == nil || m.MouseCapture)
 	if runErr != nil {
 		return "", false, runErr
 	}
