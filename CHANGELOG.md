@@ -2,9 +2,14 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## v1.1 工程改动（2026-12-18，未发版）
+## [1.1.0-rc1] — 2026-12-19（预发布候选）
 
-> **发版状态**：本条目记录 `a9753cb..main` 的 v1.1 工程改动。**v1.1.0 尚未发版**：未改 `cmd/forge` 版本号、未打 tag、未产出全平台发布包、上游 Harbor PR 未提交；真实 Harbor L1-27 / L2-89、Multi-SWE L1 复测、InjecAgent 安全复跑、同模型横向批次与真机 Computer Use 均**未执行**。对外可引用的成绩仍是 v1.0.0 基线（Terminal-Bench 2.0 62/89 = 69.7%；InjecAgent 100/100、AgentDojo 86/97）。本次验证范围仅为离线单测与脚本门禁；逐项证据与剩余发版步骤见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。
+> **预发布状态**：本版本为 `v1.1.0` 预发布候选（`cmd/forge/main.go` `version = "1.1.0-rc1"`，本地构建包输出至 `dist-release/v1.1.0-rc1/`；尚未打 tag、未推送、未创建 GitHub Release、未提交 Harbor 上游 PR）。对外最新**全量**正式基线仍为 v1.0.0（Terminal-Bench 2.0 `62/89 = 69.7%`；InjecAgent `100/100`、AgentDojo `86/97`）。本候选已通过真实 Docker Harbor **L1-12**（`5/12`、`eval-reports/l1-12-v1.1.md`）、**L1-27**（`13/27 = 48.1%`，扣 2 题 Debian 404 为 `13/25 = 52.0%`，0 例 502，`cache_read_tokens = 55,580,780`，`\$4.2504`，22/22 ATIF 校验通过，`eval-reports/l1-27-v1.1.md`）、**L2 抽样 34 题**（`26/34 = 76.5%`，覆盖 23 道 v1.0.0 原通过题 **23/23 零回归**，`cache_read_tokens = 17,171,311`，`\$1.6490`，`eval-reports/l2-partial-34-v1.1.md`）与 **P3-5 真机只读 GUI 冒烟**（PASS 0.89s，`windows-gdi-helper 2560x1440`）；完整 L2-89、Multi-SWE（Harbor 0.28.0 registry 不含 `multi-swe-flash`/`harbor-index`）、InjecAgent/AgentDojo 线上复跑与在线 OSWorld-lite 仍待正式 `v1.1.0` 前补齐。逐项证据见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。
+
+### 实测修复（`2c49ed1`、`26a216f`）
+
+- **Anthropic 默认输出上限与流式缓存统计（`2c49ed1`）**：将 `defaultAnthropicMaxTokens` 由 `8192` 提至 `32768`（消除深度推理回合因 8192 上限导致的空回复 HTTP 502）；在 `nativeAnthropicProvider.Stream` 与 `toolStreamProvider.openAnthropicTools` 的 `message_delta.usage` 中补解析 `cache_creation_input_tokens` / `cache_read_input_tokens`（L1-27 实测 `cache_read_tokens` 达 `55.6M`）；`cli_runonce.go` 的 live/超时 pending 用量快照在 `CostUSD == 0` 时回退 `EstimateCostUSD`，避免 `AgentTimeoutError` 记录 `cost_usd: 0`；同步修正 `eval/harbor/test_forge_agent.py` 适配 Harbor 0.28.0 `set -o pipefail` 命令前缀（34/34 OK）。
+- **长周期额度耗尽 429 快速失败（`26a216f`）**：`internal/config/stream_http.go` 增加 `maxStreamRetryAfter = 60s` 上限及额度耗尽标识（`weekly_credit_limit`、`monthly_credit_limit`、`daily_credit_limit`、`used 100% of your`、`credit balance is too low`、`exceeded your current quota`），命中时立即中止重试与非流式回退，避免在长周期 429 下阻塞至 `AgentTimeoutError`；新增 `TestStreamFailsFastOnQuota429AndLongRetryAfter`。
 
 ### 安全与 Agent Loop 内核（P1-8 / P1-1 / P1-2 / P1-3 / P2-4）
 
