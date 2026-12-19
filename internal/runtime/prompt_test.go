@@ -64,6 +64,13 @@ func TestPromptNameRejectsPathTraversal(t *testing.T) {
 }
 
 func TestBasePromptGuidesRunCodeToBatchOnly(t *testing.T) {
+	base := config.Config{Cwd: t.TempDir(), DataDir: t.TempDir(), Mode: config.ModeBuild}
+	off := BuildSystemPrompt(base)
+	if strings.Contains(off, "Run-Code Guidance:") || strings.Contains(off, "never wrap one native call") {
+		t.Fatal("BuildSystemPrompt should omit run_code guidance when RunCode is disabled")
+	}
+	base.RunCode = true
+	on := BuildSystemPrompt(base)
 	for _, want := range []string{
 		"run_code",
 		"multi-file batch",
@@ -74,8 +81,8 @@ func TestBasePromptGuidesRunCodeToBatchOnly(t *testing.T) {
 		"never wrap one native call",
 		"syntax errors",
 	} {
-		if !strings.Contains(basePrompt, want) {
-			t.Fatalf("basePrompt is missing run_code guidance %q", want)
+		if !strings.Contains(on, want) {
+			t.Fatalf("BuildSystemPrompt(RunCode=true) is missing run_code guidance %q", want)
 		}
 	}
 }

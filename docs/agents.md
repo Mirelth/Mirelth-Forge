@@ -48,16 +48,16 @@ forge -w feature-x --worktree-base D:/worktrees
 - 仓库根的 `.worktreeinclude` 列出需要复制到新 worktree 的 gitignored 本地文件（每行一个 glob/路径，`#` 开头为注释，支持目录），复制发生在 worktree 创建后，且从不覆盖目标已存在文件。
 - 会话内使用 `/worktree [list|create|switch|cleanup]` 管理；切换会重建工具注册；退出时询问保留 worktree 与分支、仅删除目录，或连同分支删除。
 
-## 团队、审查门禁与辩论
+## 蚁群（Colony / Ants）、审查门禁与辩论
 
 ```text
-/team <目标>         规划 → 并行执行 → Reviewer 审查 → 门禁合并 → 交付
-/team board          查看成员状态、mission 与审查结论
-/team apply <成员>   手动合并 Worktree 子代理改动（经快照保护）
-/debate <议题>       多代理正反论证
+/colony <目标>         规划 → 并行执行 → Reviewer 审查 → 门禁合并 → 交付（别名 /ants、/team）
+/colony board          查看蚁群成员状态、mission 与审查结论
+/colony apply <成员>   手动合并隔离 Worktree 子代理改动（经快照保护）
+/debate <议题>         多代理正反论证
 ```
 
-`/team` 的写角色在各自命名分支完成后：
+`/colony`（以及别名 `/ants`、`/team`）的写角色在各自命名分支完成后：
 
 1. 协调器持久化 `MissionRecord`（分支、worktree、状态、审查结论、合并结果）；
 2. 自动派发**只读** reviewer，基于该分支 diff、改动文件与测试结果独立审查；

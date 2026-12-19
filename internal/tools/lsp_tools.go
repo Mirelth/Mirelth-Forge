@@ -12,7 +12,7 @@ import (
 func newLSPDefinitionTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "lsp_definition",
-		desc:     "使用常驻 LSP 跳转到指定文件行列处符号的定义位置（1-based line, character）。",
+		desc:     "Jump to symbol definition via persistent LSP (1-based line, character).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"}},"required":["path","line","character"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -32,7 +32,7 @@ func newLSPDefinitionTool(cwd string) *simpleTool {
 func newLSPReferencesTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "lsp_references",
-		desc:     "使用常驻 LSP 查找指定文件行列处符号在工作区中的所有引用（1-based line, character）。",
+		desc:     "Find workspace references to a symbol via persistent LSP (1-based line, character).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"},"include_declaration":{"type":"boolean"}},"required":["path","line","character"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -56,7 +56,7 @@ func newLSPReferencesTool(cwd string) *simpleTool {
 func newLSPHoverTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "lsp_hover",
-		desc:     "使用常驻 LSP 获取指定文件行列处符号的类型签名与文档说明（1-based line, character）。",
+		desc:     "Get type signature and documentation for a symbol via persistent LSP (1-based line, character).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"}},"required":["path","line","character"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -76,7 +76,7 @@ func newLSPHoverTool(cwd string) *simpleTool {
 func newLSPSymbolsTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "lsp_symbols",
-		desc:     "使用常驻 LSP 列出目标文件内的函数、类型、方法与常量符号大纲。",
+		desc:     "List symbol outline (functions, types, methods, constants) in a file via persistent LSP.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

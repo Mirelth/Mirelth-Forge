@@ -120,6 +120,25 @@ func (s *turnHandoffState) observeToolResult(ev synth.StreamEvent) {
 	s.mu.Unlock()
 }
 
+// recordToolExecution records a tool call and its typed result directly from
+// the native agent loop without inspecting unexported event payloads via reflect.
+func (s *turnHandoffState) recordToolExecution(id, name, args, result string, isErr bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.currentCalls++
+	s.observations = append(s.observations, turnToolObservation{
+		ID:        id,
+		Name:      name,
+		Args:      args,
+		Result:    result,
+		IsError:   isErr,
+		Completed: true,
+	})
+	s.mu.Unlock()
+}
+
 // streamEventToolIsError reads IsError from Synth's internal tool-result event
 // payload; the concrete type is not exported by the synth package, so reflect.
 func streamEventToolIsError(data any) bool {

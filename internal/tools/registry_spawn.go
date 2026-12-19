@@ -81,7 +81,7 @@ func spawnAgentIsReadOnly(guard *Guard, args map[string]any) bool {
 func newSpawnAgentTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "spawn_agent",
-		desc:     "并发派发 1~6 个专业角色子代理（explorer / architect / coder / reviewer / tester 或 .forge/agents/*.md 自定义角色），支持按角色指定模型、思考强度与 Worktree 隔离。",
+		desc:     "Dispatch 1–6 specialist subagents concurrently (explorer, architect, coder, reviewer, tester, or custom .forge/agents/*.md roles) with optional per-task model, thinking effort, and worktree isolation.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -220,7 +220,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 func newTeamBoardTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "team_board",
-		desc:     "读取当前会话的子代理团队状态、隔离 Worktree 变更摘要及共享消息板。",
+		desc:     "Read current colony/team status, isolated worktree diffs, and the shared message board.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{}}`),
 		fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {

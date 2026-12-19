@@ -12,6 +12,7 @@ go.work
 go.work.sum
 .tmp/
 .forge/
+.colony/
 *.log
 forge-selftest.txt
 .slim/deepwork/

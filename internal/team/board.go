@@ -329,10 +329,10 @@ func (b *Board) snapshotLocked() BoardSnapshot {
 // RenderBoard formats a human-readable snapshot of the team roster and shared message board.
 func RenderBoard(snap BoardSnapshot) string {
 	if snap.TeamID == "" && len(snap.Workers) == 0 && len(snap.Messages) == 0 {
-		return "当前会话尚未启动子代理团队。可使用 /team <任务>、/debate <问题> 或让模型自动派发子代理。"
+		return "当前会话尚未启动 Colony 蚁群。可使用 /colony <任务>、/debate <问题> 或让模型自动派发子代理。"
 	}
 	var sb strings.Builder
-	kindLabel := "子代理团队"
+	kindLabel := "Colony 蚁群"
 	switch snap.Kind {
 	case "subagents":
 		kindLabel = "并行子代理"
@@ -379,7 +379,7 @@ func RenderBoard(snap BoardSnapshot) string {
 				line += " · merge:" + w.MergeStatus
 			}
 			if len(w.ChangedFiles) > 0 {
-				applied := "待合并: /team apply " + w.Name
+				applied := "待合并: /colony apply " + w.Name
 				if w.PatchApplied {
 					applied = "已合并"
 				}

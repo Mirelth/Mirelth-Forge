@@ -339,13 +339,18 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 		return nil, 0, errVerifierTurnBudget
 	}
 	reg := e.verifierTools()
+	verifierDefs := config.ToolDefinitionsFromRegistry(reg.Definitions())
+	verifierProvider := config.ScopedToolProvider(e.Provider, verifierDefs)
 	temp := 0.0
 	opts := []synth.AgentOption{
 		synth.WithMaxTurns(remaining),
 		synth.WithTemperature(temp),
 		synth.WithToolkit(reg),
 	}
-	agent, err := synth.NewAgent("forge-verifier", e.verifierSystemPrompt(), e.Provider, opts...)
+	if e.Cost != nil {
+		opts = append(opts, synth.WithCostTracker(e.Cost))
+	}
+	agent, err := synth.NewAgent("forge-verifier", e.verifierSystemPrompt(), verifierProvider, opts...)
 	if err != nil {
 		return nil, 0, err
 	}

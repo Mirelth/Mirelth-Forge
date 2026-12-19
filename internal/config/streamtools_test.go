@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -317,5 +318,96 @@ func TestToolCallAccumulatorIndexReusePreservesBothCalls(t *testing.T) {
 	}
 	if calls[1].ID != "call_b" || calls[1].Name != "grep" || calls[1].Arguments != `{"pattern":"foo"}` {
 		t.Fatalf("call[1] = %+v", calls[1])
+	}
+}
+
+func TestToolStreamProviderConcurrentCacheAndScopedTools(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			return
+		}
+		if len(body.Tools) != 1 {
+			t.Errorf("expected exactly 1 scoped tool on wire, got %d (%+v)", len(body.Tools), body.Tools)
+			return
+		}
+		toolName := body.Tools[0].Function.Name
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_%s\",\"function\":{\"name\":\"%s\",\"arguments\":\"{}\"}}]}}]}\n\n", toolName, toolName)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	base := &stubProvider{}
+	shared := newToolStreamProvider(base, Config{
+		Provider: "openai", BaseURL: srv.URL + "/v1", APIKey: "sk-test", Model: "gpt-test",
+	}).(*toolStreamProvider)
+	// Shared default tools must NOT leak into ScopedToolProvider callers.
+	shared.SetToolDefinitions([]synth.ToolDefinition{
+		{Type: "function", Function: synth.FunctionDefinition{Name: "main_only_a"}},
+		{Type: "function", Function: synth.FunctionDefinition{Name: "main_only_b"}},
+	})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		i := i
+		toolName := fmt.Sprintf("worker_tool_%d", i)
+		defs := []synth.ToolDefinition{{
+			Type:     "function",
+			Function: synth.FunctionDefinition{Name: toolName, Description: "scoped"},
+		}}
+		msgs := []synth.ChatMessage{{Role: "user", Content: fmt.Sprintf("task %d", i)}}
+		scoped := ScopedToolProvider(shared, defs)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ch, err := scoped.Stream(context.Background(), &synth.CompletionRequest{Messages: msgs})
+			if err != nil {
+				errs <- fmt.Errorf("worker %d Stream: %w", i, err)
+				return
+			}
+			for c := range ch {
+				if c.Error != "" {
+					errs <- fmt.Errorf("worker %d chunk err: %s", i, c.Error)
+					return
+				}
+			}
+			resp, err := scoped.CallTools(context.Background(), &synth.ToolCallRequest{Messages: msgs, Tools: defs})
+			if err != nil {
+				errs <- fmt.Errorf("worker %d CallTools: %w", i, err)
+				return
+			}
+			if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != toolName {
+				errs <- fmt.Errorf("worker %d got calls %+v, want %s", i, resp.ToolCalls, toolName)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 4 {
+		t.Fatalf("HTTP requests = %d, want 4 (no cache clobbering or double requests)", got)
+	}
+	if got := base.callToolsHits.Load(); got != 0 {
+		t.Fatalf("delegated CallTools = %d, want 0", got)
 	}
 }

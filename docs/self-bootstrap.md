@@ -10,11 +10,11 @@ go build -o bin/forge ./cmd/forge
 ./bin/forge --selftest
 
 # 每个改动独立 worktree/分支，避免主工作区被实验污染
-git worktree add .tower/worktrees/wt-01 -b feat/my-change
-cd .tower/worktrees/wt-01
+git worktree add .colony/worktrees/wt-01 -b feat/my-change
+cd .colony/worktrees/wt-01
 ```
 
-推荐把 Forge 直接跑在目标 worktree 上。worktree 位于 `<repo>/.tower/worktrees/<name>`，向上三级才是主仓库根：
+推荐把 Forge 直接跑在目标 worktree 上。worktree 位于 `<repo>/.colony/worktrees/<name>`，向上三级才是主仓库根：
 
 ```bash
 # 可复制执行：从当前 worktree 指回主仓库的 bin/forge

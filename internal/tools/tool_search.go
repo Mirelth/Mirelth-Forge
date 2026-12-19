@@ -30,7 +30,7 @@ func CoreToolName(name string) bool { return coreToolNames[name] }
 func newToolSearchTool(reg *synth.ToolRegistry, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "tool_search",
-		desc:     "按关键词搜索当前未展开的可选工具（如 lsp/browser/computer/media/memory/web），命中后该工具在本回合后续请求中即可调用。仅当延迟工具模式开启时需要。",
+		desc:     "Search hidden optional tools by keyword (e.g., lsp, browser, computer, media, memory, web) and enable matches immediately for the rest of this turn. Only needed in deferred-tools mode.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

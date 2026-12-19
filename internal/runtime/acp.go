@@ -485,7 +485,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				}
 
 				toolSeq := 0
-				_, err := eng.RunTurn(turnCtx, promptText, imgPaths,
+				_, err := eng.RunTurn(config.WithLiveStream(turnCtx, true), promptText, imgPaths,
 					func(tok string) {
 						sendSessionUpdate(sid, map[string]any{
 							"sessionUpdate": "agent_message_chunk",

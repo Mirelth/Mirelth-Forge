@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 )
 
 const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制终端 AI 编程助手）
@@ -35,6 +36,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
 全屏 TUI 快捷键：
   Ctrl+G / /setup  打开环境配置向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度）
   Tab / ↑ / ↓      自动补全 @文件、@目录、@图片 与 /斜杠命令
+  Ctrl+F           展开 / 收起全部工具（默认延迟加载仅暴露核心工具，按需 tool_search）
   Ctrl+P           快速切换 Plan（只读规划） / Build（可读写）模式（无弹窗时 Shift+Tab 同效）
   Ctrl+T           展开 / 收起模型思考过程
   PgUp / PgDn      滚动历史对话（支持鼠标滚轮，End 回到最新）
@@ -47,8 +49,9 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --base-url <URL>         接口地址
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
-  --defer-tools            只注入核心工具，其余用 tool_search 按需启用（省 schema token；FORGE_DEFER_TOOLS=1 亦可）
-  --tool-profile <档位>    full（默认）| coding | headless | desktop；headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
+  --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
+  --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
+  --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
   --verify <模式>          交卷前独立验收：off | auto（默认，仅文件修改且工具调用≥5）| always（亦可 FORGE_AUTO_VERIFY）
@@ -104,6 +107,111 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --json               配合 import-sessions：输出 JSON 报告
   -h, --help           显示帮助
   -v, --version        显示版本`
+
+const helpTextEN = `Forge · Powered by Mirelth-Synth v8.0 (zero-CGO single-binary terminal AI coding assistant)
+
+Usage:
+  forge                          Launch full-screen TUI (@file completion, / commands, Plan/Build toggle, diff modal)
+  forge "prompt"                 Launch full-screen TUI with an initial prompt
+  forge --no-tui                 Use lightweight line-based REPL mode
+  forge run "prompt"             Run a single non-interactive turn (scripts/pipes)
+  forge -p "prompt"              Same as run (reads stdin when no prompt is given)
+  forge -w [name]                Start in a named git worktree (branch forge/<name>, default: default)
+  forge -w=name "prompt"         Start in a named worktree with an initial prompt
+  forge --serve-agui :8090       Start the AG-UI SSE HTTP server
+  forge models [keyword]         Query models.dev catalog (--provider, --limit)
+  forge skills [list|init|show]  Inspect or install built-in skills (--project / --force)
+  forge mcp serve                Expose Forge tools as an MCP stdio server (use --yes for writes)
+  forge mcp auth <server>        Run OAuth 2.1 + PKCE auth for an HTTP MCP server
+  forge media image <prompt>     Generate an image via OpenAI-compatible API (--size / --out)
+  forge media transcribe <audio> Transcribe audio via Whisper-compatible API (--language / --out)
+  forge upgrade [--check]        Check or install the latest release (--yes required to install)
+  forge plugin list|search|install|update|remove  Manage signed WASM plugins (--index / --key / --trust)
+  forge telemetry [status|on|off|export]  Local anonymous telemetry (off by default, never uploaded)
+  forge language [zh|en|auto]    Switch CLI/TUI display language and persist it
+  forge import-sessions          Import Claude Code / Codex sessions (--source/--since/--limit/--root/--dry-run)
+
+TUI Shortcuts:
+  Ctrl+G / /setup  Open setup wizard (provider / API key / base URL / context length / thinking effort)
+  Tab / Up / Down  Autocomplete @files, @dirs, @images, and /slash commands
+  Ctrl+F           Toggle full vs deferred tool loading (deferred by default; discover via tool_search)
+  Ctrl+P           Toggle Plan (read-only) / Build (read-write) mode (Shift+Tab when no modal is open)
+  Ctrl+T           Expand / collapse model reasoning
+  PgUp / PgDn      Scroll conversation history (End jumps to latest)
+  Ctrl+C / Esc     Abort current turn or dismiss banner; double Ctrl+C or Ctrl+D exits when idle
+
+Flags:
+  --provider <name>        openai / anthropic / gemini / deepseek / qwen / glm / ollama / mistral / cohere / demo
+  --model <name>           Model ID
+  --limit <N>              Max entries shown by forge models (default 50; 0 = all)
+  --base-url <URL>         Provider base URL
+  --context-length <len>   Context window length (e.g. 32k / 64k / 128k / 200k / 1M)
+  --max-turns <N>          Max LLM turns per prompt (default 128, 1..500; or FORGE_MAX_TURNS)
+  --defer-tools            Advertise core tools only and discover optional ones via tool_search (on by default; or FORGE_DEFER_TOOLS=1)
+  --no-defer-tools         Disable deferred loading and advertise all tool schemas upfront (or FORGE_DEFER_TOOLS=0)
+  --tool-profile <name>    full (default) | coding | headless | desktop | minimal; minimal keeps 6 core primitives, headless hides non-coding tools with deferred loading (-p/run default headless; or FORGE_TOOL_PROFILE)
+  --run-code               Enable run_code tool for multi-step scripts (or FORGE_RUN_CODE=1)
+  --goal-continue <N>      Auto-continue rounds for unmet /goal checks, 0..5 (default 0)
+  --verify <mode>          Pre-finish independent verifier: off | auto (default) | always (or FORGE_AUTO_VERIFY)
+  --thinking <effort>      Thinking effort: off / low / medium (default) / high
+  --setup                  Launch TUI and open the setup wizard immediately
+  --cwd <dir>              Working directory (file sandbox root)
+  -w, --worktree [name]    Start in a named git worktree (branch forge/<name>)
+  --worktree-base <dir>    Root directory for worktrees (default <dataDir>/worktrees)
+  --mode <mode>            build (default) | plan (read-only planning)
+  --agent <preset>         default (default) | explore (read-only) | worker | verifier
+  --approval <mode>        all | writes (default) | never
+  --sandbox-egress-allow <hosts>  Comma-separated egress allowlist (host[:port], supports *.example.com; empty = deny all; or FORGE_SANDBOX_EGRESS_ALLOW)
+  --no-sandbox             Disable filesystem sandbox (or FORGE_SANDBOX=0 or config.json sandbox:false)
+  --computer-use           Enable desktop control tools (session consent required)
+  --browser                Enable headless browser tools (public http/https only)
+  --browser-allow-loopback Allow headless browser access to localhost/127.0.0.1/::1 (or FORGE_BROWSER_ALLOW_LOOPBACK=1)
+  --computer-use-scope <scope>     capture | control | full (default)
+  --computer-use-confirm <mode>    session (default) | always
+  --image <path>           Attach an image (repeatable: png/jpg/webp/gif)
+  -c, --continue           Resume most recent session for current directory
+  --resume [sessionID]     Resume a specific session (latest when omitted)
+  --no-tui                 Disable full-screen TUI and use line REPL
+  -y, --yes                Auto-approve all tool calls
+  -p, --print              Force non-interactive output
+  --serve-agui <addr>      Start AG-UI SSE server (e.g. 127.0.0.1:8090)
+  --agui-token <token>     Bearer token for AG-UI server (or FORGE_AGUI_TOKEN)
+  --rpc                    Start headless JSON-RPC 2.0 stdio server
+  --acp                    Start ACP (Agent Client Protocol) stdio server
+  --eval                   Run built-in coding eval benchmark
+  --eval-suite <suite>     smoke (default) | coding | security | realworld | all
+  --eval-case <id>         Run a single eval case
+  --eval-workers <N>       Eval worker concurrency (default 4)
+  --eval-runs <N>          Repeat suite N times (1..16) for Pass@1/Pass^k stats
+  --eval-scripted          Run offline with deterministic scripted provider
+  --eval-judge             Enable LLM-as-a-Judge 1-5 rubric scoring
+  --eval-json <path>       Export eval results to JSON
+  --eval-compare <A> <B>   Diff two eval JSON reports (non-zero exit on regression)
+  --debug-log <path>       Write internal debug log to file
+  --selftest               Run offline self-test (no network, no API key)
+  --check                  With forge upgrade: check only
+  --project                With forge skills init: install under .forge/skills
+  --force                  With forge skills init: overwrite existing skill
+  --out <path>             Output path for forge media / telemetry export
+  --size <size>            Image size for forge media image (e.g. 1024x1024)
+  --language <lang>        Audio language for forge media transcribe (e.g. zh / en)
+  --index <url|file>       Signed plugin index for forge plugin
+  --key <base64>           Ed25519 public key (32-byte base64) for plugin index
+  --trust                  With forge plugin install: pin index public key
+  --source <src>           For import-sessions: auto (default) / claude / codex / all
+  --since <window>         For import-sessions: e.g. 30d / 720h / 2026-01-01
+  --root <dir>             For import-sessions: override scan directory (repeatable)
+  --dry-run                For import-sessions: preview only
+  --json                   For import-sessions: emit JSON report
+  -h, --help               Show help
+  -v, --version            Show version`
+
+func renderHelpText(dataDir string) string {
+	if i18n.Detect(dataDir) == i18n.EN {
+		return helpTextEN
+	}
+	return helpText
+}
 
 // cliOptions carries the parsed command line so dispatch stays separate from
 // flag plumbing.
@@ -172,7 +280,7 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 		flag := strings.SplitN(arg, "=", 2)[0]
 		switch flag {
 		case "-h", "--help":
-			fmt.Println(helpText)
+			fmt.Println(renderHelpText(config.DefaultDataDir()))
 			return opts, 0, true
 		case "-v", "--version":
 			fmt.Printf("forge %s (Powered by %s)\n", version, synthVersionLabel)
@@ -388,6 +496,8 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.ov.ContextLength, i = n, ni
 		case "--defer-tools":
 			opts.ov.DeferTools = true
+		case "--no-defer-tools":
+			opts.ov.NoDeferTools = true
 		case "--tool-profile":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -396,7 +506,7 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			}
 			profile := config.NormalizeToolProfile(v)
 			if profile == "" {
-				fmt.Fprintf(os.Stderr, "无效的 --tool-profile: %s（支持 full / coding / headless / desktop）\n", v)
+				fmt.Fprintf(os.Stderr, "无效的 --tool-profile: %s（支持 full / coding / headless / desktop / minimal）\n", v)
 				return opts, 1, true
 			}
 			opts.ov.ToolProfile, i = profile, ni

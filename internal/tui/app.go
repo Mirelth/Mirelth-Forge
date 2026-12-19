@@ -405,6 +405,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 		var tctx context.Context
 		tctx, turnCancel = context.WithCancel(loopCtx)
+		tctx = config.WithLiveStream(tctx, true)
 		go func() {
 			out, terr := eng.RunTurn(tctx, prompt, imgs,
 				func(tok string) { stream.PushAnswer(tok) },

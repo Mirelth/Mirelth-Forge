@@ -195,6 +195,9 @@ func (e *Engine) RebuildAgent() error {
 	}
 	e.metaMu.Lock()
 	e.Agent = agent
+	e.builtAgent = agent
+	e.loopProvider = agentProvider
+	e.loopSysPrompt = sysPrompt
 	e.sysPromptTokens = session.EstimateTokens(sysPrompt)
 	e.metaMu.Unlock()
 	if e.Tree != nil {
@@ -398,45 +401,49 @@ func (e *Engine) RunTurn(
 		streamErr = nil
 		handoff.resetAttempt()
 
-		for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
-			if evErr != nil {
-				streamErr = evErr
-				break
-			}
-			switch ev.Type {
-			case synth.StreamEventThought:
-				thoughts.emit(ev.Content)
-			case synth.StreamEventToken:
-				if ev.Content != "" {
-					answerBuf.WriteString(ev.Content)
-					finalBuf.WriteString(ev.Content)
-					if onToken != nil {
-						onToken(ev.Content)
+		if e.shouldUseNativeLoop() {
+			streamErr = e.runNativeLoopAttempt(ctx, msg, handoff, &answerBuf, &finalBuf, &completeText, &toolCalls, onToken, onTool)
+		} else {
+			for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
+				if evErr != nil {
+					streamErr = evErr
+					break
+				}
+				switch ev.Type {
+				case synth.StreamEventThought:
+					thoughts.emit(ev.Content)
+				case synth.StreamEventToken:
+					if ev.Content != "" {
+						answerBuf.WriteString(ev.Content)
+						finalBuf.WriteString(ev.Content)
+						if onToken != nil {
+							onToken(ev.Content)
+						}
 					}
-				}
-			case synth.StreamEventToolCall:
-				toolCalls++
-				handoff.observeToolCall(ev)
-				// Reset final-turn buffer so pre-tool-call narration or intermediate
-				// chatter is not concatenated onto the final assistant answer.
-				finalBuf.Reset()
-				if onTool != nil {
-					onTool("call", ev.Content)
-				}
-			case synth.StreamEventToolResult:
-				handoff.observeToolResult(ev)
-				if onTool != nil {
-					onTool("result", ev.Content)
-				}
-			case synth.StreamEventComplete:
-				if c := strings.TrimSpace(ev.Content); c != "" {
-					completeText = c
-					if answerBuf.Len() == 0 && onToken != nil {
-						onToken(ev.Content)
+				case synth.StreamEventToolCall:
+					toolCalls++
+					handoff.observeToolCall(ev)
+					// Reset final-turn buffer so pre-tool-call narration or intermediate
+					// chatter is not concatenated onto the final assistant answer.
+					finalBuf.Reset()
+					if onTool != nil {
+						onTool("call", ev.Content)
 					}
+				case synth.StreamEventToolResult:
+					handoff.observeToolResult(ev)
+					if onTool != nil {
+						onTool("result", ev.Content)
+					}
+				case synth.StreamEventComplete:
+					if c := strings.TrimSpace(ev.Content); c != "" {
+						completeText = c
+						if answerBuf.Len() == 0 && onToken != nil {
+							onToken(ev.Content)
+						}
+					}
+				case synth.StreamEventError:
+					streamErr = fmt.Errorf("%s", ev.Content)
 				}
-			case synth.StreamEventError:
-				streamErr = fmt.Errorf("%s", ev.Content)
 			}
 		}
 		totalToolCalls += toolCalls
@@ -680,14 +687,14 @@ func (e *Engine) planModeReminder() string {
 
 	var b strings.Builder
 	b.WriteString("<plan-mode-reminder>\n")
-	b.WriteString("当前处于 Plan（只读规划）模式：write_file / edit_file / apply_patch 与非只读 bash 会被工具守卫拦截。\n")
-	b.WriteString("工作流：只读探索 -> 形成分步计划 -> 调用 exit_plan_mode（summary + 可选 plan/options）请求用户批准 -> 批准后自动切换到 Build 模式执行。\n")
-	b.WriteString("- 计划必须具体：涉及的文件、符号、步骤、风险与验证命令。\n")
-	b.WriteString("- 不要要求用户手动输入 /build；审批统一通过 exit_plan_mode 完成。\n")
-	b.WriteString("- 用户未批准时留在 Plan 模式，按反馈修订后再次调用 exit_plan_mode。\n")
-	b.WriteString("- 若 exit_plan_mode 报告没有交互式审批通道，输出完整计划并说明需要用户在交互式前端批准后才能执行。\n")
+	b.WriteString("Plan (read-only) mode active: write_file, edit_file, apply_patch, and non-read-only bash are blocked by the tool guard.\n")
+	b.WriteString("Workflow: read-only exploration -> concrete step-by-step plan -> call exit_plan_mode (summary + optional plan/options) for user approval -> auto-switch to Build mode once approved.\n")
+	b.WriteString("- Make the plan specific: files, symbols, steps, risks, and verification commands.\n")
+	b.WriteString("- Do not ask the user to type /build; use exit_plan_mode for approval.\n")
+	b.WriteString("- If not approved, stay in Plan mode, revise per feedback, and call exit_plan_mode again.\n")
+	b.WriteString("- If exit_plan_mode reports no interactive approval channel, output the full plan and note that interactive approval is required before execution.\n")
 	if path := store.Path(); path != "" {
-		b.WriteString("计划文件：")
+		b.WriteString("Plan file: ")
 		b.WriteString(path)
 		b.WriteString("\n")
 		if plan, err := store.Load(); err == nil && strings.TrimSpace(plan) != "" {

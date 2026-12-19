@@ -41,6 +41,19 @@ func codingToolAllowed(name string) bool {
 	return true
 }
 
+func minimalToolAllowed(cfg *config.Config, name string) bool {
+	switch name {
+	case "read_file", "write_file", "edit_file", "bash", "grep", "glob":
+		return true
+	case ExitPlanModeToolName:
+		return cfg != nil && cfg.Mode == config.ModePlan
+	case "tool_search":
+		return cfg != nil && cfg.DeferTools
+	default:
+		return false
+	}
+}
+
 // toolAllowedByProfile reports whether a built-in tool is registered under the
 // configured tool profile. full and an empty profile keep every tool.
 func toolAllowedByProfile(cfg *config.Config, name string) bool {
@@ -65,6 +78,8 @@ func toolAllowedByProfile(cfg *config.Config, name string) bool {
 			return false
 		}
 		return true
+	case config.ToolProfileMinimal:
+		return minimalToolAllowed(cfg, name)
 	default:
 		return true
 	}

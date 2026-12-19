@@ -310,3 +310,22 @@ func TestBrowserLoopbackViaProgramKeepsSessionPolicy(t *testing.T) {
 		t.Errorf("loopback should be allowed with opt-in: %v", err)
 	}
 }
+
+func TestComputerActClickControl(t *testing.T) {
+	exec, _, fake, _ := newComputerTestGuard(t, func(ApprovalPrompt) ApprovalChoice { return ChoiceYes })
+	res := mustExec(t, exec, "computer_act", map[string]any{
+		"steps": []any{
+			map[string]any{"action": "click_control", "role": "button", "text": "Submit"},
+		},
+		"screenshot": false,
+	})
+	if res.IsError {
+		t.Fatalf("computer_act click_control failed: %+v", res)
+	}
+	if !strings.Contains(res.Content, `click_control [button] "Submit" @(60,50)`) {
+		t.Fatalf("unexpected output: %s", res.Content)
+	}
+	if fake.clicks != 1 || fake.lastClickX != 30 || fake.lastClickY != 25 {
+		t.Fatalf("click = (%d,%d) x%d, want scaled (30,25) x1", fake.lastClickX, fake.lastClickY, fake.clicks)
+	}
+}

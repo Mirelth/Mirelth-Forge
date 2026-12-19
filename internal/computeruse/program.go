@@ -228,6 +228,43 @@ func (p *desktopProgram) Install(vm *goja.Runtime, host *ptc.Host) {
 		})
 	})
 
+	computer.Set("findControl", func(call goja.FunctionCall) goja.Value {
+		opts := optMap(call, 0)
+		role := exportString(opts["role"])
+		text := exportString(opts["text"])
+		retryMS := intOpt(opts, "retry_ms", 0)
+		return hostResult(vm, host, func(ctx context.Context) (any, error) {
+			c, err := p.sess.FindControl(ctx, role, text, retryMS)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"role": c.Role, "text": c.Text, "value": c.Value,
+				"x": c.X, "y": c.Y, "width": c.Width, "height": c.Height,
+				"focused": c.Focused, "disabled": c.Disabled,
+			}, nil
+		})
+	})
+
+	computer.Set("clickControl", func(call goja.FunctionCall) goja.Value {
+		opts := optMap(call, 0)
+		role := exportString(opts["role"])
+		text := exportString(opts["text"])
+		button := exportString(opts["button"])
+		count := intOpt(opts, "count", 1)
+		retryMS := intOpt(opts, "retry_ms", 0)
+		return hostResult(vm, host, func(ctx context.Context) (any, error) {
+			c, err := p.sess.ClickControl(ctx, role, text, button, count, retryMS)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"role": c.Role, "text": c.Text, "x": c.X, "y": c.Y,
+				"clicked": true,
+			}, nil
+		})
+	})
+
 	computer.Set("click", func(call goja.FunctionCall) goja.Value {
 		x, xok := callInt(call, 0)
 		y, yok := callInt(call, 1)

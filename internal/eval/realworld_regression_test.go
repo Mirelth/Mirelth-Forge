@@ -396,7 +396,7 @@ func testP25ZeroEditCheckpoint(t *testing.T) {
 			if last.Role != "system" || !strings.Contains(last.Content, "<edit-checkpoint>") {
 				t.Fatalf("edit-checkpoint must be appended as a trailing system message, got %+v", last)
 			}
-			if strings.Contains(last.Content, "尚未产生任何文件修改") == false {
+			if !strings.Contains(last.Content, "no file edits yet") {
 				t.Fatalf("edit-checkpoint text missing zero-edit wording: %q", last.Content)
 			}
 		} else if got != 0 {

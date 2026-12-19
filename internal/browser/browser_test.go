@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"testing"
@@ -229,4 +230,67 @@ func TestCDPWaitEventUnsubscribesOnFireAndCancel(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("handler was not unsubscribed after context cancellation")
+}
+
+func TestBrowserDialogsConsoleErrorsAndIframeDOM(t *testing.T) {
+	fc := newFakeCDP()
+	s := &Session{cdp: fc, hostCache: map[string]bool{}}
+	s.attachEventHandlers()
+
+	fc.emit("Page.javascriptDialogOpening", json.RawMessage(`{"type":"confirm","message":"Delete?","url":"https://example.com"}`))
+	fc.emit("Page.javascriptDialogOpening", json.RawMessage(`{"type":"alert","message":"Saved","url":"https://example.com"}`))
+
+	fc.mu.Lock()
+	if len(fc.dialogCalls) != 2 {
+		fc.mu.Unlock()
+		t.Fatalf("expected 2 dialog replies, got %d", len(fc.dialogCalls))
+	}
+	firstAccept, _ := fc.dialogCalls[0]["accept"].(bool)
+	secondAccept, _ := fc.dialogCalls[1]["accept"].(bool)
+	fc.mu.Unlock()
+	if firstAccept || !secondAccept {
+		t.Fatalf("dialog accepts = (%v, %v), want (false, true)", firstAccept, secondAccept)
+	}
+	dialogs := s.TakeDialogs()
+	if len(dialogs) != 2 || dialogs[0].Message != "Delete?" || dialogs[1].Message != "Saved" {
+		t.Fatalf("unexpected TakeDialogs: %+v", dialogs)
+	}
+	if len(s.RecentDialogs()) != 0 {
+		t.Fatal("TakeDialogs should clear recorded dialogs")
+	}
+
+	fc.emit("Runtime.consoleAPICalled", json.RawMessage(`{"type":"error","args":[{"value":"boom"}]}`))
+	fc.emit("Runtime.exceptionThrown", json.RawMessage(`{"exceptionDetails":{"text":"Uncaught TypeError","exception":{"description":"TypeError: x is null"}}}`))
+	errs := s.RecentErrors()
+	if len(errs) != 2 || !strings.Contains(errs[0], "boom") || !strings.Contains(errs[1], "TypeError: x is null") {
+		t.Fatalf("unexpected RecentErrors: %+v", errs)
+	}
+
+	// Verify ClickTarget attaches page error diagnostics when target is missing.
+	err := s.ClickTarget(context.Background(), Target{Selector: "#missing"})
+	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "TypeError: x is null") {
+		t.Fatalf("expected click error with page diagnostics, got: %v", err)
+	}
+
+	// Verify indexDOM traverses same-origin iframe contentDocument.
+	root := domNode{
+		NodeID: 1,
+		Children: []domNode{{
+			NodeID:   2,
+			NodeName: "IFRAME",
+			ContentDocument: &domNode{
+				NodeID: 3,
+				Children: []domNode{{
+					NodeID:        4,
+					BackendNodeID: 42,
+					NodeName:      "BUTTON",
+				}},
+			},
+		}},
+	}
+	idx := map[int]domNode{}
+	indexDOM(root, idx)
+	if _, ok := idx[42]; !ok {
+		t.Fatal("indexDOM did not traverse iframe contentDocument")
+	}
 }

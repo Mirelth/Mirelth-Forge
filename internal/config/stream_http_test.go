@@ -1337,3 +1337,140 @@ func TestDelegatedCompleteEmptyResponseFallsBackToCallTools(t *testing.T) {
 		t.Fatalf("CallTools hits = %d, want 1", base.callToolsHits.Load())
 	}
 }
+
+func TestLiveStreamEmitsBeforeServerDone(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_LIVE", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "2")
+	gate := make(chan struct{})
+	firstSent := make(chan struct{}, 1)
+	p, attempts := recordingSSE(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"first-\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case firstSent <- struct{}{}:
+		default:
+		}
+		<-gate
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.go\\\"}\"}}]}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	})
+
+	ctx := WithLiveStream(context.Background(), true)
+	ch, err := p.Stream(ctx, &synth.CompletionRequest{Messages: testMessages()})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	<-firstSent
+
+	select {
+	case chunk, ok := <-ch:
+		if !ok {
+			t.Fatal("channel closed before first live chunk")
+		}
+		if chunk.Content != "first-" {
+			t.Fatalf("first chunk = %+v, want Content='first-'", chunk)
+		}
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("live stream buffered first chunk until server closed")
+	}
+
+	close(gate)
+	var rest strings.Builder
+	var usage *synth.Usage
+	for c := range ch {
+		if c.Error != "" {
+			t.Fatalf("unexpected stream error: %s", c.Error)
+		}
+		rest.WriteString(c.Content)
+		if c.Usage != nil {
+			u := *c.Usage
+			usage = &u
+		}
+	}
+	if rest.String() != "second" {
+		t.Fatalf("rest = %q, want second", rest.String())
+	}
+	if usage == nil || usage.TotalTokens != 15 {
+		t.Fatalf("usage = %+v, want total 15", usage)
+	}
+	resp, err := p.CallTools(ctx, &synth.ToolCallRequest{Messages: testMessages(), Tools: testTools()})
+	if err != nil {
+		t.Fatalf("CallTools: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "c1" {
+		t.Fatalf("cached tool calls = %+v", resp.ToolCalls)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("HTTP attempts = %d, want 1", attempts.Load())
+	}
+}
+
+func TestLiveStreamRetriesBeforeFirstVisibleTokenAndStopsAfter(t *testing.T) {
+	t.Run("retry_before_visible", func(t *testing.T) {
+		t.Setenv("FORGE_STREAM_TOOLS", "")
+		t.Setenv("FORGE_STREAM_LIVE", "")
+		t.Setenv("FORGE_STREAM_RETRIES", "3")
+		p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				return
+			}
+			writeOpenAIFrame(w, "recovered")
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		})
+		ch, err := p.Stream(WithLiveStream(context.Background(), true), &synth.CompletionRequest{Messages: testMessages()})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		content, _ := drainChunks(t, ch)
+		if content != "recovered" {
+			t.Fatalf("content = %q, want recovered", content)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+	})
+
+	t.Run("no_retry_after_visible", func(t *testing.T) {
+		t.Setenv("FORGE_STREAM_TOOLS", "")
+		t.Setenv("FORGE_STREAM_LIVE", "")
+		t.Setenv("FORGE_STREAM_RETRIES", "3")
+		p, attempts := recordingSSE(t, func(w http.ResponseWriter, n int) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeOpenAIFrame(w, "partial-")
+			_, _ = w.Write([]byte(`data: {"error":{"message":"upstream reset","type":"server_error"}}` + "\n\n"))
+		})
+		ch, err := p.Stream(WithLiveStream(context.Background(), true), &synth.CompletionRequest{Messages: testMessages()})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		var got strings.Builder
+		var streamErr string
+		for c := range ch {
+			got.WriteString(c.Content)
+			if c.Error != "" {
+				streamErr = c.Error
+			}
+		}
+		if got.String() != "partial-" {
+			t.Fatalf("content = %q, want partial- (no duplication)", got.String())
+		}
+		if streamErr == "" {
+			t.Fatal("expected error after partial live output")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (must not retry after emitting visible token)", attempts.Load())
+		}
+	})
+}

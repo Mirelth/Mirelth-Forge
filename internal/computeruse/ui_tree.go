@@ -102,3 +102,50 @@ func cleanUITreeField(s string) string {
 	replacer := strings.NewReplacer("\t", " ", "\r", " ", "\n", " ")
 	return strings.TrimSpace(replacer.Replace(s))
 }
+
+// MatchControl finds the best matching control by optional role and text/value
+// (case-insensitive). Precedence: exact text/value match > substring match,
+// enabled > disabled, focused tie-breaker.
+func MatchControl(controls []Control, role, text string) (Control, bool) {
+	wantRole := strings.ToLower(strings.TrimSpace(role))
+	wantText := strings.ToLower(strings.TrimSpace(text))
+	if wantRole == "" && wantText == "" {
+		return Control{}, false
+	}
+	bestScore := -1
+	var best Control
+	found := false
+	for _, c := range controls {
+		cRole := strings.ToLower(strings.TrimSpace(c.Role))
+		if wantRole != "" && cRole != wantRole {
+			continue
+		}
+		score := 0
+		if wantText != "" {
+			cText := strings.ToLower(strings.TrimSpace(c.Text))
+			cVal := strings.ToLower(strings.TrimSpace(c.Value))
+			switch {
+			case cText == wantText || cVal == wantText:
+				score += 100
+			case strings.Contains(cText, wantText) || strings.Contains(cVal, wantText):
+				score += 50
+			default:
+				continue
+			}
+		} else {
+			score += 10
+		}
+		if !c.Disabled {
+			score += 20
+		}
+		if c.Focused {
+			score += 5
+		}
+		if !found || score > bestScore {
+			bestScore = score
+			best = c
+			found = true
+		}
+	}
+	return best, found
+}

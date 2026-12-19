@@ -24,7 +24,7 @@ import (
 func newListDirTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "list_dir",
-		desc:     "列出目录内容。",
+		desc:     "List directory entries.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -141,7 +141,7 @@ func walkRepoPruned(start string, pruneDir func(relSlash string) bool, fn func(a
 func newGlobTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "glob",
-		desc:     "按 glob 模式查找文件（支持 * ? **）。",
+		desc:     "Find files matching a glob pattern (supports *, ?, **).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -534,7 +534,7 @@ func renderGrepResult(cwd string, opts grepOptions, res grepResult) (string, boo
 func newGrepTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "grep",
-		desc:     "按正则表达式搜索文件内容（优先用 ripgrep 并遵循 .gitignore）。output_mode：content（默认，返回 路径:行号:内容）、files_with_matches（仅路径，按修改时间排序）、count（每文件匹配数）；支持 case_sensitive/context/multiline/offset/head_limit。",
+		desc:     "Search file contents by regex (prefers ripgrep, respects .gitignore). output_mode: content (default), files_with_matches (sorted by mtime), or count; supports case_sensitive, context, multiline, offset, head_limit.",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"pattern":{"type":"string"},

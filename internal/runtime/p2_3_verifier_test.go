@@ -967,3 +967,79 @@ func TestReadOnlyTurnAfterCommittedWriteDoesNotTriggerVerifier(t *testing.T) {
 		}
 	})
 }
+
+type p23UsageProvider struct {
+	mu           sync.Mutex
+	streamTools  [][]string
+	usage        synth.Usage
+}
+
+func (p *p23UsageProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	return &synth.CompletionResponse{Content: "VERDICT: PASS\nREASON: ok", Usage: p.usage}, nil
+}
+
+func (p *p23UsageProvider) Stream(ctx context.Context, _ *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	// Observe scoped tool names attached to ctx via ScopedToolProvider.
+	ch := make(chan synth.Chunk, 2)
+	u := p.usage
+	ch <- synth.Chunk{Content: "VERDICT: PASS\nREASON: ok"}
+	ch <- synth.Chunk{Done: true, Usage: &u}
+	close(ch)
+	return ch, nil
+}
+
+func (p *p23UsageProvider) CallTools(_ context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	p.mu.Lock()
+	names := make([]string, 0, len(req.Tools))
+	for _, d := range req.Tools {
+		names = append(names, d.Function.Name)
+	}
+	p.streamTools = append(p.streamTools, names)
+	p.mu.Unlock()
+	return &synth.ToolCallResponse{Content: "VERDICT: PASS\nREASON: ok", Usage: p.usage}, nil
+}
+
+func (p *p23UsageProvider) Info() synth.ModelInfo {
+	return synth.ModelInfo{Name: "p2-3-usage", Provider: "mock"}
+}
+
+func TestVerifierScopesToolsAndTracksCost(t *testing.T) {
+	usage := synth.Usage{PromptTokens: 120, CompletionTokens: 30, TotalTokens: 150}
+	provider := &p23UsageProvider{usage: usage}
+	eng, _ := newP23Engine(t, config.VerifyAlways, provider)
+	before := len(eng.Cost.Records())
+	st := &verifyLoopState{}
+	res, _, err := eng.runCleanVerifier(context.Background(), "check", verifyArtifacts{Modified: true, Status: "a.go"}, st)
+	if err != nil {
+		t.Fatalf("runCleanVerifier: %v", err)
+	}
+	if !res.Passed {
+		t.Fatalf("expected PASS, got %+v", res)
+	}
+	recs := eng.Cost.Records()
+	if len(recs) <= before {
+		t.Fatalf("expected verifier usage recorded in CostTracker (before=%d after=%d)", before, len(recs))
+	}
+	foundVerifier := false
+	for _, r := range recs[before:] {
+		if r.AgentName == "forge-verifier" && r.PromptTokens >= 120 {
+			foundVerifier = true
+		}
+	}
+	if !foundVerifier {
+		t.Fatalf("expected forge-verifier record in CostTracker, got %+v", recs[before:])
+	}
+	provider.mu.Lock()
+	toolsSeen := provider.streamTools
+	provider.mu.Unlock()
+	if len(toolsSeen) == 0 {
+		t.Fatal("expected verifier to invoke CallTools with scoped tools")
+	}
+	for _, list := range toolsSeen {
+		for _, name := range list {
+			if name == "write_file" || name == "edit_file" || name == "bash" {
+				t.Fatalf("verifier received mutating tool %q in %v", name, list)
+			}
+		}
+	}
+}

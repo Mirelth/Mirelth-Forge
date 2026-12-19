@@ -60,13 +60,18 @@ func TestPrintModeDefaultsToHeadlessProfile(t *testing.T) {
 	}
 
 	opts, _, _ := parseFlags([]string{"hello"})
-	if cfg := load(opts); cfg.ToolProfile != config.ToolProfileFull || cfg.DeferTools {
-		t.Fatalf("interactive default: profile=%q defer=%v, want full/false", cfg.ToolProfile, cfg.DeferTools)
+	if cfg := load(opts); cfg.ToolProfile != config.ToolProfileFull || !cfg.DeferTools {
+		t.Fatalf("interactive default: profile=%q defer=%v, want full/true", cfg.ToolProfile, cfg.DeferTools)
+	}
+
+	opts, _, _ = parseFlags([]string{"--no-defer-tools", "hello"})
+	if cfg := load(opts); cfg.DeferTools {
+		t.Fatalf("--no-defer-tools must disable DeferTools, got true")
 	}
 
 	opts, _, _ = parseFlags([]string{"--tool-profile", "full", "-p", "hi"})
-	if cfg := load(opts); cfg.ToolProfile != config.ToolProfileFull || cfg.DeferTools {
-		t.Fatalf("explicit full with -p: profile=%q defer=%v", cfg.ToolProfile, cfg.DeferTools)
+	if cfg := load(opts); cfg.ToolProfile != config.ToolProfileFull || !cfg.DeferTools {
+		t.Fatalf("explicit full with -p: profile=%q defer=%v, want full/true", cfg.ToolProfile, cfg.DeferTools)
 	}
 
 	t.Setenv("FORGE_TOOL_PROFILE", "coding")
@@ -104,5 +109,19 @@ func TestParseBrowserAllowLoopbackFlag(t *testing.T) {
 	}
 	if !strings.Contains(helpText, "--browser-allow-loopback") {
 		t.Fatal("help text missing --browser-allow-loopback")
+	}
+}
+
+func TestRenderHelpTextBilingual(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FORGE_LANG", "en")
+	en := renderHelpText(dir)
+	if !strings.Contains(en, "Usage:") || !strings.Contains(en, "minimal") {
+		t.Fatalf("expected English help mentioning minimal, got:\n%s", en)
+	}
+	t.Setenv("FORGE_LANG", "zh")
+	zh := renderHelpText(dir)
+	if !strings.Contains(zh, "用法：") || !strings.Contains(zh, "minimal") {
+		t.Fatalf("expected Chinese help mentioning minimal, got:\n%s", zh)
 	}
 }

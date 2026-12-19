@@ -375,7 +375,7 @@ func listSkillResources(skillDir string) []string {
 func newUseSkillTool(cwd, dataDir string) *simpleTool {
 	return &simpleTool{
 		name:     "use_skill",
-		desc:     "按需加载指定 Agent Skill 的完整指令（SKILL.md），或读取该技能目录内的附带参考/脚本资源。",
+		desc:     "Load a skill's full SKILL.md instructions or read reference/script files inside that skill directory.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"技能名称"},"resource":{"type":"string","description":"可选：技能目录内的相对资源路径"}},"required":["name"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {

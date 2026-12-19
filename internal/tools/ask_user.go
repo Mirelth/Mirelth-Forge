@@ -66,7 +66,7 @@ func (g *Guard) AskUserQuestion(ctx context.Context, req AskUserRequest) (AskUse
 func newAskUserTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "ask_user",
-		desc:     "向用户发起结构化澄清：遇到需求歧义、多方案路线选择或高风险操作确认时，提出问题并给出可选方案（label + description），可允许自由文本。工具会挂起等待用户回答后继续；非交互环境会返回明确错误，不要假定已回答。",
+		desc:     "Ask the user a structured clarifying question with optional choices (label + description) and optional free text; blocks until answered or returns an error in non-interactive environments.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

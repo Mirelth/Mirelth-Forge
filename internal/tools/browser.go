@@ -56,7 +56,7 @@ func newBrowserToolsWithDriver(cfg *config.Config, drv browserDriver) []*simpleT
 func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard *Guard) []*simpleTool {
 	open := &simpleTool{
 		name:     "browser_open",
-		desc:     "用无头浏览器打开公网 http/https 页面，返回标题与可见文本（内网/云元数据/回环地址默认拦截；回环 localhost/127.0.0.1/::1 仅在显式启用 --browser-allow-loopback 后允许本地 Web 自验，私有网段与 169.254.169.254 永不解禁）。",
+		desc:     "Open a public http/https URL in the headless browser and return its title and visible text (private networks and cloud metadata are blocked; loopback requires --browser-allow-loopback).",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -84,7 +84,7 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	observe := &simpleTool{
 		name:     "browser_observe",
-		desc:     "列出当前页面的可交互元素（按钮/链接/输入框/select 等）及其稳定 ref（@e1…），后续 click/type/extract 可直接用 ref 定位。ref 在同一文档内保持稳定，导航后失效并重新分配。密码输入框的值始终显示为 [REDACTED]。",
+		desc:     "List interactive elements on the current page with stable refs (@e1…) for click/type/extract (refs reset on navigation; password values are [REDACTED]).",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -111,7 +111,7 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	extract := &simpleTool{
 		name:     "browser_extract",
-		desc:     "按 ref（如 @e1）、CSS 选择器、role+name 或可见文本提取元素内容；输入框返回 value，密码字段返回 [REDACTED]。all=true 时按选择器返回所有匹配元素的文本数组。",
+		desc:     "Extract text or input value by ref, CSS selector, role+name, or text (password fields return [REDACTED]; all=true returns all matching texts).",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -144,7 +144,7 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	click := &simpleTool{
 		name:     "browser_click",
-		desc:     "点击由 ref（如 @e1）、CSS 选择器、role+name 或可见文本定位的元素。先用 browser_observe 获取 ref 更稳定。",
+		desc:     "Click an element located by ref (@e1), CSS selector, role+name, or visible text (prefer refs from browser_observe).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -163,7 +163,7 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	typeTool := &simpleTool{
 		name:     "browser_type",
-		desc:     "在由 ref、CSS 选择器、role+name 或文本定位的输入框/可编辑元素中输入文本，可选提交其表单。密码字段的值不会回显。",
+		desc:     "Type text into an input or editable element located by ref, CSS selector, role+name, or text, optionally submitting its form (password values are not echoed).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -191,7 +191,7 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	shot := &simpleTool{
 		name:     "browser_screenshot",
-		desc:     "截取当前浏览器视口，按内容寻址保存到 Forge 数据目录并返回文件路径。视觉主模型可用时直接把截图作为图像负载发送，非视觉模型默认降级调用 AnalyzeImage 分析画面。",
+		desc:     "Capture the current browser viewport to the Forge data dir; attaches directly for vision models or falls back to AnalyzeImage.",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"analyze":{"type":"boolean","description":"是否强制调用多模态视觉模型描述截图；默认在视觉主模型可用时直接附带图像，非视觉模型自动分析"},
@@ -251,10 +251,8 @@ func newBrowserToolsWithDriverGuard(cfg *config.Config, drv browserDriver, guard
 	}
 	program := &simpleTool{
 		name: "browser_program",
-		desc: "在一次调用中运行多步浏览器程序（goja JS 沙箱，无文件/网络/进程权限）：page.goto(url) → page.waitFor(...) 等待异步渲染 → page.click/fill/press → page.observe/extract/screenshot 提取结构化数据。" +
-			"定位可用 {ref:\"@e1\"}（先 observe）、{selector}、{role,name} 或 {text}；page.waitFor 支持毫秒数、CSS 选择器、\"text=...\"、{selector|text,timeout} 或返回真值的函数。" +
-			"每次 page 操作计数，超过 max_ops（默认 200）会终止程序；总墙钟默认 120s（上限 300s）。密码字段的值始终返回 [REDACTED]，输入内容不回显。" +
-			"用 page.screenshot() 存图；返回值是最终表达式的 JSON（console.log 输出一并返回）。",
+		desc: "Run a multi-step browser script in a sandboxed goja JS runtime (no fs/net/process): page.goto/waitFor/click/fill/press/observe/extract/screenshot. " +
+			"Locators accept {ref}, {selector}, {role,name}, or {text}; bounded by max_ops (default 200) and timeout (default 120s, max 300s). Passwords return [REDACTED].",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",

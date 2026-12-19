@@ -275,6 +275,9 @@ func handleKeyEvent(
 			return requestQuit(eng, m)
 		}
 		return false
+	case KeyCtrlF:
+		toggleDeferTools(eng, m)
+		return false
 	case KeyCtrlG:
 		if !m.Streaming {
 			m.CloseCompletions()
@@ -480,7 +483,7 @@ func handleKeyEvent(
 					return false
 				}
 			}
-			if firstCmd == "/team" || firstCmd == "/swarm" {
+			if firstCmd == "/team" || firstCmd == "/colony" || firstCmd == "/ants" || firstCmd == "/swarm" {
 				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") {
 					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("team", goal)
@@ -522,7 +525,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""

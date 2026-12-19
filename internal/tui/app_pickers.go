@@ -142,7 +142,7 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 			m.AppendEntry(RoleNotice, "", i18n.T("用法：/worktree [list|create <名称>|switch <路径>|cleanup]"))
 		}
 		return true
-	case "/team", "/swarm":
+	case "/team", "/colony", "/ants", "/swarm":
 		if len(fields) >= 3 && strings.EqualFold(fields[1], "steer") {
 			member := fields[2]
 			msg := strings.TrimSpace(strings.Join(fields[3:], " "))
@@ -168,7 +168,7 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换 Plan/Build · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 		return true
 	case "/statusline":
 		mode := ""
@@ -255,6 +255,27 @@ func togglePlanBuild(eng *runtime.Engine, m *Model) {
 	}
 	eng.Cfg.Mode = m.Mode
 	_ = eng.RebuildAgent()
+}
+
+func toggleDeferTools(eng *runtime.Engine, m *Model) {
+	if m.Streaming {
+		m.StatusNote = i18n.T("当前回合进行中，结束后再切换工具加载模式")
+		return
+	}
+	if config.NormalizeToolProfile(eng.Cfg.ToolProfile) == config.ToolProfileMinimal {
+		m.StatusNote = i18n.T("当前为 minimal 精简模式（仅 6 个核心工具），无需切换延迟加载")
+		return
+	}
+	eng.Cfg.DeferTools = !eng.Cfg.DeferTools
+	if err := eng.RebuildAgent(); err != nil {
+		m.StatusNote = i18n.T("切换工具加载模式失败：") + err.Error()
+		return
+	}
+	if eng.Cfg.DeferTools {
+		m.StatusNote = i18n.T("已开启延迟加载工具（仅核心 12 工具，按需 tool_search；Ctrl+F 展开全部）")
+	} else {
+		m.StatusNote = i18n.T("已展开全部工具（Ctrl+F 可切回延迟加载）")
+	}
 }
 
 // SynthVersion exposes Synth runtime version string cleanly.

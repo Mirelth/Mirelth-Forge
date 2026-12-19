@@ -472,8 +472,8 @@ type Config struct {
 	// DeferTools advertises only core tools plus discovered optional tools,
 	// keeping large tool families out of every request's schema.
 	DeferTools bool `json:"deferTools"`
-	// ToolProfile scopes the advertised tool surface: full, coding, headless
-	// or desktop. Empty behaves as full.
+	// ToolProfile scopes the advertised tool surface: full, coding, headless,
+	// desktop or minimal. Empty behaves as full.
 	ToolProfile string `json:"toolProfile,omitempty"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
 	RunCode bool `json:"runCode"`
@@ -564,6 +564,7 @@ type Overrides struct {
 	ResumeSession        string
 	PromptAgent          string
 	DeferTools           bool
+	NoDeferTools         bool
 	ToolProfile          string
 	// PrintMode marks non-interactive -p/run invocations so an unset tool
 	// profile defaults to headless.
@@ -599,7 +600,7 @@ type fileConfig struct {
 	MemoryPath           string          `json:"memoryPath"`
 	AutoMemory           *bool           `json:"autoMemory,omitempty"`
 	MemoryExtraction     string          `json:"memoryExtraction,omitempty"`
-	DeferTools           bool            `json:"deferTools,omitempty"`
+	DeferTools           *bool           `json:"deferTools,omitempty"`
 	ToolProfile          string          `json:"toolProfile,omitempty"`
 	RunCode              bool            `json:"runCode,omitempty"`
 	ShellTimeout         int             `json:"shellTimeout,omitempty"`
@@ -801,6 +802,7 @@ const (
 	ToolProfileCoding   = "coding"
 	ToolProfileHeadless = "headless"
 	ToolProfileDesktop  = "desktop"
+	ToolProfileMinimal  = "minimal"
 )
 
 // NormalizeToolProfile returns a valid tool profile name, or "" when unknown.
@@ -814,6 +816,8 @@ func NormalizeToolProfile(v string) string {
 		return ToolProfileHeadless
 	case ToolProfileDesktop:
 		return ToolProfileDesktop
+	case ToolProfileMinimal:
+		return ToolProfileMinimal
 	default:
 		return ""
 	}
@@ -1089,15 +1093,26 @@ func Load(ov Overrides) Config {
 		memoryExtraction = MemoryExtractionOff
 	}
 
-	deferTools := fc.DeferTools
-	deferToolsExplicit := fc.DeferTools
-	if ov.DeferTools {
-		deferTools = true
+	deferTools := true
+	deferToolsExplicit := false
+	if fc.DeferTools != nil {
+		deferTools = *fc.DeferTools
 		deferToolsExplicit = true
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_DEFER_TOOLS"))) {
 	case "1", "on", "true", "yes":
 		deferTools = true
+		deferToolsExplicit = true
+	case "0", "off", "false", "no":
+		deferTools = false
+		deferToolsExplicit = true
+	}
+	if ov.DeferTools {
+		deferTools = true
+		deferToolsExplicit = true
+	}
+	if ov.NoDeferTools {
+		deferTools = false
 		deferToolsExplicit = true
 	}
 	toolProfile := ""
@@ -1116,8 +1131,11 @@ func Load(ov Overrides) Config {
 			toolProfile = ToolProfileFull
 		}
 	}
-	if toolProfile == ToolProfileHeadless {
+	if toolProfile == ToolProfileHeadless && !deferToolsExplicit {
 		deferTools = true
+	}
+	if toolProfile == ToolProfileMinimal && !deferToolsExplicit {
+		deferTools = false
 	}
 	runCode := fc.RunCode
 	if ov.RunCode {
@@ -1359,11 +1377,10 @@ func SaveNonSensitive(cfg Config) error {
 	if cfg.toolProfileExplicit {
 		savedToolProfile = NormalizeToolProfile(cfg.ToolProfile)
 	}
-	savedDeferTools := cfg.DeferTools
-	if savedDeferTools && !cfg.deferToolsExplicit && cfg.ToolProfile == ToolProfileHeadless {
-		// DeferTools forced only by the headless profile is recomputed on every
-		// load; persisting it would stick after switching profiles.
-		savedDeferTools = false
+	var savedDeferTools *bool
+	if cfg.deferToolsExplicit {
+		v := cfg.DeferTools
+		savedDeferTools = &v
 	}
 	fc := fileConfig{
 		Provider:             cfg.Provider,

@@ -217,18 +217,21 @@ class ComparisonPlanTests(unittest.TestCase):
             plan = compare.build_plan(
                 cfg, model="openai/same-model", suite="all", jobs_root=root
             )
-            self.assertEqual(len(plan["suites"]), 2)
-            self.assertEqual(len(plan["harnesses"]), 10)
+            self.assertEqual(len(plan["suites"]), 3)
+            self.assertEqual(len(plan["harnesses"]), 15)
             by_suite = {}
             for entry in plan["harnesses"]:
                 by_suite.setdefault(entry["suite"], []).append(entry)
                 self.assertEqual(entry["command"][entry["command"].index("--model") + 1], "openai/same-model")
             self.assertEqual(len(by_suite["harbor-index"]), 5)
             self.assertEqual(len(by_suite["multi-swe-l1"]), 5)
+            self.assertEqual(len(by_suite["tb2-18"]), 5)
             for entry in by_suite["harbor-index"]:
                 self.assertEqual(Path(entry["jobs_dir"]).parent, root / "harbor-index")
             for entry in by_suite["multi-swe-l1"]:
                 self.assertEqual(Path(entry["jobs_dir"]).parent, root / "multi-swe-l1")
+            for entry in by_suite["tb2-18"]:
+                self.assertEqual(Path(entry["jobs_dir"]).parent, root / "tb2-18")
 
             with self.assertRaises(ValueError):
                 compare.build_plan(
@@ -245,6 +248,33 @@ class ComparisonPlanTests(unittest.TestCase):
                 cfg, model="openai/same-model", suite="multi-swe-l1", only_harnesses=["forge"]
             )
             self.assertEqual([e["id"] for e in only["harnesses"]], ["forge"])
+
+    def test_tb2_18_suite_pins_18_real_terminal_bench_tasks(self):
+        cfg = compare.load_config(compare.DEFAULT_CONFIG)
+        expected_tasks = cfg["tb2_18"]["selection"]["tasks"]
+        self.assertEqual(len(expected_tasks), 18)
+        self.assertEqual(len(set(expected_tasks)), 18)
+        for excluded in ("qemu-alpine-ssh", "qemu-startup", "dna-assembly"):
+            self.assertNotIn(excluded, expected_tasks)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            plan = compare.build_plan(
+                cfg, model="openai/same-model", suite="tb2-18", jobs_root=root
+            )
+            self.assertEqual(len(plan["suites"]), 1)
+            self.assertEqual(plan["suites"][0]["id"], "tb2-18")
+            self.assertEqual(plan["suites"][0]["dataset"], "terminal-bench@2.0")
+            for entry in plan["harnesses"]:
+                cmd = entry["command"]
+                self.assertEqual(cmd[cmd.index("--dataset") + 1], "terminal-bench@2.0")
+                self.assertNotIn("--n-tasks", cmd)
+                names = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--include-task-name"]
+                self.assertEqual(names, expected_tasks)
+                self.assertEqual(Path(entry["jobs_dir"]).parent, root / "tb2-18")
+            with self.assertRaises(ValueError):
+                compare.build_plan(
+                    cfg, model="openai/same-model", suite="tb2-18", n_tasks_override=5
+                )
 
     def test_cli_dry_run_multi_swe(self):
         buf = io.StringIO()

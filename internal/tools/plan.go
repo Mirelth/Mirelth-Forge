@@ -277,7 +277,7 @@ func firstPlanLine(plan string) string {
 func newExitPlanModeTool(cfg *config.Config, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     ExitPlanModeToolName,
-		desc:     "在 Plan（只读规划）模式下请求用户批准方案：持久化方案摘要与完整计划到 <dataDir>/plans/<session>.md，并通过交互式 ask_user 通道展示方案；可携带 options[] 让用户在多个方案中选择。用户在任意方案上确认后自动切换到 Build 模式执行；选择「继续修订」或输入反馈则留在 Plan 模式。非交互环境会返回明确错误。",
+		desc:     "Request user approval in Plan mode: saves the plan to <dataDir>/plans/<session>.md and opens interactive ask_user (with optional options[]). Approval switches to Build mode; rejection/feedback stays in Plan mode. Errors if non-interactive.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

@@ -36,6 +36,7 @@ type ToolBuilder func(targetCwd string, readOnly bool) []synth.Tool
 type Coordinator struct {
 	Cfg           config.Config
 	Provider      synth.Provider
+	Cost          *synth.CostTracker
 	Board         *Board
 	BuildTools    ToolBuilder
 	BaseSysPrompt string
@@ -299,14 +300,21 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 			defer cancel()
 
-			agent, err := synth.NewAgent(
-				item.name,
-				sysPrompt,
-				item.provider,
+			scopedProvider := config.ScopedToolProvider(item.provider, config.ToolDefinitionsFromRegistry(reg.Definitions()))
+			agentOpts := []synth.AgentOption{
 				synth.WithToolkit(reg),
 				synth.WithMaxTurns(maxTurns),
 				synth.WithTemperature(item.cfg.Temperature),
 				synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
+			}
+			if c.Cost != nil {
+				agentOpts = append(agentOpts, synth.WithCostTracker(c.Cost))
+			}
+			agent, err := synth.NewAgent(
+				item.name,
+				sysPrompt,
+				scopedProvider,
+				agentOpts...,
 			)
 			if err != nil {
 				if wt != nil {
@@ -464,7 +472,7 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 	c.AutoGate = true
 	teamID := fmt.Sprintf("team-%d", time.Now().UnixMilli()%1000000)
 	c.Board.StartRun(teamID, "team", goal)
-	c.Board.Post("coordinator", "all", "system", "开始规划子代理团队分工："+goal)
+	c.Board.Post("coordinator", "all", "system", "开始规划 Colony 蚁群分工："+goal)
 
 	// Stage 1: Plan tasks (LLM-driven JSON plan with safe deterministic fallback)
 	planned := c.planTeamTasks(ctx, goal)
@@ -543,7 +551,7 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 
 	// Stage 4: Synthesize final structured team report
 	var report strings.Builder
-	fmt.Fprintf(&report, "## 子代理团队交付报告\n\n**目标**：%s\n\n", goal)
+	fmt.Fprintf(&report, "## Colony 蚁群交付报告\n\n**目标**：%s\n\n", goal)
 	for _, r := range allResults {
 		badge := "✓"
 		if r.Err != nil {
@@ -555,12 +563,12 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 			continue
 		}
 		if len(r.ChangedFiles) > 0 {
-			fmt.Fprintf(&report, "- 隔离 Worktree 改动文件：`%s`（执行 `/team apply %s` 可经快照保护后合回主工作区）\n",
+			fmt.Fprintf(&report, "- 隔离 Worktree 改动文件：`%s`（执行 `/colony apply %s` 可经快照保护后合回主工作区）\n",
 				strings.Join(r.ChangedFiles, "`, `"), r.Name)
 		}
 		report.WriteString(r.Output + "\n\n")
 	}
-	report.WriteString("> 提示：输入 `/team board` 可随时回看成员耗时与共享消息板。")
+	report.WriteString("> 提示：输入 `/colony board` 可随时回看成员耗时与共享消息板。")
 	return strings.TrimSpace(report.String()), nil
 }
 

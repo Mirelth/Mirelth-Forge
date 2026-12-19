@@ -25,6 +25,41 @@ import (
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
+type liveStreamCtxKey struct{}
+
+// WithLiveStream controls whether SSE streams emit tokens immediately as they
+// arrive (true for interactive frontends) or buffer until the completion marker
+// (false for headless/eval mid-stream retry safety). FORGE_STREAM_LIVE overrides
+// the context value.
+func WithLiveStream(ctx context.Context, enabled bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, liveStreamCtxKey{}, enabled)
+}
+
+// LiveStreamFromContext returns the context live-stream preference, if set.
+func LiveStreamFromContext(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	v, ok := ctx.Value(liveStreamCtxKey{}).(bool)
+	return v, ok
+}
+
+func useLiveStream(ctx context.Context) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_STREAM_LIVE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	if v, ok := LiveStreamFromContext(ctx); ok {
+		return v
+	}
+	return false
+}
+
 // streamHTTPError carries the status code so retries can tell transient
 // provider failures (429/5xx) from permanent ones (400/401/403/404).
 type streamHTTPError struct {

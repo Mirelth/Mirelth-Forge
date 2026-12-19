@@ -211,7 +211,7 @@ func SafeDialContext(ctx context.Context, network, addr string) (net.Conn, error
 func newWebFetchTool() *simpleTool {
 	return &simpleTool{
 		name:     "web_fetch",
-		desc:     "抓取 http/https URL 转成纯文本；拒绝内网/回环/NAT64 及重定向绕过。",
+		desc:     "Fetch an http/https URL as plain text (blocks private, loopback, NAT64, and redirect bypasses).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -310,7 +310,7 @@ func newWebFetchTool() *simpleTool {
 func newDiagnosticsTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "diagnostics",
-		desc:     "用常驻语言服务器（LSP）检查文件编译/类型错误（支持 ts/tsx/js/jsx/py/go/rs）。",
+		desc:     "Check compiler/type diagnostics for a file using persistent LSP (ts/tsx/js/jsx/py/go/rs).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

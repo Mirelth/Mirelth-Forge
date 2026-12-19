@@ -132,7 +132,7 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 func newAnalyzeImageTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "analyze_image",
-		desc:     "使用多模态视觉模型分析工作区内的图片（png/jpg/webp/gif），提取 UI 布局、报错截图文字或设计稿细节，便于在工具循环中直接定位和修改代码。",
+		desc:     "Analyze a workspace image (png/jpg/webp/gif) using the multimodal vision model to inspect UI layouts, error screenshots, or design specs.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"图片相对或绝对路径"},"question":{"type":"string","description":"希望从图片中提取或分析的问题"}},"required":["path"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -156,7 +156,7 @@ func newAnalyzeImageTool(guard *Guard) *simpleTool {
 func newMCPAddServerTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name: "mcp_add_server",
-		desc: "在对话中写入 MCP 服务器配置：校验命令/URL/OAuth 后更新 ~/.forge/mcp.json（global）或 .forge/mcp.json（project）。项目配置需 /mcp-trust 后才会加载；HTTP OAuth 服务器随后用 /mcp login <服务器> 授权。",
+		desc: "Validate and write an MCP server configuration to ~/.forge/mcp.json (global) or .forge/mcp.json (project). Project configs require /mcp-trust before loading; HTTP OAuth servers use /mcp login <server>.",
 		params: json.RawMessage(`{
 			"type":"object",
 			"properties":{

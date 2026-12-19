@@ -817,7 +817,7 @@ func clampBGWaitMS(ms int) int {
 func newTaskOutputTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "task_output",
-		desc:     "查看后台 shell 任务（bash background=true 或前台超时移交的任务）的状态与最近日志输出；不传 id 则列出所有后台任务。传入 id 时默认阻塞等待任务结束（timeout_ms 毫秒，默认 60000，最长 180000），任务结束立即返回；显式传 wait=false 可立即查看当前输出；连续等待仍未结束时会给出输出增量与退避建议，避免反复 sleep 轮询。",
+		desc:     "Inspect background shell tasks (list all when id is omitted). With id, blocks until exit (timeout_ms default 60000, max 180000); pass wait=false for an immediate snapshot.",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"id":{"type":"string","description":"后台任务 ID（如 bg-1）"},
@@ -887,7 +887,7 @@ func newTaskOutputTool(guard *Guard) *simpleTool {
 func newKillTaskTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "kill_task",
-		desc:     "终止指定的后台 shell 任务。",
+		desc:     "Terminate a background shell task by id.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"后台任务 ID（如 bg-1）"}},"required":["id"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {

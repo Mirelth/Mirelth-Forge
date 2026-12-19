@@ -545,7 +545,7 @@ func newWebSearchTool(cfg *config.Config) *simpleTool {
 	}
 	return &simpleTool{
 		name:     "web_search",
-		desc:     "搜索最新网页文档与技术资料（后端链：webSearchBackend 指定优先，其次 SearXNG / Tavily / Brave / Bing，最终 DuckDuckGo 免密钥兜底；单个后端失败自动降级）。",
+		desc:     "Search web documentation and technical references (fallback chain: webSearchBackend, SearXNG, Tavily, Brave, Bing, DuckDuckGo).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

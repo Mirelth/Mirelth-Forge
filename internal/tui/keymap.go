@@ -30,6 +30,7 @@ const (
 	KeyCtrlC
 	KeyCtrlD
 	KeyCtrlE
+	KeyCtrlF
 	KeyCtrlG
 	KeyCtrlK
 	KeyCtrlL
@@ -156,6 +157,9 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 			i++
 		case 0x05:
 			events = append(events, KeyEvent{Kind: KeyCtrlE})
+			i++
+		case 0x06:
+			events = append(events, KeyEvent{Kind: KeyCtrlF})
 			i++
 		case 0x07:
 			events = append(events, KeyEvent{Kind: KeyCtrlG})

@@ -43,6 +43,7 @@ import harbor_eval_common as common  # noqa: E402
 DEFAULT_CONFIG = common.REPO_ROOT / "eval" / "harbor" / "harness_comparison.json"
 PRIMARY_SUITE = "harbor-index"
 MULTI_SWE_SUITE = "multi-swe-l1"
+TB2_18_SUITE = "tb2-18"
 ALL_SUITES = "all"
 REQUIRED_HARNESS_IDS = ("forge", "opencode", "codex", "terminus-2")
 HARBOR_INDEX_MIN_TASKS = 15
@@ -251,6 +252,23 @@ def validate_config(
         if not isinstance(multi.get("dataset"), str) or not multi["dataset"].strip():
             raise ValueError("multi_swe_l1.dataset is required")
         _load_subset_tasks(multi, base_dir)
+    tb2 = cfg.get("tb2_18")
+    if tb2 is not None:
+        if not isinstance(tb2, dict):
+            raise ValueError("tb2_18 must be an object")
+        if not isinstance(tb2.get("dataset"), str) or not tb2["dataset"].strip():
+            raise ValueError("tb2_18.dataset is required")
+        tb2_sel = tb2.get("selection")
+        if not isinstance(tb2_sel, dict):
+            raise ValueError("tb2_18.selection is required")
+        tb2_tasks, _ = validate_selection(
+            tb2_sel,
+            name="tb2_18.selection",
+            default_min=HARBOR_INDEX_MIN_TASKS,
+            default_max=HARBOR_INDEX_MAX_TASKS,
+        )
+        if not tb2_tasks:
+            raise ValueError("tb2_18.selection.tasks must be a non-empty pinned list")
     return cfg
 
 
@@ -284,6 +302,18 @@ def _suite_specs(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "selection": multi.get("selection") or {},
                 "kind": "multi-swe-l1",
                 "subset_file": multi.get("subset_file"),
+            }
+        )
+    tb2 = cfg.get("tb2_18")
+    if isinstance(tb2, dict):
+        suites.append(
+            {
+                "id": str(tb2.get("id") or TB2_18_SUITE),
+                "label": str(tb2.get("label") or TB2_18_SUITE),
+                "dataset": str(tb2["dataset"]),
+                "selection": tb2.get("selection") or {},
+                "kind": "pinned",
+                "subset_file": None,
             }
         )
     return suites
@@ -325,6 +355,17 @@ def resolve_suite(
     spec = matches[0]
     if spec["kind"] == "multi-swe-l1":
         tasks = _load_subset_tasks(cfg["multi_swe_l1"], base_dir)
+        if tasks_override is not None:
+            tasks = [str(t).strip() for t in tasks_override if str(t).strip()]
+        if n_tasks_override is not None:
+            raise ValueError(
+                f"--n-tasks is not supported for suite {wanted!r}; tasks are pinned"
+            )
+        if not tasks:
+            raise ValueError(f"suite {wanted!r} has no tasks")
+        n_tasks = None
+    elif spec["kind"] == "pinned":
+        tasks = [str(t).strip() for t in (spec["selection"].get("tasks") or []) if str(t).strip()]
         if tasks_override is not None:
             tasks = [str(t).strip() for t in tasks_override if str(t).strip()]
         if n_tasks_override is not None:
@@ -813,7 +854,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suite",
         default=PRIMARY_SUITE,
-        help="赛道：harbor-index（默认）、multi-swe-l1 或 all",
+        help="赛道：harbor-index（默认）、multi-swe-l1、tb2-18 或 all",
     )
     parser.add_argument("--tasks", default="", help="逗号分隔任务名（覆盖所选赛道 tasks/n_tasks）")
     parser.add_argument("--n-tasks", type=int, default=None)

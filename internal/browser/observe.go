@@ -485,9 +485,9 @@ func (s *Session) locateByText(ctx context.Context, needle string) (string, erro
 func (s *Session) ClickTarget(ctx context.Context, t Target) error {
 	tr, err := s.resolve(ctx, t)
 	if err != nil {
-		return err
+		return s.withDiagnostics(err)
 	}
-	return s.clickResolved(ctx, tr)
+	return s.withDiagnostics(s.clickResolved(ctx, tr))
 }
 
 const jsClick = `function(){ /*forge:click*/
@@ -534,18 +534,18 @@ const jsFill = `function(text){ /*forge:fill*/
 func (s *Session) FillTarget(ctx context.Context, t Target, text string, submit bool) (bool, error) {
 	tr, err := s.resolve(ctx, t)
 	if err != nil {
-		return false, err
+		return false, s.withDiagnostics(err)
 	}
 	out, err := s.callOnString(ctx, tr.objectID, jsFill, text)
 	if err != nil {
-		return tr.sensitive, err
+		return tr.sensitive, s.withDiagnostics(err)
 	}
 	if out != "OK" {
-		return tr.sensitive, fmt.Errorf("输入失败：%s", out)
+		return tr.sensitive, s.withDiagnostics(fmt.Errorf("输入失败：%s", out))
 	}
 	if submit {
 		if _, err := s.callOnString(ctx, tr.objectID, jsSubmit); err != nil {
-			return tr.sensitive, err
+			return tr.sensitive, s.withDiagnostics(err)
 		}
 	}
 	return tr.sensitive, nil
@@ -575,16 +575,18 @@ const jsExtract = `function(){ /*forge:extract*/
 func (s *Session) ExtractTarget(ctx context.Context, t Target) (string, error) {
 	if strings.TrimSpace(t.Ref) == "" && strings.TrimSpace(t.Selector) == "" &&
 		strings.TrimSpace(t.Role) == "" && strings.TrimSpace(t.Name) == "" && strings.TrimSpace(t.Text) != "" {
-		return s.extractByText(ctx, strings.TrimSpace(t.Text))
+		out, err := s.extractByText(ctx, strings.TrimSpace(t.Text))
+		return out, s.withDiagnostics(err)
 	}
 	tr, err := s.resolve(ctx, t)
 	if err != nil {
-		return "", err
+		return "", s.withDiagnostics(err)
 	}
 	if tr.sensitive {
 		return Redacted, nil
 	}
-	return s.callOnString(ctx, tr.objectID, jsExtract)
+	out, err := s.callOnString(ctx, tr.objectID, jsExtract)
+	return out, s.withDiagnostics(err)
 }
 
 // extractByText returns the visible text of the deepest element containing

@@ -244,6 +244,16 @@ type cdpConn interface {
 	close()
 }
 
+// DialogEvent captures a JavaScript alert/confirm/prompt/beforeunload dialog
+// that was automatically handled so CDP never deadlocks waiting for user input.
+type DialogEvent struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	URL     string `json:"url,omitempty"`
+}
+
+const maxBrowserDiagnostics = 10
+
 // Session is one headless browser instance with a single active page.
 type Session struct {
 	cmd         *exec.Cmd
@@ -253,6 +263,10 @@ type Session struct {
 	mu          sync.Mutex
 	hostCache   map[string]bool
 	lastURL     string
+
+	diagMu        sync.Mutex
+	dialogs       []DialogEvent
+	consoleErrors []string
 
 	// allowLoopback is the explicit --browser-allow-loopback opt-in. It only
 	// relaxes loopback hosts; cloud metadata, link-local and private ranges stay
@@ -345,8 +359,171 @@ func New(ctx context.Context) (*Session, error) {
 		s.Close()
 		return nil, err
 	}
-	s.cdp.on("Fetch.requestPaused", func(raw json.RawMessage) { s.handlePaused(raw) })
+	s.attachEventHandlers()
 	return s, nil
+}
+
+func (s *Session) attachEventHandlers() {
+	if s == nil || s.cdp == nil {
+		return
+	}
+	s.cdp.on("Fetch.requestPaused", func(raw json.RawMessage) { s.handlePaused(raw) })
+	s.cdp.on("Page.javascriptDialogOpening", func(raw json.RawMessage) { s.handleDialog(raw) })
+	s.cdp.on("Runtime.consoleAPICalled", func(raw json.RawMessage) { s.handleConsoleAPI(raw) })
+	s.cdp.on("Runtime.exceptionThrown", func(raw json.RawMessage) { s.handleException(raw) })
+}
+
+func (s *Session) handleDialog(raw json.RawMessage) {
+	var ev DialogEvent
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	s.diagMu.Lock()
+	if len(s.dialogs) >= maxBrowserDiagnostics {
+		s.dialogs = append(s.dialogs[1:], ev)
+	} else {
+		s.dialogs = append(s.dialogs, ev)
+	}
+	s.diagMu.Unlock()
+	if s.cdp == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = s.cdp.call(ctx, "Page.handleJavaScriptDialog", map[string]any{
+		"accept":     strings.EqualFold(ev.Type, "alert"),
+		"promptText": "",
+	})
+}
+
+func (s *Session) recordConsoleError(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	if len(s.consoleErrors) >= maxBrowserDiagnostics {
+		s.consoleErrors = append(s.consoleErrors[1:], msg)
+	} else {
+		s.consoleErrors = append(s.consoleErrors, msg)
+	}
+}
+
+func (s *Session) handleConsoleAPI(raw json.RawMessage) {
+	var ev struct {
+		Type string `json:"type"`
+		Args []struct {
+			Value       any    `json:"value"`
+			Description string `json:"description"`
+		} `json:"args"`
+	}
+	if json.Unmarshal(raw, &ev) != nil || ev.Type != "error" {
+		return
+	}
+	parts := make([]string, 0, len(ev.Args))
+	for _, a := range ev.Args {
+		if a.Description != "" {
+			parts = append(parts, a.Description)
+		} else if a.Value != nil {
+			parts = append(parts, fmt.Sprint(a.Value))
+		}
+	}
+	if len(parts) > 0 {
+		s.recordConsoleError("console.error: " + strings.Join(parts, " "))
+	}
+}
+
+func (s *Session) handleException(raw json.RawMessage) {
+	var ev struct {
+		ExceptionDetails struct {
+			Text      string `json:"text"`
+			Exception *struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	msg := strings.TrimSpace(ev.ExceptionDetails.Text)
+	if ev.ExceptionDetails.Exception != nil && strings.TrimSpace(ev.ExceptionDetails.Exception.Description) != "" {
+		msg = strings.TrimSpace(ev.ExceptionDetails.Exception.Description)
+	}
+	if msg != "" {
+		s.recordConsoleError("exception: " + msg)
+	}
+}
+
+// RecentDialogs returns a copy of dialogs auto-handled on the current page.
+func (s *Session) RecentDialogs() []DialogEvent {
+	if s == nil {
+		return nil
+	}
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	return append([]DialogEvent(nil), s.dialogs...)
+}
+
+// TakeDialogs returns and clears dialogs auto-handled on the current page.
+func (s *Session) TakeDialogs() []DialogEvent {
+	if s == nil {
+		return nil
+	}
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	out := append([]DialogEvent(nil), s.dialogs...)
+	s.dialogs = nil
+	return out
+}
+
+// RecentErrors returns a copy of console/runtime errors captured on the current page.
+func (s *Session) RecentErrors() []string {
+	if s == nil {
+		return nil
+	}
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	return append([]string(nil), s.consoleErrors...)
+}
+
+func (s *Session) clearDiagnostics() {
+	s.diagMu.Lock()
+	s.dialogs = nil
+	s.consoleErrors = nil
+	s.diagMu.Unlock()
+}
+
+func (s *Session) formatDiagnostics() string {
+	if s == nil {
+		return ""
+	}
+	s.diagMu.Lock()
+	errs := append([]string(nil), s.consoleErrors...)
+	dialogs := append([]DialogEvent(nil), s.dialogs...)
+	s.diagMu.Unlock()
+	var parts []string
+	if len(dialogs) > 0 {
+		items := make([]string, 0, len(dialogs))
+		for _, d := range dialogs {
+			items = append(items, fmt.Sprintf("%s(%q)", d.Type, d.Message))
+		}
+		parts = append(parts, "dialogs: "+strings.Join(items, "; "))
+	}
+	if len(errs) > 0 {
+		parts = append(parts, "page errors: "+strings.Join(errs, " | "))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (s *Session) withDiagnostics(err error) error {
+	if err == nil {
+		return nil
+	}
+	if diag := s.formatDiagnostics(); diag != "" {
+		return fmt.Errorf("%w [%s]", err, diag)
+	}
+	return err
 }
 
 func waitDevTools(dir string, timeout time.Duration) (int, string, error) {
@@ -576,6 +753,7 @@ func (s *Session) Navigate(ctx context.Context, rawURL string) error {
 	s.mu.Lock()
 	s.lastURL = rawURL
 	s.mu.Unlock()
+	s.clearDiagnostics()
 	// Navigation starts a new document lifecycle: old refs are invalid even
 	// before the next observe assigns new ones.
 	s.refMu.Lock()
@@ -636,7 +814,14 @@ func (s *Session) Open(ctx context.Context, rawURL string, maxChars int) (string
 	}
 	text, err := s.Evaluate(ctx, `(() => { const t = document.title || ''; const b = document.body ? (document.body.innerText || document.body.textContent || '') : ''; return t + "\n\n" + b; })()`)
 	if err != nil {
-		return "", err
+		return "", s.withDiagnostics(err)
+	}
+	if dialogs := s.TakeDialogs(); len(dialogs) > 0 {
+		notes := make([]string, 0, len(dialogs))
+		for _, d := range dialogs {
+			notes = append(notes, fmt.Sprintf("%s: %s", d.Type, d.Message))
+		}
+		text = "[Auto-handled dialogs: " + strings.Join(notes, "; ") + "]\n\n" + text
 	}
 	if maxChars <= 0 {
 		maxChars = 12000
@@ -665,10 +850,10 @@ func (s *Session) Click(ctx context.Context, selector string) error {
 	sel, _ := json.Marshal(selector)
 	out, err := s.Evaluate(ctx, fmt.Sprintf(`(() => { const e = document.querySelector(%s); if (!e) return 'NOT_FOUND'; e.scrollIntoView({block:'center'}); e.click(); return 'OK'; })()`, sel))
 	if err != nil {
-		return err
+		return s.withDiagnostics(err)
 	}
 	if out == "NOT_FOUND" {
-		return fmt.Errorf("未找到元素：%s", selector)
+		return s.withDiagnostics(fmt.Errorf("未找到元素：%s", selector))
 	}
 	return nil
 }
@@ -678,10 +863,10 @@ func (s *Session) Type(ctx context.Context, selector, text string, submit bool) 
 	sel, _ := json.Marshal(selector)
 	out, err := s.Evaluate(ctx, fmt.Sprintf(`(() => { const e = document.querySelector(%s); if (!e) return 'NOT_FOUND'; e.focus(); if ('value' in e) { e.value = ''; } return 'OK'; })()`, sel))
 	if err != nil {
-		return err
+		return s.withDiagnostics(err)
 	}
 	if out == "NOT_FOUND" {
-		return fmt.Errorf("未找到元素：%s", selector)
+		return s.withDiagnostics(fmt.Errorf("未找到元素：%s", selector))
 	}
 	if _, err := s.cdp.call(ctx, "Input.insertText", map[string]any{"text": text}); err != nil {
 		return err

@@ -309,7 +309,7 @@ func TestBranchMemoryIsolationSubagentsAndSlashCommands(t *testing.T) {
 	}
 
 	// 3. Common slash commands including /agents, /team, /debate, /skills, /hooks
-	for _, cmd := range []string{"/help", "/plan", "/build", "/tree", "/checkpoints", "/allow bash:git status*", "/allow", "/deny bash:git status*", "/at main", "/lsp", "/wasm", "/mcp", "/skills", "/hooks", "/model", "/agents", "/team board", "/team 分析项目入口", "/debate 模块拆分策略", "/clear"} {
+	for _, cmd := range []string{"/help", "/plan", "/build", "/tree", "/checkpoints", "/allow bash:git status*", "/allow", "/deny bash:git status*", "/at main", "/lsp", "/wasm", "/mcp", "/skills", "/hooks", "/model", "/agents", "/colony board", "/ants board", "/team board", "/team 分析项目入口", "/debate 模块拆分策略", "/clear"} {
 		res, q := ExecuteSlash(ctx, eng, cmd, &pending)
 		if q || strings.TrimSpace(res) == "" {
 			t.Fatalf("slash %q returned empty/quit: res=%q quit=%v", cmd, res, q)

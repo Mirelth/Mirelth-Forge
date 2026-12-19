@@ -103,7 +103,7 @@ func (s *TodoStore) Render() string {
 func newTodoWriteTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "todo_write",
-		desc:     "更新当前会话的显式任务步骤清单（显示在终端底部进度条中），用于多步复杂编码任务追踪进度。",
+		desc:     "Update the session's step-by-step todo list to track multi-step tasks.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

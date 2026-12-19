@@ -33,13 +33,14 @@ type fakeNode struct {
 // fakeCDP implements cdpConn with deterministic answers. document token changes
 // on Page.navigate, which is how navigation invalidation is exercised.
 type fakeCDP struct {
-	mu       sync.Mutex
-	token    int
-	title    string
-	nodes    []*fakeNode
-	handlers map[string][]func(json.RawMessage)
-	methods  []string
-	closed   bool
+	mu          sync.Mutex
+	token       int
+	title       string
+	nodes       []*fakeNode
+	handlers    map[string][]func(json.RawMessage)
+	methods     []string
+	dialogCalls []map[string]any
+	closed      bool
 }
 
 func newFakeCDP(nodes ...*fakeNode) *fakeCDP {
@@ -75,6 +76,15 @@ func (f *fakeCDP) on(method string, fn func(json.RawMessage)) {
 	f.handlers[method] = append(f.handlers[method], fn)
 }
 
+func (f *fakeCDP) emit(method string, raw json.RawMessage) {
+	f.mu.Lock()
+	hs := append([]func(json.RawMessage){}, f.handlers[method]...)
+	f.mu.Unlock()
+	for _, h := range hs {
+		h(raw)
+	}
+}
+
 func (f *fakeCDP) waitEvent(context.Context, string) <-chan struct{} {
 	ch := make(chan struct{}, 1)
 	ch <- struct{}{}
@@ -95,6 +105,9 @@ func (f *fakeCDP) call(_ context.Context, method string, params any) (json.RawMe
 
 	switch method {
 	case "Page.enable", "Runtime.enable", "Network.enable", "Fetch.enable", "Accessibility.enable":
+		return json.RawMessage(`{}`), nil
+	case "Page.handleJavaScriptDialog":
+		f.dialogCalls = append(f.dialogCalls, p)
 		return json.RawMessage(`{}`), nil
 	case "Page.navigate":
 		f.token++

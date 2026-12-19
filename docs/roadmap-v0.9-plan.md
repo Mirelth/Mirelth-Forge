@@ -162,7 +162,7 @@
        - `CreateWorktree` 从 `--detach` 升级为支持命名分支（`forge/<id>`），移除粗暴的 `os.RemoveAll(wtPath)` 冲突清理，改为检测脏状态与安全复用/报错；
        - 支持 `.worktreeinclude` 规则，自动复制指定的 gitignored 本地配置文件（如 `.env.local`）到新 worktree；
        - 新增 CLI 启动参数 `forge -w [name]` / `--worktree-base` 与 TUI `/worktree` 管理面板（列表、创建、切换、清理，退出时询问保留或删除）。
-    2. **轻量级审查合并门禁（吸取 Kimi Tower 精髓，避免 8000 行复杂度）**：
+    2. **蚁群（Colony）轻量级审查合并门禁（避免重型编排复杂度）**：
        - 为 `team` 任务增加持久化的 `mission` 状态文件（记录分支名、worktree 路径、状态、审查结论）；
        - Write 角色子代理在各自命名分支完成开发并自测后，自动派发只读 `reviewer` 子代理基于该分支 diff 与测试结果进行独立审查；
        - 审查通过后由协调器按依赖顺序执行 rebase + merge gate（跑通验证命令才合入主分支），并支持用户通过共享消息板向运行中 worker 实时注入纠偏指令。
@@ -282,7 +282,7 @@
 | 14 | `4e5c9a9` | P2-4a seccomp + egress | 已合并 |
 | 15 | `3d8252f` | P2-6 i18n 覆盖 | 已合并 |
 | 16 | `9a8fb53` | P2-4b Windows AppContainer（`2b89f63` + `649f3c5`） | 已合并 |
-| — | 本提交 | M33 最终文档同步 | 已提交，待 tower 合并 |
+| — | 本提交 | M33 最终文档同步 | 已提交，待蚁群（Colony）门禁合并 |
 
 补充：其余 **18 个**已合并 mission 是 v0.8 收尾的 M1–M18。下表与 `git log --merges 9a8fb53` 的 34 条一一对应（16 + 18 = 34；M33 为当前文档 mission，未计入）：
 
@@ -310,7 +310,7 @@
 ### 本次实测命令与结果
 
 ```bash
-# 在 .tower/worktrees/wt-33（Windows + Git Bash，Go 1.27）
+# 在 .colony/worktrees/wt-33（Windows + Git Bash，Go 1.27；历史目录名 .tower/worktrees/wt-33）
 CGO_ENABLED=0 go build ./...   # PASS
 go vet ./...                   # PASS
 CGO_ENABLED=0 go test ./... -count=1

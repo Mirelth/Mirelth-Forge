@@ -98,6 +98,82 @@ type cachedToolResult struct {
 	resp *synth.ToolCallResponse
 }
 
+const maxCachedToolResults = 32
+
+type requestToolsCtxKey struct{}
+
+// WithRequestTools binds tool definitions to ctx so concurrent callers sharing
+// one toolStreamProvider (main agent, verifier, parallel subagents) never leak
+// or clobber each other's tool schemas.
+func WithRequestTools(ctx context.Context, defs []synth.ToolDefinition) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := append([]synth.ToolDefinition(nil), defs...)
+	return context.WithValue(ctx, requestToolsCtxKey{}, cp)
+}
+
+func requestToolsFromContext(ctx context.Context) ([]synth.ToolDefinition, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	defs, ok := ctx.Value(requestToolsCtxKey{}).([]synth.ToolDefinition)
+	return defs, ok
+}
+
+// ScopedToolProvider decorates base so every Complete/Stream/CallTools call
+// carries defs via context, avoiding mutation of shared provider tool state.
+func ScopedToolProvider(base synth.Provider, defs []synth.ToolDefinition) synth.Provider {
+	if base == nil {
+		return nil
+	}
+	cp := append([]synth.ToolDefinition(nil), defs...)
+	return &scopedToolProvider{Provider: base, defs: cp}
+}
+
+type scopedToolProvider struct {
+	synth.Provider
+	defs []synth.ToolDefinition
+}
+
+func (s *scopedToolProvider) Complete(ctx context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	return s.Provider.Complete(WithRequestTools(ctx, s.defs), req)
+}
+
+func (s *scopedToolProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	return s.Provider.Stream(WithRequestTools(ctx, s.defs), req)
+}
+
+func (s *scopedToolProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	sctx := WithRequestTools(ctx, s.defs)
+	if req != nil && len(req.Tools) == 0 && len(s.defs) > 0 {
+		cp := *req
+		cp.Tools = append([]synth.ToolDefinition(nil), s.defs...)
+		req = &cp
+	}
+	return s.Provider.CallTools(sctx, req)
+}
+
+func (s *scopedToolProvider) CacheStats() CacheStats {
+	if csp, ok := s.Provider.(CacheStatsProvider); ok {
+		return csp.CacheStats()
+	}
+	return CacheStats{}
+}
+
+func (s *scopedToolProvider) CacheMissTokens() int {
+	if pmp, ok := s.Provider.(PromptCacheMissProvider); ok {
+		return pmp.CacheMissTokens()
+	}
+	return 0
+}
+
+func (s *scopedToolProvider) SetReasoningHandler(fn func(string)) {
+	if rsp, ok := s.Provider.(ReasoningStreamProvider); ok {
+		rsp.SetReasoningHandler(fn)
+	}
+}
+
 // toolStreamProvider decorates any Synth provider with the single-request
 // behaviour described above.
 type toolStreamProvider struct {
@@ -109,9 +185,10 @@ type toolStreamProvider struct {
 	// single FORGE_STREAM_RETRIES budget.
 	streamSource synth.Provider
 
-	mu     sync.Mutex
-	tools  []synth.ToolDefinition
-	cached *cachedToolResult
+	mu         sync.Mutex
+	tools      []synth.ToolDefinition
+	cached     map[string]*cachedToolResult
+	cacheOrder []string
 
 	cacheMu     sync.Mutex
 	cacheRead   int
@@ -122,7 +199,11 @@ type toolStreamProvider struct {
 }
 
 func newToolStreamProvider(base synth.Provider, cfg Config) synth.Provider {
-	return &toolStreamProvider{Provider: base, cfg: cfg}
+	return &toolStreamProvider{
+		Provider: base,
+		cfg:      cfg,
+		cached:   make(map[string]*cachedToolResult),
+	}
 }
 
 // SetToolDefinitions publishes the tool schemas the agent is about to use. The
@@ -141,7 +222,7 @@ func (p *toolStreamProvider) currentTools() []synth.ToolDefinition {
 }
 
 func (p *toolStreamProvider) storeCached(key string, resp *synth.ToolCallResponse) {
-	if resp == nil {
+	if resp == nil || key == "" {
 		return
 	}
 	cp := *resp
@@ -149,17 +230,36 @@ func (p *toolStreamProvider) storeCached(key string, resp *synth.ToolCallRespons
 	// CallTools would double-count it in the agent's accounting.
 	cp.Usage = synth.Usage{}
 	p.mu.Lock()
-	p.cached = &cachedToolResult{key: key, resp: &cp}
+	if p.cached == nil {
+		p.cached = make(map[string]*cachedToolResult)
+	}
+	if _, exists := p.cached[key]; !exists {
+		p.cacheOrder = append(p.cacheOrder, key)
+	}
+	p.cached[key] = &cachedToolResult{key: key, resp: &cp}
+	for len(p.cacheOrder) > maxCachedToolResults {
+		oldest := p.cacheOrder[0]
+		p.cacheOrder = p.cacheOrder[1:]
+		delete(p.cached, oldest)
+	}
 	p.mu.Unlock()
 }
 
 func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
+	if key == "" {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.cached != nil && p.cached.key == key {
-		resp := p.cached.resp
-		p.cached = nil
-		return resp
+	if entry, ok := p.cached[key]; ok && entry != nil {
+		delete(p.cached, key)
+		for i, k := range p.cacheOrder {
+			if k == key {
+				p.cacheOrder = append(p.cacheOrder[:i], p.cacheOrder[i+1:]...)
+				break
+			}
+		}
+		return entry.resp
 	}
 	return nil
 }
@@ -167,10 +267,12 @@ func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
 // Stream streams a turn with tools attached and caches the resulting tool calls
 // for the CallTools call that follows.
 func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
-	tools := p.currentTools()
-	p.mu.Lock()
-	p.cached = nil
-	p.mu.Unlock()
+	var tools []synth.ToolDefinition
+	if scoped, ok := requestToolsFromContext(ctx); ok {
+		tools = scoped
+	} else {
+		tools = p.currentTools()
+	}
 	if len(tools) == 0 || !p.streamToolsEnabled() {
 		return p.streamDelegated(ctx, req, tools)
 	}
@@ -206,9 +308,13 @@ func (p *toolStreamProvider) streamDelegated(ctx context.Context, req *synth.Com
 		key = requestFingerprint(req.Messages, tools)
 	}
 	if p.delegatedSSEProtocol() != "" {
-		events, err := streamWithRetry(ctx, func(budget *streamBudget) (<-chan toolStreamEvent, error) {
+		open := func(budget *streamBudget) (<-chan toolStreamEvent, error) {
 			return p.openDelegatedSSE(ctx, req, budget)
-		})
+		}
+		if useLiveStream(ctx) {
+			return p.liveEventStream(ctx, req, tools, key, false, open), nil
+		}
+		events, err := streamWithRetry(ctx, open)
 		if err == nil {
 			return p.forwardDelegatedEvents(ctx, events), nil
 		}
@@ -377,6 +483,9 @@ func (p *toolStreamProvider) resilientToolStream(
 	key string,
 	open func(*streamBudget) (<-chan toolStreamEvent, error),
 ) <-chan synth.Chunk {
+	if useLiveStream(ctx) {
+		return p.liveEventStream(ctx, req, tools, key, true, open)
+	}
 	events, err := streamWithRetry(ctx, open)
 	if err == nil {
 		return p.forwardEvents(ctx, events, key)
@@ -385,6 +494,194 @@ func (p *toolStreamProvider) resilientToolStream(
 		return errorChunkStream(err)
 	}
 	return p.fallbackStream(ctx, req, tools, key, err)
+}
+
+// liveEventStream forwards content and reasoning deltas immediately as SSE
+// frames arrive. Transparent retries and non-streaming fallbacks only occur
+// before any visible token has been emitted, preserving real-time TTFT while
+// preventing duplicated partial output.
+func (p *toolStreamProvider) liveEventStream(
+	ctx context.Context,
+	req *synth.CompletionRequest,
+	tools []synth.ToolDefinition,
+	key string,
+	cacheCalls bool,
+	open func(*streamBudget) (<-chan toolStreamEvent, error),
+) <-chan synth.Chunk {
+	ch := make(chan synth.Chunk, 64)
+	go func() {
+		defer close(ch)
+		send := func(c synth.Chunk) bool {
+			select {
+			case ch <- c:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		budget := newStreamBudget(streamRetryAttempts())
+		var lastErr error
+		backoff := 0
+		emittedVisible := false
+
+		for budget.remaining() {
+			if err := ctx.Err(); err != nil {
+				_ = send(synth.Chunk{Error: err.Error()})
+				return
+			}
+			events, err := open(budget)
+			if err != nil {
+				if ctx.Err() != nil {
+					_ = send(synth.Chunk{Error: ctx.Err().Error()})
+					return
+				}
+				lastErr = err
+				break
+			}
+
+			acc := newToolCallAccumulator()
+			var content strings.Builder
+			var reasoning strings.Builder
+			var usage synth.Usage
+			gotUsage := false
+			var cacheRead, cacheMiss int
+			hasData := false
+			var attemptErr error
+			retryable := false
+			permanent := false
+			finished := false
+
+			for {
+				select {
+				case <-ctx.Done():
+					_ = send(synth.Chunk{Error: ctx.Err().Error()})
+					return
+				case ev, ok := <-events:
+					if !ok {
+						if hasData {
+							attemptErr = fmt.Errorf("%w: missing completion marker", errStreamTruncated)
+							retryable = !emittedVisible
+						} else {
+							attemptErr = errEmptyStream
+							retryable = true
+						}
+						finished = true
+						break
+					}
+					if ev.Content != "" {
+						hasData = true
+						emittedVisible = true
+						content.WriteString(ev.Content)
+						if !send(synth.Chunk{Content: ev.Content}) {
+							return
+						}
+					}
+					if ev.Reasoning != "" && p.reasoningEnabled() {
+						hasData = true
+						emittedVisible = true
+						reasoning.WriteString(ev.Reasoning)
+						p.p15Reasoning.emit(ev.Reasoning)
+					}
+					if cacheCalls {
+						for _, d := range ev.Calls {
+							hasData = true
+							acc.add(d)
+						}
+					}
+					if ev.Usage != nil {
+						usage = *ev.Usage
+						gotUsage = true
+					}
+					if ev.CacheReadTokens > 0 {
+						cacheRead = ev.CacheReadTokens
+					}
+					if ev.CacheMissTokens > 0 {
+						cacheMiss = ev.CacheMissTokens
+					}
+					if ev.Error != "" {
+						attemptErr = fmt.Errorf("%s", ev.Error)
+						permanent = ev.Permanent || permanentStreamErrorText(ev.Error)
+						retryable = !permanent && !isIdleStreamError(attemptErr) && !emittedVisible
+						finished = true
+						break
+					}
+					if ev.Done {
+						if !hasData {
+							attemptErr = errEmptyStream
+							retryable = true
+							finished = true
+							break
+						}
+						p.addCacheStats(0, cacheRead)
+						p.addCacheMiss(cacheMiss)
+						if cacheCalls {
+							calls := acc.result()
+							if p.reasoningReplayEnabled() && reasoning.Len() > 0 {
+								p.p15Reasoning.store(assistantReasoningFingerprint(content.String(), calls), reasoning.String())
+							}
+							p.storeCached(key, &synth.ToolCallResponse{
+								Content:   content.String(),
+								ToolCalls: calls,
+							})
+						}
+						var usagePtr *synth.Usage
+						if gotUsage {
+							usagePtr = &usage
+						}
+						_ = send(synth.Chunk{Done: true, Usage: usagePtr})
+						return
+					}
+				}
+				if finished {
+					break
+				}
+			}
+
+			if attemptErr == nil {
+				continue
+			}
+			lastErr = attemptErr
+			if emittedVisible || !retryable {
+				if emittedVisible {
+					_ = send(synth.Chunk{Error: attemptErr.Error()})
+					return
+				}
+				if permanent {
+					lastErr = &permanentStreamError{err: attemptErr}
+				}
+				break
+			}
+			if !budget.remaining() {
+				break
+			}
+			if !sleepCtx(ctx, streamBackoff(backoff)) {
+				if cerr := ctx.Err(); cerr != nil {
+					_ = send(synth.Chunk{Error: cerr.Error()})
+				}
+				return
+			}
+			backoff++
+		}
+
+		if lastErr == nil {
+			lastErr = errEmptyStream
+		}
+		if ctx.Err() != nil {
+			_ = send(synth.Chunk{Error: ctx.Err().Error()})
+			return
+		}
+		if !emittedVisible && streamErrorFallbackAllowed(lastErr) {
+			fb := p.fallbackStream(ctx, req, tools, key, lastErr)
+			for c := range fb {
+				if !send(c) {
+					return
+				}
+			}
+			return
+		}
+		_ = send(synth.Chunk{Error: lastErr.Error()})
+	}()
+	return ch
 }
 
 // fallbackStream completes the current turn with one non-streaming request.

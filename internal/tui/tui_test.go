@@ -88,6 +88,19 @@ func TestComputeCompletionsSlashAndAt(t *testing.T) {
 	if !ed.ApplyCompletion(kind, items[0].Insert) || !strings.Contains(ed.Text(), "@cmd/main.go ") {
 		t.Fatalf("ApplyCompletion @ got %q", ed.Text())
 	}
+
+	var hasColony, hasSwarm bool
+	for _, item := range SlashCatalog {
+		if item.Insert == "/colony" {
+			hasColony = true
+		}
+		if item.Insert == "/swarm" {
+			hasSwarm = true
+		}
+	}
+	if !hasColony || hasSwarm {
+		t.Fatalf("SlashCatalog must advertise /colony and omit /swarm: hasColony=%v hasSwarm=%v", hasColony, hasSwarm)
+	}
 }
 
 func TestParseKeysUTF8ShiftTabPasteAndWheel(t *testing.T) {
@@ -324,6 +337,15 @@ func TestHandleKeyEventInteractiveFlows(t *testing.T) {
 	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlT}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
 	if !m.ShowThoughts {
 		t.Fatal("expected ShowThoughts=true after Ctrl+T")
+	}
+	origDefer := eng.Cfg.DeferTools
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlF}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if eng.Cfg.DeferTools == origDefer {
+		t.Fatal("expected Ctrl+F to toggle DeferTools")
+	}
+	handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyCtrlF}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
+	if eng.Cfg.DeferTools != origDefer {
+		t.Fatal("expected second Ctrl+F to restore DeferTools")
 	}
 
 	// 2. Typing slash command opens completion popup; Enter accepts completion, second Enter runs /help

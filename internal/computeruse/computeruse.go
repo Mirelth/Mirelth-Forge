@@ -246,6 +246,61 @@ func (s *Session) FocusWindow(ctx context.Context, id string) error {
 	return s.backend.FocusWindow(ctx, id)
 }
 
+const (
+	defaultControlRetryMS = 600
+	maxControlRetryMS     = 5000
+	controlPollInterval   = 50 * time.Millisecond
+)
+
+// FindControl polls UITree until a control matching role/text appears or retryMS elapses.
+func (s *Session) FindControl(ctx context.Context, role, text string, retryMS int) (Control, error) {
+	if strings.TrimSpace(role) == "" && strings.TrimSpace(text) == "" {
+		return Control{}, errors.New("findControl requires role or text")
+	}
+	if retryMS <= 0 {
+		retryMS = defaultControlRetryMS
+	}
+	if retryMS > maxControlRetryMS {
+		retryMS = maxControlRetryMS
+	}
+	deadline := time.Now().Add(time.Duration(retryMS) * time.Millisecond)
+	for {
+		controls, err := s.UITree(ctx, DefaultUITreeMaxControls)
+		if err != nil {
+			return Control{}, err
+		}
+		if c, ok := MatchControl(controls, role, text); ok {
+			return c, nil
+		}
+		if time.Now().After(deadline) {
+			return Control{}, fmt.Errorf("control not found (role=%q text=%q)", role, text)
+		}
+		select {
+		case <-ctx.Done():
+			return Control{}, ctx.Err()
+		case <-time.After(controlPollInterval):
+		}
+	}
+}
+
+// ClickControl locates a control semantically via UITree and clicks its center.
+func (s *Session) ClickControl(ctx context.Context, role, text, button string, count, retryMS int) (Control, error) {
+	ctrl, err := s.FindControl(ctx, role, text, retryMS)
+	if err != nil {
+		return Control{}, err
+	}
+	if count < 1 {
+		count = 1
+	}
+	if count > 3 {
+		count = 3
+	}
+	if err := s.Click(ctx, ctrl.X, ctrl.Y, button, count); err != nil {
+		return Control{}, err
+	}
+	return ctrl, nil
+}
+
 // Screenshot captures the full display, or region when non-nil.
 func (s *Session) Screenshot(ctx context.Context, region *Rect) (*Screenshot, error) {
 	s.mu.Lock()

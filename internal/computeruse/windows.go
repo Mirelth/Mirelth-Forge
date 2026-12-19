@@ -116,8 +116,14 @@ func (b *windowsBackend) Windows(ctx context.Context) ([]Window, error) {
 }
 
 func (b *windowsBackend) FocusWindow(ctx context.Context, id string) error {
-	_, err := b.call(ctx, map[string]any{"op": "focus", "id": id})
-	return err
+	resp, err := b.call(ctx, map[string]any{"op": "focus", "id": id})
+	if err != nil {
+		return err
+	}
+	if v, ok := resp["verified"].(bool); ok && !v {
+		return fmt.Errorf("failed to confirm foreground focus for window %s (it may be elevated, blocked by OS focus policy, or closed)", id)
+	}
+	return nil
 }
 
 func (b *windowsBackend) Capture(ctx context.Context, path string, region *Rect) error {
@@ -379,12 +385,15 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 public static class Desktop {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     // dx/dy/d are declared int so negative wheel deltas (scroll down/left)
     // marshal as the correct two's-complement DWORD bit pattern.
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int d, IntPtr e);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -421,7 +430,13 @@ public static class Desktop {
     }
 }
 '@
-[Desktop]::SetProcessDPIAware() | Out-Null
+try {
+    if (-not [Desktop]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
+        [Desktop]::SetProcessDPIAware() | Out-Null
+    }
+} catch {
+    [Desktop]::SetProcessDPIAware() | Out-Null
+}
 
 function Send-Result($obj) {
     Write-Output ($obj | ConvertTo-Json -Compress -Depth 6)
@@ -457,10 +472,23 @@ while ($true) {
             }
             'focus' {
                 $h = [IntPtr]([long]$r.id)
-                [void][Desktop]::ShowWindow($h, 9)
-                $focused = [Desktop]::SetForegroundWindow($h)
-                Start-Sleep -Milliseconds 150
-                Send-Result @{ ok = $true; focused = [bool]$focused }
+                if (-not [Desktop]::IsWindow($h)) {
+                    Send-Result @{ ok = $false; error = "window handle is no longer valid: $($r.id)" }
+                    continue
+                }
+                $focused = $false
+                $verified = $false
+                for ($attempt = 0; $attempt -lt 3; $attempt++) {
+                    [void][Desktop]::ShowWindow($h, 9)
+                    [void][Desktop]::BringWindowToTop($h)
+                    $focused = [Desktop]::SetForegroundWindow($h)
+                    Start-Sleep -Milliseconds 80
+                    if ([Desktop]::GetForegroundWindow() -eq $h) {
+                        $verified = $true
+                        break
+                    }
+                }
+                Send-Result @{ ok = $true; focused = [bool]$focused; verified = [bool]$verified }
             }
             'capture' {
                 $left = 0; $top = 0; $w = 0; $h = 0

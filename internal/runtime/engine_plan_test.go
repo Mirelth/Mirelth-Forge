@@ -118,7 +118,7 @@ func TestPlanModeReminderCarriesPersistedPlan(t *testing.T) {
 	}
 
 	reminder := eng.planModeReminder()
-	for _, want := range []string{"<plan-mode-reminder>", "exit_plan_mode", path, "1. 修改 a.go", "只读"} {
+	for _, want := range []string{"<plan-mode-reminder>", "exit_plan_mode", path, "1. 修改 a.go", "read-only"} {
 		if !strings.Contains(reminder, want) {
 			t.Fatalf("reminder is missing %q:\n%s", want, reminder)
 		}

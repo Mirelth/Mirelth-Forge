@@ -44,6 +44,9 @@ type Engine struct {
 	Memory            synth.Memory
 	Cost              *synth.CostTracker
 	Agent             *synth.CapabilityAgent
+	builtAgent        *synth.CapabilityAgent
+	loopProvider      synth.Provider
+	loopSysPrompt     string
 	Locks             *synth.FileLockManager
 	TeamBoard         *team.Board
 	Tasks             *tools.TaskManager
@@ -181,6 +184,9 @@ func BuildSystemPrompt(cfg config.Config) string {
 	}
 	if f := promptFragment("surfaces", cfg.PromptSurface, "tui"); f != "" {
 		parts = append(parts, f)
+	}
+	if cfg.RunCode {
+		parts = append(parts, "Run-Code Guidance:\n- Use run_code only for multi-file batch search, aggregation, filtering, deduplication, or repeated transforms; prefer tools.parallel([{tool,args},...]) and store/load to return concise summaries.\n- For a single read/write/edit/search, call the native tool directly; never wrap one native call in run_code, and do not retry syntax errors repeatedly—fix once or fall back to native tools.")
 	}
 	if proj := loadProjectInstructions(cfg); proj != "" {
 		parts = append(parts, proj)

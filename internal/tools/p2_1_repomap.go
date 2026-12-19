@@ -1138,7 +1138,7 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 func newRepoMapTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "repo_map",
-		desc:     "按目录列出仓库结构与顶层声明（附行号区间；支持 Go/TS/JS/Rust/Python/Java/C/C++/Pony 7+ 语言）。可选参数：path 限定扫描子目录；query 按路径或符号名过滤；depth 限制目录深度（1=仅当前目录文件，0=不限）；max_lines 控制输出行数（默认 200，上限 600）；limit 控制结果列出的文件上限（默认 600，上限 2000，扫描统计覆盖整个目录）。",
+		desc:     "Outline repository structure and top-level declarations with line ranges (Go/TS/JS/Rust/Python/Java/C/C++/Pony). Optional filters: path, query, depth (1=current dir, 0=unlimited), max_lines (default 200, max 600), limit (default 600, max 2000).",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"path":{"type":"string","description":"要扫描的子目录（相对工作区）"},

@@ -24,6 +24,37 @@
     },
     "note": "从 40 题 Multi-SWE L1 子集固化 14 题横向对比切片（覆盖 8 个仓库、7 道 PASS 对照 + 5 道 Forge 本体失败 + 2 道模型能力失败），题名以 docs/eval-baselines/multi-swe-l1-subset.json 的 harness_comparison.tasks 为准。"
   },
+  "tb2_18": {
+    "id": "tb2-18",
+    "label": "Terminal-Bench 2.0 stratified 18-task slice",
+    "dataset": "terminal-bench@2.0",
+    "selection": {
+      "n_tasks": 18,
+      "min_tasks": 15,
+      "max_tasks": 20,
+      "tasks": [
+        "fix-git",
+        "openssl-selfsigned-cert",
+        "sqlite-db-truncate",
+        "kv-store-grpc",
+        "fix-code-vulnerability",
+        "db-wal-recovery",
+        "custom-memory-heap-crash",
+        "query-optimize",
+        "write-compressor",
+        "configure-git-webserver",
+        "mailman",
+        "extract-elf",
+        "dna-insert",
+        "adaptive-rejection-sampler",
+        "filter-js-from-html",
+        "cobol-modernization",
+        "mteb-leaderboard",
+        "winning-avg-corewars"
+      ]
+    },
+    "note": "可在 Harbor 0.28.0 直接执行的 terminal-bench@2.0 分层 18 题切片（9 PASS + 9 FAIL，已剔除 qemu-alpine-ssh、qemu-startup、dna-assembly 等已知 apt-404 故障题及 VerifierTimeout 题）。"
+  },
   "n_samples": 1,
   "n_concurrent": 4,
   "timeout_multiplier": 1.0,

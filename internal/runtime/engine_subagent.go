@@ -211,6 +211,7 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 	return &team.Coordinator{
 		Cfg:           e.Cfg,
 		Provider:      e.Provider,
+		Cost:          e.Cost,
 		Board:         e.TeamBoard,
 		BaseSysPrompt: BuildSystemPrompt(e.Cfg) + "\n\n" + tools.SubagentConciseSummaryContract,
 		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
@@ -384,7 +385,7 @@ func (e *Engine) NewAGUIMux() *http.ServeMux {
 		e.metaMu.RLock()
 		agent := e.Agent
 		e.metaMu.RUnlock()
-		synth.NewAGUIHandler(agent).ServeHTTP(w, r)
+		synth.NewAGUIHandler(agent).ServeHTTP(w, r.WithContext(config.WithLiveStream(r.Context(), true)))
 	})
 	return mux
 }
@@ -421,7 +422,7 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 		e.metaMu.RLock()
 		agent := e.Agent
 		e.metaMu.RUnlock()
-		synth.NewAGUIHandler(agent).ServeHTTP(w, r)
+		synth.NewAGUIHandler(agent).ServeHTTP(w, r.WithContext(config.WithLiveStream(r.Context(), true)))
 	}))
 	return mux
 }

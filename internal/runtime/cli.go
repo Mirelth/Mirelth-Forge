@@ -45,9 +45,10 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /lsp                        查看支持的多语言常驻 LSP（TS/JS/Py/Go/Rust）
   /wasm / /wasm-trust         查看或信任钉扎 .forge/wasm/ 下的 Ed25519 签名 WASM 插件
   /agents                     列出内置与自定义子代理角色（.forge/agents/*.md）
-  /team <目标>                启动多角色子代理团队（规划→并行执行→交叉审查→交付；别名 /swarm）
-  /team board                 查看子代理团队实时状态与共享消息板（别名 /swarm board）
-  /team apply <成员>          将隔离 Worktree 子代理的改动经快照保护后合回主工作区
+  /tools [defer|full]         查看或切换延迟加载工具（Ctrl+F 快捷切换）
+  /colony <目标>              启动蚁群多子代理协作（规划→并行执行→交叉审查→交付；别名 /ants、/team）
+  /colony board               查看蚁群实时状态与共享消息板（别名 /ants board、/team board）
+  /colony apply <成员>        将隔离 Worktree 子代理的改动经快照保护后合回主工作区
   /debate <议题>              启动 Synth v8.0 多代理正反辩论论证架构决策
   /setup                      打开环境配置向导（服务商 / API Key / 地址 / 上下文长度 / 思考强度）
   /thinking [off|low|medium|high] 查看或切换思考强度
@@ -87,7 +88,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 
 	pendingImages := append([]string(nil), initialImages...)
 	runInput := func(text string) bool {
-		out, err := eng.RunTurn(ctx, text, pendingImages,
+		out, err := eng.RunTurn(config.WithLiveStream(ctx, true), text, pendingImages,
 			func(tok string) { fmt.Print(tok) },
 			func(th string) { fmt.Fprintf(os.Stderr, "\x1b[90m[thought] %s\x1b[0m", th) },
 			func(kind, info string) {

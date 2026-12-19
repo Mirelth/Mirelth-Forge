@@ -389,3 +389,61 @@ caught;
 		t.Fatalf("invalid scroll direction should throw, got %+v", res)
 	}
 }
+
+type delayedUIControlsBackend struct {
+	*fakeBackend
+	mu     sync.Mutex
+	calls  int
+	after  int
+	target []Control
+}
+
+func (d *delayedUIControlsBackend) UITree(ctx context.Context, maxControls int) ([]Control, error) {
+	d.mu.Lock()
+	d.calls++
+	ready := d.calls >= d.after
+	d.mu.Unlock()
+	if ready {
+		return d.target, nil
+	}
+	return nil, nil
+}
+
+func TestMatchFindAndClickControlWithRetry(t *testing.T) {
+	controls := []Control{
+		{Role: "button", Text: "Submit Form", X: 10, Y: 10, Width: 20, Height: 10},
+		{Role: "button", Text: "Submit", X: 40, Y: 20, Width: 20, Height: 10, Disabled: true},
+		{Role: "button", Text: "Submit", X: 80, Y: 60, Width: 40, Height: 20, Focused: true},
+	}
+	got, ok := MatchControl(controls, "button", "submit")
+	if !ok || got.X != 80 || got.Y != 60 {
+		t.Fatalf("MatchControl = %+v ok=%v, want enabled exact match at (80,60)", got, ok)
+	}
+
+	fake := &fakeBackend{available: true, scale: 2, width: 400, height: 300}
+	delayed := &delayedUIControlsBackend{
+		fakeBackend: fake,
+		after:       3,
+		target:      []Control{{Role: "button", Text: "Continue", X: 100, Y: 80, Width: 40, Height: 20}},
+	}
+	sess := NewWithBackend(t.TempDir(), delayed)
+	ctrl, err := sess.ClickControl(context.Background(), "button", "Continue", "left", 1, 500)
+	if err != nil {
+		t.Fatalf("ClickControl: %v", err)
+	}
+	if ctrl.X != 100 || ctrl.Y != 80 || fake.lastClick != [3]int{50, 40, 1} {
+		t.Fatalf("ClickControl ctrl=%+v lastClick=%v, want (100,80)->scaled [50 40 1]", ctrl, fake.lastClick)
+	}
+
+	res, err := sess.RunProgram(context.Background(), `
+var found = computer.findControl({role: "button", text: "Continue"});
+var clicked = computer.clickControl({role: "button", text: "Continue"});
+({fx: found.x, clicked: clicked.clicked});
+`, ProgramOptions{Timeout: 5 * time.Second, MaxOps: 5})
+	if err != nil {
+		t.Fatalf("RunProgram clickControl: %v", err)
+	}
+	if !strings.Contains(res.Output, `"fx":100`) || !strings.Contains(res.Output, `"clicked":true`) {
+		t.Fatalf("unexpected program output: %s", res.Output)
+	}
+}

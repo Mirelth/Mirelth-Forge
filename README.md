@@ -368,8 +368,8 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 | `/todo` | 查看当前会话的任务步骤清单 |
 | `/commands` | 查看 `~/.forge/commands/*.md` 与 `.forge/commands/*.md` 自定义斜杠模板命令 |
 | `/agents` | 查看内置（`explorer`/`architect`/`coder`/`reviewer`/`tester`）与 `.forge/agents/*.md` 自定义子代理角色 |
-| `/team <目标>`（别名 `/swarm`） | 启动多角色子代理团队（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 汇总交付），TUI 实时展示进度看板 |
-| `/team board` / `/team apply <成员>` | 查看子代理共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
+| `/colony <目标>`（别名 `/ants`、`/team`） | 启动 **Forge Colony（蚁群）** 多子代理协作（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 门禁合并交付），TUI 实时展示进度看板 |
+| `/colony board` / `/colony apply <成员>` | 查看蚁群共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
 | `/worktree [list\|create\|switch\|cleanup]` | 管理命名分支 Worktree；退出时询问保留/删除目录与分支 |
 | `/debate <议题>` | 调用 Synth v8.0 原生 `NewDebate` 启动正反双代理结构化架构辩论 |
 | `/tree` | 打印当前会话的非线性分支拓扑树 |

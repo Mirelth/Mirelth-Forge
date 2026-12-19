@@ -342,19 +342,19 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 			return true, false
 		}
 		fmt.Fprintf(&sc.out, i18n.T("✓ 已导出当前分支（密钥已脱敏）到 %s"), abs)
-	case "team", "swarm":
+	case "team", "colony", "ants", "swarm":
 		if len(sc.args) == 0 || strings.EqualFold(sc.args[0], "board") || strings.EqualFold(sc.args[0], "status") {
 			sc.out.WriteString(team.RenderBoard(sc.eng.TeamBoard.Snapshot()))
 			return true, false
 		}
 		if strings.EqualFold(sc.args[0], "clear") {
 			sc.eng.TeamBoard.Clear()
-			sc.out.WriteString(i18n.T("已清空子代理团队看板。"))
+			sc.out.WriteString(i18n.T("已清空 Colony 蚁群看板。"))
 			return true, false
 		}
 		if strings.EqualFold(sc.args[0], "apply") {
 			if len(sc.args) < 2 {
-				sc.out.WriteString(i18n.T("用法：/team apply <成员名>（可先用 /team board 查看成员）"))
+				sc.out.WriteString(i18n.T("用法：/colony apply <成员名>（可先用 /colony board 查看成员）"))
 				return true, false
 			}
 			msg, _, err := sc.eng.ApplyTeamWorkerPatch(sc.ctx, sc.args[1])
@@ -367,9 +367,51 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 		}
 		report, err := sc.eng.RunTeam(sc.ctx, sc.argStr)
 		if err != nil {
-			fmt.Fprintf(&sc.out, i18n.T("子代理团队执行失败：%v"), err)
+			fmt.Fprintf(&sc.out, i18n.T("Colony 蚁群执行失败：%v"), err)
 		} else {
 			sc.out.WriteString(report)
+		}
+	case "tools":
+		if config.NormalizeToolProfile(sc.eng.Cfg.ToolProfile) == config.ToolProfileMinimal {
+			sc.out.WriteString(i18n.T("当前为 minimal 精简模式（仅 6 个核心工具），无需切换延迟加载"))
+			return true, false
+		}
+		sub := ""
+		if len(sc.args) > 0 {
+			sub = strings.ToLower(strings.TrimSpace(sc.args[0]))
+		}
+		switch sub {
+		case "", "status":
+			mode := "full"
+			if sc.eng.Cfg.DeferTools {
+				mode = "defer"
+			}
+			fmt.Fprintf(&sc.out, i18n.T("工具加载模式：%s（可用 /tools defer|full|toggle 或 Ctrl+F 切换）"), mode)
+		case "defer", "on", "1", "true":
+			sc.eng.Cfg.DeferTools = true
+			if err := sc.eng.RebuildAgent(); err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("切换工具加载模式失败：%v"), err)
+			} else {
+				sc.out.WriteString(i18n.T("已开启延迟加载工具（仅核心 12 工具，按需 tool_search；Ctrl+F 展开全部）"))
+			}
+		case "full", "all", "off", "0", "false":
+			sc.eng.Cfg.DeferTools = false
+			if err := sc.eng.RebuildAgent(); err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("切换工具加载模式失败：%v"), err)
+			} else {
+				sc.out.WriteString(i18n.T("已展开全部工具（Ctrl+F 可切回延迟加载）"))
+			}
+		case "toggle":
+			sc.eng.Cfg.DeferTools = !sc.eng.Cfg.DeferTools
+			if err := sc.eng.RebuildAgent(); err != nil {
+				fmt.Fprintf(&sc.out, i18n.T("切换工具加载模式失败：%v"), err)
+			} else if sc.eng.Cfg.DeferTools {
+				sc.out.WriteString(i18n.T("已开启延迟加载工具（仅核心 12 工具，按需 tool_search；Ctrl+F 展开全部）"))
+			} else {
+				sc.out.WriteString(i18n.T("已展开全部工具（Ctrl+F 可切回延迟加载）"))
+			}
+		default:
+			sc.out.WriteString(i18n.T("用法：/tools [defer|full|toggle]"))
 		}
 	case "debate":
 		if sc.argStr == "" {

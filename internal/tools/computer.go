@@ -108,7 +108,7 @@ func coordArg(args map[string]any, key string) (int, bool) {
 func newComputerScreenshotTool(session *computeruse.Session, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "computer_screenshot",
-		desc:     "截取当前主显示器（或指定区域）的屏幕为 PNG；视觉主模型可用时直接把截图作为图像负载发送，非视觉模型默认自动降级调用 AnalyzeImage 分析画面（analyze=false 关闭）。返回截图像素尺寸、坐标 scale 与文件路径；坐标空间为整屏物理像素（原点 0,0）。",
+		desc:     "Capture the primary display (or region/window) as PNG and return pixel dimensions, scale, and path; attaches directly for vision models or calls AnalyzeImage (analyze=false disables).",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"region":{"type":"object","description":"可选截屏区域（绝对虚拟屏幕像素坐标，可为负）","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}},"required":["x","y","width","height"]},
@@ -217,7 +217,7 @@ func appendComputerScreenshotAnalysis(ctx context.Context, sb *strings.Builder, 
 func newComputerDisplaysTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_displays",
-		desc:     "列出所有显示器及其绝对虚拟屏幕坐标（支持多显示器；负坐标表示位于主屏左侧/上方）。",
+		desc:     "List all displays and their virtual-screen coordinates (negative coordinates are left/above primary).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{}}`),
 		fn: func(ctx context.Context, _ map[string]any) (*synth.ToolResult, error) {
@@ -246,7 +246,7 @@ func newComputerDisplaysTool(session *computeruse.Session) *simpleTool {
 func newComputerWindowsTool(session *computeruse.Session, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "computer_windows",
-		desc:     "列出可见顶层窗口的 ID、PID、绝对屏幕坐标与标题，可用 filter 按标题子串过滤；配合 computer_focus 与 computer_screenshot(window=..) 使用。",
+		desc:     "List visible top-level windows (ID, PID, bounds, title), optionally filtered by title substring.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"filter":{"type":"string","description":"可选标题子串（不区分大小写）"}}}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -296,7 +296,7 @@ func newComputerWindowsTool(session *computeruse.Session, guard *Guard) *simpleT
 func newComputerFocusTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_focus",
-		desc:     "把指定窗口置前并尝试聚焦（参数为 computer_windows 返回的 ID 或标题片段）。",
+		desc:     "Bring a window to the foreground and focus it by ID or title substring from computer_windows.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"window":{"type":"string","description":"窗口 ID 或标题片段"}},"required":["window"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -366,7 +366,7 @@ func resolveComputerWindow(ctx context.Context, session *computeruse.Session, re
 func newComputerMoveTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_move",
-		desc:     "把鼠标指针移动到截图像素坐标 (x,y)。",
+		desc:     "Move the mouse pointer to screenshot pixel coordinates (x, y).",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -386,7 +386,7 @@ func newComputerMoveTool(session *computeruse.Session) *simpleTool {
 func newComputerClickTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_click",
-		desc:     "在截图像素坐标 (x,y) 处点击鼠标。button 支持 left/right/middle，count 支持 1~3（2=双击）。",
+		desc:     "Click at screenshot pixel coordinates (x, y) with button (left/right/middle) and count (1–3).",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"button":{"type":"string","description":"left（默认）/right/middle"},"count":{"type":"integer","description":"点击次数 1~3，默认 1"}},"required":["x","y"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -411,7 +411,7 @@ func newComputerClickTool(session *computeruse.Session) *simpleTool {
 func newComputerDragTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_drag",
-		desc:     "按住鼠标从一个截图像素坐标拖拽到另一个坐标",
+		desc:     "Drag the mouse from one screenshot pixel coordinate to another.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"from_x":{"type":"integer"},"from_y":{"type":"integer"},"to_x":{"type":"integer"},"to_y":{"type":"integer"},"button":{"type":"string"}},"required":["from_x","from_y","to_x","to_y"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -434,7 +434,7 @@ func newComputerDragTool(session *computeruse.Session) *simpleTool {
 func newComputerTypeTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_type",
-		desc:     "向当前焦点窗口输入文本（Unicode 安全，支持中文）。注意：Windows/macOS 下会临时借用系统剪贴板并在输入后尽力恢复。",
+		desc:     "Type Unicode text into the focused window (temporarily uses and restores the clipboard on Windows/macOS).",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","description":"要输入的文本"}},"required":["text"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -450,7 +450,7 @@ func newComputerTypeTool(session *computeruse.Session) *simpleTool {
 func newComputerKeyTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_key",
-		desc:     "发送快捷键或特殊按键，例如 enter、tab、esc、f5、ctrl+c、ctrl+shift+t、alt+tab。",
+		desc:     "Send a key or shortcut (e.g., enter, tab, esc, f5, ctrl+c, alt+tab).",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"key":{"type":"string","description":"按键或组合键，如 ctrl+c / enter / alt+tab"}},"required":["key"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -469,7 +469,7 @@ func newComputerKeyTool(session *computeruse.Session) *simpleTool {
 func newComputerScrollTool(session *computeruse.Session) *simpleTool {
 	return &simpleTool{
 		name:     "computer_scroll",
-		desc:     "在可选坐标 (x,y) 处滚动鼠标滚轮，direction 支持 up/down/left/right，amount 为滚轮步数（1~20）。",
+		desc:     "Scroll the mouse wheel at optional (x, y) in direction (up/down/left/right) by amount (1–20).",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"direction":{"type":"string","description":"up/down/left/right"},"amount":{"type":"integer","description":"滚动步数 1~20，默认 3"},"x":{"type":"integer"},"y":{"type":"integer"}},"required":["direction"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

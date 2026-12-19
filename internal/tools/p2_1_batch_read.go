@@ -309,7 +309,7 @@ func renderBatchReadItemRaw(guard *Guard, cwd string, req batchReadRequest, maxC
 func newBatchReadTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "batch_read",
-		desc:     "一次并发读取多个文件片段或定位（只读）。requests 数组每项：path（必填）、offset/limit（读取片段，默认 offset=1、limit=120，上限 500；>2 MB 文件自动流式读取窗口）、pattern/query（在该文件内按正则定位匹配行，可选 context 前后行；仅支持 ≤2 MB 文件，更大文件请用 grep）。最多 24 项并发执行，按请求顺序返回并严格共享 max_chars 字符预算（默认 24,000，上限 50,000，与会话 50,000 字符治理上限一致）。读取会记入会话读取跟踪（可接 write_file/edit_file 与陈旧读取校验）。适合大仓一轮内批量拉取多个候选文件片段，减少多轮 read_file。",
+		desc:     "Concurrently read up to 24 file slices or regex matches (read-only), sharing max_chars (default 24000, max 50000) in request order. Each request takes path plus offset/limit (default 1/120, max 500; streams >2 MB files) or pattern/query (<=2 MB files; use grep for larger files) with optional context; updates file-read tracking.",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"requests":{"type":"array","description":"并发读取请求列表（1-24 项）","items":{"type":"object","properties":{

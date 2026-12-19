@@ -31,7 +31,8 @@ func newToolSearchEngine(t *testing.T, deferTools bool) *Engine {
 	cfg := config.Load(config.Overrides{
 		Provider: "demo", Model: "gpt-4o-mini",
 		Cwd: cwd, DataDir: home, Mode: config.ModeBuild, Yes: true,
-		DeferTools: deferTools,
+		DeferTools:   deferTools,
+		NoDeferTools: !deferTools,
 	})
 	cfg.AutoMemory = false
 	eng, err := NewEngine(context.Background(), cfg, EngineOptions{AllowUnconfigured: true})

@@ -489,7 +489,7 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 	dim := "\x1b[90m"
 	reset := "\x1b[0m"
 
-	kindLabel := i18n.T("子代理团队")
+	kindLabel := i18n.T("Colony 蚁群")
 	switch snap.Kind {
 	case "subagents":
 		kindLabel = i18n.T("并行子代理")
@@ -544,9 +544,9 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 		out = append(out, " "+border+"│ "+reset+vis+strings.Repeat(" ", pad)+border+" │"+reset)
 	}
 
-	hint := i18n.T(" /team board 查看完整消息板 · Esc 隐藏面板 ")
+	hint := i18n.T(" /colony board 查看完整消息板 · Esc 隐藏面板 ")
 	if snap.Status == team.StatusRunning {
-		hint = i18n.T(" 并行调度中 · Esc 中止 · /team board 查看消息板 ")
+		hint = i18n.T(" 并行调度中 · Esc 中止 · /colony board 查看消息板 ")
 	}
 	botFill := max(1, cardW-3-DisplayWidth(hint))
 	if botFill <= 1 {

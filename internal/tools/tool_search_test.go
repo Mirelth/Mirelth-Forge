@@ -25,10 +25,10 @@ func TestToolSearchAnnouncesSameTurnAvailability(t *testing.T) {
 	if !ok {
 		t.Fatal("tool_search not registered")
 	}
-	if strings.Contains(search.Description(), "下一回合") {
+	if strings.Contains(search.Description(), "next turn") || strings.Contains(search.Description(), "下一回合") {
 		t.Fatalf("tool_search description still promises next-turn availability: %q", search.Description())
 	}
-	if !strings.Contains(search.Description(), "本回合") {
+	if !strings.Contains(search.Description(), "this turn") {
 		t.Fatalf("tool_search description should promise same-turn availability: %q", search.Description())
 	}
 

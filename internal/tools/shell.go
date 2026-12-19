@@ -56,7 +56,7 @@ func formatBashBody(guard *Guard, raw string) string {
 func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "bash",
-		desc:     "在工作目录中执行 shell 命令（测试、构建、git 状态等）。" + shellHint(currentShell()) + " 平台支持时默认在 OS 沙箱断网执行；确需联网传 network=true；长驻服务或后台测试传 background=true 并用 task_output/kill_task 管理。前台命令达到超时仍在运行时会自动移交后台任务并返回 task_id，不会被杀掉；随后用 task_output(id=...) 阻塞等待完成（默认等待 60000ms，最长 180000ms，任务结束立即返回；wait=false 可立即查看当前输出），不必反复 sleep 轮询。",
+		desc:     "Run a shell command in the workspace. " + shellHint(currentShell()) + " Runs offline in the OS sandbox when supported (pass network=true if needed); pass background=true for long-running tasks. Timed-out foreground commands auto-handoff to background with a task_id—wait with task_output(id=...) instead of sleep polling.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"},"network":{"type":"boolean"},"background":{"type":"boolean"}},"required":["command"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {

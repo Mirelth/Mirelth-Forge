@@ -147,6 +147,37 @@ func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
 	return false
 }
 
+func (g *guardedTool) parallelReadOnlyAllowed(args map[string]any) bool {
+	if g == nil || g.inner == nil {
+		return false
+	}
+	switch g.inner.Name() {
+	case "ask_user", ExitPlanModeToolName:
+		return false
+	}
+	if g.guard != nil && g.guard.Policy != nil && g.guard.Policy.Mode() == config.ApprovalAll {
+		return false
+	}
+	return g.isEffectiveReadOnly(args)
+}
+
+// ToolParallelReadOnlyAllowed reports whether tool may run concurrently inside
+// a read-only batch from a single model round. Non-guarded tools, mutating
+// calls, interactive prompts, and ApprovalAll sessions stay strictly serial.
+func ToolParallelReadOnlyAllowed(tool synth.Tool, raw json.RawMessage) bool {
+	gt, ok := tool.(*guardedTool)
+	if !ok || gt == nil {
+		return false
+	}
+	args := map[string]any{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return false
+		}
+	}
+	return gt.parallelReadOnlyAllowed(args)
+}
+
 func isUntrustedSourceTool(name string) bool {
 	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__")
 }

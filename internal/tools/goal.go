@@ -107,7 +107,7 @@ func firstBudgetNumber(re *regexp.Regexp, text string, requireMarker bool) int {
 func newGoalTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "goal",
-		desc:     "管理当前会话目标并做独立达成判定。action=set 设置目标（可在文本中声明预算，如“30 分钟内”“最多 10 轮”“最多 20 次工具调用”），get 查看目标/预算/blocked 状态，check 让独立评估器结合 git 变更、命令退出码与测试输出判断目标是否真正完成（必要时会只读查证文件），clear 清除。目标未达成时评估器会给出还缺什么。",
+		desc:     "Manage the session goal and independent completion check: set (supports budgets like turns/calls/time), get, check (evaluates git diff, exit codes, and tests), or clear.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

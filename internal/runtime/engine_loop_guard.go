@@ -148,26 +148,26 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 		streakTrigger := prog.readOnlyStreak >= editCheckpointReadOnlyStreak
 		if timeTrigger || streakTrigger {
 			s.editCheckpointSent = true
-			notes = append(notes, fmt.Sprintf("%s\n已使用 %d/%d 轮且连续 %d 轮仅做只读探索，尚未产生任何文件修改。请立即收敛：先落盘最小可验证补丁（write_file/edit_file/apply_patch），再运行与改动直接相关的定向测试，避免继续无边界只读探索。\n%s",
+			notes = append(notes, fmt.Sprintf("%s\nUsed %d/%d turns with %d consecutive read-only rounds and no file edits yet. Converge now: apply a minimal verifiable patch (write_file/edit_file/apply_patch), then run targeted tests instead of continuing unbounded exploration.\n%s",
 				editCheckpointTag, s.rounds, s.maxTurns, prog.readOnlyStreak, editCheckpointTag))
 		}
 	}
 	if prog.editsCount > 0 && !prog.hasVerifyAfterEdit {
-		notes = append(notes, fmt.Sprintf("%s\n已完成 %d 次修改但尚未在最近一次修改后运行验证。结束前请先运行针对改动文件的定向测试或构建命令（如 go test / pytest / 编译检查），确认结果后再给出最终结论。\n%s",
+		notes = append(notes, fmt.Sprintf("%s\nCompleted %d edit(s) without verification after the last change. Run targeted tests or a build check on modified files before giving the final answer.\n%s",
 			verifyBeforeFinishTag, prog.editsCount, verifyBeforeFinishTag))
 	}
 	if !s.budgetSent && s.maxTurns > 0 {
 		remaining := s.maxTurns - s.rounds + 1
 		if remaining > 0 && remaining*100 <= s.maxTurns*softWrapRemainingPct {
 			s.budgetSent = true
-			notes = append(notes, fmt.Sprintf("%s\n轮次预算即将耗尽（剩余约 %d 轮，共 %d 轮）。请立即停止发散探索与重复试错：优先完成当前最关键修改，运行最终验证，并尽快输出完整结论。\n%s",
+			notes = append(notes, fmt.Sprintf("%s\nTurn budget nearly exhausted (~%d of %d left). Stop exploratory calls: finish the critical edit, run final verification, and conclude concisely.\n%s",
 				budgetReminderTag, remaining, s.maxTurns, budgetReminderTag))
 		}
 	}
 	if sig, detail := detectDoomLoop(messages); sig != "" {
 		if sig != s.loopSig {
 			s.loopSig = sig
-			notes = append(notes, fmt.Sprintf("%s\n检测到重复试错循环（%s）。请暂停机械重试，先重新归纳根因：核对报错信息、路径/权限/环境差异以及当前假设是否成立；然后改用明显不同的方案或直接修复根因，避免再次重复相同调用。\n%s",
+			notes = append(notes, fmt.Sprintf("%s\nDetected a repeated loop (%s). Stop mechanical retries: re-check the error, paths/permissions/environment, and assumptions, then switch to a materially different approach or fix the root cause directly.\n%s",
 				reflectionInterruptionTag, detail, reflectionInterruptionTag))
 		}
 	} else {

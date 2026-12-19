@@ -308,3 +308,43 @@ func TestHeadlessToolSearchRevealsNonCoreButNotHiddenFamilies(t *testing.T) {
 	}
 	_ = guard
 }
+
+func TestMinimalProfileExposesSixCoreToolsAndShrinksSchema(t *testing.T) {
+	cfg, minReg := registerProfileTools(t, config.ToolProfileMinimal, false)
+	if cfg.ToolProfile != config.ToolProfileMinimal {
+		t.Fatalf("profile = %q, want minimal", cfg.ToolProfile)
+	}
+	exposed := EffectiveToolNames(cfg, minReg)
+	want := []string{"bash", "edit_file", "glob", "grep", "read_file", "write_file"}
+	if !reflect.DeepEqual(exposed, want) {
+		t.Fatalf("minimal build tools = %v, want %v", exposed, want)
+	}
+
+	_, fullReg := registerProfileTools(t, config.ToolProfileFull, false)
+	minJSON, err := json.Marshal(SortToolDefinitionMaps(minReg.Definitions()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullJSON, err := json.Marshal(SortToolDefinitionMaps(fullReg.Definitions()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop := 1 - float64(len(minJSON))/float64(len(fullJSON))
+	t.Logf("schema bytes: full=%d minimal=%d drop=%.1f%%", len(fullJSON), len(minJSON), drop*100)
+	if drop < 0.75 {
+		t.Fatalf("minimal schema size only dropped %.1f%%, want >= 75%%", drop*100)
+	}
+
+	root := t.TempDir()
+	planCfg := config.Load(config.Overrides{
+		Provider: "demo", Cwd: root, DataDir: root, Mode: config.ModePlan, Yes: true,
+		ToolProfile: config.ToolProfileMinimal,
+	})
+	planReg, err := RegisterAll(&planCfg, profileTestGuard(&planCfg, root), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !registryNames(planReg)[ExitPlanModeToolName] {
+		t.Fatalf("minimal plan mode missing %s: %v", ExitPlanModeToolName, planReg.List())
+	}
+}

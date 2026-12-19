@@ -489,7 +489,7 @@ func collectIndentDiffs(needle, aligned []editBlockLine) string {
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "edit_file",
-		desc:     "替换文件中的一段文本。精确失败时模糊匹配并检查歧义。支持 UTF-16/GBK 等非 UTF-8 文件，写回保留原编码、BOM 与换行风格。",
+		desc:     "Replace a text snippet in a file (falls back to fuzzy matching with ambiguity checks), preserving original encoding, BOM, and line endings.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_str","new_str"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -749,7 +749,7 @@ func applyHunks(content string, hunks []patchHunk) (string, error) {
 func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "apply_patch",
-		desc:     "按 unified diff 原子修改多个文件/多处位置；任一 hunk 落不了位则整体放弃。改动前会校验目标文件未被外部修改。",
+		desc:     "Atomically apply a unified diff across multiple hunks/files; aborts entirely if any hunk fails or target files changed externally.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"patch":{"type":"string"}},"required":["patch"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {

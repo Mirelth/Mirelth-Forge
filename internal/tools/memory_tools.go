@@ -13,7 +13,7 @@ import (
 func newMemoryReadTool(dataDir, cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "memory_read",
-		desc:     "读取跨会话长期持久记忆（global + 当前项目记忆）。",
+		desc:     "Read durable cross-session memory (global and current project).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{}}`),
 		fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {
@@ -29,7 +29,7 @@ func newMemoryReadTool(dataDir, cwd string) *simpleTool {
 func newMemorySaveTool(dataDir, cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "memory_save",
-		desc:     "将关键项目约定、构建命令、排错结论或用户偏好写入跨会话长期记忆（scope: project|global）。",
+		desc:     "Save a durable project convention, build command, root-cause note, or user preference to memory (scope: project|global).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -60,7 +60,7 @@ func newMemorySaveTool(dataDir, cwd string) *simpleTool {
 func newMemorySearchTool(dataDir, cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "memory_search",
-		desc:     "使用零 CGO SQLite FTS5 全文检索跨会话长期记忆（按 BM25 相关性排序，支持项目与全局记忆检索，避免截断遗漏）。",
+		desc:     "Search durable cross-session memory via zero-CGO SQLite FTS5 (BM25-ranked across project and global memory).",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

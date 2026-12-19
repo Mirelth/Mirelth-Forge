@@ -43,7 +43,7 @@ func firstNonEmptyEnv(name, fallback string) string {
 func newGenerateImageTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "generate_image",
-		desc:     "调用 OpenAI 兼容图片接口生成图片，并按 SHA-256 内容寻址保存到 Forge 数据目录。属于付费外部调用，需要用户批准。",
+		desc:     "Generate an image via an OpenAI-compatible API and save it content-addressed in the Forge data dir (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -95,7 +95,7 @@ func newGenerateImageTool(cfg *config.Config) *simpleTool {
 func newEditImageTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "edit_image",
-		desc:     "基于工作区内图片和提示词调用 OpenAI 兼容图片编辑接口，并按 SHA-256 内容寻址保存结果。属于付费外部调用，需要用户批准。",
+		desc:     "Edit a workspace image via an OpenAI-compatible API and save the result content-addressed (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -164,7 +164,7 @@ func newEditImageTool(cfg *config.Config) *simpleTool {
 func newTranscribeAudioTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "transcribe_audio",
-		desc:     "调用 OpenAI 兼容语音转写接口将工作区内音频文件转为文字。属于付费外部调用，需要用户批准。",
+		desc:     "Transcribe a workspace audio file to text via an OpenAI-compatible API (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -200,7 +200,7 @@ func newTranscribeAudioTool(cfg *config.Config) *simpleTool {
 func newTextToSpeechTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "text_to_speech",
-		desc:     "调用 OpenAI 兼容 /audio/speech 接口把文本合成语音，并按 SHA-256 内容寻址保存到 Forge 数据目录。属于付费外部调用，需要用户批准。",
+		desc:     "Synthesize speech via an OpenAI-compatible /audio/speech endpoint and save it content-addressed (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -242,7 +242,7 @@ func newTextToSpeechTool(cfg *config.Config) *simpleTool {
 func newGenerateVideoTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "generate_video",
-		desc:     "调用 OpenAI 兼容 /videos 接口创建文生视频任务，轮询完成后下载并按 SHA-256 内容寻址保存。属于付费外部调用，需要用户批准。",
+		desc:     "Generate a video via an OpenAI-compatible /videos endpoint, poll until done, and save content-addressed (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -300,7 +300,7 @@ func newGenerateVideoTool(cfg *config.Config) *simpleTool {
 func newGenerateMusicTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "generate_music",
-		desc:     "调用 OpenAI 兼容音乐接口（默认 /audio/music，可用 FORGE_MUSIC_ENDPOINT 覆盖）生成音乐并内容寻址保存。属于付费外部调用，需要用户批准。",
+		desc:     "Generate music via an OpenAI-compatible music endpoint (default /audio/music, override with FORGE_MUSIC_ENDPOINT) and save content-addressed (paid external call; requires approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -349,7 +349,7 @@ func newGenerateMusicTool(cfg *config.Config) *simpleTool {
 func newImagesUnderstandTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "images_understand",
-		desc:     "把本地图片交给独立的视觉模型（FORGE_MEDIA_VISION_MODEL，默认 gpt-4o-mini）描述，避免主模型上下文塞满图片。属于外部付费调用。",
+		desc:     "Describe a local image using a dedicated vision model (FORGE_MEDIA_VISION_MODEL, default gpt-4o-mini) to keep the main context slim (paid external call).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -381,7 +381,7 @@ func newImagesUnderstandTool(cfg *config.Config) *simpleTool {
 func newAudiosUnderstandTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "audios_understand",
-		desc:     "把本地音频交给独立的音频模型（FORGE_MEDIA_AUDIO_UNDERSTAND_MODEL，默认 gpt-4o-audio-preview）转写并总结。属于外部付费调用。",
+		desc:     "Transcribe and summarize a local audio file using a dedicated audio model (FORGE_MEDIA_AUDIO_UNDERSTAND_MODEL, default gpt-4o-audio-preview; paid external call).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -413,7 +413,7 @@ func newAudiosUnderstandTool(cfg *config.Config) *simpleTool {
 func newVideosUnderstandTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "videos_understand",
-		desc:     "用 ffmpeg 抽取本地视频的关键帧，再交给独立视觉模型逐帧描述并汇总；需要本机安装 ffmpeg。属于外部付费调用。",
+		desc:     "Extract keyframes from a local video with ffmpeg and summarize them using a dedicated vision model (requires local ffmpeg; paid external call).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -483,7 +483,7 @@ func newVideosUnderstandTool(cfg *config.Config) *simpleTool {
 func newImageReverseSearchTool(cfg *config.Config) *simpleTool {
 	return &simpleTool{
 		name:     "image_reverse_search",
-		desc:     "用 Bing Visual Search 对本地图片做反向搜索，返回相似图片/来源页面。图片会上传到外部服务，需要 BING_VISUAL_SEARCH_KEY 与用户批准。",
+		desc:     "Reverse-search a local image with Bing Visual Search (uploads image externally; requires BING_VISUAL_SEARCH_KEY and approval).",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",

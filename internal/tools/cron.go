@@ -387,7 +387,7 @@ func truncateRunes(s string, n int) (string, bool) {
 func newCronCreateTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "cron_create",
-		desc:     "创建定时任务：按标准 5 段本地时间表达式（分 时 日 月 周，支持 * / 范围/步长）在会话主循环空闲时自动提交 prompt；recurring=false 为一次性任务。单会话最多 50 个任务，prompt 上限 8KB，默认 7 天后自动过期。使用 cron_list 查看、cron_delete 删除。",
+		desc:     "Schedule a cron prompt using a 5-field local expression (min hour day month weekday; recurring=false for one-shot). Capped at 50 tasks/session, 8KB prompt, 7-day default expiry; manage via cron_list and cron_delete.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -430,7 +430,7 @@ func newCronCreateTool(guard *Guard) *simpleTool {
 func newCronListTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "cron_list",
-		desc:     "列出本会话的定时任务（含触发时间、过期时间与已运行次数）。",
+		desc:     "List scheduled cron tasks for this session (next run, expiry, run count).",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{}}`),
 		fn: func(_ context.Context, _ map[string]any) (*synth.ToolResult, error) {
@@ -456,7 +456,7 @@ func newCronListTool(guard *Guard) *simpleTool {
 func newCronDeleteTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "cron_delete",
-		desc:     "删除指定的定时任务。",
+		desc:     "Delete a scheduled cron task by ID.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"定时任务 ID（如 cron-1）"}},"required":["id"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {

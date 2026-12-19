@@ -291,7 +291,7 @@ var repeatedReadWarnSteps = []int{3, 5, 8}
 func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "read_file",
-		desc:     "读取文件内容（支持代码文本、.ipynb Notebook 与 png/jpg/gif/webp 图片），输出带行号；图片在视觉主模型下作为图像负载直接返回（非视觉模型降级 AnalyzeImage）。单行超过 2,000 字符会截断。大文件用 offset/limit 分页，max_chars 控制单次返回的字符预算（默认/上限 100,000），结果末尾给出 Next Read 续读参数。",
+		desc:     "Read a file (text, .ipynb, or png/jpg/gif/webp image) with line numbers; images attach directly for vision models or fall back to AnalyzeImage. Use offset/limit for large files and max_chars (default/max 100000) to cap output; lines >2000 chars are truncated.",
 		readOnly: true,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
@@ -624,7 +624,7 @@ func readFileStreamed(abs string, offset, limit, maxChars int) (streamPage, erro
 func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "write_file",
-		desc:     "创建或完整覆盖一个文件（自动创建父目录）。覆盖已存在的文件前必须先 read_file；写回会保留原文件编码（UTF-16/GBK 等）与 CRLF/LF 换行风格。修改已有文件优先用 edit_file。",
+		desc:     "Create or overwrite a file (auto-creating parent dirs); read existing files first, and preserve original encoding and CRLF/LF endings. Prefer edit_file for modifying existing files.",
 		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {

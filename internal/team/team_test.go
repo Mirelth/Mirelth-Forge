@@ -144,7 +144,7 @@ func TestCoordinatorTeamAndDebateWithDemoProvider(t *testing.T) {
 		t.Fatalf("unexpected board snapshot: %+v updates=%d", snap, updates.Load())
 	}
 	rendered := RenderBoard(snap)
-	if !strings.Contains(rendered, "子代理团队") || !strings.Contains(rendered, "reviewer-final") {
+	if !strings.Contains(rendered, "Colony 蚁群") || !strings.Contains(rendered, "reviewer-final") {
 		t.Fatalf("unexpected rendered board:\n%s", rendered)
 	}
 

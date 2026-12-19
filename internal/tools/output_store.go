@@ -470,7 +470,7 @@ func (s *OutputStore) Read(id string, offsetLine, limitLines int, grepPattern st
 func newReadToolOutputTool(store *OutputStore) *simpleTool {
 	return &simpleTool{
 		name:     "read_tool_output",
-		desc:     "分页或按正则查阅已落盘的完整大工具输出日志（如超长 bash 测试/编译日志或 grep 结果）。",
+		desc:     "Page through or regex-search an offloaded oversized tool output log.",
 		readOnly: true,
 		params: json.RawMessage(`{
 			"type":"object",

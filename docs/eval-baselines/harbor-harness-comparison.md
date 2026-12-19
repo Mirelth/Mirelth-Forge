@@ -19,6 +19,7 @@ Terminal-Bench 2.0 的单模型成绩能证明可用性，但无法回答“Forg
 
 - **harbor-index 主赛道**：`dataset: harbor-index`，`selection.n_tasks: 18`，`min_tasks: 15`、`max_tasks: 20`；`selection.tasks: []` 表示首轮用 `--n-tasks 18` 抽样，**首次跑通后必须把 Harbor 实际选中的任务名填入 `tasks`**（非空时优先于 `n_tasks`，且配置校验要求 pinned 题数落在 15–20）。
 - **Multi-SWE L1 赛道**：`multi_swe_l1.dataset: multi-swe-flash`，从 `docs/eval-baselines/multi-swe-l1-subset.json` 的 `harness_comparison.tasks` 读取固化 14 题切片（覆盖 8 个仓库，含全部 7 道 PASS 对照 + 5 道 Forge 本体失败 + 2 道模型能力失败），`task_count: 14`、`min_tasks: 8`、`max_tasks: 40`；配置校验会核对题名全部来自 40 题 L1 池。
+- **tb2-18 直接可跑赛道（推荐）**：`tb2_18.dataset: terminal-bench@2.0`，从真实 `terminal-bench@2.0` 中分层固化 18 题（9 PASS + 9 FAIL，已剔除 `qemu-alpine-ssh`、`qemu-startup`、`dna-assembly` 等 apt-404 故障题与 `VerifierTimeout` 题），可直接在 Harbor `0.28.0` 上执行。
 - **公共口径**：`model: openai/openkodo/deepseek-v4.1-flash-1017`（可用 `--model` 覆盖）、`n_samples=1`、`n_concurrent=4`、`timeout_multiplier=1.0`。
 - **Harness**：`forge`（`eval.harbor.forge_agent:ForgeAgent`，`max_turns=128`、`thinking=medium`、`sandbox=false`，P3-1 口径为 Forge v1.1 构建产物）、`terminus-2`、`opencode`、`codex`（Harbor 内置名，`agent_kwargs={}`），并保留 `claude-code` 作为可选第 5 项（可用 `--harness` 只跑核心四项：`forge` / `opencode` / `codex` / `terminus-2`）。
 - 配置校验（`validate_config`）会拒绝：缺 `model`/`dataset`、缺少必需 Harness（`forge`、`opencode`、`codex`、`terminus-2`）、Harness id 重复、非法并发/采样/超时、harbor-index 题数不在 15–20、`tasks` 与 `n_tasks` 冲突、Multi-SWE 子集计数/题名与池不一致。
@@ -45,6 +46,7 @@ PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent
 PYTHONPATH=. python scripts/test_eval_tiers.py
 
 # 1) 校验配置并预览命令计划（不执行）
+python scripts/compare_harbor_harnesses.py --dry-run --suite tb2-18 --model openai/<model>
 python scripts/compare_harbor_harnesses.py --dry-run --model openai/<model>
 python scripts/compare_harbor_harnesses.py --dry-run --suite multi-swe-l1 --model openai/<model>
 python scripts/compare_harbor_harnesses.py --dry-run --suite all --model openai/<model> \
@@ -54,7 +56,9 @@ python scripts/compare_harbor_harnesses.py --dry-run --suite all --model openai/
 python scripts/compare_harbor_harnesses.py --dry-run --suite harbor-index \
   --tasks task-a,task-b,task-c --model openai/<model>
 
-# 2) 真实运行（需 Docker + 模型凭据；单个 Harness 失败不中断）
+# 2) 真实运行（只需设置模型 API Key，且 Docker/Harbor 可用；单个 Harness 失败不中断）
+python scripts/compare_harbor_harnesses.py --run --suite tb2-18 \
+  --model openai/<model> --continue-on-error --jobs-root jobs/harness-compare
 python scripts/compare_harbor_harnesses.py --run --suite harbor-index \
   --model openai/<model> --continue-on-error --jobs-root jobs/harness-compare
 python scripts/compare_harbor_harnesses.py --run --suite multi-swe-l1 \
