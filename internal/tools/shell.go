@@ -66,8 +66,10 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			}
 			netAllowed := boolArg(args, "network") || cfg.SandboxNetwork
 			execCfg := cfg
+			startCwd := cfg.Cwd
 			if guard != nil {
 				if persisted := guard.persistentShellCwd(cfg.Cwd); persisted != cfg.Cwd {
+					startCwd = persisted
 					cp := *cfg
 					cp.Cwd = persisted
 					execCfg = &cp
@@ -89,10 +91,14 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			spec := currentShell()
 			wrapped, marker := command, ""
 			if guard != nil {
-				wrapped, marker = preparePersistentShellCommand(spec, execCfg.Cwd, command)
+				wrapped, marker = preparePersistentShellCommand(spec, startCwd, command)
+			}
+			var extraWritable []string
+			if markerDir := persistentShellMarkerDir(marker); markerDir != "" {
+				extraWritable = []string{markerDir}
 			}
 			if guard != nil && guard.Tasks != nil {
-				res, err := runForegroundBash(ctx, guard, execCfg, wrapped, netAllowed, timeoutSec)
+				res, err := runForegroundBash(ctx, guard, cfg, wrapped, netAllowed, timeoutSec, extraWritable)
 				collectPersistentShellCwd(marker, cfg.Cwd, guard)
 				return res, err
 			}
@@ -103,7 +109,12 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			var cmd *exec.Cmd
 			var note string
 			if cfg.Sandbox {
-				plan := security.PlanSandbox(wrapped, security.SandboxOptions{Cwd: execCfg.Cwd, DataDir: cfg.DataDir, Network: netAllowed})
+				plan := security.PlanSandbox(wrapped, security.SandboxOptions{
+					Cwd:           cfg.Cwd,
+					DataDir:       cfg.DataDir,
+					Network:       netAllowed,
+					ExtraWritable: extraWritable,
+				})
 				note = plan.Note
 				if plan.File != "" {
 					cmd = exec.CommandContext(runCtx, plan.File, plan.Args...)
@@ -113,7 +124,7 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				argv := append(append([]string{}, spec.Args...), wrapped)
 				cmd = exec.CommandContext(runCtx, spec.Path, argv...)
 			}
-			cmd.Dir = execCfg.Cwd
+			cmd.Dir = cfg.Cwd
 			cmd.Env = security.SanitizeChildEnv(os.Environ())
 			configureProcessTree(cmd)
 
@@ -180,8 +191,9 @@ func runForegroundBash(
 	command string,
 	netAllowed bool,
 	timeoutSec int,
+	extraWritable []string,
 ) (*synth.ToolResult, error) {
-	res, err := guard.Tasks.RunForeground(ctx, cfg, command, netAllowed, time.Duration(timeoutSec)*time.Second, guard.OnShellOutput)
+	res, err := guard.Tasks.RunForegroundWithOptions(ctx, cfg, command, netAllowed, time.Duration(timeoutSec)*time.Second, guard.OnShellOutput, extraWritable)
 	if err != nil {
 		return synth.NewToolErrorResult("执行命令失败：" + err.Error()), nil
 	}

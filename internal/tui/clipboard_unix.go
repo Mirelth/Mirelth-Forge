@@ -59,7 +59,7 @@ close access f`, dst)
 		}
 	}
 	_ = os.Remove(dst)
-	return "", fmt.Errorf(i18n.T("未检测到剪贴板图片（macOS 可装 pngpaste，Linux 可装 wl-paste/xclip）"))
+	return "", fmt.Errorf("%s", i18n.T("未检测到剪贴板图片（macOS 可装 pngpaste，Linux 可装 wl-paste/xclip）"))
 }
 
 // ReadClipboardText returns the clipboard as UTF-8 text using the platform
@@ -88,7 +88,7 @@ func ReadClipboardText() (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf(i18n.T("未检测到剪贴板文本（macOS 使用 pbpaste，Linux 可装 wl-paste/xclip）"))
+	return "", fmt.Errorf("%s", i18n.T("未检测到剪贴板文本（macOS 使用 pbpaste，Linux 可装 wl-paste/xclip）"))
 }
 
 // WriteClipboardText copies UTF-8 text to the system clipboard using the

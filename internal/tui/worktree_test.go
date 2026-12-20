@@ -77,7 +77,11 @@ func TestWorktreePickerAndExitPrompt(t *testing.T) {
 		t.Fatalf("picker missing worktree/new/main entries: %+v", p.Items)
 	}
 	listed := renderWorktreeList(eng)
-	if !strings.Contains(listed, "主 checkout") || !strings.Contains(listed, repo) {
+	realRepo := repo
+	if r, rerr := filepath.EvalSymlinks(repo); rerr == nil {
+		realRepo = r
+	}
+	if !strings.Contains(listed, "主 checkout") || (!strings.Contains(listed, repo) && !strings.Contains(listed, realRepo)) {
 		t.Fatalf("worktree list should include the main checkout:\n%s", listed)
 	}
 

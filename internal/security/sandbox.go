@@ -362,7 +362,11 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		if seccomp {
 			spec := sandboxExecSpec{Kind: sandboxSpecSeccompOnly, Argv: innerArgv, Seccomp: true}
 			if exe, exeErr := os.Executable(); exeErr == nil {
+				if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+					exe = realExe
+				}
 				if encoded, encErr := encodeSandboxExecSpec(spec); encErr == nil {
+					args = append(args, "--ro-bind", exe, exe)
 					innerArgv = []string{exe, sandboxWrapperArg, encoded}
 				} else {
 					seccomp = false

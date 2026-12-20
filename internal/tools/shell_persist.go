@@ -152,13 +152,11 @@ func preparePersistentShellCommand(spec shellSpec, cwd, command string) (string,
 	if !shellPersistEnabled() || !shellSupportsCwdPersist(spec) {
 		return command, ""
 	}
-	f, err := os.CreateTemp("", "forge-cwd-*")
+	dir, err := os.MkdirTemp("", "forge-cwd-*")
 	if err != nil {
 		return command, ""
 	}
-	marker := f.Name()
-	_ = f.Close()
-	_ = os.Remove(marker)
+	marker := filepath.Join(dir, "cwd")
 
 	posixMarker := filepath.ToSlash(marker)
 	pwdExpr := "pwd"
@@ -179,6 +177,15 @@ func preparePersistentShellCommand(spec shellSpec, cwd, command string) (string,
 	return sb.String(), marker
 }
 
+// persistentShellMarkerDir returns the isolated temporary directory holding
+// marker so sandboxes such as bwrap can bind it writable across --tmpfs /tmp.
+func persistentShellMarkerDir(marker string) string {
+	if marker == "" {
+		return ""
+	}
+	return filepath.Dir(marker)
+}
+
 // collectPersistentShellCwd reads the marker written by the wrapper and stores
 // the validated directory in the session Guard. Missing markers (timeout,
 // cancellation, `exit` inside the user command) keep the previous cwd.
@@ -186,7 +193,13 @@ func collectPersistentShellCwd(marker, baseCwd string, guard *Guard) {
 	if marker == "" {
 		return
 	}
-	defer func() { _ = os.Remove(marker) }()
+	defer func() {
+		_ = os.Remove(marker)
+		dir := filepath.Dir(marker)
+		if filepath.Base(marker) == "cwd" && strings.HasPrefix(filepath.Base(dir), "forge-cwd-") {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	if guard == nil || !shellPersistEnabled() {
 		return
 	}

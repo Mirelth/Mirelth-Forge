@@ -37,6 +37,33 @@ func TestResolveWithin(t *testing.T) {
 	}
 }
 
+func TestResolveWithinCanonicalAbsolutePath(t *testing.T) {
+	root := t.TempDir()
+	realWork := filepath.Join(root, "real-work")
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.MkdirAll(filepath.Join(realWork, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkWork := filepath.Join(root, "link-work")
+	if err := os.Symlink(realWork, linkWork); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	got, err := ResolveWithin(linkWork, filepath.Join(realWork, "sub", "new.txt"))
+	if err != nil {
+		t.Fatalf("expected canonical absolute path inside cwd to succeed: %v", err)
+	}
+	want := filepath.Join(linkWork, "sub", "new.txt")
+	if got != want {
+		t.Fatalf("ResolveWithin = %q, want %q", got, want)
+	}
+	if _, err := ResolveWithin(linkWork, outside); err == nil {
+		t.Fatal("expected absolute path outside real cwd to fail")
+	}
+}
+
 func TestShellParseAndReadOnly(t *testing.T) {
 	if !AnalyzeCommand(`echo "$(rm -rf .)"`, "linux").HasOperators {
 		t.Fatal("expected POSIX $(...) inside double quotes to be detected as operator")

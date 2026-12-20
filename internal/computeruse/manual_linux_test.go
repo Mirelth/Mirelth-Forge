@@ -17,7 +17,7 @@ import (
 // TestManualLinuxInputRoundTrip drives a real X session (Xvfb is fine):
 // pointer move, xterm window discovery, focus, type, Enter, then screenshot.
 //
-//	Xvfb :99 -screen 0 1280x800x24 &
+//	Xvfb :99 -screen 0 1280x800x24 -noreset &
 //	DISPLAY=:99 go test -tags manual -run TestManualLinuxInputRoundTrip -v ./internal/computeruse
 //
 // CI installs xdotool, xterm, x11-utils and imagemagick and runs it under xvfb-run.

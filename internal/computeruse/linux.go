@@ -225,7 +225,7 @@ func (b *linuxBackend) Move(ctx context.Context, x, y int) error {
 	if err := b.requireInput(); err != nil {
 		return err
 	}
-	_, err := runLinuxCmd(ctx, nil, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y))
+	_, err := runLinuxCmd(ctx, nil, "xdotool", "mousemove", "--sync", strconv.Itoa(x), strconv.Itoa(y))
 	return err
 }
 

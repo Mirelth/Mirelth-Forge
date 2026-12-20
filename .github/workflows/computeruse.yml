@@ -41,7 +41,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          xvfb-run -a -s "-screen 0 1280x800x24" \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             go test -tags manual -count=1 -v \
             -run 'TestManualLinuxInputRoundTrip|TestManualRealCapture' \
             ./internal/computeruse

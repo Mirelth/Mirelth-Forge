@@ -239,7 +239,7 @@ func NewTaskManager() *TaskManager {
 }
 
 func (m *TaskManager) Start(cfg *config.Config, command string, netAllowed bool, onLine func(string)) (BGTaskInfo, error) {
-	_, info, err := m.startTask(cfg, command, netAllowed, onLine, true)
+	_, info, err := m.startTask(cfg, command, netAllowed, onLine, true, nil)
 	if err != nil {
 		return BGTaskInfo{}, err
 	}
@@ -258,7 +258,22 @@ func (m *TaskManager) RunForeground(
 	timeout time.Duration,
 	onLine func(string),
 ) (ForegroundResult, error) {
-	task, info, err := m.startTask(cfg, command, netAllowed, onLine, false)
+	return m.RunForegroundWithOptions(ctx, cfg, command, netAllowed, timeout, onLine, nil)
+}
+
+// RunForegroundWithOptions mirrors RunForeground while allowing callers to
+// bind additional host directories writable inside the OS sandbox (such as the
+// isolated cwd-persistence marker directory).
+func (m *TaskManager) RunForegroundWithOptions(
+	ctx context.Context,
+	cfg *config.Config,
+	command string,
+	netAllowed bool,
+	timeout time.Duration,
+	onLine func(string),
+	extraWritable []string,
+) (ForegroundResult, error) {
+	task, info, err := m.startTask(cfg, command, netAllowed, onLine, false, extraWritable)
 	if err != nil {
 		return ForegroundResult{}, err
 	}
@@ -303,6 +318,7 @@ func (m *TaskManager) startTask(
 	netAllowed bool,
 	onLine func(string),
 	notify bool,
+	extraWritable []string,
 ) (*bgTask, BGTaskInfo, error) {
 	if m == nil {
 		return nil, BGTaskInfo{}, fmt.Errorf("未启用后台任务管理器")
@@ -315,7 +331,12 @@ func (m *TaskManager) startTask(
 	var cmd *exec.Cmd
 	var note string
 	if cfg.Sandbox {
-		plan := security.PlanSandbox(command, security.SandboxOptions{Cwd: cfg.Cwd, DataDir: cfg.DataDir, Network: netAllowed})
+		plan := security.PlanSandbox(command, security.SandboxOptions{
+			Cwd:           cfg.Cwd,
+			DataDir:       cfg.DataDir,
+			Network:       netAllowed,
+			ExtraWritable: extraWritable,
+		})
 		note = plan.Note
 		if plan.File != "" {
 			cmd = exec.CommandContext(runCtx, plan.File, plan.Args...)

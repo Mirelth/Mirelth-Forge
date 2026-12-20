@@ -105,6 +105,20 @@ func TestSandboxPlansRealLaunchers(t *testing.T) {
 		if !strings.Contains(inner, sandboxWrapperArg) {
 			t.Fatalf("bwrap seccomp plan must route the inner command through the wrapper: %v", bwrap.Args)
 		}
+		sep := -1
+		boundExe := false
+		for i, a := range bwrap.Args {
+			if a == "--" {
+				sep = i
+				break
+			}
+			if a == "--ro-bind" && i+2 < len(bwrap.Args) && bwrap.Args[i+1] == bwrap.Args[i+2] && bwrap.Args[i+1] != "/" {
+				boundExe = true
+			}
+		}
+		if sep < 0 || !boundExe {
+			t.Fatalf("bwrap seccomp plan must --ro-bind the wrapper executable before --: %v", bwrap.Args)
+		}
 	}
 }
 
@@ -170,8 +184,12 @@ func TestSandboxStatusLabelMatchesDetection(t *testing.T) {
 	label := SandboxStatusLabel()
 	switch DetectSandbox() {
 	case SandboxBubblewrap:
-		if label != "bwrap+net-off" {
-			t.Fatalf("label=%q, want bwrap+net-off", label)
+		want := "bwrap+net-off"
+		if seccompFilterAvailable() {
+			want = "bwrap+net-off+seccomp"
+		}
+		if label != want {
+			t.Fatalf("label=%q, want %s", label, want)
 		}
 	case SandboxLandlock:
 		// TCP-only mediation must never render as a network-off level, and the

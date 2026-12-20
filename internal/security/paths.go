@@ -23,14 +23,16 @@ func ResolveWithin(cwd, target string) (string, error) {
 	if strings.TrimSpace(target) == "" {
 		return "", fmt.Errorf("路径不能为空")
 	}
+	isAbs := filepath.IsAbs(target)
 	var abs string
-	if filepath.IsAbs(target) {
+	if isAbs {
 		abs = filepath.Clean(target)
 	} else {
 		abs = filepath.Clean(filepath.Join(cwd, target))
 	}
 	rel, err := filepath.Rel(cwd, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	lexicallyOutside := err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel)
+	if !isAbs && lexicallyOutside {
 		return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
 	}
 
@@ -39,11 +41,25 @@ func ResolveWithin(cwd, target string) (string, error) {
 		return "", fmt.Errorf("无法解析工作目录真实路径，已拒绝：%w", err)
 	}
 
-	if realTarget, err := filepath.EvalSymlinks(abs); err == nil {
+	anchor := func(realTarget string) (string, error) {
 		if !withinReal(realCwd, realTarget) {
+			if lexicallyOutside {
+				return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
+			}
 			return "", fmt.Errorf("路径经由符号链接指向工作目录之外，已拒绝：%s", target)
 		}
+		if lexicallyOutside {
+			relFromReal, rerr := filepath.Rel(realCwd, realTarget)
+			if rerr != nil {
+				return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
+			}
+			return filepath.Clean(filepath.Join(cwd, relFromReal)), nil
+		}
 		return abs, nil
+	}
+
+	if realTarget, err := filepath.EvalSymlinks(abs); err == nil {
+		return anchor(realTarget)
 	}
 
 	// File doesn't exist yet: walk up to nearest existing ancestor and validate.
@@ -52,13 +68,13 @@ func ResolveWithin(cwd, target string) (string, error) {
 	for {
 		if realAnc, err := filepath.EvalSymlinks(ancestor); err == nil {
 			joined := filepath.Join(append([]string{realAnc}, rest...)...)
-			if !withinReal(realCwd, joined) {
-				return "", fmt.Errorf("路径经由符号链接指向工作目录之外，已拒绝：%s", target)
-			}
-			return abs, nil
+			return anchor(joined)
 		}
 		parent := filepath.Dir(ancestor)
 		if parent == ancestor {
+			if lexicallyOutside {
+				return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
+			}
 			return abs, nil
 		}
 		rest = append([]string{filepath.Base(ancestor)}, rest...)
