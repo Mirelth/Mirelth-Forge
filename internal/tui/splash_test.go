@@ -49,7 +49,7 @@ func TestHeroBannerNarrowAndNoColor(t *testing.T) {
 
 func TestHeroBannerWindowsTerminalOverridesDumbTerm(t *testing.T) {
 	meta := HeaderMeta{
-		Version:        "1.1.0",
+		Version:        "1.1.1",
 		Provider:       "openai",
 		Model:          "test-model",
 		ContextLength:  128000,
@@ -82,7 +82,7 @@ func TestHeroBannerWindowsTerminalOverridesDumbTerm(t *testing.T) {
 
 func TestHeroBannerAnimationStages(t *testing.T) {
 	meta := HeaderMeta{
-		Version:        "1.1.0",
+		Version:        "1.1.1",
 		Provider:       "openai",
 		Model:          "test-model",
 		ContextLength:  128000,

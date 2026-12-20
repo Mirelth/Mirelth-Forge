@@ -3,7 +3,7 @@
 ## 1. 只验证二进制
 
 ```bash
-forge --version        # 应输出 forge 1.1.0 ...
+forge --version        # 应输出 forge 1.1.1 ...
 forge --selftest       # 离线 10/10，通过后再接模型
 ```
 

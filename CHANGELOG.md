@@ -2,6 +2,29 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] — 2026-12-21
+
+补丁版本：收录 `v1.1.0` 发布后的跨平台 OS 沙箱、路径规范化、依赖安全漏洞与 CI/文档站修复（提交 `b6bd9cc`、`32390f0`、`98af373`、`8929075`）；GitHub Actions 全量流水线（`ci` 6/6、`computer-use` 3/3、`docs-site`）全绿。
+
+### 跨平台 OS 沙箱与路径安全
+
+- **Linux `bwrap+seccomp` 自包装器修复（`32390f0`）**：`internal/security/sandbox.go` 在 `--` 前增加 `--ro-bind` 挂载规范化后的当前可执行文件，解决二进制位于 `/tmp` 时被 `--tmpfs /tmp` 遮蔽导致的 `execvp: No such file or directory`。
+- **持久化 Shell cwd 穿透 `bwrap`（`32390f0`）**：`internal/tools/shell_persist.go`、`bg.go`、`shell.go` 改用独立 `forge-cwd-*` 临时目录并通过 `ExtraWritable` 绑定进沙箱，同时保持工作区根目录可写（`cd ..` 后仍可在根目录操作）。
+- **macOS Seatbelt 符号链接规范化（`98af373`）**：`SeatbeltProfile` 同时为可写路径及其 `filepath.EvalSymlinks` 规范化目标生成 `(allow file-write* (subpath ...))`，解决 macOS `/var` → `/private/var` 下写操作报 `Operation not permitted`。
+- **Landlock allowlist 符号链接展开（`98af373`）**：`landlockAllowlist` 对拒绝目录/文件同步展开符号链接规范路径，避免 macOS `/private/var` 与 Windows 8.3 短路径下拒绝项绕过过滤。
+- **Windows 8.3 短路径与符号链接路径比较（`32390f0`、`98af373`）**：`security.ResolveWithin` 兼容 Windows 8.3 短路径（如 `RUNNER~1`）及符号链接工作区下的规范化绝对路径，同时保留相对路径逃逸与符号链接越界拦截；Worktree `normalizePathForCompare` 同步做符号链接/短路径规范化。
+
+### 依赖安全与跨平台修复
+
+- **升级 `golang.org/x/net` 至 `v0.64.0`（`32390f0`）**：由 `v0.61.0` 升级并整理间接依赖，消除 `govulncheck` 检出的 `GO-2026-7052` 可达漏洞（同时更新 `x/sync v0.25.0`、`x/term v0.48.0`、`x/text v0.44.0`）。
+- **Unix `go vet` 修复（`32390f0`）**：修复 `internal/tui/clipboard_unix.go` 第 62、91 行 `fmt.Errorf` 非字面量格式串问题，恢复 Linux/macOS `go vet` 全绿。
+- **Linux `computeruse` 移动同步（`32390f0`）**：`Move` 改用 `xdotool mousemove --sync`，确保指针移动经 X Server 确认。
+
+### CI、测试与文档站
+
+- **GitHub Pages 文档站上线（`b6bd9cc`）**：开启 GitHub Pages（`workflow` 模式），`docs.yml` 配置 `enablement: true` 并上线 https://mirelth.github.io/Mirelth-Forge/。
+- **跨平台 CI 全绿修复（`32390f0`、`98af373`、`8929075`）**：移除已废弃的 `legacy-ts` Job；`computer-use` Xvfb 增加 `-noreset` 防止无客户端时指针重置回中心；评测脚本 `internal/eval/scripted.go` 改用可移植 `sed` 重定向 + `mv` 兼容 macOS BSD `sed`；`TestSeccompReexecChildHelper` 增加 `runtime.LockOSThread()` 与 30s 超时防止 `-race` 下 `PTRACE_TRACEME` 挂起；适配提权 Windows Runner ACL 单测与 Windows 专属 Shell 测试隔离。
+
 ## [1.1.0] — 2026-12-20
 
 > **发布说明与评测基线声明**：本版本正式发布 `v1.1.0`，包含下方 `v1.1.0-rc1` 的全部核心引擎、评测管线与沙箱增强，以及此后 16 个提交（`88711f2`–`8f3edb7`）完成的原生并发工具循环、Forge Colony（蚁群）与全屏 TUI 全面重构。对外最新**全量**正式基线仍为 v1.0.0（Terminal-Bench 2.0 `62/89 = 69.7%`；InjecAgent `100/100`、AgentDojo `86/97`）。`v1.1.0` 周期已完成真实 Docker Harbor **L1-12**（`5/12`）、**L1-27**（`13/27 = 48.1%`，扣 2 题 Debian 404 为 `13/25 = 52.0%`，0 例 502，`cache_read_tokens = 55,580,780`，`\$4.2504`）、**L2 抽样 34 题**（`26/34 = 76.5%`，覆盖 23 道 v1.0.0 原通过题 **23/23 零回归**，`cache_read_tokens = 17,171,311`，`\$1.6490`）与 **P3-5 真机只读 GUI 冒烟**（PASS 0.89s，`windows-gdi-helper 2560x1440`）；完整 L2-89、Multi-SWE、InjecAgent/AgentDojo 线上复跑与在线 OSWorld-lite 仍待后续补齐。逐项证据见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。
