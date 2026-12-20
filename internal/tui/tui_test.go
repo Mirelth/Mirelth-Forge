@@ -1271,3 +1271,128 @@ func TestPickerErgonomicsAndCompletionWheel(t *testing.T) {
 		t.Fatalf("Ctrl+U expected cleared filter and 15 items, filter=%q len=%d", m.Picker.Filter, len(m.Picker.Items))
 	}
 }
+
+func TestColonyHubQuickModelCycleAndReload(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	dataDir := t.TempDir()
+	cfg := config.Config{
+		Provider:       "openai",
+		APIKey:         "sk-test",
+		Model:          "gpt-4o",
+		Cwd:            cwd,
+		DataDir:        dataDir,
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		PromptAgent:    config.AgentDefault,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	refreshComp := func() {}
+	refreshBanner := func() {}
+	sendRaw := func(raw string) {
+		evs, _ := ParseKeys([]byte(raw))
+		for _, k := range evs {
+			handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, refreshComp, refreshBanner)
+		}
+	}
+
+	// 1. Alt+A when no Colony exists sets status note gracefully
+	sendRaw("\x1ba")
+	if m.Picker != nil || !strings.Contains(m.StatusNote, "Colony") {
+		t.Fatalf("expected status note when no Colony exists, picker=%+v note=%q", m.Picker, m.StatusNote)
+	}
+
+	// Populate two Colony workers on the board
+	eng.TeamBoard.StartRun("team-1", "team", "重构模块")
+	eng.TeamBoard.AddWorker(team.WorkerState{
+		ID:           "w1",
+		Name:         "explorer-1",
+		Role:         "explorer",
+		Model:        "gpt-4o-mini",
+		ReadOnly:     true,
+		Task:         "scan architecture",
+		Status:       team.StatusCompleted,
+		Summary:      "found 3 packages",
+		FullOutput:   "detailed explorer output",
+		ChangedFiles: nil,
+	})
+	eng.TeamBoard.AddWorker(team.WorkerState{
+		ID:           "w2",
+		Name:         "coder-1",
+		Role:         "coder",
+		Model:        "gpt-4o",
+		Branch:       "colony/coder-1",
+		Task:         "patch handler",
+		Status:       team.StatusCompleted,
+		Summary:      "patched foo.go",
+		FullOutput:   "detailed coder output",
+		ChangedFiles: []string{"foo.go"},
+		PatchText:    "--- a/foo.go\n+++ b/foo.go\n@@ -1 +1 @@\n-old\n+new\n",
+	})
+
+	// Alt+A opens Colony Hub with explorer-1 preview body; Down updates preview to coder-1
+	sendRaw("\x1ba")
+	if m.Picker == nil || m.Picker.Kind != "colony_hub" || len(m.Picker.Items) != 2 {
+		t.Fatalf("expected colony_hub picker with 2 workers, got %+v", m.Picker)
+	}
+	if !strings.Contains(strings.Join(m.Picker.Body, "\n"), "scan architecture") {
+		t.Fatalf("expected explorer-1 body preview, got %+v", m.Picker.Body)
+	}
+	sendRaw("\x1b[B")
+	if !strings.Contains(strings.Join(m.Picker.Body, "\n"), "patch handler") {
+		t.Fatalf("expected coder-1 body preview after Down, got %+v", m.Picker.Body)
+	}
+
+	// 's' closes Hub and pre-fills /colony steer coder-1
+	sendRaw("s")
+	if m.Picker != nil || m.Input.Text() != "/colony steer coder-1 " {
+		t.Fatalf("expected steer prefill, picker=%+v input=%q", m.Picker, m.Input.Text())
+	}
+
+	// Enter inside Hub dumps full output and unified diff
+	m.Input.Clear()
+	sendRaw("\x1ba")
+	sendRaw("\x1b[B")
+	sendRaw("\r")
+	if m.Picker != nil {
+		t.Fatal("expected Hub closed on Enter")
+	}
+	last := m.Entries[len(m.Entries)-1].Body
+	if !strings.Contains(last, "detailed coder output") || !strings.Contains(last, "+new") {
+		t.Fatalf("expected full output and diff in transcript, got:\n%s", last)
+	}
+
+	// 2. Alt+P cycles models within provider catalog
+	origModel := eng.Cfg.Model
+	sendRaw("\x1bp")
+	if eng.Cfg.Model == origModel {
+		t.Fatalf("expected Alt+P to cycle away from %q (note=%q last=%q)", origModel, m.StatusNote, m.Entries[len(m.Entries)-1].Body)
+	}
+
+	// 3. /keybindings init + override + /reload hot-reloads binding
+	m.Input.Set("/keybindings init")
+	sendRaw("\r")
+	kbPath := filepath.Join(dataDir, "keybindings.json")
+	if err := os.WriteFile(kbPath, []byte(`{"colony.hub": "ctrl+o"}`), 0o600); err != nil {
+		t.Fatalf("write override keybindings: %v", err)
+	}
+	m.Input.Set("/reload")
+	sendRaw("\r")
+	if m.Bindings.ActionFor(KeyCtrlO) != "colony.hub" {
+		t.Fatalf("expected /reload to bind ctrl+o -> colony.hub, got %q", m.Bindings.ActionFor(KeyCtrlO))
+	}
+	sendRaw("\x0f") // Ctrl+O should now open Colony Hub
+	if m.Picker == nil || m.Picker.Kind != "colony_hub" {
+		t.Fatalf("expected rebound Ctrl+O to open colony_hub, got %+v", m.Picker)
+	}
+}

@@ -84,6 +84,12 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'M', UnicodeChar: 'm', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltM {
 		t.Fatalf("Alt+M got %+v", evs)
 	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'A', UnicodeChar: 'a', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltA {
+		t.Fatalf("Alt+A got %+v", evs)
+	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'P', UnicodeChar: 'p', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltP {
+		t.Fatalf("Alt+P got %+v", evs)
+	}
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKBack, UnicodeChar: '\b', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlW {
 		t.Fatalf("Alt+Backspace got %+v", evs)
 	}

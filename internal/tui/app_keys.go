@@ -104,8 +104,9 @@ func handleKeyEvent(
 		return false
 	}
 
-	// 1.5 Picker modal (/tree or /resume interactive selector, ask_user prompt)
+	// 1.5 Picker modal (/tree or /resume interactive selector, ask_user prompt, colony hub)
 	if m.Picker != nil {
+		prevIdx := m.Picker.Idx
 		switch k.Kind {
 		case KeyEsc, KeyCtrlC:
 			if m.Picker.Kind == "ask_user" {
@@ -268,6 +269,12 @@ func handleKeyEvent(
 					if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks output "+sel.ID, &m.PendingImages); out != "" {
 						m.AppendEntry(RoleNotice, "", out)
 					}
+				case "colony_hub":
+					if eng.TeamBoard != nil {
+						if detail := formatColonyWorkerDetail(eng.TeamBoard.Snapshot(), sel.ID); detail != "" {
+							m.AppendEntry(RoleNotice, "", detail)
+						}
+					}
 				case "resume":
 					loaded, err := session.Load(eng.Cfg.DataDir, sel.ID)
 					if err != nil {
@@ -324,6 +331,36 @@ func handleKeyEvent(
 				filterModelPicker(m.Picker)
 				return false
 			}
+			if m.Picker.Kind == "colony_hub" && len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				switch k.Rune {
+				case 'a', 'A':
+					msg, _, err := eng.ApplyTeamWorkerPatch(ctx, sel.ID)
+					if err != nil {
+						m.AppendEntry(RoleError, "", i18n.T("合回失败：")+err.Error())
+					} else if msg != "" {
+						m.AppendEntry(RoleNotice, "", msg)
+					}
+					if p := buildColonyHubPicker(eng); p != nil {
+						p.Idx = min(m.Picker.Idx, len(p.Items)-1)
+						refreshColonyHubBody(p, eng.TeamBoard.Snapshot())
+						m.Picker = p
+					}
+					return false
+				case 's', 'S':
+					m.Picker = nil
+					m.Input.Set("/colony steer " + sel.ID + " ")
+					m.StatusNote = fmt.Sprintf(i18n.T("输入纠偏指令后按 Enter 发送给 %s"), sel.ID)
+					return false
+				case 'r', 'R':
+					if p := buildColonyHubPicker(eng); p != nil {
+						p.Idx = min(m.Picker.Idx, len(p.Items)-1)
+						refreshColonyHubBody(p, eng.TeamBoard.Snapshot())
+						m.Picker = p
+					}
+					return false
+				}
+			}
 			if m.Picker.Kind == "tasks" && (k.Rune == 'k' || k.Rune == 'K') && len(m.Picker.Items) > 0 {
 				sel := m.Picker.Items[m.Picker.Idx]
 				if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks kill "+sel.ID, &m.PendingImages); out != "" {
@@ -350,10 +387,13 @@ func handleKeyEvent(
 				}
 			}
 		}
+		if m.Picker != nil && m.Picker.Kind == "colony_hub" && m.Picker.Idx != prevIdx && eng.TeamBoard != nil {
+			refreshColonyHubBody(m.Picker, eng.TeamBoard.Snapshot())
+		}
 		return false
 	}
 
-	// 2. Global shortcuts
+	// 2. Global shortcuts (hard safety/clipboard keys stay fixed; action keys honor keybindings.json)
 	switch k.Kind {
 	case KeyCtrlC:
 		if m.Streaming && *turnCancel != nil {
@@ -379,28 +419,6 @@ func handleKeyEvent(
 			return requestQuit(eng, m)
 		}
 		return false
-	case KeyCtrlF:
-		toggleDeferTools(eng, m)
-		return false
-	case KeyCtrlG:
-		if !m.Streaming {
-			m.CloseCompletions()
-			m.Setup = NewSetupState(eng.Cfg, false)
-		}
-		return false
-	case KeyCtrlL:
-		m.ClearTranscript()
-		m.StatusNote = i18n.T("已清屏（会话树保留）")
-		return false
-	case KeyCtrlT:
-		m.ToggleThoughts()
-		return false
-	case KeyCtrlO:
-		m.ToggleToolOutput()
-		return false
-	case KeyCtrlP:
-		togglePlanBuild(eng, m)
-		return false
 	case KeyCtrlV:
 		if txt, terr := readClipboardText(); terr == nil {
 			if paste := NormalizePasteText(txt); paste != "" {
@@ -417,19 +435,6 @@ func handleKeyEvent(
 			m.PendingImages = append(m.PendingImages, imgPath)
 			m.StatusNote = i18n.T("已从剪贴板贴图：") + filepath.Base(imgPath)
 		}
-		return false
-	case KeyCtrlX:
-		if !m.Streaming {
-			if txt, ok, eerr := openExternalEditor(m, m.Input.Text()); eerr != nil {
-				m.StatusNote = i18n.T("外部编辑器失败：") + eerr.Error()
-			} else if ok {
-				m.Input.Set(txt)
-				m.StatusNote = i18n.T("已从外部编辑器载入内容")
-			}
-		}
-		return false
-	case KeyAltM:
-		toggleMouseCapture(m)
 		return false
 	case KeyPgUp, KeyMouseWheelUp:
 		if k.Kind == KeyMouseWheelUp && m.CompOpen {
@@ -464,6 +469,56 @@ func handleKeyEvent(
 			return false
 		}
 		return false
+	}
+	if !(m.CompOpen && (k.Kind == KeyShiftTab || k.Kind == KeyTab)) {
+		switch actionForKey(m, k.Kind) {
+		case "mode.cycle":
+			togglePlanBuild(eng, m)
+			return false
+		case "tools.toggle_defer":
+			toggleDeferTools(eng, m)
+			return false
+		case "setup.open":
+			if !m.Streaming {
+				m.CloseCompletions()
+				m.Setup = NewSetupState(eng.Cfg, false)
+			}
+			return false
+		case "colony.hub":
+			if p := buildColonyHubPicker(eng); p != nil {
+				m.CloseCompletions()
+				m.Picker = p
+			} else {
+				m.StatusNote = i18n.T("当前会话尚未启动 Colony 蚁群（用 /colony <任务> 启动）")
+			}
+			return false
+		case "model.cycle":
+			cycleQuickModel(ctx, eng, m, refreshBanner)
+			return false
+		case "thoughts.toggle":
+			m.ToggleThoughts()
+			return false
+		case "tool_output.toggle":
+			m.ToggleToolOutput()
+			return false
+		case "screen.clear":
+			m.ClearTranscript()
+			m.StatusNote = i18n.T("已清屏（会话树保留）")
+			return false
+		case "mouse.toggle":
+			toggleMouseCapture(m)
+			return false
+		case "editor.open":
+			if !m.Streaming {
+				if txt, ok, eerr := openExternalEditor(m, m.Input.Text()); eerr != nil {
+					m.StatusNote = i18n.T("外部编辑器失败：") + eerr.Error()
+				} else if ok {
+					m.Input.Set(txt)
+					m.StatusNote = i18n.T("已从外部编辑器载入内容")
+				}
+			}
+			return false
+		}
 	}
 
 	// 3. Completion popup navigation
@@ -501,11 +556,6 @@ func handleKeyEvent(
 				return false
 			}
 		}
-	}
-
-	if k.Kind == KeyShiftTab {
-		togglePlanBuild(eng, m)
-		return false
 	}
 
 	if k.Kind == KeyTab {
@@ -661,7 +711,13 @@ func handleKeyEvent(
 				}
 			}
 			if firstCmd == "/team" || firstCmd == "/colony" || firstCmd == "/ants" || firstCmd == "/swarm" {
-				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") {
+				if len(fields) == 1 || (len(fields) == 2 && strings.EqualFold(fields[1], "hub")) {
+					if p := buildColonyHubPicker(eng); p != nil {
+						m.Picker = p
+						return false
+					}
+				}
+				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") && !strings.EqualFold(fields[1], "hub") {
 					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("team", goal)
 					return false
@@ -702,7 +758,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+P 切模型 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""

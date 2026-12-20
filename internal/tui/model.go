@@ -137,6 +137,7 @@ type Model struct {
 	MouseCapture  bool
 	AutoConfirmed bool
 	BaseApproval  config.ApprovalMode
+	Bindings      *KeyBindings
 	StatusNote    string
 	LastCtrlC     time.Time
 }
@@ -153,6 +154,7 @@ func NewModel(w, h int) *Model {
 		Height:       h,
 		Input:        NewInputEditor(),
 		MouseCapture: true,
+		Bindings:     DefaultKeyBindings(),
 	}
 }
 

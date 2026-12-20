@@ -290,8 +290,13 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 	}
 
 	if alt && !ctrl {
-		if ev.VirtualKeyCode == 'M' || ev.UnicodeChar == 'm' || ev.UnicodeChar == 'M' {
+		switch {
+		case ev.VirtualKeyCode == 'A' || ev.UnicodeChar == 'a' || ev.UnicodeChar == 'A':
+			return emit(KeyEvent{Kind: KeyAltA})
+		case ev.VirtualKeyCode == 'M' || ev.UnicodeChar == 'm' || ev.UnicodeChar == 'M':
 			return emit(KeyEvent{Kind: KeyAltM})
+		case ev.VirtualKeyCode == 'P' || ev.UnicodeChar == 'p' || ev.UnicodeChar == 'P':
+			return emit(KeyEvent{Kind: KeyAltP})
 		}
 	}
 

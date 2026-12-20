@@ -48,6 +48,8 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/statusline", Label: "/statusline [compact|full]", Detail: "切换状态栏密度"},
 	{Insert: "/theme", Label: "/theme [mono|color]", Detail: "切换颜色/单色主题"},
 	{Insert: "/hotkeys", Label: "/hotkeys", Detail: "查看快捷键"},
+	{Insert: "/keybindings", Label: "/keybindings [init]", Detail: "查看或生成自定义快捷键配置（keybindings.json）"},
+	{Insert: "/reload", Label: "/reload", Detail: "热重载 keybindings.json 与代理配置"},
 	{Insert: "/memory", Label: "/memory [add|global|clear]", Detail: "查看或管理跨会话持久记忆 (MEMORY.md)"},
 	{Insert: "/at", Label: "/at <关键词>", Detail: "模糊检索工作区文件路径"},
 	{Insert: "/image", Label: "/image <图片路径>", Detail: "挂载 png/jpg/webp/gif 到下条消息"},

@@ -170,7 +170,37 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+P 切模型 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		return true
+	case "/keybindings":
+		sub := ""
+		if len(fields) > 1 {
+			sub = strings.ToLower(fields[1])
+		}
+		if sub == "init" {
+			p, err := WriteSampleKeyBindings(eng.Cfg.DataDir)
+			if err != nil {
+				m.AppendEntry(RoleError, "", i18n.T("生成 keybindings.json 失败：")+err.Error())
+			} else {
+				m.AppendEntry(RoleNotice, "", fmt.Sprintf(i18n.T("✓ 已生成默认快捷键模板：%s（修改后执行 /reload 立即生效）"), p))
+			}
+			return true
+		}
+		m.AppendEntry(RoleNotice, "", FormatKeyBindings(m.Bindings))
+		return true
+	case "/reload":
+		kb, kerr := LoadKeyBindings(eng.Cfg.DataDir)
+		if kerr != nil {
+			m.AppendEntry(RoleError, "", i18n.T("重载 keybindings.json 失败：")+kerr.Error())
+		} else {
+			m.Bindings = kb
+		}
+		if rerr := eng.RebuildAgent(); rerr != nil {
+			m.AppendEntry(RoleError, "", i18n.T("重载运行时配置失败：")+rerr.Error())
+		} else if kerr == nil {
+			m.StatusNote = i18n.T("✓ 已热重载快捷键与代理配置")
+			m.AppendEntry(RoleNotice, "", i18n.T("✓ 已热重载 keybindings.json 与代理配置"))
+		}
 		return true
 	case "/plan", "/ask", "/build", "/auto":
 		if m.Streaming {
@@ -765,6 +795,186 @@ func buildTasksPicker(eng *runtime.Engine) *PickerState {
 		})
 	}
 	return p
+}
+
+func buildColonyHubPicker(eng *runtime.Engine) *PickerState {
+	if eng == nil || eng.TeamBoard == nil {
+		return nil
+	}
+	snap := eng.TeamBoard.Snapshot()
+	if len(snap.Workers) == 0 {
+		return nil
+	}
+	p := &PickerState{
+		Kind:  "colony_hub",
+		Title: fmt.Sprintf(i18n.T("Colony 蚁群监控台 · %d/%d 完成 · %s"), snap.DoneCount(), len(snap.Workers), snap.Goal),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 详情 · a 合回 · s 纠偏 · r 刷新 · Esc 关闭"),
+	}
+	for _, w := range snap.Workers {
+		icon := "○"
+		switch w.Status {
+		case team.StatusRunning:
+			icon = "⠋"
+		case team.StatusCompleted:
+			icon = "✓"
+		case team.StatusFailed:
+			icon = "✗"
+		case team.StatusCancelled:
+			icon = "⊘"
+		}
+		modeTag := "ro"
+		if !w.ReadOnly {
+			if w.WorktreePath != "" {
+				modeTag = "wt"
+			} else {
+				modeTag = "rw"
+			}
+		}
+		dur := ""
+		if w.Duration > 0 {
+			dur = fmt.Sprintf(" %.1fs", w.Duration.Seconds())
+		}
+		detail := w.Summary
+		if len(w.ChangedFiles) > 0 {
+			state := i18n.T("待合回")
+			if w.PatchApplied {
+				state = i18n.T("已合回")
+			}
+			detail = fmt.Sprintf(i18n.T("%d 文件 (%s) · %s"), len(w.ChangedFiles), state, detail)
+		}
+		if w.Error != "" {
+			detail = "err: " + w.Error
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     w.Name,
+			Label:  fmt.Sprintf("%s %s [%s|%s]%s", icon, w.Name, w.Role, modeTag, dur),
+			Detail: detail,
+		})
+	}
+	refreshColonyHubBody(p, snap)
+	return p
+}
+
+func refreshColonyHubBody(p *PickerState, snap team.BoardSnapshot) {
+	if p == nil || p.Kind != "colony_hub" || len(p.Items) == 0 || p.Idx < 0 || p.Idx >= len(p.Items) {
+		return
+	}
+	targetName := p.Items[p.Idx].ID
+	var wk *team.WorkerState
+	for i := range snap.Workers {
+		if snap.Workers[i].Name == targetName {
+			wk = &snap.Workers[i]
+			break
+		}
+	}
+	if wk == nil {
+		p.Body = nil
+		return
+	}
+	var lines []string
+	meta := fmt.Sprintf(i18n.T("状态: %s · 模型: %s"), wk.Status, wk.Model)
+	if wk.Branch != "" {
+		meta += i18n.T(" · 分支: ") + wk.Branch
+	}
+	lines = append(lines, meta)
+	if wk.Task != "" {
+		lines = append(lines, i18n.T("任务: ")+strings.Join(strings.Fields(wk.Task), " "))
+	}
+	if len(wk.ChangedFiles) > 0 {
+		lines = append(lines, i18n.T("改动: ")+strings.Join(wk.ChangedFiles, ", "))
+	}
+	if wk.Error != "" {
+		lines = append(lines, i18n.T("错误: ")+wk.Error)
+	}
+	if wk.ReviewStatus != "" || wk.MergeStatus != "" {
+		lines = append(lines, fmt.Sprintf(i18n.T("审查: %s · 合并门禁: %s"), wk.ReviewStatus, wk.MergeStatus))
+	}
+	preview := strings.TrimSpace(wk.FullOutput)
+	if preview == "" {
+		preview = strings.TrimSpace(wk.Summary)
+	}
+	if preview != "" {
+		pLines := strings.Split(preview, "\n")
+		maxTail := max(1, 12-len(lines))
+		if len(pLines) > maxTail {
+			pLines = pLines[len(pLines)-maxTail:]
+		}
+		lines = append(lines, pLines...)
+	}
+	if len(lines) > 12 {
+		lines = lines[:12]
+	}
+	p.Body = lines
+}
+
+func formatColonyWorkerDetail(snap team.BoardSnapshot, name string) string {
+	for _, w := range snap.Workers {
+		if w.Name != name {
+			continue
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, i18n.T("## 蚂蚁 `%s`（%s · %s · %s）\n"), w.Name, w.Role, w.Model, w.Status)
+		if w.Branch != "" {
+			fmt.Fprintf(&sb, i18n.T("- 分支：`%s`\n"), w.Branch)
+		}
+		if w.Task != "" {
+			fmt.Fprintf(&sb, i18n.T("- 任务：%s\n"), w.Task)
+		}
+		if len(w.ChangedFiles) > 0 {
+			fmt.Fprintf(&sb, i18n.T("- 改动文件：`%s`\n"), strings.Join(w.ChangedFiles, "`, `"))
+		}
+		if w.Error != "" {
+			fmt.Fprintf(&sb, i18n.T("- 错误：%s\n"), w.Error)
+		}
+		if strings.TrimSpace(w.FullOutput) != "" {
+			sb.WriteString("\n" + strings.TrimSpace(w.FullOutput) + "\n")
+		} else if strings.TrimSpace(w.Summary) != "" {
+			sb.WriteString("\n" + strings.TrimSpace(w.Summary) + "\n")
+		}
+		if strings.TrimSpace(w.PatchText) != "" {
+			sb.WriteString("\n```diff\n" + strings.TrimSpace(w.PatchText) + "\n```")
+		}
+		return strings.TrimSpace(sb.String())
+	}
+	return ""
+}
+
+func cycleQuickModel(ctx context.Context, eng *runtime.Engine, m *Model, refreshBanner func()) {
+	if m.Streaming {
+		m.StatusNote = i18n.T("当前回合进行中，结束后再切换模型")
+		return
+	}
+	models := config.SearchCatalog("", eng.Cfg.Provider, 8)
+	var ring []string
+	seen := map[string]bool{}
+	for _, cm := range models {
+		if cm.ID != "" && !seen[cm.ID] {
+			seen[cm.ID] = true
+			ring = append(ring, cm.ID)
+		}
+	}
+	if eng.Cfg.Model != "" && !seen[eng.Cfg.Model] {
+		ring = append([]string{eng.Cfg.Model}, ring...)
+	}
+	if len(ring) <= 1 {
+		m.StatusNote = i18n.T("当前服务商没有其他可轮切模型（可用 /model 搜索切换）")
+		return
+	}
+	curIdx := 0
+	for i, id := range ring {
+		if id == eng.Cfg.Model {
+			curIdx = i
+			break
+		}
+	}
+	next := ring[(curIdx+1)%len(ring)]
+	if out, _ := runtime.ExecuteSlash(ctx, eng, "/model "+next, &m.PendingImages); out != "" {
+		m.AppendEntry(RoleNotice, "", out)
+	}
+	m.StatusNote = fmt.Sprintf(i18n.T("已轮切模型为 %s（Alt+P 继续切换）"), eng.Cfg.Model)
+	if refreshBanner != nil {
+		refreshBanner()
+	}
 }
 
 func filterModelPicker(p *PickerState) {

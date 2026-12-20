@@ -44,7 +44,9 @@ const (
 	KeyNewline
 	KeyCtrlV
 	KeyCtrlX
+	KeyAltA
 	KeyAltM
+	KeyAltP
 )
 
 type KeyEvent struct {
@@ -134,9 +136,21 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 				i += 2
 				continue
 			}
+			// Alt+A (Colony Hub)
+			if next == 'a' || next == 'A' {
+				events = append(events, KeyEvent{Kind: KeyAltA})
+				i += 2
+				continue
+			}
 			// Alt+M (toggle mouse capture)
 			if next == 'm' || next == 'M' {
 				events = append(events, KeyEvent{Kind: KeyAltM})
+				i += 2
+				continue
+			}
+			// Alt+P (quick model cycle)
+			if next == 'p' || next == 'P' {
+				events = append(events, KeyEvent{Kind: KeyAltP})
 				i += 2
 				continue
 			}

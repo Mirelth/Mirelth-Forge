@@ -158,6 +158,12 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 	m.Mono = strings.EqualFold(eng.Cfg.Theme, "mono")
 	m.CompactStatus = eng.Cfg.StatuslineCompact
+	if kb, kerr := LoadKeyBindings(eng.Cfg.DataDir); kerr != nil {
+		m.Bindings = DefaultKeyBindings()
+		m.AppendEntry(RoleNotice, "", i18n.T("加载 keybindings.json 失败，已回退默认快捷键：")+kerr.Error())
+	} else {
+		m.Bindings = kb
+	}
 	m.IntroActive = true
 	m.IntroFrame = 0
 	m.PendingImages = append(m.PendingImages, initialImages...)
