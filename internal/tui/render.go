@@ -260,7 +260,11 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 
 	// 2. Main transcript viewport (starts with Hero Logo Banner like agy!)
 	bodyHeight := max(1, h-len(bottomLines))
-	bodyLines, pendingScrollRow := buildTranscriptLines(m, meta, max(20, w-2))
+	contentW := max(20, w-2)
+	if w >= 40 && m.lastBodyTotal > bodyHeight {
+		contentW = max(20, w-3)
+	}
+	bodyLines, pendingScrollRow := buildTranscriptLines(m, meta, contentW)
 
 	total := len(bodyLines)
 	if m.PendingScrollEntryIdx >= 0 {
@@ -760,6 +764,9 @@ func renderToolEntryAnnotated(entryIdx int, e Entry, contentW int, expanded bool
 	}
 	if e.Live {
 		liveLabel := fmt.Sprintf(i18n.T(" \x1b[38;2;255;162;54m⟳ 实时输出 %d 行\x1b[0m"), lineCount)
+		if metaTail != "" {
+			liveLabel = " \x1b[90m·\x1b[0m" + liveLabel
+		}
 		if !e.StartedAt.IsZero() {
 			if td := time.Since(e.StartedAt); td >= time.Second {
 				liveLabel += fmt.Sprintf(" \x1b[38;2;255;180;70m(%s)\x1b[0m", FormatDuration(td))
@@ -962,7 +969,9 @@ func renderPickerModalAnnotated(p *PickerState, w int) ([]string, []pickerItemRo
 	if len(p.Items) == 0 {
 		out = append(out, i18n.T("\x1b[90m│  (空列表)\x1b[0m"))
 	}
-	if len(p.Items) > 10 {
+	if p.Kind == "todo" {
+		out = append(out, i18n.T("\x1b[90m└─ ↑/↓/点击 切换 · Esc 关闭\x1b[0m"))
+	} else if len(p.Items) > 10 {
 		out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[90m└─ %d/%d · ↑/↓/PgUp/PgDn 选择 · Enter 确认 · Esc 关闭\x1b[0m"), p.Idx+1, len(p.Items)), w))
 	} else {
 		out = append(out, i18n.T("\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m"))

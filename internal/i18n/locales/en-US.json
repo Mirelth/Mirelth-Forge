@@ -44,6 +44,7 @@
   "\u001b[90m┌─ 自动补全 %d/%d（↑/↓/←/→ 选择 · Tab 填充 · Enter 确认 · Esc 关闭）\u001b[0m": "\u001b[90m┌─ Autocomplete %d/%d (↑/↓/←/→ select · Tab fill · Enter confirm · Esc close)\u001b[0m",
   "\u001b[90m└─ %d/%d · ↑/↓/PgUp/PgDn 选择 · Enter 确认 · Esc 关闭\u001b[0m": "\u001b[90m└─ %d/%d · ↑/↓/PgUp/PgDn select · Enter confirm · Esc close\u001b[0m",
   "\u001b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\u001b[0m": "\u001b[90m└─ ↑/↓ select · Enter accept · Esc close\u001b[0m",
+  "\u001b[90m└─ ↑/↓/点击 切换 · Esc 关闭\u001b[0m": "\u001b[90m└─ ↑/↓/click toggle · Esc close\u001b[0m",
   "\u001b[90m✓ 已建快照 #%d（/undo %d 可回滚文件与对话）\u001b[0m\n": "\u001b[90m✓ Snapshot #%d created (/undo %d rolls back files and chat)\u001b[0m\n",
   " \u001b[35m🖼 待发送图片 (%d):\u001b[0m ": " \u001b[35m🖼 Pending images (%d):\u001b[0m ",
   " \u001b[35m🖼 待发送图片 (%d):\u001b[0m %s": " \u001b[35m🖼 Pending images (%d):\u001b[0m %s",

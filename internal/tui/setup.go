@@ -511,7 +511,7 @@ func renderSetupModal(s *SetupState, w int) []string {
 			lblStyle = "\x1b[1;38;2;92;156;255m"
 			valStyle = "\x1b[1;37m"
 		}
-		line := fmt.Sprintf("%s%s%-12s%s %s%s%s", marker, lblStyle, label, reset, valStyle, value, reset)
+		line := fmt.Sprintf("%s%s%s%s %s%s%s", marker, lblStyle, PadRight(label, 12), reset, valStyle, value, reset)
 		if hint != "" {
 			line += "  " + dim + hint + reset
 		}
