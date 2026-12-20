@@ -17,6 +17,18 @@ const (
 	HitCopyText
 	HitToggleTodoPanel
 	HitPickerItem
+	HitScrollToBottom
+	HitCompletionItem
+	HitApprovalChoice
+	HitStatusMode
+	HitStatusModel
+	HitStatusThinking
+	HitRetryTurn
+	HitRemovePendingImage
+	HitQueueEdit
+	HitQueueClear
+	HitQuickCompact
+	HitStarterPrompt
 )
 
 // HitRegion represents a clickable 1-based screen region. ColStart == 0 means

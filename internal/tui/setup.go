@@ -2,11 +2,61 @@ package tui
 
 import (
 	"fmt"
-	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 )
+
+var testSetupConnection = probeSetupConnection
+
+func probeSetupConnection(cfg config.Config) (string, error) {
+	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if prov == "demo" || prov == "mock" {
+		return i18n.T("离线演示模式可用"), nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		return "", fmt.Errorf("%s", i18n.T("接口地址（Base URL）不能为空"))
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	tryURLs := []string{base + "/models", base}
+	var lastErr error
+	for _, u := range tryURLs {
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if key := strings.TrimSpace(cfg.APIKey); key != "" {
+			if prov == "anthropic" {
+				req.Header.Set("x-api-key", key)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return fmt.Sprintf(i18n.T("连接成功 (HTTP %d)"), resp.StatusCode), nil
+		}
+		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return "", fmt.Errorf(i18n.T("鉴权失败 (HTTP %d)，请检查 API Key"), resp.StatusCode)
+		}
+		if resp.StatusCode == 404 && u != base {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		return fmt.Sprintf(i18n.T("服务可达 (HTTP %d)"), resp.StatusCode), nil
+	}
+	return "", fmt.Errorf(i18n.T("连接失败：%v"), lastErr)
+}
 
 const (
 	setupFieldProvider = iota
@@ -16,12 +66,14 @@ const (
 	setupFieldContext
 	setupFieldThinking
 	setupFieldSaveKey
+	setupFieldTest
 	setupFieldConfirm
 	setupFieldCount
 )
 
 type SetupState struct {
 	Focus          int
+	Cursor         int
 	ProviderIdx    int
 	BaseURL        string
 	APIKey         string
@@ -32,6 +84,8 @@ type SetupState struct {
 	ThinkingIdx    int
 	SaveCredential bool
 	ErrMsg         string
+	TestMsg        string
+	TestOK         bool
 	IsOnboarding   bool
 }
 
@@ -119,18 +173,49 @@ func (s *SetupState) cycleThinking(step int) {
 
 // HandleKey updates setup wizard state. Returns (saved, closed).
 func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
+	isInlineText := s.Focus == setupFieldBaseURL || s.Focus == setupFieldAPIKey || s.Focus == setupFieldModel
+	runTest := func() {
+		s.ErrMsg = ""
+		msg, err := testSetupConnection(s.BuildConfig(config.Config{}))
+		if err != nil {
+			s.TestOK = false
+			s.TestMsg = err.Error()
+		} else {
+			s.TestOK = true
+			s.TestMsg = msg
+		}
+	}
 	switch k.Kind {
 	case KeyEsc:
 		return false, true
 	case KeyUp, KeyShiftTab:
 		s.Focus = (s.Focus - 1 + setupFieldCount) % setupFieldCount
+		s.resetCursorToEnd()
 		s.ErrMsg = ""
 		return false, false
 	case KeyDown, KeyTab:
 		s.Focus = (s.Focus + 1) % setupFieldCount
+		s.resetCursorToEnd()
 		s.ErrMsg = ""
 		return false, false
+	case KeyHome:
+		if isInlineText {
+			s.Cursor = 0
+		}
+		return false, false
+	case KeyEnd:
+		if isInlineText {
+			s.resetCursorToEnd()
+		}
+		return false, false
 	case KeyLeft:
+		if isInlineText {
+			s.clampCursor()
+			if s.Cursor > 0 {
+				s.Cursor--
+			}
+			return false, false
+		}
 		switch s.Focus {
 		case setupFieldProvider:
 			s.cycleProvider(-1, dataDir)
@@ -143,6 +228,13 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 		}
 		return false, false
 	case KeyRight:
+		if isInlineText {
+			s.clampCursor()
+			if n := len([]rune(s.focusedText())); s.Cursor < n {
+				s.Cursor++
+			}
+			return false, false
+		}
 		switch s.Focus {
 		case setupFieldProvider:
 			s.cycleProvider(1, dataDir)
@@ -155,6 +247,10 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 		}
 		return false, false
 	case KeyEnter:
+		if s.Focus == setupFieldTest {
+			runTest()
+			return false, false
+		}
 		if s.Focus == setupFieldConfirm {
 			if err := s.Validate(); err != "" {
 				s.ErrMsg = err
@@ -163,10 +259,14 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 			return true, true
 		}
 		s.Focus = (s.Focus + 1) % setupFieldCount
+		s.resetCursorToEnd()
 		s.ErrMsg = ""
 		return false, false
 	case KeyBackspace:
-		s.deleteLastRune()
+		s.deleteAtCursor(false)
+		return false, false
+	case KeyDelete:
+		s.deleteAtCursor(true)
 		return false, false
 	case KeyCtrlU:
 		s.clearFocusedText()
@@ -176,9 +276,13 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 		s.appendText(clean)
 		return false, false
 	case KeyRune:
-		if k.Rune == ' ' && (s.Focus == setupFieldSaveKey || s.Focus == setupFieldConfirm) {
+		if k.Rune == ' ' && (s.Focus == setupFieldSaveKey || s.Focus == setupFieldTest || s.Focus == setupFieldConfirm) {
 			if s.Focus == setupFieldSaveKey {
 				s.SaveCredential = !s.SaveCredential
+				return false, false
+			}
+			if s.Focus == setupFieldTest {
+				runTest()
 				return false, false
 			}
 			if err := s.Validate(); err != "" {
@@ -193,46 +297,106 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 	return false, false
 }
 
+func (s *SetupState) focusedText() string {
+	switch s.Focus {
+	case setupFieldBaseURL:
+		return s.BaseURL
+	case setupFieldAPIKey:
+		return s.APIKey
+	case setupFieldModel:
+		return s.Model
+	case setupFieldContext:
+		return s.ContextInput
+	default:
+		return ""
+	}
+}
+
+func (s *SetupState) setFocusedText(v string) {
+	switch s.Focus {
+	case setupFieldBaseURL:
+		s.BaseURL = v
+	case setupFieldAPIKey:
+		s.APIKeyTouched = true
+		s.APIKey = v
+	case setupFieldModel:
+		s.Model = v
+	case setupFieldContext:
+		s.ContextInput = v
+	}
+}
+
+func (s *SetupState) clampCursor() {
+	n := len([]rune(s.focusedText()))
+	if s.Cursor < 0 {
+		s.Cursor = 0
+	}
+	if s.Cursor > n {
+		s.Cursor = n
+	}
+}
+
+func (s *SetupState) resetCursorToEnd() {
+	s.Cursor = len([]rune(s.focusedText()))
+}
+
 func (s *SetupState) appendText(txt string) {
 	if txt == "" {
 		return
 	}
 	s.ErrMsg = ""
-	switch s.Focus {
-	case setupFieldBaseURL:
-		s.BaseURL += txt
-	case setupFieldAPIKey:
-		if !s.APIKeyTouched && s.ExistingHasKey {
-			// Replacing pre-filled secret cleanly when user starts typing/pasting
-			s.APIKey = ""
-		}
+	if s.Focus == setupFieldAPIKey && !s.APIKeyTouched && s.ExistingHasKey {
+		// Replacing pre-filled secret cleanly when user starts typing/pasting
+		s.APIKey = ""
+		s.Cursor = 0
 		s.APIKeyTouched = true
-		s.APIKey += txt
-	case setupFieldModel:
-		s.Model += txt
+	}
+	switch s.Focus {
+	case setupFieldBaseURL, setupFieldAPIKey, setupFieldModel:
+		rs := []rune(s.focusedText())
+		s.clampCursor()
+		ins := []rune(txt)
+		next := make([]rune, 0, len(rs)+len(ins))
+		next = append(next, rs[:s.Cursor]...)
+		next = append(next, ins...)
+		next = append(next, rs[s.Cursor:]...)
+		s.setFocusedText(string(next))
+		s.Cursor += len(ins)
 	case setupFieldContext:
 		s.ContextInput += txt
+		s.resetCursorToEnd()
 	}
 }
 
-func (s *SetupState) deleteLastRune() {
-	trim := func(v string) string {
-		rs := []rune(v)
-		if len(rs) == 0 {
-			return ""
-		}
-		return string(rs[:len(rs)-1])
-	}
+func (s *SetupState) deleteAtCursor(forward bool) {
 	switch s.Focus {
-	case setupFieldBaseURL:
-		s.BaseURL = trim(s.BaseURL)
-	case setupFieldAPIKey:
-		s.APIKeyTouched = true
-		s.APIKey = trim(s.APIKey)
-	case setupFieldModel:
-		s.Model = trim(s.Model)
+	case setupFieldBaseURL, setupFieldAPIKey, setupFieldModel:
+		if s.Focus == setupFieldAPIKey && !s.APIKeyTouched {
+			s.resetCursorToEnd()
+		}
+		rs := []rune(s.focusedText())
+		s.clampCursor()
+		if forward {
+			if s.Cursor >= len(rs) {
+				return
+			}
+			rs = append(rs[:s.Cursor], rs[s.Cursor+1:]...)
+		} else {
+			if s.Cursor == 0 {
+				return
+			}
+			rs = append(rs[:s.Cursor-1], rs[s.Cursor:]...)
+			s.Cursor--
+		}
+		s.setFocusedText(string(rs))
 	case setupFieldContext:
-		s.ContextInput = trim(s.ContextInput)
+		if forward {
+			return
+		}
+		rs := []rune(s.ContextInput)
+		if len(rs) > 0 {
+			s.ContextInput = string(rs[:len(rs)-1])
+		}
 	}
 }
 
@@ -240,13 +404,17 @@ func (s *SetupState) clearFocusedText() {
 	switch s.Focus {
 	case setupFieldBaseURL:
 		s.BaseURL = ""
+		s.Cursor = 0
 	case setupFieldAPIKey:
 		s.APIKeyTouched = true
 		s.APIKey = ""
+		s.Cursor = 0
 	case setupFieldModel:
 		s.Model = ""
+		s.Cursor = 0
 	case setupFieldContext:
 		s.ContextInput = ""
+		s.Cursor = 0
 	}
 }
 
@@ -360,12 +528,24 @@ func renderSetupModal(s *SetupState, w int) []string {
 	}
 	out = append(out, row(setupFieldProvider, i18n.T("服务商"), provVal, provHint))
 
+	renderWithCursor := func(val string) string {
+		rs := []rune(val)
+		c := s.Cursor
+		if c < 0 {
+			c = 0
+		}
+		if c > len(rs) {
+			c = len(rs)
+		}
+		return string(rs[:c]) + "\x1b[36m▏\x1b[0m" + string(rs[c:])
+	}
+
 	// Base URL
 	urlDisp := s.BaseURL
 	if urlDisp == "" {
 		urlDisp = dim + i18n.T("(留空使用默认地址)") + reset
 	} else if s.Focus == setupFieldBaseURL {
-		urlDisp += "\x1b[36m▏\x1b[0m"
+		urlDisp = renderWithCursor(urlDisp)
 	}
 	out = append(out, row(setupFieldBaseURL, i18n.T("接口地址"), urlDisp, i18n.T("支持中转/本地兼容接口")))
 
@@ -391,7 +571,7 @@ func renderSetupModal(s *SetupState, w int) []string {
 	if modelDisp == "" {
 		modelDisp = dim + i18n.T("(输入模型名)") + reset
 	} else if s.Focus == setupFieldModel {
-		modelDisp += "\x1b[36m▏\x1b[0m"
+		modelDisp = renderWithCursor(modelDisp)
 	}
 	out = append(out, row(setupFieldModel, i18n.T("模型名称"), modelDisp, i18n.T("可自定义任意模型 ID")))
 
@@ -414,6 +594,21 @@ func renderSetupModal(s *SetupState, w int) []string {
 		saveText = i18n.T("安全保存到 ~/.forge/credentials.json (0600)")
 	}
 	out = append(out, row(setupFieldSaveKey, i18n.T("凭据存储"), check+" "+saveText, i18n.T("Space 切换")))
+
+	// Connection test button
+	testBtn := i18n.T("[ 测试连接 ]")
+	if s.Focus == setupFieldTest {
+		testBtn = i18n.T("\x1b[48;2;255;162;54;30;1m  ⚡ 测试连接 (Enter)  \x1b[0m")
+	}
+	testHint := i18n.T("保存前验证 API Key 与地址")
+	if s.TestMsg != "" {
+		if s.TestOK {
+			testHint = "\x1b[32m✓ " + s.TestMsg + reset
+		} else {
+			testHint = "\x1b[31m✗ " + s.TestMsg + reset
+		}
+	}
+	out = append(out, row(setupFieldTest, i18n.T("连通测试"), testBtn, testHint))
 
 	// Action button
 	btn := i18n.T("[ 保存并立即生效 ]")

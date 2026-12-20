@@ -50,12 +50,15 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 		{'L', 0x0c, KeyCtrlL},
 		{'O', 0x0f, KeyCtrlO},
 		{'P', 0x10, KeyCtrlP},
+		{'R', 0x12, KeyCtrlR},
+		{'S', 0x13, KeyCtrlS},
 		{'T', 0x14, KeyCtrlT},
 		{'U', 0x15, KeyCtrlU},
 		{'V', 0x16, KeyCtrlV},
 		{'W', 0x17, KeyCtrlW},
 		{'X', 0x18, KeyCtrlX},
 		{'Y', 0x19, KeyCtrlY},
+		{'Z', 0x1a, KeyCtrlZ},
 	}
 	for _, tc := range ctrlCases {
 		evs := decodeWindowsKeyEvent(winKeyEvent{
@@ -102,6 +105,12 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 	}
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKBack, UnicodeChar: 0x7f, ControlKeyState: winLeftCtrlPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlW {
 		t.Fatalf("Ctrl+Backspace got %+v", evs)
+	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKLeft, ControlKeyState: winLeftCtrlPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlLeft {
+		t.Fatalf("Ctrl+Left got %+v", evs)
+	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKRight, ControlKeyState: winLeftCtrlPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlRight {
+		t.Fatalf("Ctrl+Right got %+v", evs)
 	}
 
 	// Arrow and navigation keys.

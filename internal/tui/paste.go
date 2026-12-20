@@ -2,17 +2,96 @@ package tui
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
 
-// Clipboard seams: tests replace these to exercise paste handling without
-// touching the real OS clipboard.
+// Clipboard and filesystem seams: tests replace these without touching the OS.
 var (
 	readClipboardText  = ReadClipboardText
 	readClipboardImage = PasteClipboardImage
 	writeClipboardText = WriteClipboardText
+	statFile           = os.Stat
 )
+
+// ExtractDroppedImagePaths detects whether a pasted payload consists solely of
+// one or more existing local image file paths (e.g. dragged into Windows Terminal).
+func ExtractDroppedImagePaths(raw string) ([]string, bool) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	var tokens []string
+	if strings.Contains(trimmed, "\n") {
+		for _, line := range strings.Split(trimmed, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				tokens = append(tokens, t)
+			}
+		}
+	} else {
+		tokens = splitQuotedTokens(trimmed)
+	}
+	if len(tokens) == 0 {
+		return nil, false
+	}
+	paths := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		clean := strings.TrimSpace(tok)
+		if (strings.HasPrefix(clean, `"`) && strings.HasSuffix(clean, `"`)) ||
+			(strings.HasPrefix(clean, `'`) && strings.HasSuffix(clean, `'`)) {
+			clean = clean[1 : len(clean)-1]
+		}
+		ext := strings.ToLower(filepath.Ext(clean))
+		switch ext {
+		case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		default:
+			return nil, false
+		}
+		info, err := statFile(clean)
+		if err != nil || info == nil || info.IsDir() {
+			return nil, false
+		}
+		paths = append(paths, clean)
+	}
+	return paths, true
+}
+
+func splitQuotedTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		if r == '"' || r == '\'' {
+			quote = r
+			continue
+		}
+		if r == ' ' || r == '\t' {
+			flush()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	flush()
+	return out
+}
 
 // NormalizePasteText turns a raw clipboard payload into editor-ready text:
 // newlines are unified across platforms, NUL and stray control bytes are

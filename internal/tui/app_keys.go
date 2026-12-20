@@ -32,6 +32,25 @@ func handleKeyEvent(
 ) bool {
 	// 1. Approval modal has highest priority
 	if m.Modal != nil {
+		if k.Kind == KeyMouseLeftClick {
+			if hit, ok := m.HitTest(k.MouseX, k.MouseY); ok && hit.Kind == HitApprovalChoice {
+				switch hit.Text {
+				case "y":
+					m.Modal.Reply <- tools.ChoiceYes
+					m.Modal = nil
+				case "n", "esc":
+					m.Modal.Reply <- tools.ChoiceNo
+					m.Modal = nil
+				case "a":
+					m.Modal.Reply <- tools.ChoiceAlways
+					m.Modal = nil
+				case "s":
+					m.Modal.Reply <- tools.ChoicePersist
+					m.Modal = nil
+				}
+			}
+			return false
+		}
 		switch k.Kind {
 		case KeyRune:
 			switch strings.ToLower(string(k.Rune)) {
@@ -126,6 +145,69 @@ func handleKeyEvent(
 				m.Picker = p
 			} else {
 				m.StatusNote = i18n.T("当前没有活跃任务清单")
+			}
+			return false
+		case HitScrollToBottom:
+			m.ScrollOffset = 0
+			return false
+		case HitCompletionItem:
+			if m.CompOpen && hit.ItemIdx >= 0 && hit.ItemIdx < len(m.CompItems) {
+				m.CompIdx = hit.ItemIdx
+				return handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, turnCancel, startTurn, startAsyncTeam, refreshComp, refreshBanner)
+			}
+			return false
+		case HitStatusMode:
+			togglePlanBuild(eng, m)
+			return false
+		case HitStatusModel:
+			if !m.Streaming {
+				m.CloseCompletions()
+				m.Picker = buildModelPicker(eng.Cfg)
+			}
+			return false
+		case HitStatusThinking:
+			if !m.Streaming {
+				m.CloseCompletions()
+				m.Picker = buildThinkingPicker(eng.Cfg)
+			}
+			return false
+		case HitRemovePendingImage:
+			if hit.ItemIdx >= 0 && hit.ItemIdx < len(m.PendingImages) {
+				removed := filepath.Base(m.PendingImages[hit.ItemIdx])
+				m.PendingImages = append(m.PendingImages[:hit.ItemIdx], m.PendingImages[hit.ItemIdx+1:]...)
+				m.StatusNote = fmt.Sprintf(i18n.T("已移除图片：%s"), removed)
+			}
+			return false
+		case HitQueueEdit:
+			if len(m.QueuedPrompts) > 0 {
+				m.Input.Set(m.QueuedPrompts[0])
+				m.QueuedPrompts = m.QueuedPrompts[1:]
+				m.StatusNote = i18n.T("已拉回队头追问到输入框")
+			}
+			return false
+		case HitQueueClear:
+			m.QueuedPrompts = nil
+			m.StatusNote = i18n.T("已清空排队追问")
+			return false
+		case HitQuickCompact:
+			if !m.Streaming {
+				if out, _ := runtime.ExecuteSlash(ctx, eng, "/compact", &m.PendingImages); out != "" {
+					m.AppendEntry(RoleNotice, "", out)
+				}
+			}
+			return false
+		case HitStarterPrompt:
+			if hit.Text != "" {
+				m.Input.Set(hit.Text)
+			}
+			return false
+		case HitRetryTurn:
+			if !m.Streaming && strings.TrimSpace(m.LastFailedPrompt) != "" {
+				p := m.LastFailedPrompt
+				m.PendingImages = append([]string(nil), m.LastFailedImages...)
+				m.LastFailedPrompt = ""
+				m.LastFailedImages = nil
+				startTurn(p)
 			}
 			return false
 		}
@@ -310,6 +392,43 @@ func handleKeyEvent(
 					}
 					hydrateFromTree(eng, m)
 					refreshBanner()
+				case "history":
+					m.Input.Set(sel.ID)
+					m.StatusNote = i18n.T("已填入历史输入")
+				case "find":
+					if idx, err := strconv.Atoi(sel.ID); err == nil && idx >= 0 && idx < len(m.Entries) {
+						m.SearchQuery = filter
+						m.PendingScrollEntryIdx = idx
+						m.StatusNote = i18n.T("已跳转到匹配项（Esc 清除高亮）")
+					}
+				case "rewind":
+					if strings.HasPrefix(sel.ID, "snap:") {
+						rest := strings.TrimPrefix(sel.ID, "snap:")
+						parts := strings.SplitN(rest, "|", 2)
+						if out, _ := runtime.ExecuteSlash(ctx, eng, "/undo "+parts[0], &m.PendingImages); out != "" {
+							m.AppendEntry(RoleNotice, "", out)
+						}
+						hydrateFromTree(eng, m)
+						if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+							m.Input.Set(parts[1])
+						}
+					} else if strings.HasPrefix(sel.ID, "node:") {
+						rest := strings.TrimPrefix(sel.ID, "node:")
+						parts := strings.SplitN(rest, "|", 2)
+						if parts[0] != "" && eng != nil && eng.Tree != nil {
+							if err := eng.Tree.Checkout(parts[0]); err != nil {
+								m.AppendEntry(RoleError, "", i18n.T("切换节点失败：")+err.Error())
+							} else {
+								_ = eng.RebuildAgent()
+								_ = eng.SyncMemoryFromTree(ctx)
+								hydrateFromTree(eng, m)
+							}
+						}
+						if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+							m.Input.Set(parts[1])
+						}
+					}
+					refreshBanner()
 				case "tasks":
 					if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks output "+sel.ID, &m.PendingImages); out != "" {
 						m.AppendEntry(RoleNotice, "", out)
@@ -363,7 +482,7 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if (m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents") && len(m.Picker.Filter) > 0 {
+			if (m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "history" || m.Picker.Kind == "find") && len(m.Picker.Filter) > 0 {
 				rs := []rune(m.Picker.Filter)
 				m.Picker.Filter = string(rs[:len(rs)-1])
 				filterModelPicker(m.Picker)
@@ -373,7 +492,7 @@ func handleKeyEvent(
 				m.Picker.Filter = string(rs[:len(rs)-1])
 			}
 		case KeyCtrlU:
-			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" {
+			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" || m.Picker.Kind == "history" || m.Picker.Kind == "find" {
 				m.Picker.Filter = ""
 				filterModelPicker(m.Picker)
 			}
@@ -393,7 +512,7 @@ func handleKeyEvent(
 				}
 				return false
 			}
-			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" {
+			if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "history" || m.Picker.Kind == "find" {
 				m.Picker.Filter += string(k.Rune)
 				filterModelPicker(m.Picker)
 				return false
@@ -488,11 +607,20 @@ func handleKeyEvent(
 		return false
 	case KeyCtrlV:
 		if txt, terr := readClipboardText(); terr == nil {
+			if paths, ok := ExtractDroppedImagePaths(txt); ok {
+				m.PendingImages = append(m.PendingImages, paths...)
+				m.StatusNote = fmt.Sprintf(i18n.T("已自动挂载 %d 张拖拽/粘贴图片"), len(paths))
+				return false
+			}
 			if paste := NormalizePasteText(txt); paste != "" {
-				m.Input.InsertString(paste)
+				folded, lines := m.Input.InsertLargePaste(paste)
 				m.CloseCompletions()
 				refreshComp()
-				m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), PasteLineCount(paste))
+				if folded {
+					m.StatusNote = fmt.Sprintf(i18n.T("已折叠粘贴长文本（%d 行，发送时自动展开）"), lines)
+				} else {
+					m.StatusNote = fmt.Sprintf(i18n.T("已粘贴剪贴板文本（%d 行）"), lines)
+				}
 				return false
 			}
 		}
@@ -535,6 +663,24 @@ func handleKeyEvent(
 			m.Banner = nil
 			return false
 		}
+		if m.SearchQuery != "" {
+			m.SearchQuery = ""
+			m.StatusNote = i18n.T("已清除搜索高亮")
+			return false
+		}
+		if m.Input.Len() == 0 {
+			if time.Since(m.LastEsc) < 700*time.Millisecond {
+				m.LastEsc = time.Time{}
+				if p := buildRewindPicker(m, eng); p != nil {
+					m.Picker = p
+				} else {
+					m.StatusNote = i18n.T("当前没有可回溯的历史节点")
+				}
+				return false
+			}
+			m.LastEsc = time.Now()
+			m.StatusNote = i18n.T("再按一次 Esc 打开回溯重编辑")
+		}
 		return false
 	}
 	if !(m.CompOpen && (k.Kind == KeyShiftTab || k.Kind == KeyTab)) {
@@ -572,6 +718,16 @@ func handleKeyEvent(
 			return false
 		case "reply.copy":
 			CopyLatestAssistantReply(m)
+			return false
+		case "history.search":
+			if !m.Streaming {
+				m.CloseCompletions()
+				m.Picker = buildHistoryPicker(m)
+			}
+			return false
+		case "transcript.find":
+			m.CloseCompletions()
+			m.Picker = buildFindPicker(m, "")
 			return false
 		case "model.cycle":
 			cycleQuickModel(ctx, eng, m, refreshBanner)
@@ -650,7 +806,7 @@ func handleKeyEvent(
 	// 4. Input editing & submit (steering/queueing allowed while streaming!)
 	switch k.Kind {
 	case KeyEnter:
-		line := strings.TrimSpace(m.Input.Text())
+		line := strings.TrimSpace(m.Input.ResolveText())
 		m.Input.Clear()
 		m.CloseCompletions()
 		if line == "" {
@@ -717,6 +873,18 @@ func handleKeyEvent(
 					m.Input.Set(txt)
 					m.StatusNote = i18n.T("已从外部编辑器载入内容")
 				}
+				return false
+			}
+			if firstCmd == "/retry" {
+				if strings.TrimSpace(m.LastFailedPrompt) == "" {
+					m.StatusNote = i18n.T("当前没有可重试的失败请求")
+					return false
+				}
+				p := m.LastFailedPrompt
+				m.PendingImages = append([]string(nil), m.LastFailedImages...)
+				m.LastFailedPrompt = ""
+				m.LastFailedImages = nil
+				startTurn(p)
 				return false
 			}
 			if firstCmd == "/mouse" {
@@ -845,7 +1013,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+R 搜历史 · Ctrl+S 搜对话 · Ctrl+Z 撤销 · Ctrl+←/→ 按词移动 · Esc×2 回溯 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""
@@ -857,12 +1025,36 @@ func handleKeyEvent(
 		m.CloseCompletions()
 	case KeyPaste:
 		m.StatusNote = ""
+		if paths, ok := ExtractDroppedImagePaths(k.Text); ok {
+			m.PendingImages = append(m.PendingImages, paths...)
+			m.StatusNote = fmt.Sprintf(i18n.T("已自动挂载 %d 张拖拽/粘贴图片"), len(paths))
+			return false
+		}
 		if paste := NormalizePasteText(k.Text); paste != "" {
-			m.Input.InsertString(paste)
+			if folded, lines := m.Input.InsertLargePaste(paste); folded {
+				m.StatusNote = fmt.Sprintf(i18n.T("已折叠粘贴长文本（%d 行，发送时自动展开）"), lines)
+			}
 		}
 		refreshComp()
 	case KeyBackspace:
+		if m.Input.Len() == 0 && len(m.PendingImages) > 0 {
+			removed := filepath.Base(m.PendingImages[len(m.PendingImages)-1])
+			m.PendingImages = m.PendingImages[:len(m.PendingImages)-1]
+			m.StatusNote = fmt.Sprintf(i18n.T("已移除图片：%s"), removed)
+			return false
+		}
 		m.Input.Backspace()
+		refreshComp()
+	case KeyCtrlLeft:
+		m.Input.MoveWordLeft()
+		refreshComp()
+	case KeyCtrlRight:
+		m.Input.MoveWordRight()
+		refreshComp()
+	case KeyCtrlZ:
+		if m.Input.Undo() {
+			m.StatusNote = i18n.T("已撤销")
+		}
 		refreshComp()
 	case KeyDelete:
 		m.Input.Delete()
@@ -924,7 +1116,7 @@ func pasteIntoPicker(m *Model, raw string) {
 		}
 		return
 	}
-	if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" {
+	if m.Picker.Kind == "model" || m.Picker.Kind == "skills" || m.Picker.Kind == "provider" || m.Picker.Kind == "agents" || m.Picker.Kind == "worktree" || m.Picker.Kind == "history" || m.Picker.Kind == "find" {
 		m.Picker.Filter += clean
 		filterModelPicker(m.Picker)
 	}

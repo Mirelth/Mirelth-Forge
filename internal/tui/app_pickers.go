@@ -161,19 +161,39 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		}
 	case "/queue":
 		text := strings.TrimSpace(strings.TrimPrefix(line, firstCmd))
+		low := strings.ToLower(text)
+		if low == "pop" || low == "edit" {
+			if len(m.QueuedPrompts) == 0 {
+				m.StatusNote = i18n.T("当前没有排队中的追问")
+				return true
+			}
+			m.Input.Set(m.QueuedPrompts[0])
+			m.QueuedPrompts = m.QueuedPrompts[1:]
+			m.StatusNote = i18n.T("已拉回队头追问到输入框")
+			return true
+		}
+		if low == "clear" {
+			m.QueuedPrompts = nil
+			m.StatusNote = i18n.T("已清空排队追问")
+			return true
+		}
 		if text == "" {
-			m.AppendEntry(RoleNotice, "", i18n.T("用法：/queue <要排队的问题>（本轮结束后自动发送）"))
+			m.AppendEntry(RoleNotice, "", i18n.T("用法：/queue <要排队的问题> | /queue pop | /queue clear"))
 			return true
 		}
 		m.QueuedPrompts = append(m.QueuedPrompts, text)
 		m.StatusNote = i18n.T("⏳ 已排队 1 条追问")
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
+	case "/find":
+		query := strings.TrimSpace(strings.TrimPrefix(line, firstCmd))
+		m.Picker = buildFindPicker(m, query)
+		return true
 	case "/copy":
 		CopyLatestAssistantReply(m)
 		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+R 搜历史 · Ctrl+S 搜对话 · Ctrl+Z 撤销 · Ctrl+←/→ 按词移动 · Esc×2 回溯 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 		return true
 	case "/keybindings":
 		sub := ""
@@ -1077,8 +1097,97 @@ func cycleQuickModel(ctx context.Context, eng *runtime.Engine, m *Model, refresh
 	}
 }
 
+func buildHistoryPicker(m *Model) *PickerState {
+	raw := m.Input.History()
+	p := &PickerState{
+		Kind:  "history",
+		Title: fmt.Sprintf(i18n.T("历史输入搜索（共 %d 条）"), len(raw)),
+		Hint:  i18n.T("输入筛选 · ↑/↓ 选择 · Enter 填入输入框 · Esc 关闭"),
+	}
+	for i := len(raw) - 1; i >= 0; i-- {
+		s := raw[i]
+		first := strings.SplitN(s, "\n", 2)[0]
+		detail := ""
+		if strings.Contains(s, "\n") {
+			detail = fmt.Sprintf(i18n.T("%d 行"), PasteLineCount(s))
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     s,
+			Label:  TruncateVisual(first, 60),
+			Detail: detail,
+		})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	return p
+}
+
+func buildFindPicker(m *Model, initialQuery string) *PickerState {
+	p := &PickerState{
+		Kind:   "find",
+		Title:  i18n.T("搜索当前对话"),
+		Hint:   i18n.T("输入关键词 · ↑/↓ 选择 · Enter 跳转并高亮 · Esc 关闭"),
+		Filter: strings.TrimSpace(initialQuery),
+	}
+	for i, e := range m.Entries {
+		if strings.TrimSpace(e.Body) == "" {
+			continue
+		}
+		snippet := strings.ReplaceAll(strings.TrimSpace(e.Body), "\r\n", " ")
+		snippet = strings.ReplaceAll(snippet, "\n", " ")
+		p.Items = append(p.Items, PickerItem{
+			ID:     strconv.Itoa(i),
+			Label:  fmt.Sprintf("[%s] %s", e.Role, TruncateVisual(snippet, 56)),
+			Detail: e.Title,
+		})
+	}
+	p.All = append([]PickerItem(nil), p.Items...)
+	filterModelPicker(p)
+	return p
+}
+
+func buildRewindPicker(m *Model, eng *runtime.Engine) *PickerState {
+	p := &PickerState{
+		Kind:  "rewind",
+		Title: i18n.T("回溯并重编辑"),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 回滚并填入原消息 · Esc 关闭"),
+	}
+	if eng != nil && eng.Snapshots != nil {
+		snaps := eng.Snapshots.List()
+		for i := len(snaps) - 1; i >= 0; i-- {
+			snap := snaps[i]
+			prompt := ""
+			if m != nil {
+				prompt = m.LastPrompt
+			}
+			p.Items = append(p.Items, PickerItem{
+				ID:     fmt.Sprintf("snap:%d|%s", snap.ID, prompt),
+				Label:  fmt.Sprintf("#%d %s", snap.ID, time.UnixMilli(snap.CreatedAt).Format("01-02 15:04:05")),
+				Detail: snap.Label,
+			})
+		}
+	}
+	if eng != nil && eng.Tree != nil {
+		nodes := eng.Tree.ActiveContextPath()
+		for i := len(nodes) - 1; i >= 0; i-- {
+			n := nodes[i]
+			if n.Role != "user" || strings.TrimSpace(n.Content) == "" {
+				continue
+			}
+			p.Items = append(p.Items, PickerItem{
+				ID:     fmt.Sprintf("node:%s|%s", n.ParentID, n.Content),
+				Label:  TruncateVisual(strings.ReplaceAll(strings.TrimSpace(n.Content), "\n", " "), 58),
+				Detail: i18n.T("回退对话节点"),
+			})
+		}
+	}
+	if len(p.Items) == 0 {
+		return nil
+	}
+	return p
+}
+
 func filterModelPicker(p *PickerState) {
-	if p == nil || (p.Kind != "model" && p.Kind != "skills" && p.Kind != "provider" && p.Kind != "agents") {
+	if p == nil || (p.Kind != "model" && p.Kind != "skills" && p.Kind != "provider" && p.Kind != "agents" && p.Kind != "history" && p.Kind != "find") {
 		return
 	}
 	needle := strings.ToLower(strings.TrimSpace(p.Filter))

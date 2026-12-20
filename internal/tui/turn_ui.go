@@ -222,6 +222,10 @@ func RenderTurnStatsFooterAnnotated(stats *TurnStats, replyBody string, width in
 		if cost := FormatCostBrief(stats.CostUSD); cost != "" {
 			parts = append(parts, cost)
 		}
+		if stats.CacheReadTokens > 0 && stats.InputTokens > 0 {
+			pct := min(100, (stats.CacheReadTokens*100)/stats.InputTokens)
+			parts = append(parts, fmt.Sprintf("cache %d%%", pct))
+		}
 		if stats.ToolCalls > 0 {
 			parts = append(parts, fmt.Sprintf(i18n.T("%d 次工具"), stats.ToolCalls))
 		}
@@ -316,6 +320,10 @@ func RenderTurnStatsFooter(stats *TurnStats, width int) string {
 	if cost := FormatCostBrief(stats.CostUSD); cost != "" {
 		parts = append(parts, cost)
 	}
+	if stats.CacheReadTokens > 0 && stats.InputTokens > 0 {
+		pct := min(100, (stats.CacheReadTokens*100)/stats.InputTokens)
+		parts = append(parts, fmt.Sprintf("cache %d%%", pct))
+	}
 	if stats.ToolCalls > 0 {
 		parts = append(parts, fmt.Sprintf(i18n.T("%d 次工具"), stats.ToolCalls))
 	}
@@ -324,6 +332,81 @@ func RenderTurnStatsFooter(stats *TurnStats, width int) string {
 	}
 	line := "  \x1b[90m" + strings.Join(parts, " · ") + "\x1b[0m"
 	return TruncateVisual(line, max(12, width))
+}
+
+// HighlightSearchTerm highlights case-insensitive matches of query in visible
+// non-ANSI segments of line without breaking escape sequences.
+func HighlightSearchTerm(line, query string) string {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return line
+	}
+	qLow := strings.ToLower(q)
+	qRunes := []rune(qLow)
+	if len(qRunes) == 0 {
+		return line
+	}
+	const (
+		hiStart = "\x1b[43;30;1m"
+		hiEnd   = "\x1b[0m"
+	)
+	var out strings.Builder
+	activeSGR := ""
+	flushSeg := func(seg string) {
+		if seg == "" {
+			return
+		}
+		sr := []rune(seg)
+		sl := []rune(strings.ToLower(seg))
+		if len(sl) != len(sr) {
+			out.WriteString(seg)
+			return
+		}
+		for i := 0; i < len(sr); {
+			if i+len(qRunes) <= len(sl) {
+				matched := true
+				for j := 0; j < len(qRunes); j++ {
+					if sl[i+j] != qRunes[j] {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					out.WriteString(hiStart)
+					out.WriteString(string(sr[i : i+len(qRunes)]))
+					out.WriteString(hiEnd)
+					if activeSGR != "" {
+						out.WriteString(activeSGR)
+					}
+					i += len(qRunes)
+					continue
+				}
+			}
+			out.WriteRune(sr[i])
+			i++
+		}
+	}
+	segStart := 0
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b {
+			if loc := ansiRegexp.FindStringIndex(line[i:]); loc != nil && loc[0] == 0 {
+				flushSeg(line[segStart:i])
+				seq := line[i : i+loc[1]]
+				out.WriteString(seq)
+				if seq == "\x1b[0m" || seq == "\x1b[m" {
+					activeSGR = ""
+				} else if strings.HasSuffix(seq, "m") {
+					activeSGR += seq
+				}
+				i += loc[1]
+				segStart = i
+				continue
+			}
+		}
+		i++
+	}
+	flushSeg(line[segStart:])
+	return out.String()
 }
 
 // RenderLiveStatusLeft builds the streaming left status bar with a live elapsed

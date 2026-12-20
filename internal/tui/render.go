@@ -31,10 +31,21 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	// 1. Bottom fixed area (optional modal/popup + optional live team panel + images + subtask + prompt + status bar)
 	var bottomLines []string
 	var pickerRows []pickerItemRow
+	var compRows []pickerItemRow
+	var approvalHS []lineHotspot
+	var bottomHS []struct {
+		rowOffset int
+		hs        lineHotspot
+	}
 	pickerBase := -1
+	compBase := -1
+	approvalActionRow := -1
 	todoRowOffset := -1
 	if m.Modal != nil {
-		bottomLines = append(bottomLines, renderApprovalBox(m, w, max(6, h/2))...)
+		var aLines []string
+		aLines, approvalHS = renderApprovalBoxAnnotated(m, w, max(6, h/2))
+		approvalActionRow = len(bottomLines) + len(aLines) - 1
+		bottomLines = append(bottomLines, aLines...)
 	} else if m.Setup != nil {
 		bottomLines = append(bottomLines, renderSetupModal(m.Setup, w)...)
 	} else if m.Picker != nil {
@@ -43,7 +54,10 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		pLines, pickerRows = renderPickerModalAnnotated(m.Picker, w)
 		bottomLines = append(bottomLines, pLines...)
 	} else if m.CompOpen && len(m.CompItems) > 0 {
-		bottomLines = append(bottomLines, renderCompletionPopup(m, w)...)
+		compBase = len(bottomLines)
+		var cLines []string
+		cLines, compRows = renderCompletionPopupAnnotated(m, w)
+		bottomLines = append(bottomLines, cLines...)
 	} else if m.Team != nil && len(m.Team.Workers) > 0 && (m.Team.Status == team.StatusRunning || m.ShowTeamPanel) {
 		bottomLines = append(bottomLines, renderTeamPanel(*m.Team, m.SpinnerIdx, w)...)
 	}
@@ -51,18 +65,71 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		todoRowOffset = len(bottomLines)
 		bottomLines = append(bottomLines, renderTodoBar(m.Todos, w))
 	}
+	if meta.ContextPct >= 75 && !m.Streaming {
+		cRow := len(bottomLines)
+		cBtn := i18n.T("[一键压缩 /compact]")
+		cPrefix := fmt.Sprintf(i18n.T(" \x1b[38;2;255;180;70m⚠ 上下文已用 %d%%\x1b[0m \x1b[90m·\x1b[0m "), meta.ContextPct)
+		cs := DisplayWidth(StripANSI(cPrefix)) + 1
+		ce := cs + DisplayWidth(cBtn) - 1
+		bottomLines = append(bottomLines, TruncateVisual(cPrefix+"\x1b[38;2;120;175;255m"+cBtn+"\x1b[0m", w))
+		bottomHS = append(bottomHS, struct {
+			rowOffset int
+			hs        lineHotspot
+		}{rowOffset: cRow, hs: lineHotspot{ColStart: cs, ColEnd: ce, Kind: HitQuickCompact}})
+	}
 	if len(m.QueuedPrompts) > 0 {
-		qLine := fmt.Sprintf(i18n.T(" \x1b[38;2;255;180;70m⏳ 已排队 %d 条追问\x1b[0m \x1b[90m(本轮结束后自动发送；下一条: %s)\x1b[0m"),
-			len(m.QueuedPrompts), TruncateVisual(m.QueuedPrompts[0], max(16, w-42)))
+		qRow := len(bottomLines)
+		editBtn := i18n.T("[编辑]")
+		clearBtn := i18n.T("[清空]")
+		qLeft := fmt.Sprintf(i18n.T(" \x1b[38;2;255;180;70m⏳ 已排队 %d 条追问\x1b[0m \x1b[90m(%s)\x1b[0m "),
+			len(m.QueuedPrompts), TruncateVisual(m.QueuedPrompts[0], max(12, w-46)))
+		qLeftW := DisplayWidth(StripANSI(qLeft))
+		editCS := qLeftW + 1
+		editCE := editCS + DisplayWidth(editBtn) - 1
+		clearCS := editCE + 2
+		clearCE := clearCS + DisplayWidth(clearBtn) - 1
+		qLine := qLeft + "\x1b[38;2;120;175;255m" + editBtn + "\x1b[0m \x1b[38;2;235;130;130m" + clearBtn + "\x1b[0m"
+		if clearCE <= w {
+			bottomHS = append(bottomHS,
+				struct {
+					rowOffset int
+					hs        lineHotspot
+				}{rowOffset: qRow, hs: lineHotspot{ColStart: editCS, ColEnd: editCE, Kind: HitQueueEdit}},
+				struct {
+					rowOffset int
+					hs        lineHotspot
+				}{rowOffset: qRow, hs: lineHotspot{ColStart: clearCS, ColEnd: clearCE, Kind: HitQueueClear}},
+			)
+		}
 		bottomLines = append(bottomLines, TruncateVisual(qLine, w))
 	}
 	if len(m.PendingImages) > 0 {
-		names := make([]string, 0, len(m.PendingImages))
-		for _, p := range m.PendingImages {
-			names = append(names, filepath.Base(p))
+		iRow := len(bottomLines)
+		var ib strings.Builder
+		prefix := fmt.Sprintf(i18n.T(" \x1b[35m🖼 待发送图片 (%d):\x1b[0m "), len(m.PendingImages))
+		ib.WriteString(prefix)
+		col := DisplayWidth(StripANSI(prefix)) + 1
+		for idx, p := range m.PendingImages {
+			if idx > 0 {
+				ib.WriteString("  ")
+				col += 2
+			}
+			name := filepath.Base(p)
+			chip := name + " "
+			ib.WriteString(chip)
+			col += DisplayWidth(chip)
+			xBtn := "[×]"
+			xW := DisplayWidth(xBtn)
+			if col+xW-1 <= w {
+				bottomHS = append(bottomHS, struct {
+					rowOffset int
+					hs        lineHotspot
+				}{rowOffset: iRow, hs: lineHotspot{ColStart: col, ColEnd: col + xW - 1, Kind: HitRemovePendingImage, ItemIdx: idx}})
+			}
+			ib.WriteString("\x1b[38;2;235;130;130m" + xBtn + "\x1b[0m")
+			col += xW
 		}
-		imgLine := fmt.Sprintf(i18n.T(" \x1b[35m🖼 待发送图片 (%d):\x1b[0m %s"), len(names), strings.Join(names, ", "))
-		bottomLines = append(bottomLines, TruncateVisual(imgLine, w))
+		bottomLines = append(bottomLines, TruncateVisual(ib.String(), w))
 	}
 	if m.Streaming {
 		sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
@@ -193,9 +260,23 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 
 	// 2. Main transcript viewport (starts with Hero Logo Banner like agy!)
 	bodyHeight := max(1, h-len(bottomLines))
-	bodyLines := buildTranscriptLines(m, meta, max(20, w-2))
+	bodyLines, pendingScrollRow := buildTranscriptLines(m, meta, max(20, w-2))
 
 	total := len(bodyLines)
+	if m.PendingScrollEntryIdx >= 0 {
+		if pendingScrollRow >= 0 {
+			targetEnd := pendingScrollRow + bodyHeight/2
+			if targetEnd > total {
+				targetEnd = total
+			}
+			m.ScrollOffset = max(0, total-targetEnd)
+		}
+		m.PendingScrollEntryIdx = -1
+	} else if m.ScrollOffset > 0 && m.lastBodyTotal > 0 && total > m.lastBodyTotal {
+		m.ScrollOffset += total - m.lastBodyTotal
+	}
+	m.lastBodyTotal = total
+
 	maxScroll := max(0, total-bodyHeight)
 	if m.ScrollOffset > maxScroll {
 		m.ScrollOffset = maxScroll
@@ -205,10 +286,40 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		end = 0
 	}
 	start := max(0, end-bodyHeight)
+	showSB := total > bodyHeight && w >= 40
+	lineBudget := w - 1
+	if showSB {
+		lineBudget = w - 2
+	}
+	thumbH := 1
+	thumbTop := 0
+	if showSB && total > 0 {
+		thumbH = max(1, (bodyHeight*bodyHeight)/total)
+		if maxScroll > 0 {
+			thumbTop = (start * (bodyHeight - thumbH)) / maxScroll
+		}
+	}
+
 	visible := make([]string, 0, bodyHeight)
 	for rIdx, l := range bodyLines[start:end] {
-		visible = append(visible, " "+TruncateVisual(l.Text, w-1))
+		txt := l.Text
+		if m.SearchQuery != "" {
+			txt = HighlightSearchTerm(txt, m.SearchQuery)
+		}
+		vis := " " + TruncateVisual(txt, lineBudget)
+		if showSB {
+			pad := max(0, w-1-DisplayWidth(StripANSI(vis)))
+			track := "\x1b[38;2;56;62;74m│\x1b[0m"
+			if rIdx >= thumbTop && rIdx < thumbTop+thumbH {
+				track = "\x1b[38;2;120;132;152m┃\x1b[0m"
+			}
+			vis = vis + strings.Repeat(" ", pad) + track
+		}
+		visible = append(visible, vis)
 		row := rIdx + 1
+		if m.ScrollOffset > 0 && row == len(bodyLines[start:end]) {
+			continue
+		}
 		for _, hs := range l.Hotspots {
 			cs, ce := hs.ColStart, hs.ColEnd
 			if cs > 0 {
@@ -235,14 +346,52 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		}
 	}
 	if m.ScrollOffset > 0 && len(visible) > 0 {
-		ind := fmt.Sprintf(i18n.T("\x1b[43;30m ↓ 还有 %d 行（End / PgDn 回到最新） \x1b[0m"), m.ScrollOffset)
-		visible[len(visible)-1] = " " + TruncateVisual(ind, w-1)
+		ind := fmt.Sprintf(i18n.T("\x1b[43;30m ↓ 还有 %d 行（点击 / End / PgDn 回到最新） \x1b[0m"), m.ScrollOffset)
+		vis := " " + TruncateVisual(ind, lineBudget)
+		if showSB {
+			pad := max(0, w-1-DisplayWidth(StripANSI(vis)))
+			vis = vis + strings.Repeat(" ", pad) + "\x1b[38;2;56;62;74m│\x1b[0m"
+		}
+		visible[len(visible)-1] = vis
+		m.HitRegions = append(m.HitRegions, HitRegion{
+			Row:  len(visible),
+			Kind: HitScrollToBottom,
+		})
 	}
 	for len(visible) < bodyHeight {
-		visible = append(visible, "")
+		rowIdx := len(visible)
+		if showSB {
+			track := "\x1b[38;2;56;62;74m│\x1b[0m"
+			if rowIdx >= thumbTop && rowIdx < thumbTop+thumbH {
+				track = "\x1b[38;2;120;132;152m┃\x1b[0m"
+			}
+			visible = append(visible, strings.Repeat(" ", max(0, w-1))+track)
+		} else {
+			visible = append(visible, "")
+		}
 	}
 
 	bottomStartRow := len(visible) + 1
+	if approvalActionRow >= 0 {
+		for _, hs := range approvalHS {
+			m.HitRegions = append(m.HitRegions, HitRegion{
+				Row:      bottomStartRow + approvalActionRow,
+				ColStart: hs.ColStart,
+				ColEnd:   hs.ColEnd,
+				Kind:     hs.Kind,
+				Text:     hs.Text,
+			})
+		}
+	}
+	if compBase >= 0 {
+		for _, cr := range compRows {
+			m.HitRegions = append(m.HitRegions, HitRegion{
+				Row:     bottomStartRow + compBase + cr.rowOffset,
+				Kind:    HitCompletionItem,
+				ItemIdx: cr.itemIdx,
+			})
+		}
+	}
 	if pickerBase >= 0 {
 		for _, pr := range pickerRows {
 			m.HitRegions = append(m.HitRegions, HitRegion{
@@ -257,6 +406,38 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 			Row:  bottomStartRow + todoRowOffset,
 			Kind: HitToggleTodoPanel,
 		})
+	}
+	for _, bhs := range bottomHS {
+		m.HitRegions = append(m.HitRegions, HitRegion{
+			Row:      bottomStartRow + bhs.rowOffset,
+			ColStart: bhs.hs.ColStart,
+			ColEnd:   bhs.hs.ColEnd,
+			Kind:     bhs.hs.Kind,
+			ItemIdx:  bhs.hs.ItemIdx,
+		})
+	}
+	// Clickable status bar badges (mode / model / thinking)
+	footerRow := bottomStartRow + len(bottomLines) - 1
+	plainFooter := StripANSI(bottomLines[len(bottomLines)-1])
+	addFooterBadge := func(tok string, kind HitKind) {
+		if tok == "" {
+			return
+		}
+		if idx := strings.LastIndex(plainFooter, tok); idx >= 0 {
+			cs := DisplayWidth(plainFooter[:idx]) + 1
+			ce := cs + DisplayWidth(tok) - 1
+			m.HitRegions = append(m.HitRegions, HitRegion{
+				Row:      footerRow,
+				ColStart: cs,
+				ColEnd:   ce,
+				Kind:     kind,
+			})
+		}
+	}
+	addFooterBadge(string(meta.Mode), HitStatusMode)
+	addFooterBadge(meta.Model, HitStatusModel)
+	if !m.CompactStatus {
+		addFooterBadge(string(thinking), HitStatusThinking)
 	}
 
 	// 3. Assemble full frame
@@ -335,8 +516,9 @@ func joinLeftRight(left, right string, width int) string {
 	return left + strings.Repeat(" ", width-lw-rw) + right
 }
 
-func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptLine {
+func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcriptLine, int) {
 	var lines []transcriptLine
+	pendingScrollRow := -1
 	addText := func(s string) {
 		lines = append(lines, transcriptLine{Text: s})
 	}
@@ -357,6 +539,23 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptL
 			addText(accent + "\x1b[90m" + m.Banner.Hint + "\x1b[0m")
 		}
 		addText("")
+	} else if len(m.Entries) == 0 && !m.Streaming && !m.IntroActive && contentW >= 36 {
+		addText("\x1b[90m  " + i18n.T("快速开始（点击填入输入框）：") + "\x1b[0m")
+		starters := []string{
+			i18n.T("帮我分析这个项目的目录结构和核心入口"),
+			i18n.T("检查当前 Git 改动并做一次代码审查"),
+			i18n.T("运行测试并定位失败原因"),
+		}
+		for _, st := range starters {
+			lines = append(lines, transcriptLine{
+				Text: "  \x1b[38;2;92;156;255m▸\x1b[0m \x1b[38;2;185;193;208m" + st + "\x1b[0m",
+				Hotspots: []lineHotspot{{
+					Kind: HitStarterPrompt,
+					Text: st,
+				}},
+			})
+		}
+		addText("")
 	}
 
 	sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
@@ -372,6 +571,9 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptL
 	}
 
 	for idx := range m.Entries {
+		if idx == m.PendingScrollEntryIdx {
+			pendingScrollRow = len(lines)
+		}
 		e := &m.Entries[idx]
 		isActiveTurnEntry := m.Streaming && e.TurnID > 0 && e.TurnID == m.CurrentTurnID
 		turnCollapsed := m.IsTurnTraceCollapsed(e.TurnID)
@@ -452,7 +654,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptL
 				}
 			}
 		case RoleTool:
-			entryLines = append(entryLines, renderToolEntryAnnotated(idx, *e, contentW, toolExp)...)
+			entryLines = append(entryLines, renderToolEntryAnnotated(idx, *e, contentW, toolExp, meta.Cwd, !m.Mono)...)
 		case RoleAssistant:
 			entryLines = append(entryLines, RenderMarkdownAnnotated(e.Body, contentW)...)
 			if footer, ok := RenderTurnStatsFooterAnnotated(e.Stats, e.Body, contentW); ok {
@@ -467,7 +669,26 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptL
 				entryLines = append(entryLines, transcriptLine{Text: prefix + "\x1b[38;2;165;173;188m" + l + "\x1b[0m"})
 			}
 		case RoleError:
-			for _, l := range WrapText("\x1b[31m  ✗ "+e.Body+"\x1b[0m", contentW) {
+			errLines := WrapText("\x1b[31m  ✗ "+e.Body+"\x1b[0m", contentW)
+			for i, l := range errLines {
+				if i == len(errLines)-1 && e.Retryable && contentW >= 24 {
+					btn := i18n.T("[重试]")
+					btnW := DisplayWidth(btn)
+					lw := DisplayWidth(StripANSI(l))
+					if lw+1+btnW <= contentW {
+						cs := lw + 2
+						ce := cs + btnW - 1
+						entryLines = append(entryLines, transcriptLine{
+							Text: l + " \x1b[38;2;120;175;255m" + btn + "\x1b[0m",
+							Hotspots: []lineHotspot{{
+								ColStart: cs,
+								ColEnd:   ce,
+								Kind:     HitRetryTurn,
+							}},
+						})
+						continue
+					}
+				}
 				entryLines = append(entryLines, transcriptLine{Text: l})
 			}
 		}
@@ -500,7 +721,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptL
 			addText(" " + RenderLiveStatusLeft(m, sp))
 		}
 	}
-	return lines
+	return lines, pendingScrollRow
 }
 
 func isBashTool(title string) bool {
@@ -519,8 +740,8 @@ func toolCommandText(e Entry) string {
 }
 
 // renderToolEntryAnnotated renders one tool call with optional rounded Bash
-// command card, per-call duration, diff/line summary, and click-to-fold hotspots.
-func renderToolEntryAnnotated(entryIdx int, e Entry, contentW int, expanded bool) []transcriptLine {
+// command card, per-call duration, diff/line summary, OSC 8 file links, and click-to-fold hotspots.
+func renderToolEntryAnnotated(entryIdx int, e Entry, contentW int, expanded bool, cwd string, linkFiles bool) []transcriptLine {
 	title := strings.TrimSpace(e.Title)
 	if title == "" {
 		title = i18n.T("工具")
@@ -632,7 +853,11 @@ func renderToolEntryAnnotated(entryIdx int, e Entry, contentW int, expanded bool
 
 	header := "\x1b[38;2;64;214;178m  ⚙ " + title + "\x1b[0m"
 	if !isBashTool(title) && strings.TrimSpace(e.Command) != "" {
-		header += " \x1b[90m· " + strings.TrimSpace(e.Command) + "\x1b[0m"
+		cmdDisp := strings.TrimSpace(e.Command)
+		if linkFiles {
+			cmdDisp = WrapFileHyperlink(cmdDisp, cwd, cmdDisp)
+		}
+		header += " \x1b[90m· " + cmdDisp + "\x1b[0m"
 	}
 	header += metaTail
 	var hdrHS []lineHotspot
@@ -746,7 +971,13 @@ func renderPickerModalAnnotated(p *PickerState, w int) ([]string, []pickerItemRo
 }
 
 func renderCompletionPopup(m *Model, w int) []string {
+	lines, _ := renderCompletionPopupAnnotated(m, w)
+	return lines
+}
+
+func renderCompletionPopupAnnotated(m *Model, w int) ([]string, []pickerItemRow) {
 	var out []string
+	var rows []pickerItemRow
 	total := len(m.CompItems)
 	header := fmt.Sprintf(i18n.T("\x1b[90m┌─ 自动补全 %d/%d（↑/↓/←/→ 选择 · Tab 填充 · Enter 确认 · Esc 关闭）\x1b[0m"), m.CompIdx+1, total)
 	out = append(out, TruncateVisual(header, w))
@@ -774,9 +1005,10 @@ func renderCompletionPopup(m *Model, w int) []string {
 		pad := strings.Repeat(" ", max(1, labelW-DisplayWidth(it.Label)))
 		line := fmt.Sprintf("\x1b[90m│ \x1b[0m%s%s%s%s%s\x1b[90m%s\x1b[0m",
 			marker, styleStart, it.Label, styleEnd, pad, it.Detail)
+		rows = append(rows, pickerItemRow{rowOffset: len(out), itemIdx: i})
 		out = append(out, TruncateVisual(line, w))
 	}
-	return out
+	return out, rows
 }
 
 func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
@@ -856,6 +1088,11 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 }
 
 func renderApprovalBox(m *Model, w int, maxRows int) []string {
+	lines, _ := renderApprovalBoxAnnotated(m, w, maxRows)
+	return lines
+}
+
+func renderApprovalBoxAnnotated(m *Model, w int, maxRows int) ([]string, []lineHotspot) {
 	req := m.Modal.Prompt
 	innerW := max(20, w-4)
 	var out []string
@@ -890,8 +1127,26 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 		saveHint = i18n.T("  [s] 持久化")
 	}
 	actions := fmt.Sprintf(i18n.T("\x1b[33m└─ [y] 允许  [n] 拒绝  [%s]%s  [Esc] 取消\x1b[0m"), ruleHint, saveHint)
+	plainAct := StripANSI(actions)
+	var hs []lineHotspot
+	addAct := func(tok, key string) {
+		if idx := strings.Index(plainAct, tok); idx >= 0 {
+			cs := DisplayWidth(plainAct[:idx]) + 1
+			ce := cs + DisplayWidth(tok) - 1
+			if ce <= w {
+				hs = append(hs, lineHotspot{ColStart: cs, ColEnd: ce, Kind: HitApprovalChoice, Text: key})
+			}
+		}
+	}
+	addAct("[y]", "y")
+	addAct("[n]", "n")
+	addAct("["+ruleHint+"]", "a")
+	if req.Rule != nil {
+		addAct("[s]", "s")
+	}
+	addAct("[Esc]", "esc")
 	out = append(out, TruncateVisual(actions, w))
-	return out
+	return out, hs
 }
 
 func sliceVisibleInput(text string, cursorRune int, maxCols int) (string, int) {

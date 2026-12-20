@@ -27,9 +27,10 @@ const (
 
 type TurnStats struct {
 	Duration     time.Duration
-	InputTokens  int
-	OutputTokens int
-	CostUSD      float64
+	InputTokens     int
+	OutputTokens    int
+	CacheReadTokens int
+	CostUSD         float64
 	ToolCalls    int
 	ReadTools    int
 	EditTools    int
@@ -58,6 +59,7 @@ type Entry struct {
 	Stats           *TurnStats
 	ThoughtOverride int8 // 0 inherit, 1 expanded, -1 collapsed
 	ToolOverride    int8 // 0 inherit, 1 expanded, -1 collapsed
+	Retryable       bool
 
 	cachedTLines        []transcriptLine
 	cachedW             int
@@ -142,16 +144,25 @@ type Model struct {
 	// their summary header until toggled open with Alt+E.
 	CollapseTraces       bool
 	TurnTraceOverride    map[int]bool
-	CurrentTurnID        int
-	TurnStartedAt        time.Time
-	TurnBaseInputTokens  int
-	TurnBaseOutputTokens int
-	TurnBaseCostUSD      float64
-	ActiveToolName       string
-	ActiveToolDetail     string
-	ActiveToolStartedAt  time.Time
-	HitRegions           []HitRegion
-	ScrollOffset         int // lines scrolled up from bottom; 0 follows latest output
+	CurrentTurnID           int
+	TurnStartedAt           time.Time
+	TurnBaseInputTokens     int
+	TurnBaseOutputTokens    int
+	TurnBaseCacheReadTokens int
+	TurnBaseCostUSD         float64
+	ActiveToolName          string
+	ActiveToolDetail        string
+	ActiveToolStartedAt     time.Time
+	HitRegions              []HitRegion
+	ScrollOffset            int // lines scrolled up from bottom; 0 follows latest output
+	lastBodyTotal           int
+	PendingScrollEntryIdx   int
+	LastPrompt              string
+	LastImages              []string
+	LastFailedPrompt        string
+	LastFailedImages        []string
+	LastEsc                 time.Time
+	SearchQuery             string
 
 	IntroFrame  int
 	IntroActive bool
@@ -191,11 +202,12 @@ func NewModel(w, h int) *Model {
 		h = 30
 	}
 	return &Model{
-		Width:        w,
-		Height:       h,
-		Input:        NewInputEditor(),
-		MouseCapture: true,
-		Bindings:     DefaultKeyBindings(),
+		Width:                 w,
+		Height:                h,
+		Input:                 NewInputEditor(),
+		MouseCapture:          true,
+		Bindings:              DefaultKeyBindings(),
+		PendingScrollEntryIdx: -1,
 	}
 }
 
@@ -212,6 +224,9 @@ func (m *Model) AppendEntry(role EntryRole, title, body string) {
 func (m *Model) ClearTranscript() {
 	m.Entries = nil
 	m.ScrollOffset = 0
+	m.lastBodyTotal = 0
+	m.SearchQuery = ""
+	m.PendingScrollEntryIdx = -1
 }
 
 func (m *Model) ToggleThoughts() {
@@ -250,10 +265,16 @@ func (m *Model) BeginTurn(baseIn, baseOut int, baseCost float64) {
 	m.TurnStartedAt = time.Now()
 	m.TurnBaseInputTokens = baseIn
 	m.TurnBaseOutputTokens = baseOut
+	m.TurnBaseCacheReadTokens = 0
 	m.TurnBaseCostUSD = baseCost
 	m.ActiveToolName = ""
 	m.ActiveToolDetail = ""
 	m.ActiveToolStartedAt = time.Time{}
+}
+
+// SetTurnBaseCacheRead stores the cumulative cache-read baseline for the active turn.
+func (m *Model) SetTurnBaseCacheRead(n int) {
+	m.TurnBaseCacheReadTokens = n
 }
 
 // ToggleTraces collapses or expands completed turns' thought and tool entries.

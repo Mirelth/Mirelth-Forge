@@ -252,8 +252,14 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 	case winVKDown:
 		return emit(KeyEvent{Kind: KeyDown})
 	case winVKLeft:
+		if ctrl || alt {
+			return emit(KeyEvent{Kind: KeyCtrlLeft})
+		}
 		return emit(KeyEvent{Kind: KeyLeft})
 	case winVKRight:
+		if ctrl || alt {
+			return emit(KeyEvent{Kind: KeyCtrlRight})
+		}
 		return emit(KeyEvent{Kind: KeyRight})
 	case winVKHome:
 		return emit(KeyEvent{Kind: KeyHome})
@@ -293,6 +299,10 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 			return emit(KeyEvent{Kind: KeyCtrlO})
 		case 'P':
 			return emit(KeyEvent{Kind: KeyCtrlP})
+		case 'R':
+			return emit(KeyEvent{Kind: KeyCtrlR})
+		case 'S':
+			return emit(KeyEvent{Kind: KeyCtrlS})
 		case 'T':
 			return emit(KeyEvent{Kind: KeyCtrlT})
 		case 'U':
@@ -305,6 +315,8 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 			return emit(KeyEvent{Kind: KeyCtrlX})
 		case 'Y':
 			return emit(KeyEvent{Kind: KeyCtrlY})
+		case 'Z':
+			return emit(KeyEvent{Kind: KeyCtrlZ})
 		}
 		if ev.UnicodeChar < 0x20 {
 			return nil

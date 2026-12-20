@@ -9,7 +9,7 @@ const (
 	// exitScreenSequence shows the cursor, disables mouse/paste reporting and
 	// leaves the alternate screen. The ordering matters: disabling modes first
 	// keeps the restored host terminal from swallowing mouse/paste input.
-	exitScreenSequence = "\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l"
+	exitScreenSequence = "\x1b]9;4;0;0\x07\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l"
 )
 
 // terminalRestore owns the terminal state entered for a full-screen session.

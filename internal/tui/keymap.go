@@ -26,6 +26,8 @@ const (
 	KeyPgUp
 	KeyPgDn
 	KeyEsc
+	KeyCtrlLeft
+	KeyCtrlRight
 	KeyCtrlA
 	KeyCtrlC
 	KeyCtrlD
@@ -36,9 +38,12 @@ const (
 	KeyCtrlL
 	KeyCtrlO
 	KeyCtrlP
+	KeyCtrlR
+	KeyCtrlS
 	KeyCtrlT
 	KeyCtrlU
 	KeyCtrlW
+	KeyCtrlZ
 	KeyMouseWheelUp
 	KeyMouseWheelDown
 	KeyMouseLeftClick
@@ -142,6 +147,17 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 				i += 2
 				continue
 			}
+			// Alt+B / Alt+F (word left / right)
+			if next == 'b' || next == 'B' {
+				events = append(events, KeyEvent{Kind: KeyCtrlLeft})
+				i += 2
+				continue
+			}
+			if next == 'f' || next == 'F' {
+				events = append(events, KeyEvent{Kind: KeyCtrlRight})
+				i += 2
+				continue
+			}
 			// Alt+A (Colony Hub)
 			if next == 'a' || next == 'A' {
 				events = append(events, KeyEvent{Kind: KeyAltA})
@@ -217,6 +233,12 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 		case 0x10:
 			events = append(events, KeyEvent{Kind: KeyCtrlP})
 			i++
+		case 0x12:
+			events = append(events, KeyEvent{Kind: KeyCtrlR})
+			i++
+		case 0x13:
+			events = append(events, KeyEvent{Kind: KeyCtrlS})
+			i++
 		case 0x14:
 			events = append(events, KeyEvent{Kind: KeyCtrlT})
 			i++
@@ -234,6 +256,9 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 			i++
 		case 0x19:
 			events = append(events, KeyEvent{Kind: KeyCtrlY})
+			i++
+		case 0x1a:
+			events = append(events, KeyEvent{Kind: KeyCtrlZ})
 			i++
 		default:
 			if b < 0x20 {
@@ -284,8 +309,14 @@ func decodeCSI(params string, term byte) (KeyEvent, bool) {
 	case 'B':
 		return KeyEvent{Kind: KeyDown}, true
 	case 'C':
+		if params == "1;5" || params == "1;3" || params == "5" {
+			return KeyEvent{Kind: KeyCtrlRight}, true
+		}
 		return KeyEvent{Kind: KeyRight}, true
 	case 'D':
+		if params == "1;5" || params == "1;3" || params == "5" {
+			return KeyEvent{Kind: KeyCtrlLeft}, true
+		}
 		return KeyEvent{Kind: KeyLeft}, true
 	case 'H':
 		return KeyEvent{Kind: KeyHome}, true

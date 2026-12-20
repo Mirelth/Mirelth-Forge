@@ -137,6 +137,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	w, h := GetSize(outFD)
 	m := NewModel(w, h)
+	m.Input = NewInputEditor()
+	m.Input.LoadHistory(LoadPromptHistory(eng.Cfg.DataDir))
 	m.suspendTerm = func() func() {
 		if restoreRaw != nil {
 			restoreRaw()
@@ -389,12 +391,18 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		m.Streaming = true
 		u := eng.UsageSnapshot()
 		m.BeginTurn(u.InputTokens, u.OutputTokens, u.CostUSD)
+		m.SetTurnBaseCacheRead(u.CacheReadTokens)
 		m.StreamAnswer = ""
 		m.StreamThought = ""
 		m.ScrollOffset = 0
 		m.StatusNote = ""
 		imgs := append([]string(nil), m.PendingImages...)
 		m.PendingImages = nil
+		m.LastPrompt = prompt
+		m.LastImages = append([]string(nil), imgs...)
+		if displayUser {
+			SavePromptHistory(eng.Cfg.DataDir, m.Input.History())
+		}
 
 		var tctx context.Context
 		tctx, turnCancel = context.WithCancel(loopCtx)
@@ -413,6 +421,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 
 	frames := &frameCache{}
+	var lastTermTitle string
+	lastProgState, lastProgPct := -1, -1
 	renderFrame := func() {
 		usage := eng.UsageSnapshot()
 		_, branch, _ := eng.Tree.SnapshotMeta()
@@ -442,6 +452,15 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			return
 		}
 		_, _ = os.Stdout.WriteString(frame)
+		title, pState, pPct := BuildTerminalTitleAndProgress(m, meta)
+		if title != lastTermTitle {
+			lastTermTitle = title
+			_, _ = os.Stdout.WriteString(FormatOSC0Title(title))
+		}
+		if pState != lastProgState || pPct != lastProgPct {
+			lastProgState, lastProgPct = pState, pPct
+			_, _ = os.Stdout.WriteString(FormatOSC94Progress(pState, pPct))
+		}
 	}
 
 	finishIntro := func() {
@@ -624,6 +643,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				approvalQueue = append(approvalQueue, ev)
 			} else {
 				m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply}
+				if os.Getenv("FORGE_NO_BELL") != "1" {
+					_, _ = os.Stdout.WriteString("\x07")
+				}
 			}
 		case askUserReqMsg:
 			immediateRender = true
@@ -684,18 +706,19 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 			toolCalls, readC, editC, cmdC, otherC, linesAdded, linesRemoved, thoughtLines := tallyTurnTraceStats(m.Entries, m.CurrentTurnID, thought, fallbackTools)
 			stats := &TurnStats{
-				Duration:     dur,
-				InputTokens:  max(0, uAfter.InputTokens-m.TurnBaseInputTokens),
-				OutputTokens: max(0, uAfter.OutputTokens-m.TurnBaseOutputTokens),
-				CostUSD:      max(0.0, uAfter.CostUSD-m.TurnBaseCostUSD),
-				ToolCalls:    toolCalls,
-				ReadTools:    readC,
-				EditTools:    editC,
-				CmdTools:     cmdC,
-				OtherTools:   otherC,
-				LinesAdded:   linesAdded,
-				LinesRemoved: linesRemoved,
-				ThoughtLines: thoughtLines,
+				Duration:        dur,
+				InputTokens:     max(0, uAfter.InputTokens-m.TurnBaseInputTokens),
+				OutputTokens:    max(0, uAfter.OutputTokens-m.TurnBaseOutputTokens),
+				CacheReadTokens: max(0, uAfter.CacheReadTokens-m.TurnBaseCacheReadTokens),
+				CostUSD:         max(0.0, uAfter.CostUSD-m.TurnBaseCostUSD),
+				ToolCalls:       toolCalls,
+				ReadTools:       readC,
+				EditTools:       editC,
+				CmdTools:        cmdC,
+				OtherTools:      otherC,
+				LinesAdded:      linesAdded,
+				LinesRemoved:    linesRemoved,
+				ThoughtLines:    thoughtLines,
 			}
 			if thought != "" {
 				m.AppendEntry(RoleThought, "", thought)
@@ -719,7 +742,16 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				}
 			}
 			if ev.err != nil {
+				m.LastFailedPrompt = m.LastPrompt
+				m.LastFailedImages = append([]string(nil), m.LastImages...)
 				m.AppendEntry(RoleError, "", ev.err.Error())
+				m.Entries[len(m.Entries)-1].Retryable = true
+			} else {
+				m.LastFailedPrompt = ""
+				m.LastFailedImages = nil
+			}
+			if dur >= 10*time.Second && os.Getenv("FORGE_NO_BELL") != "1" {
+				_, _ = os.Stdout.WriteString("\x07")
 			}
 			m.StreamAnswer = ""
 			m.StreamThought = ""

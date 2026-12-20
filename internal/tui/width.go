@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-var ansiRegexp = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+var ansiRegexp = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 
 // StripANSI removes ANSI CSI escape sequences from s.
 func StripANSI(s string) string {
@@ -85,11 +85,17 @@ func TruncateVisual(s string, maxWidth int) string {
 	var out strings.Builder
 	w := 0
 	hasANSI := false
+	hasOSC8 := false
 	for i := 0; i < len(s); {
 		if s[i] == 0x1b {
 			if loc := ansiRegexp.FindStringIndex(s[i:]); loc != nil && loc[0] == 0 {
-				out.WriteString(s[i : i+loc[1]])
-				hasANSI = true
+				seq := s[i : i+loc[1]]
+				out.WriteString(seq)
+				if strings.HasPrefix(seq, "\x1b]8;") {
+					hasOSC8 = seq != "\x1b]8;;\x1b\\" && seq != "\x1b]8;;\x07"
+				} else {
+					hasANSI = true
+				}
 				i += loc[1]
 				continue
 			}
@@ -102,6 +108,9 @@ func TruncateVisual(s string, maxWidth int) string {
 		out.WriteRune(r)
 		w += rw
 		i += size
+	}
+	if hasOSC8 {
+		out.WriteString("\x1b]8;;\x1b\\")
 	}
 	if hasANSI {
 		out.WriteString("\x1b[0m")
