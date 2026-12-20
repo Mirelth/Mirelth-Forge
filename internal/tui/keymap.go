@@ -41,18 +41,24 @@ const (
 	KeyCtrlW
 	KeyMouseWheelUp
 	KeyMouseWheelDown
+	KeyMouseLeftClick
 	KeyNewline
 	KeyCtrlV
 	KeyCtrlX
+	KeyCtrlY
 	KeyAltA
+	KeyAltE
 	KeyAltM
 	KeyAltP
+	KeyAltT
 )
 
 type KeyEvent struct {
-	Kind KeyKind
-	Rune rune
-	Text string
+	Kind   KeyKind
+	Rune   rune
+	Text   string
+	MouseX int
+	MouseY int
 }
 
 // ParseKeys decodes raw terminal bytes into KeyEvents and returns any incomplete
@@ -142,6 +148,12 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 				i += 2
 				continue
 			}
+			// Alt+E (toggle trace collapse)
+			if next == 'e' || next == 'E' {
+				events = append(events, KeyEvent{Kind: KeyAltE})
+				i += 2
+				continue
+			}
 			// Alt+M (toggle mouse capture)
 			if next == 'm' || next == 'M' {
 				events = append(events, KeyEvent{Kind: KeyAltM})
@@ -151,6 +163,12 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 			// Alt+P (quick model cycle)
 			if next == 'p' || next == 'P' {
 				events = append(events, KeyEvent{Kind: KeyAltP})
+				i += 2
+				continue
+			}
+			// Alt+T (interactive todo panel)
+			if next == 't' || next == 'T' {
+				events = append(events, KeyEvent{Kind: KeyAltT})
 				i += 2
 				continue
 			}
@@ -214,6 +232,9 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 		case 0x18:
 			events = append(events, KeyEvent{Kind: KeyCtrlX})
 			i++
+		case 0x19:
+			events = append(events, KeyEvent{Kind: KeyCtrlY})
+			i++
 		default:
 			if b < 0x20 {
 				i++
@@ -233,7 +254,7 @@ func ParseKeys(data []byte) ([]KeyEvent, []byte) {
 }
 
 func decodeCSI(params string, term byte) (KeyEvent, bool) {
-	// SGR mouse wheel: \x1b[<64;x;yM (up) or \x1b[<65;x;yM (down)
+	// SGR mouse wheel / left-click: \x1b[<64;x;yM (up), \x1b[<65;x;yM (down), \x1b[<0;x;yM (left press)
 	if strings.HasPrefix(params, "<") && (term == 'M' || term == 'm') {
 		parts := strings.Split(params[1:], ";")
 		if len(parts) >= 1 {
@@ -243,6 +264,14 @@ func decodeCSI(params string, term byte) (KeyEvent, bool) {
 					return KeyEvent{Kind: KeyMouseWheelUp}, true
 				case 65:
 					return KeyEvent{Kind: KeyMouseWheelDown}, true
+				case 0:
+					if term == 'M' && len(parts) >= 3 {
+						x, errX := strconv.Atoi(parts[1])
+						y, errY := strconv.Atoi(parts[2])
+						if errX == nil && errY == nil && x > 0 && y > 0 {
+							return KeyEvent{Kind: KeyMouseLeftClick, MouseX: x, MouseY: y}, true
+						}
+					}
 				}
 			}
 		}

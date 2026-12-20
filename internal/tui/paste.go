@@ -11,6 +11,7 @@ import (
 var (
 	readClipboardText  = ReadClipboardText
 	readClipboardImage = PasteClipboardImage
+	writeClipboardText = WriteClipboardText
 )
 
 // NormalizePasteText turns a raw clipboard payload into editor-ready text:

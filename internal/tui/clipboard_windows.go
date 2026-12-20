@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -46,4 +47,18 @@ func ReadClipboardText() (string, error) {
 		return "", err
 	}
 	return NormalizePasteText(string(out)), nil
+}
+
+// WriteClipboardText copies UTF-8 text to the Windows clipboard via PowerShell
+// Set-Clipboard (zero CGO). Input encoding is forced to UTF-8 so CJK survives.
+func WriteClipboardText(text string) error {
+	script := `[Console]::InputEncoding=[System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script)
+	cmd.Stdin = strings.NewReader(text)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf(i18n.T("写入剪贴板失败：%v: %s"), err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

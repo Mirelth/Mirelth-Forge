@@ -169,8 +169,11 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		m.StatusNote = i18n.T("⏳ 已排队 1 条追问")
 		m.AppendEntry(RoleNotice, "", i18n.T("已排队，本轮结束后自动发送：")+text)
 		return true
+	case "/copy":
+		CopyLatestAssistantReply(m)
+		return true
 	case "/hotkeys":
-		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+P 切模型 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+		m.AppendEntry(RoleNotice, "", i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 		return true
 	case "/keybindings":
 		sub := ""
@@ -769,6 +772,103 @@ func buildCheckpointsPicker(eng *runtime.Engine) *PickerState {
 			ID:     strconv.Itoa(snap.ID),
 			Label:  fmt.Sprintf("#%d %s", snap.ID, time.UnixMilli(snap.CreatedAt).Format("01-02 15:04:05")),
 			Detail: snap.Label,
+		})
+	}
+	return p
+}
+
+func buildTodoPicker(m *Model, eng *runtime.Engine) *PickerState {
+	var items []tools.TodoItem
+	if m != nil && len(m.Todos) > 0 {
+		items = m.Todos
+	} else if eng != nil && eng.Todos != nil {
+		items = eng.Todos.List()
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	done, inProgress, pending := 0, 0, 0
+	hasGroup := false
+	type groupAgg struct {
+		name  string
+		done  int
+		total int
+		doing bool
+	}
+	var groupOrder []string
+	groupMap := map[string]*groupAgg{}
+	for _, it := range items {
+		switch it.Status {
+		case "done":
+			done++
+		case "in_progress":
+			inProgress++
+		default:
+			pending++
+		}
+		g := strings.TrimSpace(it.Group)
+		if g != "" {
+			hasGroup = true
+		} else {
+			g = i18n.T("默认")
+		}
+		agg, ok := groupMap[g]
+		if !ok {
+			agg = &groupAgg{name: g}
+			groupMap[g] = agg
+			groupOrder = append(groupOrder, g)
+		}
+		agg.total++
+		if it.Status == "done" {
+			agg.done++
+		} else if it.Status == "in_progress" {
+			agg.doing = true
+		}
+	}
+	total := len(items)
+	pct := (done * 100) / total
+	const barW = 16
+	filled := (done * barW) / total
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", barW-filled)
+	p := &PickerState{
+		Kind:  "todo",
+		Title: fmt.Sprintf(i18n.T("任务清单 · %d/%d 完成 (%d%%)"), done, total, pct),
+		Hint:  i18n.T("↑/↓ 选择 · Enter 切换状态 · Esc 关闭"),
+		Body: []string{
+			fmt.Sprintf(i18n.T("\x1b[38;2;64;214;178m%s\x1b[0m  %d%%  ·  ✓ %d  ◉ %d  ○ %d"), bar, pct, done, inProgress, pending),
+		},
+	}
+	if hasGroup {
+		for _, gName := range groupOrder {
+			agg := groupMap[gName]
+			gIcon := "○"
+			if agg.done == agg.total {
+				gIcon = "\x1b[32m✓\x1b[0m"
+			} else if agg.doing {
+				gIcon = "\x1b[38;2;92;156;255m◉\x1b[0m"
+			}
+			p.Body = append(p.Body, fmt.Sprintf("%s %s \x1b[90m%d/%d\x1b[0m", gIcon, agg.name, agg.done, agg.total))
+		}
+	}
+	for i, it := range items {
+		icon := "○"
+		statusText := i18n.T("待办")
+		switch it.Status {
+		case "done":
+			icon = "✓"
+			statusText = i18n.T("已完成")
+		case "in_progress":
+			icon = "◉"
+			statusText = i18n.T("进行中")
+		}
+		detail := statusText
+		if g := strings.TrimSpace(it.Group); g != "" {
+			detail = fmt.Sprintf("[%s] %s", g, statusText)
+		}
+		p.Items = append(p.Items, PickerItem{
+			ID:     strconv.Itoa(i),
+			Label:  fmt.Sprintf("%s %s", icon, it.Content),
+			Detail: detail,
 		})
 	}
 	return p

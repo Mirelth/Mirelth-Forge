@@ -24,6 +24,9 @@ var keyActionOrder = []keyActionSpec{
 	{ID: "tools.toggle_defer", Defaults: []string{"ctrl+f"}, DescKey: "切换工具延迟加载 / 展开全部"},
 	{ID: "setup.open", Defaults: []string{"ctrl+g"}, DescKey: "打开环境配置向导"},
 	{ID: "colony.hub", Defaults: []string{"alt+a"}, DescKey: "打开 Colony 蚁群监控台"},
+	{ID: "todo.panel", Defaults: []string{"alt+t"}, DescKey: "打开 / 关闭交互式任务清单面板"},
+	{ID: "trace.toggle", Defaults: []string{"alt+e"}, DescKey: "展开 / 收起已完成回合的思考与工具轨迹"},
+	{ID: "reply.copy", Defaults: []string{"ctrl+y"}, DescKey: "复制最新一条助手回复到剪贴板"},
 	{ID: "model.cycle", Defaults: []string{"alt+p"}, DescKey: "快速轮切当前服务商常用模型"},
 	{ID: "thoughts.toggle", Defaults: []string{"ctrl+t"}, DescKey: "展开 / 收起思考过程"},
 	{ID: "tool_output.toggle", Defaults: []string{"ctrl+o"}, DescKey: "展开 / 折叠长工具输出"},
@@ -56,9 +59,12 @@ var chordToKeyKind = map[string]KeyKind{
 	"ctrl+v":    KeyCtrlV,
 	"ctrl+w":    KeyCtrlW,
 	"ctrl+x":    KeyCtrlX,
+	"ctrl+y":    KeyCtrlY,
 	"alt+a":     KeyAltA,
+	"alt+e":     KeyAltE,
 	"alt+m":     KeyAltM,
 	"alt+p":     KeyAltP,
+	"alt+t":     KeyAltT,
 }
 
 func parseKeyChord(chord string) (KeyKind, bool) {

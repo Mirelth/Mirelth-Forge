@@ -108,3 +108,31 @@ func TestRenderDiffViewFoldsAndExpands(t *testing.T) {
 		t.Fatalf("expanded diff should show 30 additions, got %d", got)
 	}
 }
+
+func TestRenderDiffViewGutterInlineAndGapSeparator(t *testing.T) {
+	body := strings.Join([]string{
+		"--- a/settings.html",
+		"+++ b/settings.html",
+		"@@ -10,3 +10,3 @@",
+		" keep line",
+		"-use Electron engine",
+		"+use WebView2 engine",
+		"@@ -25,1 +25,1 @@",
+		"-old",
+		"+new",
+	}, "\n")
+
+	lines := RenderDiffView(body, 90, true)
+	joined := strings.Join(lines, "\n")
+	plain := StripANSI(joined)
+	if !strings.Contains(plain, " 10 ") || !strings.Contains(plain, " 11 ") || !strings.Contains(plain, " 25 ") {
+		t.Fatalf("expected real line-number gutter, got:\n%s", plain)
+	}
+	if !strings.Contains(joined, "48;2;125;38;42mElectron") || !strings.Contains(joined, "48;2;38;105;52mWebView2") {
+		t.Fatalf("expected inline diff highlight for Electron -> WebView2, got:\n%q", joined)
+	}
+	// First hunk covers old lines 10..11 (2 lines), next hunk starts at 25 -> 13 unchanged lines.
+	if !strings.Contains(plain, "⋯ 13 行未更改") {
+		t.Fatalf("expected gap separator between non-contiguous hunks, got:\n%s", plain)
+	}
+}

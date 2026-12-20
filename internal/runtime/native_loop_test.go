@@ -156,7 +156,7 @@ func TestNativeLoopConcurrentReadOnlyTools(t *testing.T) {
 			{ID: "b1", Name: "barrier_read", Arguments: `{"id":"1"}`},
 			{ID: "b2", Name: "barrier_read", Arguments: `{"id":"2"}`},
 			{ID: "b3", Name: "barrier_read", Arguments: `{"id":"3"}`},
-		})
+		}, nil)
 	}()
 	select {
 	case <-reached:
@@ -347,5 +347,39 @@ func TestNativeLoopParallelReadOnlyAndSerialApprovalAll(t *testing.T) {
 	eng.Policy.SetMode(config.ApprovalAll)
 	if tools.ToolParallelReadOnlyAllowed(rf, json.RawMessage(`{"path":"a.txt"}`)) {
 		t.Fatal("expected read_file to remain serial under ApprovalAll")
+	}
+}
+
+func TestSetOnToolDetailPreservesACPToolName(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Load(config.Overrides{
+		Provider: "openai", APIKey: "sk-test", Model: "gpt-4o", BaseURL: "http://127.0.0.1:1/v1",
+		Cwd: root, DataDir: root, Approval: config.ApprovalWrites,
+	})
+	eng, err := NewEngine(context.Background(), cfg, EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var toolCalls []string
+	var details []string
+	eng.SetOnToolDetail(func(name, detail string) {
+		details = append(details, name+":"+detail)
+	})
+	calls := []synth.FunctionCall{
+		{ID: "c1", Name: "bash", Arguments: `{"command":"echo hi\necho bye"}`},
+		{ID: "c2", Name: "read_file", Arguments: `{"path":"README.md"}`},
+	}
+	eng.executeNativeToolRound(context.Background(), eng.Registry, calls, func(kind, info string) {
+		if kind == "call" {
+			toolCalls = append(toolCalls, info)
+		}
+	})
+	if len(toolCalls) != 2 || toolCalls[0] != "bash" || toolCalls[1] != "read_file" {
+		t.Fatalf("onTool call titles must stay exact for ACP golden compatibility: %v", toolCalls)
+	}
+	if len(details) != 2 || details[0] != "bash:echo hi ; echo bye" || details[1] != "read_file:README.md" {
+		t.Fatalf("unexpected tool details emitted: %v", details)
 	}
 }

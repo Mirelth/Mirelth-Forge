@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
@@ -103,14 +104,14 @@ func TestRenderToolDiffReviewView(t *testing.T) {
 	m.AppendToolResult(body)
 
 	wide, _, _ := Render(m, statusTestMeta())
-	if !strings.Contains(wide, "48;2;22;46;28m+new line") {
-		t.Fatalf("wide diff view must tint added lines:\n%q", wide)
+	if !strings.Contains(wide, "48;2;22;46;28m") || !strings.Contains(wide, "48;2;52;24;26m") {
+		t.Fatalf("wide diff view must tint added/removed lines:\n%q", wide)
 	}
-	if !strings.Contains(wide, "48;2;52;24;26m-old line") {
-		t.Fatalf("wide diff view must tint removed lines:\n%q", wide)
+	if !strings.Contains(wide, "48;2;38;105;52mnew") || !strings.Contains(wide, "48;2;125;38;42mold") {
+		t.Fatalf("wide diff view must highlight inline changed spans:\n%q", wide)
 	}
-	if plain := StripANSI(wide); !strings.Contains(plain, "+1") || !strings.Contains(plain, "−1") {
-		t.Fatalf("diff header must summarize +/- stats:\n%s", plain)
+	if plain := StripANSI(wide); !strings.Contains(plain, "  1 ") || !strings.Contains(plain, "+1") || !strings.Contains(plain, "−1") {
+		t.Fatalf("diff view must show line numbers and +/- stats:\n%s", plain)
 	}
 
 	m.Width = 48
@@ -213,5 +214,113 @@ func TestStatusBarDropsHintSegmentsCleanly(t *testing.T) {
 	gotNote := StripANSI(joinLeftRight(note, right, tightW))
 	if !strings.Contains(gotNote, "…") {
 		t.Fatalf("expected ellipsis on overflowing single-segment note, got %q", gotNote)
+	}
+}
+
+func TestRenderLiveStatusTimerPhaseAndTodos(t *testing.T) {
+	m := NewModel(120, 24)
+	m.Streaming = true
+	m.BeginTurn(100, 20, 0.01)
+	m.TurnStartedAt = m.TurnStartedAt.Add(-65 * time.Second)
+	m.AppendToolCall("bash")
+	m.ActiveToolStartedAt = m.ActiveToolStartedAt.Add(-2 * time.Second)
+	m.Todos = []tools.TodoItem{
+		{Content: "step 1", Status: "done"},
+		{Content: "step 2", Status: "in_progress"},
+	}
+
+	frame, _, _ := Render(m, statusTestMeta())
+	plain := StripANSI(frame)
+	if !strings.Contains(plain, "1分 05秒") || !strings.Contains(plain, "执行 bash") || !strings.Contains(plain, "1/2 任务") {
+		t.Fatalf("expected live timer, active tool, and todo count in status bar:\n%s", plain)
+	}
+
+	// Narrow width still keeps every line within bounds.
+	m.Width = 36
+	narrowFrame, _, _ := Render(m, statusTestMeta())
+	for i, line := range strings.Split(narrowFrame, "\r\n") {
+		if w := DisplayWidth(StripANSI(line)); w > 36 {
+			t.Fatalf("narrow live frame line %d exceeds width 36 (w=%d): %q", i, w, StripANSI(line))
+		}
+	}
+}
+
+func TestRenderTurnStatsFooterToolDurationAndTraceCollapse(t *testing.T) {
+	m := NewModel(110, 40)
+	m.BeginTurn(0, 0, 0)
+	m.AppendToolCall("edit_file")
+	m.Entries[len(m.Entries)-1].StartedAt = time.Now().Add(-1500 * time.Millisecond)
+	m.AppendToolResult("--- a/x.go\n+++ b/x.go\n@@ -1,2 +1,2 @@\n-old\n+new\n")
+	m.AppendEntry(RoleThought, "", "line one\nline two")
+	m.Entries[len(m.Entries)-1].TurnID = m.CurrentTurnID
+	stats := &TurnStats{
+		Duration:     25 * time.Second,
+		InputTokens:  8000,
+		OutputTokens: 1300,
+		CostUSD:      0.005,
+		ToolCalls:    1,
+		LinesAdded:   1,
+		LinesRemoved: 1,
+		ThoughtLines: 2,
+	}
+	m.FinishTurnTrace(m.CurrentTurnID, stats)
+	m.AppendEntry(RoleAssistant, "", "Done updating x.go.")
+	m.Entries[len(m.Entries)-1].TurnID = m.CurrentTurnID
+	m.Entries[len(m.Entries)-1].Stats = stats
+
+	expanded := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(expanded, "25.0s") || !strings.Contains(expanded, "9.3K tok") || !strings.Contains(expanded, "<$0.01") {
+		t.Fatalf("assistant stats footer missing expected metrics:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "⚙ edit_file · 1.5s") {
+		t.Fatalf("tool header missing duration:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "▾ 处理用时 25.0s") || !strings.Contains(expanded, "Alt+E 收起轨迹") {
+		t.Fatalf("expanded turn summary header missing:\n%s", expanded)
+	}
+
+	// Start a second active turn to ensure collapsing hides only completed turns.
+	m.Streaming = true
+	m.BeginTurn(8000, 1300, 0.005)
+	m.AppendToolCall("read_file")
+	m.AppendToolLine("active line")
+
+	m.ToggleTraces()
+	collapsed := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(collapsed, "▸ 处理用时 25.0s") || !strings.Contains(collapsed, "Alt+E 展开轨迹") {
+		t.Fatalf("collapsed turn summary header missing:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "⚙ edit_file") || strings.Contains(collapsed, "思考过程") {
+		t.Fatalf("completed turn traces must be hidden when collapsed:\n%s", collapsed)
+	}
+	if !strings.Contains(collapsed, "⚙ read_file") || !strings.Contains(collapsed, "Done updating x.go.") {
+		t.Fatalf("active turn tool and completed assistant reply must remain visible:\n%s", collapsed)
+	}
+}
+
+func TestRenderLiveSummaryNestedSubtaskAndBashCard(t *testing.T) {
+	m := NewModel(100, 36)
+	m.Streaming = true
+	m.BeginTurn(0, 0, 0)
+	m.TurnStartedAt = time.Now().Add(-15 * time.Second)
+	m.AppendToolCall("read_file")
+	m.SetActiveToolDetail("read_file", "internal/tui/render.go")
+	m.AppendToolResult("package tui\n")
+	m.AppendToolCall("edit_file")
+	m.SetActiveToolDetail("edit_file", "internal/tui/render.go")
+	m.AppendToolResult("--- a/render.go\n+++ b/render.go\n@@ -1,2 +1,2 @@\n-old\n+new\n")
+	m.AppendToolCall("bash")
+	m.SetActiveToolDetail("bash", "go test ./internal/tui")
+	m.AppendToolLine("ok github.com/Mirelth/Mirelth-Forge/internal/tui")
+
+	frame := StripANSI(func() string { f, _, _ := Render(m, statusTestMeta()); return f }())
+	if !strings.Contains(frame, "处理中 ") || !strings.Contains(frame, "读 1") || !strings.Contains(frame, "改 1") || !strings.Contains(frame, "命令 1") {
+		t.Fatalf("live running summary header missing expected category counts:\n%s", frame)
+	}
+	if !strings.Contains(frame, "╭─ ⚙ bash") || !strings.Contains(frame, "$ go test ./internal/tui") || !strings.Contains(frame, "[复制]") {
+		t.Fatalf("bash card missing rounded frame, highlighted command, or copy button:\n%s", frame)
+	}
+	if !strings.Contains(frame, "└ ● bash: go test ./internal/tui") {
+		t.Fatalf("nested active tool subtask bar missing:\n%s", frame)
 	}
 }

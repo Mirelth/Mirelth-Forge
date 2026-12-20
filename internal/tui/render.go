@@ -27,20 +27,28 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		h = 12
 	}
 
-	// 1. Bottom fixed area (optional modal/popup + optional live team panel + images + prompt + status bar)
+	m.HitRegions = m.HitRegions[:0]
+	// 1. Bottom fixed area (optional modal/popup + optional live team panel + images + subtask + prompt + status bar)
 	var bottomLines []string
+	var pickerRows []pickerItemRow
+	pickerBase := -1
+	todoRowOffset := -1
 	if m.Modal != nil {
 		bottomLines = append(bottomLines, renderApprovalBox(m, w, max(6, h/2))...)
 	} else if m.Setup != nil {
 		bottomLines = append(bottomLines, renderSetupModal(m.Setup, w)...)
 	} else if m.Picker != nil {
-		bottomLines = append(bottomLines, renderPickerModal(m.Picker, w)...)
+		pickerBase = len(bottomLines)
+		var pLines []string
+		pLines, pickerRows = renderPickerModalAnnotated(m.Picker, w)
+		bottomLines = append(bottomLines, pLines...)
 	} else if m.CompOpen && len(m.CompItems) > 0 {
 		bottomLines = append(bottomLines, renderCompletionPopup(m, w)...)
 	} else if m.Team != nil && len(m.Team.Workers) > 0 && (m.Team.Status == team.StatusRunning || m.ShowTeamPanel) {
 		bottomLines = append(bottomLines, renderTeamPanel(*m.Team, m.SpinnerIdx, w)...)
 	}
 	if len(m.Todos) > 0 {
+		todoRowOffset = len(bottomLines)
 		bottomLines = append(bottomLines, renderTodoBar(m.Todos, w))
 	}
 	if len(m.QueuedPrompts) > 0 {
@@ -55,6 +63,12 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		}
 		imgLine := fmt.Sprintf(i18n.T(" \x1b[35m🖼 待发送图片 (%d):\x1b[0m %s"), len(names), strings.Join(names, ", "))
 		bottomLines = append(bottomLines, TruncateVisual(imgLine, w))
+	}
+	if m.Streaming {
+		sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
+		if sub := RenderNestedSubtaskBar(m, sp, w); sub != "" {
+			bottomLines = append(bottomLines, sub)
+		}
 	}
 
 	rule := "\x1b[38;2;68;74;86m" + strings.Repeat("─", w) + "\x1b[0m"
@@ -123,7 +137,7 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	}
 	if m.Streaming {
 		sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
-		leftStatus = fmt.Sprintf(i18n.T(" \x1b[38;2;92;156;255m%s\x1b[0m \x1b[38;2;190;198;212mSynth 推理/工具执行中...\x1b[0m \x1b[90m(直接输入回车可实时纠偏 · Esc 中止)\x1b[0m"), sp)
+		leftStatus = RenderLiveStatusLeft(m, sp)
 	} else if m.Setup != nil {
 		leftStatus = i18n.T(" \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m")
 	}
@@ -192,8 +206,33 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	}
 	start := max(0, end-bodyHeight)
 	visible := make([]string, 0, bodyHeight)
-	for _, l := range bodyLines[start:end] {
-		visible = append(visible, " "+TruncateVisual(l, w-1))
+	for rIdx, l := range bodyLines[start:end] {
+		visible = append(visible, " "+TruncateVisual(l.Text, w-1))
+		row := rIdx + 1
+		for _, hs := range l.Hotspots {
+			cs, ce := hs.ColStart, hs.ColEnd
+			if cs > 0 {
+				cs++
+				ce++
+				if cs > w {
+					continue
+				}
+				if ce > w {
+					ce = w
+				}
+			}
+			m.HitRegions = append(m.HitRegions, HitRegion{
+				Row:      row,
+				ColStart: cs,
+				ColEnd:   ce,
+				Kind:     hs.Kind,
+				EntryIdx: hs.EntryIdx,
+				TurnID:   hs.TurnID,
+				ItemIdx:  hs.ItemIdx,
+				Text:     hs.Text,
+				Label:    hs.Label,
+			})
+		}
 	}
 	if m.ScrollOffset > 0 && len(visible) > 0 {
 		ind := fmt.Sprintf(i18n.T("\x1b[43;30m ↓ 还有 %d 行（End / PgDn 回到最新） \x1b[0m"), m.ScrollOffset)
@@ -201,6 +240,23 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	}
 	for len(visible) < bodyHeight {
 		visible = append(visible, "")
+	}
+
+	bottomStartRow := len(visible) + 1
+	if pickerBase >= 0 {
+		for _, pr := range pickerRows {
+			m.HitRegions = append(m.HitRegions, HitRegion{
+				Row:     bottomStartRow + pickerBase + pr.rowOffset,
+				Kind:    HitPickerItem,
+				ItemIdx: pr.itemIdx,
+			})
+		}
+	}
+	if todoRowOffset >= 0 {
+		m.HitRegions = append(m.HitRegions, HitRegion{
+			Row:  bottomStartRow + todoRowOffset,
+			Kind: HitToggleTodoPanel,
+		})
 	}
 
 	// 3. Assemble full frame
@@ -279,107 +335,192 @@ func joinLeftRight(left, right string, width int) string {
 	return left + strings.Repeat(" ", width-lw-rw) + right
 }
 
-func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []string {
-	var lines []string
+func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) []transcriptLine {
+	var lines []transcriptLine
+	addText := func(s string) {
+		lines = append(lines, transcriptLine{Text: s})
+	}
 
 	// Top hero banner (TrueColor pixel logo + metadata, animated on startup)
-	lines = append(lines, "")
-	lines = append(lines, renderHeroBanner(meta, contentW, m.IntroFrame, m.IntroActive)...)
-	lines = append(lines, "")
+	addText("")
+	lines = append(lines, plainLines(renderHeroBanner(meta, contentW, m.IntroFrame, m.IntroActive))...)
+	addText("")
 
 	// Optional agy-style left-accented announcement / onboarding tip card
 	if m.Banner != nil && !m.IntroActive {
 		accent := "\x1b[38;2;255;140;46m┃\x1b[0m "
-		lines = append(lines, accent+"\x1b[1;37m"+m.Banner.Title+"\x1b[0m")
+		addText(accent + "\x1b[1;37m" + m.Banner.Title + "\x1b[0m")
 		for _, bl := range WrapText(m.Banner.Body, max(20, contentW-4)) {
-			lines = append(lines, accent+"\x1b[38;2;205;212;224m"+bl+"\x1b[0m")
+			addText(accent + "\x1b[38;2;205;212;224m" + bl + "\x1b[0m")
 		}
 		if m.Banner.Hint != "" {
-			lines = append(lines, accent+"\x1b[90m"+m.Banner.Hint+"\x1b[0m")
+			addText(accent + "\x1b[90m" + m.Banner.Hint + "\x1b[0m")
 		}
-		lines = append(lines, "")
+		addText("")
+	}
+
+	sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
+	liveSummaryPlaced := false
+	emitLiveSummary := func() {
+		if liveSummaryPlaced || !m.Streaming {
+			return
+		}
+		if sum := RenderLiveTurnSummaryLine(m, sp, contentW); sum != "" {
+			addText(sum)
+			liveSummaryPlaced = true
+		}
 	}
 
 	for idx := range m.Entries {
 		e := &m.Entries[idx]
-		if e.cachedLines != nil && e.cachedW == contentW && e.cachedThoughts == m.ShowThoughts && e.cachedToolOut == m.ShowToolOutput {
-			lines = append(lines, e.cachedLines...)
+		isActiveTurnEntry := m.Streaming && e.TurnID > 0 && e.TurnID == m.CurrentTurnID
+		turnCollapsed := m.IsTurnTraceCollapsed(e.TurnID)
+		if turnCollapsed && (e.Role == RoleTool || e.Role == RoleThought) && e.TurnID > 0 && !isActiveTurnEntry {
 			continue
 		}
-		var entryLines []string
+		if isActiveTurnEntry && (e.Role == RoleTool || e.Role == RoleThought) {
+			emitLiveSummary()
+		}
+		thoughtExp := m.IsThoughtExpanded(e)
+		toolExp := m.IsToolExpanded(e)
+		isLiveTool := e.Role == RoleTool && e.Live
+		if !isLiveTool && e.cachedTLines != nil && e.cachedW == contentW &&
+			e.cachedThoughts == m.ShowThoughts && e.cachedToolOut == m.ShowToolOutput &&
+			e.cachedTraces == m.CollapseTraces && e.cachedTurnCollapsed == turnCollapsed &&
+			e.cachedThoughtExp == thoughtExp && e.cachedToolExp == toolExp {
+			lines = append(lines, e.cachedTLines...)
+			continue
+		}
+		var entryLines []transcriptLine
 		switch e.Role {
+		case RoleTurnSummary:
+			if line := RenderTurnSummaryLine(e.Stats, turnCollapsed, contentW); line != "" {
+				entryLines = append(entryLines, transcriptLine{
+					Text: line,
+					Hotspots: []lineHotspot{{
+						Kind:   HitToggleTurnTrace,
+						TurnID: e.TurnID,
+					}},
+				})
+			}
 		case RoleUser:
-			entryLines = append(entryLines, "")
+			entryLines = append(entryLines, transcriptLine{Text: ""})
 			for i, l := range WrapText(e.Body, max(10, contentW-4)) {
 				if i == 0 {
-					entryLines = append(entryLines, "\x1b[1;38;2;92;156;255m> \x1b[0m\x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
+					entryLines = append(entryLines, transcriptLine{Text: "\x1b[1;38;2;92;156;255m> \x1b[0m\x1b[1;38;2;120;175;255m" + l + "\x1b[0m"})
 				} else {
-					entryLines = append(entryLines, "  \x1b[1;38;2;120;175;255m"+l+"\x1b[0m")
+					entryLines = append(entryLines, transcriptLine{Text: "  \x1b[1;38;2;120;175;255m" + l + "\x1b[0m"})
 				}
 			}
 		case RoleThought:
 			if strings.TrimSpace(e.Body) == "" {
-				e.cachedLines = nil
+				e.cachedTLines = nil
 				continue
 			}
 			rawLines := strings.Split(strings.TrimRight(e.Body, "\n"), "\n")
-			if !m.ShowThoughts {
-				entryLines = append(entryLines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 思考过程（%d 行，按 Ctrl+T 展开）\x1b[0m"), len(rawLines)))
+			if !thoughtExp {
+				entryLines = append(entryLines, transcriptLine{
+					Text: fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 思考过程（%d 行，点击或按 Ctrl+T 展开）\x1b[0m"), len(rawLines)),
+					Hotspots: []lineHotspot{{
+						Kind:     HitToggleThought,
+						EntryIdx: idx,
+					}},
+				})
 			} else {
-				entryLines = append(entryLines, i18n.T("\x1b[90m  └ ▾ 思考过程：\x1b[0m"))
+				hdr := i18n.T("\x1b[90m  └ ▾ 思考过程：\x1b[0m")
+				hs := []lineHotspot{{Kind: HitToggleThought, EntryIdx: idx}}
+				if contentW >= 28 {
+					btn := i18n.T("[复制]")
+					btnW := DisplayWidth(btn)
+					gap := "  "
+					cs := DisplayWidth(StripANSI(hdr)) + len(gap) + 1
+					ce := cs + btnW - 1
+					if ce <= contentW {
+						hdr += gap + "\x1b[38;2;120;175;255m" + btn + "\x1b[0m"
+						hs = append(hs, lineHotspot{
+							ColStart: cs,
+							ColEnd:   ce,
+							Kind:     HitCopyText,
+							Text:     e.Body,
+							Label:    i18n.T("思考过程"),
+						})
+					}
+				}
+				entryLines = append(entryLines, transcriptLine{Text: TruncateVisual(hdr, contentW), Hotspots: hs})
 				for _, l := range WrapText(e.Body, max(10, contentW-6)) {
-					entryLines = append(entryLines, "\x1b[90m    │ "+l+"\x1b[0m")
+					entryLines = append(entryLines, transcriptLine{Text: "\x1b[90m    │ " + l + "\x1b[0m"})
 				}
 			}
 		case RoleTool:
-			entryLines = append(entryLines, renderToolEntry(*e, contentW, m.ShowToolOutput)...)
+			entryLines = append(entryLines, renderToolEntryAnnotated(idx, *e, contentW, toolExp)...)
 		case RoleAssistant:
-			entryLines = append(entryLines, RenderMarkdown(e.Body, contentW)...)
+			entryLines = append(entryLines, RenderMarkdownAnnotated(e.Body, contentW)...)
+			if footer, ok := RenderTurnStatsFooterAnnotated(e.Stats, e.Body, contentW); ok {
+				entryLines = append(entryLines, footer)
+			}
 		case RoleNotice, RoleSystem:
 			for i, l := range WrapText(e.Body, max(16, contentW-4)) {
 				prefix := "  "
 				if i == 0 {
 					prefix = "\x1b[90m  └ \x1b[0m"
 				}
-				entryLines = append(entryLines, prefix+"\x1b[38;2;165;173;188m"+l+"\x1b[0m")
+				entryLines = append(entryLines, transcriptLine{Text: prefix + "\x1b[38;2;165;173;188m" + l + "\x1b[0m"})
 			}
 		case RoleError:
 			for _, l := range WrapText("\x1b[31m  ✗ "+e.Body+"\x1b[0m", contentW) {
-				entryLines = append(entryLines, l)
+				entryLines = append(entryLines, transcriptLine{Text: l})
 			}
 		}
-		e.cachedLines = entryLines
+		e.cachedTLines = entryLines
 		e.cachedW = contentW
 		e.cachedThoughts = m.ShowThoughts
 		e.cachedToolOut = m.ShowToolOutput
+		e.cachedTraces = m.CollapseTraces
+		e.cachedTurnCollapsed = turnCollapsed
+		e.cachedThoughtExp = thoughtExp
+		e.cachedToolExp = toolExp
 		lines = append(lines, entryLines...)
 	}
 
 	if m.Streaming {
 		if m.StreamThought != "" {
+			emitLiveSummary()
 			tLines := strings.Split(strings.TrimRight(m.StreamThought, "\n"), "\n")
 			if !m.ShowThoughts {
-				lines = append(lines, fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m"), len(tLines)))
+				addText(fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m"), len(tLines)))
 			} else {
 				for _, l := range WrapText(m.StreamThought, max(10, contentW-6)) {
-					lines = append(lines, "\x1b[90m    │ "+l+"\x1b[0m")
+					addText("\x1b[90m    │ " + l + "\x1b[0m")
 				}
 			}
 		}
 		if m.StreamAnswer != "" {
-			lines = append(lines, RenderMarkdown(m.StreamAnswer, contentW)...)
+			lines = append(lines, RenderMarkdownAnnotated(m.StreamAnswer, contentW)...)
 		} else {
-			sp := spinnerFrames[m.SpinnerIdx%len(spinnerFrames)]
-			lines = append(lines, fmt.Sprintf(i18n.T("\x1b[38;2;92;156;255m  %s\x1b[0m \x1b[90m等待模型响应...\x1b[0m"), sp))
+			addText(" " + RenderLiveStatusLeft(m, sp))
 		}
 	}
 	return lines
 }
 
-// renderToolEntry renders one tool call with its output. Long bodies are folded
-// to a one-line summary plus head/tail context until Ctrl+O expands them;
-// unified-diff bodies use the colored review view.
-func renderToolEntry(e Entry, contentW int, expanded bool) []string {
+func isBashTool(title string) bool {
+	low := strings.ToLower(strings.TrimSpace(title))
+	return low == "bash" || low == "shell" || low == "run_command" || strings.HasPrefix(low, "! ")
+}
+
+func toolCommandText(e Entry) string {
+	if c := strings.TrimSpace(e.Command); c != "" {
+		return c
+	}
+	if strings.HasPrefix(strings.TrimSpace(e.Title), "! ") {
+		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(e.Title), "! "))
+	}
+	return ""
+}
+
+// renderToolEntryAnnotated renders one tool call with optional rounded Bash
+// command card, per-call duration, diff/line summary, and click-to-fold hotspots.
+func renderToolEntryAnnotated(entryIdx int, e Entry, contentW int, expanded bool) []transcriptLine {
 	title := strings.TrimSpace(e.Title)
 	if title == "" {
 		title = i18n.T("工具")
@@ -387,44 +528,136 @@ func renderToolEntry(e Entry, contentW int, expanded bool) []string {
 	raw := splitOutputLines(e.Body)
 	lineCount := len(raw)
 	foldable := lineCount > toolFoldThreshold
+	isDiff := LooksLikeDiff(e.Body)
 
-	header := "\x1b[38;2;64;214;178m  ⚙ " + title + "\x1b[0m"
+	metaTail := ""
+	if !e.Live && e.Duration > 0 {
+		metaTail += fmt.Sprintf(" \x1b[90m· %s\x1b[0m", FormatDuration(e.Duration))
+	}
 	if summary := ToolOutputSummary(e.Body); summary != "" {
-		header += " \x1b[90m· " + summary + "\x1b[0m"
+		metaTail += " \x1b[90m· " + summary + "\x1b[0m"
 	}
 	if e.Live {
-		header += fmt.Sprintf(i18n.T(" \x1b[38;2;255;162;54m⟳ 实时输出 %d 行\x1b[0m"), lineCount)
+		liveLabel := fmt.Sprintf(i18n.T(" \x1b[38;2;255;162;54m⟳ 实时输出 %d 行\x1b[0m"), lineCount)
+		if !e.StartedAt.IsZero() {
+			if td := time.Since(e.StartedAt); td >= time.Second {
+				liveLabel += fmt.Sprintf(" \x1b[38;2;255;180;70m(%s)\x1b[0m", FormatDuration(td))
+			}
+		}
+		metaTail += liveLabel
 	} else {
 		if e.Incomplete {
-			header += i18n.T(" \x1b[90m· 无结果（已中止）\x1b[0m")
+			metaTail += i18n.T(" \x1b[90m· 无结果（已中止）\x1b[0m")
 		}
 		switch {
 		case foldable && !expanded:
-			header += i18n.T(" \x1b[90m· 已折叠\x1b[0m \x1b[38;2;255;180;70mCtrl+O 展开\x1b[0m")
+			metaTail += i18n.T(" \x1b[90m· 已折叠\x1b[0m \x1b[38;2;255;180;70mCtrl+O 展开\x1b[0m")
 		case foldable && expanded:
-			header += i18n.T(" \x1b[90m· 已展开 Ctrl+O 收起\x1b[0m")
+			metaTail += i18n.T(" \x1b[90m· 已展开 Ctrl+O 收起\x1b[0m")
 		}
 	}
-	out := []string{TruncateVisual(header, contentW)}
+
+	foldMarker := func(s string) []lineHotspot {
+		if !foldable {
+			return nil
+		}
+		plain := StripANSI(s)
+		if strings.Contains(plain, "⋯ ") && strings.Contains(plain, "Ctrl+O") {
+			return []lineHotspot{{Kind: HitToggleTool, EntryIdx: entryIdx}}
+		}
+		return nil
+	}
+
+	if isBashTool(title) {
+		if cmd := toolCommandText(e); cmd != "" && contentW >= 40 {
+			copyPayload := "$ " + cmd
+			if e.Body != "" {
+				copyPayload += "\n" + e.Body
+			}
+			leftHeader := "  \x1b[38;2;64;214;178m╭─ ⚙ " + title + "\x1b[0m" + metaTail
+			leftW := DisplayWidth(StripANSI(leftHeader))
+			btn := i18n.T("[复制]")
+			btnW := DisplayWidth(btn)
+			var hdrHS []lineHotspot
+			if foldable {
+				hdrHS = append(hdrHS, lineHotspot{Kind: HitToggleTool, EntryIdx: entryIdx})
+			}
+			var topText string
+			if leftW+btnW+4 <= contentW {
+				dashCount := max(1, contentW-leftW-btnW-3)
+				colStart := leftW + dashCount + 3
+				colEnd := colStart + btnW - 1
+				topText = leftHeader + " \x1b[90m" + strings.Repeat("─", dashCount) + " \x1b[38;2;120;175;255m" + btn + "\x1b[0m"
+				hdrHS = append(hdrHS, lineHotspot{
+					ColStart: colStart,
+					ColEnd:   colEnd,
+					Kind:     HitCopyText,
+					Text:     copyPayload,
+					Label:    title,
+				})
+			} else {
+				topText = TruncateVisual(leftHeader, contentW)
+			}
+			out := []transcriptLine{{Text: topText, Hotspots: hdrHS}}
+			cmdStyled := HighlightCodeLine(cmd, "sh")
+			cmdWrap := WrapText(cmdStyled, max(10, contentW-6))
+			for ci, cl := range cmdWrap {
+				pfx := "  \x1b[90m│ \x1b[0m\x1b[38;2;64;214;178m$\x1b[0m "
+				if ci > 0 {
+					pfx = "  \x1b[90m│   \x1b[0m"
+				}
+				out = append(out, transcriptLine{Text: pfx + cl})
+			}
+			if lineCount > 0 {
+				gutter := "  \x1b[90m│ \x1b[0m"
+				bodyW := max(8, contentW-4)
+				var bodyLines []string
+				if isDiff {
+					bodyLines = RenderDiffView(e.Body, bodyW, expanded)
+				} else {
+					styled := make([]string, len(raw))
+					for i, l := range raw {
+						styled[i] = "\x1b[38;2;150;158;172m" + l + "\x1b[0m"
+					}
+					bodyLines = foldStyledLines(styled, bodyW, expanded)
+				}
+				for _, l := range bodyLines {
+					out = append(out, transcriptLine{Text: gutter + l, Hotspots: foldMarker(l)})
+				}
+			}
+			out = append(out, transcriptLine{Text: "  \x1b[90m╰" + strings.Repeat("─", max(4, contentW-3)) + "\x1b[0m"})
+			return out
+		}
+	}
+
+	header := "\x1b[38;2;64;214;178m  ⚙ " + title + "\x1b[0m"
+	if !isBashTool(title) && strings.TrimSpace(e.Command) != "" {
+		header += " \x1b[90m· " + strings.TrimSpace(e.Command) + "\x1b[0m"
+	}
+	header += metaTail
+	var hdrHS []lineHotspot
+	if foldable {
+		hdrHS = append(hdrHS, lineHotspot{Kind: HitToggleTool, EntryIdx: entryIdx})
+	}
+	out := []transcriptLine{{Text: TruncateVisual(header, contentW), Hotspots: hdrHS}}
 	if lineCount == 0 {
 		return out
 	}
 
-	isDiff := LooksLikeDiff(e.Body)
 	gutter := "\x1b[90m  │ \x1b[0m"
 	bodyW := max(8, contentW-4)
+	var bodyLines []string
 	if isDiff {
-		for _, l := range RenderDiffView(e.Body, bodyW, expanded) {
-			out = append(out, gutter+l)
+		bodyLines = RenderDiffView(e.Body, bodyW, expanded)
+	} else {
+		styled := make([]string, len(raw))
+		for i, l := range raw {
+			styled[i] = "\x1b[38;2;150;158;172m" + l + "\x1b[0m"
 		}
-		return out
+		bodyLines = foldStyledLines(styled, bodyW, expanded)
 	}
-	styled := make([]string, len(raw))
-	for i, l := range raw {
-		styled[i] = "\x1b[38;2;150;158;172m" + l + "\x1b[0m"
-	}
-	for _, l := range foldStyledLines(styled, bodyW, expanded) {
-		out = append(out, gutter+l)
+	for _, l := range bodyLines {
+		out = append(out, transcriptLine{Text: gutter + l, Hotspots: foldMarker(l)})
 	}
 	return out
 }
@@ -451,12 +684,23 @@ func renderTodoBar(items []tools.TodoItem, w int) string {
 			}
 		}
 	}
-	line := fmt.Sprintf(i18n.T(" \x1b[38;2;64;214;178m☑ [%d/%d]\x1b[0m \x1b[38;2;205;212;224m%s\x1b[0m \x1b[90m(/todo 查看全部)\x1b[0m"), done, len(items), activeText)
+	line := fmt.Sprintf(i18n.T(" \x1b[38;2;64;214;178m☑ [%d/%d]\x1b[0m \x1b[38;2;205;212;224m%s\x1b[0m \x1b[90m(Alt+T 面板 · /todo)\x1b[0m"), done, len(items), activeText)
 	return TruncateVisual(line, w)
 }
 
+type pickerItemRow struct {
+	rowOffset int
+	itemIdx   int
+}
+
 func renderPickerModal(p *PickerState, w int) []string {
+	lines, _ := renderPickerModalAnnotated(p, w)
+	return lines
+}
+
+func renderPickerModalAnnotated(p *PickerState, w int) ([]string, []pickerItemRow) {
 	var out []string
+	var itemRows []pickerItemRow
 	header := fmt.Sprintf("\x1b[38;2;92;156;255;1m┌─ %s \x1b[0m\x1b[90m(%s)\x1b[0m", p.Title, p.Hint)
 	out = append(out, TruncateVisual(header, w))
 	if len(p.Body) > 0 {
@@ -487,6 +731,7 @@ func renderPickerModal(p *PickerState, w int) []string {
 			styleStart, styleEnd = "\x1b[1;38;2;92;156;255m", "\x1b[0m"
 		}
 		line := fmt.Sprintf("\x1b[90m│ \x1b[0m%s%s%s%s \x1b[90m%s\x1b[0m", marker, styleStart, it.Label, styleEnd, it.Detail)
+		itemRows = append(itemRows, pickerItemRow{rowOffset: len(out), itemIdx: i})
 		out = append(out, TruncateVisual(line, w))
 	}
 	if len(p.Items) == 0 {
@@ -497,7 +742,7 @@ func renderPickerModal(p *PickerState, w int) []string {
 	} else {
 		out = append(out, i18n.T("\x1b[90m└─ ↑/↓ 选择 · Enter 确认 · Esc 关闭\x1b[0m"))
 	}
-	return out
+	return out, itemRows
 }
 
 func renderCompletionPopup(m *Model, w int) []string {

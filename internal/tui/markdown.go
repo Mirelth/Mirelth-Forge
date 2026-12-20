@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 )
 
 var (
@@ -14,15 +16,25 @@ var (
 // RenderMarkdown converts assistant Markdown into ANSI-colored, width-wrapped lines,
 // supporting multi-language syntax highlighting and Unicode-bordered Markdown tables.
 func RenderMarkdown(md string, width int) []string {
+	return extractTexts(RenderMarkdownAnnotated(md, width))
+}
+
+// RenderMarkdownAnnotated converts assistant Markdown into styled lines with
+// interactive hotspot metadata (e.g. clickable [复制] buttons on code blocks).
+func RenderMarkdownAnnotated(md string, width int) []transcriptLine {
 	if width < 20 {
 		width = 20
 	}
 	md = strings.ReplaceAll(md, "\r\n", "\n")
 	rawLines := strings.Split(md, "\n")
 
-	var rendered []string
+	var rendered []transcriptLine
 	inCode := false
 	codeLang := ""
+
+	addPlain := func(s string) {
+		rendered = append(rendered, transcriptLine{Text: s})
+	}
 
 	for idx := 0; idx < len(rawLines); idx++ {
 		line := rawLines[idx]
@@ -35,13 +47,44 @@ func RenderMarkdown(md string, width int) []string {
 				if codeLang != "" {
 					label = codeLang
 				}
-				border := fmt.Sprintf("\x1b[90m┌─ \x1b[36m%s\x1b[90m %s\x1b[0m",
-					label, strings.Repeat("─", max(4, width-len(label)-6)))
-				rendered = append(rendered, TruncateVisual(border, width))
+				var codeLines []string
+				for j := idx + 1; j < len(rawLines); j++ {
+					if strings.HasPrefix(strings.TrimSpace(rawLines[j]), "```") {
+						break
+					}
+					codeLines = append(codeLines, rawLines[j])
+				}
+				codeText := strings.Join(codeLines, "\n")
+				leftPart := fmt.Sprintf("\x1b[90m┌─ \x1b[36m%s\x1b[90m ", label)
+				leftW := DisplayWidth(StripANSI(leftPart))
+				copyBtn := i18n.T("[复制]")
+				btnW := DisplayWidth(copyBtn)
+				const suffixW = 2 // " ─"
+				if width >= 26 && strings.TrimSpace(codeText) != "" && leftW+4+btnW+suffixW <= width {
+					dashCount := max(2, width-leftW-btnW-1-suffixW)
+					prefixPlain := StripANSI(leftPart) + strings.Repeat("─", dashCount) + " "
+					colStart := DisplayWidth(prefixPlain) + 1
+					colEnd := colStart + btnW - 1
+					border := leftPart + strings.Repeat("─", dashCount) + " \x1b[38;2;120;175;255m" + copyBtn + "\x1b[90m ─\x1b[0m"
+					rendered = append(rendered, transcriptLine{
+						Text: TruncateVisual(border, width),
+						Hotspots: []lineHotspot{{
+							ColStart: colStart,
+							ColEnd:   colEnd,
+							Kind:     HitCopyText,
+							Text:     codeText,
+							Label:    label,
+						}},
+					})
+				} else {
+					border := fmt.Sprintf("\x1b[90m┌─ \x1b[36m%s\x1b[90m %s\x1b[0m",
+						label, strings.Repeat("─", max(4, width-len(label)-6)))
+					addPlain(TruncateVisual(border, width))
+				}
 			} else {
 				inCode = false
 				codeLang = ""
-				rendered = append(rendered, TruncateVisual("\x1b[90m└"+strings.Repeat("─", max(6, width-2))+"\x1b[0m", width))
+				addPlain(TruncateVisual("\x1b[90m└"+strings.Repeat("─", max(6, width-2))+"\x1b[0m", width))
 			}
 			continue
 		}
@@ -49,7 +92,7 @@ func RenderMarkdown(md string, width int) []string {
 		if inCode {
 			styled := HighlightCodeLine(line, codeLang)
 			for _, wline := range WrapText(styled, max(10, width-2)) {
-				rendered = append(rendered, "\x1b[90m│ \x1b[0m"+wline)
+				addPlain("\x1b[90m│ \x1b[0m" + wline)
 			}
 			continue
 		}
@@ -63,7 +106,7 @@ func RenderMarkdown(md string, width int) []string {
 				tableRows = append(tableRows, parseTableCells(strings.TrimSpace(rawLines[j])))
 				j++
 			}
-			rendered = append(rendered, renderMarkdownTable(tableRows, width)...)
+			rendered = append(rendered, plainLines(renderMarkdownTable(tableRows, width))...)
 			idx = j - 1
 			continue
 		}
@@ -72,13 +115,13 @@ func RenderMarkdown(md string, width int) []string {
 		if strings.HasPrefix(trim, "### ") || strings.HasPrefix(trim, "## ") || strings.HasPrefix(trim, "# ") {
 			title := strings.TrimLeft(trim, "# ")
 			styled := "\x1b[1;36m" + styleInline(title) + "\x1b[0m"
-			rendered = append(rendered, WrapText(styled, width)...)
+			rendered = append(rendered, plainLines(WrapText(styled, width))...)
 			continue
 		}
 
 		// Horizontal rule
 		if trim == "---" || trim == "***" {
-			rendered = append(rendered, "\x1b[90m"+strings.Repeat("─", max(6, width-2))+"\x1b[0m")
+			addPlain("\x1b[90m" + strings.Repeat("─", max(6, width-2)) + "\x1b[0m")
 			continue
 		}
 
@@ -86,7 +129,7 @@ func RenderMarkdown(md string, width int) []string {
 		if strings.HasPrefix(trim, "> ") {
 			body := styleInline(strings.TrimPrefix(trim, "> "))
 			for _, wline := range WrapText("\x1b[90m│ \x1b[37m"+body+"\x1b[0m", width) {
-				rendered = append(rendered, wline)
+				addPlain(wline)
 			}
 			continue
 		}
@@ -96,20 +139,20 @@ func RenderMarkdown(md string, width int) []string {
 			indent := len(line) - len(strings.TrimLeft(line, " "))
 			prefix := strings.Repeat(" ", indent) + "\x1b[36m•\x1b[0m "
 			body := styleInline(trim[2:])
-			rendered = append(rendered, WrapText(prefix+body, width)...)
+			rendered = append(rendered, plainLines(WrapText(prefix+body, width))...)
 			continue
 		}
 
 		if trim == "" {
-			rendered = append(rendered, "")
+			addPlain("")
 			continue
 		}
 
-		rendered = append(rendered, WrapText(styleInline(line), width)...)
+		rendered = append(rendered, plainLines(WrapText(styleInline(line), width))...)
 	}
 
 	if inCode {
-		rendered = append(rendered, TruncateVisual("\x1b[90m└"+strings.Repeat("─", max(6, width-2))+"\x1b[0m", width))
+		addPlain(TruncateVisual("\x1b[90m└"+strings.Repeat("─", max(6, width-2))+"\x1b[0m", width))
 	}
 	return rendered
 }

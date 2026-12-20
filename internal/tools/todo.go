@@ -12,6 +12,7 @@ import (
 
 type TodoItem struct {
 	ID      string `json:"id,omitempty"`
+	Group   string `json:"group,omitempty"`
 	Content string `json:"content"`
 	Status  string `json:"status"` // pending | in_progress | done
 }
@@ -53,7 +54,7 @@ func (s *TodoStore) Set(items []TodoItem) {
 		if id == "" {
 			id = fmt.Sprintf("t%d", i+1)
 		}
-		norm = append(norm, TodoItem{ID: id, Content: content, Status: st})
+		norm = append(norm, TodoItem{ID: id, Group: strings.TrimSpace(it.Group), Content: content, Status: st})
 	}
 	s.mu.Lock()
 	s.items = norm
@@ -114,6 +115,7 @@ func newTodoWriteTool(guard *Guard) *simpleTool {
 						"type":"object",
 						"properties":{
 							"id":{"type":"string"},
+							"group":{"type":"string"},
 							"content":{"type":"string"},
 							"status":{"type":"string","enum":["pending","in_progress","done"]}
 						},

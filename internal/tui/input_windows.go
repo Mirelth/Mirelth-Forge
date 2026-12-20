@@ -17,7 +17,8 @@ const (
 	winEventKey   uint16 = 0x0001
 	winEventMouse uint16 = 0x0002
 
-	winMouseWheeled uint32 = 0x0004
+	winMouseWheeled    uint32 = 0x0004
+	winMouseLeftButton uint32 = 0x0001
 
 	winRightAltPressed  uint32 = 0x0001
 	winLeftAltPressed   uint32 = 0x0002
@@ -96,6 +97,7 @@ func startInputReader(ctx context.Context, inFD int, msgCh chan<- tuiMsg) {
 	}
 	records := make([]winInputRecord, 64)
 	var pendingHigh rune
+	var leftMouseDown bool
 	for {
 		var read uint32
 		r1, _, _ := procReadConsoleInputW.Call(
@@ -117,7 +119,18 @@ func startInputReader(ctx context.Context, inFD int, msgCh chan<- tuiMsg) {
 			case winEventKey:
 				evs = append(evs, decodeWindowsKeyEvent(parseWinKeyEvent(rec.Event), &pendingHigh)...)
 			case winEventMouse:
-				if ev, ok := decodeWindowsMouseEvent(parseWinMouseEvent(rec.Event)); ok {
+				me := parseWinMouseEvent(rec.Event)
+				if me.EventFlags == 0 && me.ButtonState&winMouseLeftButton == 0 {
+					leftMouseDown = false
+					continue
+				}
+				if ev, ok := decodeWindowsMouseEvent(me); ok {
+					if ev.Kind == KeyMouseLeftClick {
+						if leftMouseDown {
+							continue
+						}
+						leftMouseDown = true
+					}
 					evs = append(evs, ev)
 				}
 			}
@@ -166,15 +179,22 @@ func readFallbackStdin(ctx context.Context, msgCh chan<- tuiMsg) {
 }
 
 func decodeWindowsMouseEvent(ev winMouseEvent) (KeyEvent, bool) {
-	if ev.EventFlags&winMouseWheeled == 0 {
+	if ev.EventFlags&winMouseWheeled != 0 {
+		delta := int16(ev.ButtonState >> 16)
+		if delta > 0 {
+			return KeyEvent{Kind: KeyMouseWheelUp}, true
+		}
+		if delta < 0 {
+			return KeyEvent{Kind: KeyMouseWheelDown}, true
+		}
 		return KeyEvent{}, false
 	}
-	delta := int16(ev.ButtonState >> 16)
-	if delta > 0 {
-		return KeyEvent{Kind: KeyMouseWheelUp}, true
-	}
-	if delta < 0 {
-		return KeyEvent{Kind: KeyMouseWheelDown}, true
+	if ev.EventFlags == 0 && ev.ButtonState&winMouseLeftButton != 0 {
+		return KeyEvent{
+			Kind:   KeyMouseLeftClick,
+			MouseX: int(ev.PosX) + 1,
+			MouseY: int(ev.PosY) + 1,
+		}, true
 	}
 	return KeyEvent{}, false
 }
@@ -283,6 +303,8 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 			return emit(KeyEvent{Kind: KeyCtrlW})
 		case 'X':
 			return emit(KeyEvent{Kind: KeyCtrlX})
+		case 'Y':
+			return emit(KeyEvent{Kind: KeyCtrlY})
 		}
 		if ev.UnicodeChar < 0x20 {
 			return nil
@@ -293,10 +315,14 @@ func decodeWindowsKeyEvent(ev winKeyEvent, pendingHigh *rune) []KeyEvent {
 		switch {
 		case ev.VirtualKeyCode == 'A' || ev.UnicodeChar == 'a' || ev.UnicodeChar == 'A':
 			return emit(KeyEvent{Kind: KeyAltA})
+		case ev.VirtualKeyCode == 'E' || ev.UnicodeChar == 'e' || ev.UnicodeChar == 'E':
+			return emit(KeyEvent{Kind: KeyAltE})
 		case ev.VirtualKeyCode == 'M' || ev.UnicodeChar == 'm' || ev.UnicodeChar == 'M':
 			return emit(KeyEvent{Kind: KeyAltM})
 		case ev.VirtualKeyCode == 'P' || ev.UnicodeChar == 'p' || ev.UnicodeChar == 'P':
 			return emit(KeyEvent{Kind: KeyAltP})
+		case ev.VirtualKeyCode == 'T' || ev.UnicodeChar == 't' || ev.UnicodeChar == 'T':
+			return emit(KeyEvent{Kind: KeyAltT})
 		}
 	}
 

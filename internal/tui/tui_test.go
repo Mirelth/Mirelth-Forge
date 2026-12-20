@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
@@ -168,7 +169,7 @@ func TestRenderMarkdownAndFullScreenFrame(t *testing.T) {
 	if !strings.Contains(plain, "high · 128k") {
 		t.Fatalf("missing thinking/context badge in footer: %s", plain)
 	}
-	if !strings.Contains(plain, "思考过程（2 行，按 Ctrl+T 展开）") {
+	if !strings.Contains(plain, "思考过程（2 行，点击或按 Ctrl+T 展开）") {
 		t.Fatalf("thought folding indicator missing when ShowThoughts=false: %s", plain)
 	}
 	if !strings.Contains(plain, "需要授权：edit_file engine.go") {
@@ -514,13 +515,13 @@ func TestEntryRenderCacheHitAndInvalidation(t *testing.T) {
 	meta := HeaderMeta{Provider: "demo", Model: "synth-demo", Cwd: t.TempDir()}
 
 	_, _, _ = Render(m, meta)
-	if len(m.Entries[0].cachedLines) == 0 || m.Entries[0].cachedW != 78 {
-		t.Fatalf("expected entry cache populated, got len=%d w=%d", len(m.Entries[0].cachedLines), m.Entries[0].cachedW)
+	if len(m.Entries[0].cachedTLines) == 0 || m.Entries[0].cachedW != 78 {
+		t.Fatalf("expected entry cache populated, got len=%d w=%d", len(m.Entries[0].cachedTLines), m.Entries[0].cachedW)
 	}
-	firstSlice := &m.Entries[0].cachedLines[0]
+	firstSlice := &m.Entries[0].cachedTLines[0]
 	_, _, _ = Render(m, meta)
-	if &m.Entries[0].cachedLines[0] != firstSlice {
-		t.Fatal("expected second Render at same width/flags to reuse cachedLines slice")
+	if &m.Entries[0].cachedTLines[0] != firstSlice {
+		t.Fatal("expected second Render at same width/flags to reuse cachedTLines slice")
 	}
 
 	m.Width = 100
@@ -1394,5 +1395,245 @@ func TestColonyHubQuickModelCycleAndReload(t *testing.T) {
 	sendRaw("\x0f") // Ctrl+O should now open Colony Hub
 	if m.Picker == nil || m.Picker.Kind != "colony_hub" {
 		t.Fatalf("expected rebound Ctrl+O to open colony_hub, got %+v", m.Picker)
+	}
+}
+
+func TestTodoPanelTraceToggleAndCopyReplyShortcuts(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	dataDir := t.TempDir()
+	cfg := config.Config{
+		Provider:       "openai",
+		APIKey:         "sk-test",
+		Model:          "gpt-4o",
+		Cwd:            cwd,
+		DataDir:        dataDir,
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		PromptAgent:    config.AgentDefault,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	m := NewModel(100, 30)
+	var turnCancel context.CancelFunc
+	sendRaw := func(raw string) {
+		evs, _ := ParseKeys([]byte(raw))
+		for _, k := range evs {
+			handleKeyEvent(ctx, eng, m, k, &turnCancel, nil, nil, func() {}, func() {})
+		}
+	}
+
+	// Verify ParseKeys decodes Ctrl+Y, Alt+E, Alt+T
+	if evs, _ := ParseKeys([]byte("\x19\x1be\x1bt")); len(evs) != 3 || evs[0].Kind != KeyCtrlY || evs[1].Kind != KeyAltE || evs[2].Kind != KeyAltT {
+		t.Fatalf("ParseKeys failed for Ctrl+Y/Alt+E/Alt+T: %+v", evs)
+	}
+
+	// Populate grouped todos and exercise Alt+T open -> Enter cycle status -> Alt+T close
+	m.Todos = []tools.TodoItem{
+		{Group: "I. Setup", Content: "init repo", Status: "pending"},
+		{Group: "II. Core", Content: "write diff", Status: "done"},
+	}
+	eng.Todos.Set(m.Todos)
+	sendRaw("\x1bt")
+	if m.Picker == nil || m.Picker.Kind != "todo" || len(m.Picker.Items) != 2 {
+		t.Fatalf("expected todo picker with 2 items, got %+v", m.Picker)
+	}
+	if !strings.Contains(StripANSI(strings.Join(m.Picker.Body, "\n")), "I. Setup") {
+		t.Fatalf("expected grouped breakdown in todo picker body: %+v", m.Picker.Body)
+	}
+	sendRaw("\r")
+	if m.Todos[0].Status != "in_progress" {
+		t.Fatalf("expected Enter to cycle pending -> in_progress, got %q", m.Todos[0].Status)
+	}
+	sendRaw("\r")
+	if m.Todos[0].Status != "done" {
+		t.Fatalf("expected Enter to cycle in_progress -> done, got %q", m.Todos[0].Status)
+	}
+	sendRaw("\x1bt")
+	if m.Picker != nil {
+		t.Fatalf("expected second Alt+T to close todo picker, got %+v", m.Picker)
+	}
+
+	// Exercise Alt+E trace toggle
+	sendRaw("\x1be")
+	if !m.CollapseTraces {
+		t.Fatal("expected Alt+E to enable CollapseTraces")
+	}
+	sendRaw("\x1be")
+	if m.CollapseTraces {
+		t.Fatal("expected second Alt+E to disable CollapseTraces")
+	}
+
+	// Exercise Ctrl+Y clipboard copy seam
+	prevWrite := writeClipboardText
+	defer func() { writeClipboardText = prevWrite }()
+	var copied string
+	writeClipboardText = func(s string) error {
+		copied = s
+		return nil
+	}
+	m.AppendEntry(RoleAssistant, "", "first reply")
+	m.AppendEntry(RoleAssistant, "", "latest reply\nline 2")
+	sendRaw("\x19")
+	if copied != "latest reply\nline 2" {
+		t.Fatalf("expected Ctrl+Y to copy latest reply, got %q", copied)
+	}
+	if !strings.Contains(m.StatusNote, "2 行") {
+		t.Fatalf("expected status note to mention copied line count, got %q", m.StatusNote)
+	}
+}
+
+func TestHitMapClicksCopyPerTurnFoldAndTodoPanel(t *testing.T) {
+	// 1. SGR left-click decoding (press emits click; release ignored)
+	if evs, _ := ParseKeys([]byte("\x1b[<0;12;5M\x1b[<0;12;5m")); len(evs) != 1 || evs[0].Kind != KeyMouseLeftClick || evs[0].MouseX != 12 || evs[0].MouseY != 5 {
+		t.Fatalf("SGR left-click decode unexpected: %+v", evs)
+	}
+
+	ctx := context.Background()
+	cwd := t.TempDir()
+	dataDir := t.TempDir()
+	cfg := config.Config{
+		Provider:       "openai",
+		APIKey:         "sk-test",
+		Model:          "gpt-4o",
+		Cwd:            cwd,
+		DataDir:        dataDir,
+		Mode:           config.ModeBuild,
+		Approval:       config.ApprovalWrites,
+		PromptAgent:    config.AgentDefault,
+		MaxTurns:       4,
+		ContextLength:  128000,
+		ThinkingEffort: config.ThinkingMedium,
+	}
+	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	prevWrite := writeClipboardText
+	defer func() { writeClipboardText = prevWrite }()
+	var copied string
+	writeClipboardText = func(s string) error {
+		copied = s
+		return nil
+	}
+
+	m := NewModel(100, 60)
+	var turnCancel context.CancelFunc
+	clickAt := func(col, row int) {
+		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyMouseLeftClick, MouseX: col, MouseY: row}, &turnCancel, nil, nil, func() {}, func() {})
+	}
+	findHit := func(pred func(HitRegion) bool) (HitRegion, bool) {
+		for _, r := range m.HitRegions {
+			if pred(r) {
+				return r, true
+			}
+		}
+		return HitRegion{}, false
+	}
+
+	// Turn 1: foldable tool + thought + assistant reply with fenced code block
+	m.BeginTurn(0, 0, 0)
+	m.AppendToolCall("read_file")
+	m.AppendToolResult(strings.Repeat("line\n", 15))
+	m.AppendEntry(RoleThought, "", "thought alpha\nthought beta")
+	m.Entries[len(m.Entries)-1].TurnID = 1
+	m.FinishTurnTrace(1, &TurnStats{Duration: 2 * time.Second, ToolCalls: 1, ReadTools: 1, ThoughtLines: 2})
+	reply1 := "Here is code:\n```go\nfmt.Println(\"hi\")\n```"
+	m.AppendEntry(RoleAssistant, "", reply1)
+	m.Entries[len(m.Entries)-1].TurnID = 1
+	m.Entries[len(m.Entries)-1].Stats = &TurnStats{Duration: 2 * time.Second, InputTokens: 500}
+
+	// Turn 2: separate completed turn
+	m.BeginTurn(500, 0, 0)
+	m.AppendToolCall("edit_file")
+	m.AppendToolResult("--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-x\n+y\n")
+	m.FinishTurnTrace(2, &TurnStats{Duration: 3 * time.Second, ToolCalls: 1, EditTools: 1, LinesAdded: 1, LinesRemoved: 1})
+	m.AppendEntry(RoleAssistant, "", "Turn 2 done.")
+
+	m.Todos = []tools.TodoItem{
+		{Group: "I. Setup", Content: "check hitmap", Status: "pending"},
+	}
+	eng.Todos.Set(m.Todos)
+
+	Render(m, statusTestMeta())
+
+	// Click [复制] on code block
+	codeHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitCopyText && r.Label == "go" })
+	if !ok {
+		t.Fatalf("expected code block [复制] hotspot, regions=%+v", m.HitRegions)
+	}
+	clickAt(codeHit.ColStart, codeHit.Row)
+	if copied != `fmt.Println("hi")` {
+		t.Fatalf("expected code block copied, got %q", copied)
+	}
+
+	// Click [复制] on Turn 1 reply footer
+	copied = ""
+	replyHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitCopyText && r.Text == reply1 })
+	if !ok {
+		t.Fatalf("expected reply footer [复制] hotspot, regions=%+v", m.HitRegions)
+	}
+	clickAt(replyHit.ColStart, replyHit.Row)
+	if copied != reply1 {
+		t.Fatalf("expected reply copied, got %q", copied)
+	}
+
+	// Click thought row -> expands only that thought entry
+	thHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitToggleThought })
+	if !ok {
+		t.Fatal("expected thought toggle hotspot")
+	}
+	clickAt(5, thHit.Row)
+	if !m.IsThoughtExpanded(&m.Entries[thHit.EntryIdx]) || m.ShowThoughts {
+		t.Fatal("expected only clicked thought entry expanded")
+	}
+
+	// Click foldable tool row -> expands only that tool entry
+	toolHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitToggleTool })
+	if !ok {
+		t.Fatal("expected tool toggle hotspot")
+	}
+	clickAt(5, toolHit.Row)
+	if !m.IsToolExpanded(&m.Entries[toolHit.EntryIdx]) || m.ShowToolOutput {
+		t.Fatal("expected only clicked tool entry expanded")
+	}
+
+	// Click Turn 1 summary -> collapses ONLY Turn 1 while Turn 2 stays expanded
+	t1Hit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitToggleTurnTrace && r.TurnID == 1 })
+	if !ok {
+		t.Fatal("expected Turn 1 summary hotspot")
+	}
+	clickAt(5, t1Hit.Row)
+	if !m.IsTurnTraceCollapsed(1) || m.IsTurnTraceCollapsed(2) {
+		t.Fatalf("expected only Turn 1 collapsed, t1=%v t2=%v", m.IsTurnTraceCollapsed(1), m.IsTurnTraceCollapsed(2))
+	}
+
+	// Click bottom Todo bar -> opens Todo picker; re-render and click item 0 -> cycles status
+	Render(m, statusTestMeta())
+	todoHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitToggleTodoPanel })
+	if !ok {
+		t.Fatal("expected Todo bar hotspot")
+	}
+	clickAt(5, todoHit.Row)
+	if m.Picker == nil || m.Picker.Kind != "todo" {
+		t.Fatalf("expected clicking Todo bar to open todo picker, got %+v", m.Picker)
+	}
+	Render(m, statusTestMeta())
+	itemHit, ok := findHit(func(r HitRegion) bool { return r.Kind == HitPickerItem && r.ItemIdx == 0 })
+	if !ok {
+		t.Fatalf("expected Todo picker item 0 hotspot, regions=%+v", m.HitRegions)
+	}
+	clickAt(5, itemHit.Row)
+	if m.Todos[0].Status != "in_progress" {
+		t.Fatalf("expected clicking Todo item 0 to cycle pending -> in_progress, got %q", m.Todos[0].Status)
 	}
 }

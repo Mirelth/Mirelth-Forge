@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,8 +105,52 @@ func handleKeyEvent(
 		return false
 	}
 
+	// 1.4 Mouse left-click dispatch via HitMap (buttons, fold toggles, todo bar, picker rows)
+	if k.Kind == KeyMouseLeftClick {
+		hit, ok := m.HitTest(k.MouseX, k.MouseY)
+		if !ok {
+			return false
+		}
+		switch hit.Kind {
+		case HitPickerItem:
+			if m.Picker != nil && hit.ItemIdx >= 0 && hit.ItemIdx < len(m.Picker.Items) {
+				m.Picker.Idx = hit.ItemIdx
+				return handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyEnter}, turnCancel, startTurn, startAsyncTeam, refreshComp, refreshBanner)
+			}
+			return false
+		case HitToggleTodoPanel:
+			if m.Picker != nil && m.Picker.Kind == "todo" {
+				m.Picker = nil
+			} else if p := buildTodoPicker(m, eng); p != nil {
+				m.CloseCompletions()
+				m.Picker = p
+			} else {
+				m.StatusNote = i18n.T("当前没有活跃任务清单")
+			}
+			return false
+		}
+		if m.Picker != nil {
+			return false
+		}
+		switch hit.Kind {
+		case HitToggleTurnTrace:
+			m.ToggleTurnTrace(hit.TurnID)
+		case HitToggleThought:
+			m.ToggleEntryThought(hit.EntryIdx)
+		case HitToggleTool:
+			m.ToggleEntryTool(hit.EntryIdx)
+		case HitCopyText:
+			CopyTextToClipboard(m, hit.Text, hit.Label)
+		}
+		return false
+	}
+
 	// 1.5 Picker modal (/tree or /resume interactive selector, ask_user prompt, colony hub)
 	if m.Picker != nil {
+		if m.Picker.Kind == "todo" && actionForKey(m, k.Kind) == "todo.panel" {
+			m.Picker = nil
+			return false
+		}
 		prevIdx := m.Picker.Idx
 		switch k.Kind {
 		case KeyEsc, KeyCtrlC:
@@ -269,6 +314,28 @@ func handleKeyEvent(
 					if out, _ := runtime.ExecuteSlash(ctx, eng, "/tasks output "+sel.ID, &m.PendingImages); out != "" {
 						m.AppendEntry(RoleNotice, "", out)
 					}
+				case "todo":
+					if len(m.Todos) == 0 && eng != nil && eng.Todos != nil {
+						m.Todos = eng.Todos.List()
+					}
+					if idx, err := strconv.Atoi(sel.ID); err == nil && idx >= 0 && idx < len(m.Todos) {
+						switch m.Todos[idx].Status {
+						case "pending":
+							m.Todos[idx].Status = "in_progress"
+						case "in_progress":
+							m.Todos[idx].Status = "done"
+						default:
+							m.Todos[idx].Status = "pending"
+						}
+						if eng != nil && eng.Todos != nil {
+							eng.Todos.Set(m.Todos)
+						}
+					}
+					if p := buildTodoPicker(m, eng); p != nil {
+						p.Idx = min(prevIdx, len(p.Items)-1)
+						m.Picker = p
+					}
+					return false
 				case "colony_hub":
 					if eng.TeamBoard != nil {
 						if detail := formatColonyWorkerDetail(eng.TeamBoard.Snapshot(), sel.ID); detail != "" {
@@ -492,6 +559,20 @@ func handleKeyEvent(
 				m.StatusNote = i18n.T("当前会话尚未启动 Colony 蚁群（用 /colony <任务> 启动）")
 			}
 			return false
+		case "todo.panel":
+			if p := buildTodoPicker(m, eng); p != nil {
+				m.CloseCompletions()
+				m.Picker = p
+			} else {
+				m.StatusNote = i18n.T("当前没有活跃任务清单")
+			}
+			return false
+		case "trace.toggle":
+			m.ToggleTraces()
+			return false
+		case "reply.copy":
+			CopyLatestAssistantReply(m)
+			return false
 		case "model.cycle":
 			cycleQuickModel(ctx, eng, m, refreshBanner)
 			return false
@@ -690,6 +771,12 @@ func handleKeyEvent(
 					return false
 				}
 			}
+			if firstCmd == "/todo" && len(fields) == 1 {
+				if p := buildTodoPicker(m, eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
 			if firstCmd == "/thinking" && len(fields) == 1 {
 				m.Picker = buildThinkingPicker(eng.Cfg)
 				return false
@@ -758,7 +845,7 @@ func handleKeyEvent(
 	case KeyRune:
 		if k.Rune == '?' && m.Input.Len() == 0 && !m.CompOpen {
 			m.AppendEntry(RoleNotice, "",
-				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+P 切模型 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
+				i18n.T("快捷键速查：Ctrl+G 配置向导 · Shift+Tab/Ctrl+P 切换模式 · Alt+A 蚁群面板 · Alt+T 任务面板 · Alt+E 轨迹折叠 · Alt+P 切模型 · Ctrl+Y 复制回复 · Ctrl+F 展开/延迟工具 · Shift+Enter 换行 · Ctrl+V 粘贴文本/贴图 · Ctrl+O 工具输出 · Ctrl+T 思考 · Ctrl+X 外部编辑器 · Alt+M 鼠标选区 · Esc 中止 · Ctrl+C×2 退出"))
 			return false
 		}
 		m.StatusNote = ""
@@ -848,7 +935,7 @@ func isInstantPickerCommand(cmd string) bool {
 	case "/thinking", "/skills", "/model", "/models", "/context",
 		"/resume", "/tree", "/checkout", "/worktree",
 		"/provider", "/tools", "/language", "/theme", "/statusline",
-		"/agents", "/agent", "/checkpoints", "/tasks":
+		"/agents", "/agent", "/checkpoints", "/tasks", "/todo":
 		return true
 	}
 	return false

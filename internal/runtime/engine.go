@@ -58,6 +58,7 @@ type Engine struct {
 	Audit             *security.AuditLogger
 	Trace             *TraceRecorder
 	metaMu            sync.RWMutex
+	onToolDetail      func(name, detail string)
 	sysPromptTokens   int
 	agentBranch       string
 	syncedHeadID      string
@@ -575,6 +576,29 @@ func (e *Engine) Close() {
 		_ = e.Memory.Close()
 	}
 	lsp.DisposeAll()
+}
+
+// SetOnToolDetail registers a thread-safe callback receiving concise tool
+// argument previews (bash command or file path) without altering ACP tool titles.
+func (e *Engine) SetOnToolDetail(fn func(name, detail string)) {
+	if e == nil {
+		return
+	}
+	e.metaMu.Lock()
+	e.onToolDetail = fn
+	e.metaMu.Unlock()
+}
+
+func (e *Engine) emitToolDetail(name, detail string) {
+	if e == nil || strings.TrimSpace(detail) == "" {
+		return
+	}
+	e.metaMu.RLock()
+	fn := e.onToolDetail
+	e.metaMu.RUnlock()
+	if fn != nil {
+		fn(name, detail)
+	}
 }
 
 type TurnOutput struct {

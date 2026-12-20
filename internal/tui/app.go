@@ -35,6 +35,7 @@ type streamFlushMsg struct {
 	epoch   uint64
 }
 type streamToolMsg struct{ kind, detail string }
+type toolDetailMsg struct{ name, detail string }
 type shellLineMsg struct{ line string }
 type quickShellDoneMsg struct{ cmd, out string }
 type todoUpdateMsg struct{ items []tools.TodoItem }
@@ -252,6 +253,13 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		}
 	}
+	eng.SetOnToolDetail(func(name, detail string) {
+		select {
+		case msgCh <- toolDetailMsg{name: name, detail: detail}:
+		default:
+		}
+	})
+	defer eng.SetOnToolDetail(nil)
 	if eng.Todos != nil {
 		eng.Todos.SetOnUpdate(func(items []tools.TodoItem) {
 			select {
@@ -352,6 +360,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	}
 	startAsyncTeam := func(kind, prompt string) {
 		m.AppendEntry(RoleUser, "", "/"+kind+" "+prompt)
+		u := eng.UsageSnapshot()
+		m.BeginTurn(u.InputTokens, u.OutputTokens, u.CostUSD)
 		m.Streaming = true
 		m.ShowTeamPanel = true
 		m.ScrollOffset = 0
@@ -377,6 +387,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			m.AppendEntry(RoleUser, "", prompt)
 		}
 		m.Streaming = true
+		u := eng.UsageSnapshot()
+		m.BeginTurn(u.InputTokens, u.OutputTokens, u.CostUSD)
 		m.StreamAnswer = ""
 		m.StreamThought = ""
 		m.ScrollOffset = 0
@@ -554,6 +566,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			} else {
 				m.AppendToolResult(ev.detail)
 			}
+		case toolDetailMsg:
+			m.SetActiveToolDetail(ev.name, ev.detail)
 		case shellLineMsg:
 			if len(m.Entries) > 0 && m.Entries[len(m.Entries)-1].Role == RoleTool && m.Entries[len(m.Entries)-1].Live {
 				m.AppendToolLine(ev.line)
@@ -585,10 +599,24 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 			m.Streaming = false
 			m.FinalizeLiveTools()
+			dur := time.Duration(0)
+			if !m.TurnStartedAt.IsZero() {
+				dur = time.Since(m.TurnStartedAt)
+			}
+			uAfter := eng.UsageSnapshot()
+			stats := &TurnStats{
+				Duration:     dur,
+				InputTokens:  max(0, uAfter.InputTokens-m.TurnBaseInputTokens),
+				OutputTokens: max(0, uAfter.OutputTokens-m.TurnBaseOutputTokens),
+				CostUSD:      max(0.0, uAfter.CostUSD-m.TurnBaseCostUSD),
+			}
 			if ev.err != nil {
 				m.AppendEntry(RoleError, "", ev.err.Error())
 			} else if strings.TrimSpace(ev.report) != "" {
 				m.AppendEntry(RoleAssistant, "", ev.report)
+				e := &m.Entries[len(m.Entries)-1]
+				e.TurnID = m.CurrentTurnID
+				e.Stats = stats
 			}
 		case approvalReqMsg:
 			immediateRender = true
@@ -645,11 +673,42 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				}
 			}
 			applyTurnOutputMode(m, ev.out)
+			dur := time.Duration(0)
+			if !m.TurnStartedAt.IsZero() {
+				dur = time.Since(m.TurnStartedAt)
+			}
+			uAfter := eng.UsageSnapshot()
+			fallbackTools := 0
+			if ev.out != nil {
+				fallbackTools = ev.out.ToolCalls
+			}
+			toolCalls, readC, editC, cmdC, otherC, linesAdded, linesRemoved, thoughtLines := tallyTurnTraceStats(m.Entries, m.CurrentTurnID, thought, fallbackTools)
+			stats := &TurnStats{
+				Duration:     dur,
+				InputTokens:  max(0, uAfter.InputTokens-m.TurnBaseInputTokens),
+				OutputTokens: max(0, uAfter.OutputTokens-m.TurnBaseOutputTokens),
+				CostUSD:      max(0.0, uAfter.CostUSD-m.TurnBaseCostUSD),
+				ToolCalls:    toolCalls,
+				ReadTools:    readC,
+				EditTools:    editC,
+				CmdTools:     cmdC,
+				OtherTools:   otherC,
+				LinesAdded:   linesAdded,
+				LinesRemoved: linesRemoved,
+				ThoughtLines: thoughtLines,
+			}
 			if thought != "" {
 				m.AppendEntry(RoleThought, "", thought)
+				m.Entries[len(m.Entries)-1].TurnID = m.CurrentTurnID
+			}
+			if toolCalls > 0 || thoughtLines > 0 {
+				m.FinishTurnTrace(m.CurrentTurnID, stats)
 			}
 			if strings.TrimSpace(ans) != "" {
 				m.AppendEntry(RoleAssistant, "", ans)
+				e := &m.Entries[len(m.Entries)-1]
+				e.TurnID = m.CurrentTurnID
+				e.Stats = stats
 			}
 			if ev.out != nil {
 				for _, wmsg := range ev.out.Warnings {

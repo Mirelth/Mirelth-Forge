@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -88,4 +89,42 @@ func ReadClipboardText() (string, error) {
 		}
 	}
 	return "", fmt.Errorf(i18n.T("未检测到剪贴板文本（macOS 使用 pbpaste，Linux 可装 wl-paste/xclip）"))
+}
+
+// WriteClipboardText copies UTF-8 text to the system clipboard using the
+// platform clipboard utility (pbcopy / wl-copy / xclip / xsel).
+func WriteClipboardText(text string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.CommandContext(ctx, "pbcopy")
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	default:
+		if bin, err := exec.LookPath("wl-copy"); err == nil {
+			cmd := exec.CommandContext(ctx, bin)
+			cmd.Stdin = strings.NewReader(text)
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
+		}
+		if bin, err := exec.LookPath("xclip"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "-selection", "clipboard", "-i")
+			cmd.Stdin = strings.NewReader(text)
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
+		}
+		if bin, err := exec.LookPath("xsel"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "--clipboard", "--input")
+			cmd.Stdin = strings.NewReader(text)
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s", i18n.T("未找到剪贴板写入工具（macOS 使用 pbcopy，Linux 可装 wl-copy/xclip/xsel）"))
 }

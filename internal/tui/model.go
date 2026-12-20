@@ -20,25 +20,53 @@ const (
 	RoleAssistant EntryRole = "assistant"
 	RoleThought   EntryRole = "thought"
 	RoleTool      EntryRole = "tool"
-	RoleNotice    EntryRole = "notice"
-	RoleError     EntryRole = "error"
+	RoleNotice      EntryRole = "notice"
+	RoleError       EntryRole = "error"
+	RoleTurnSummary EntryRole = "turn_summary"
 )
+
+type TurnStats struct {
+	Duration     time.Duration
+	InputTokens  int
+	OutputTokens int
+	CostUSD      float64
+	ToolCalls    int
+	ReadTools    int
+	EditTools    int
+	CmdTools     int
+	OtherTools   int
+	LinesAdded   int
+	LinesRemoved int
+	ThoughtLines int
+}
 
 type Entry struct {
 	Role  EntryRole
 	Title string
 	Body  string
+	// Command stores an optional argument preview (bash command or file path).
+	Command string
 	// Live marks a tool entry that is still receiving streamed output; the
 	// streaming preview is replaced by the final tool result.
 	Live bool
 	// Incomplete marks a tool entry whose turn ended without a result, e.g. a
 	// tool error or a user abort. The streamed preview is kept for review.
-	Incomplete bool
+	Incomplete      bool
+	StartedAt       time.Time
+	Duration        time.Duration
+	TurnID          int
+	Stats           *TurnStats
+	ThoughtOverride int8 // 0 inherit, 1 expanded, -1 collapsed
+	ToolOverride    int8 // 0 inherit, 1 expanded, -1 collapsed
 
-	cachedLines    []string
-	cachedW        int
-	cachedThoughts bool
-	cachedToolOut  bool
+	cachedTLines        []transcriptLine
+	cachedW             int
+	cachedThoughts      bool
+	cachedToolOut       bool
+	cachedTraces        bool
+	cachedTurnCollapsed bool
+	cachedThoughtExp    bool
+	cachedToolExp       bool
 }
 
 type HeaderMeta struct {
@@ -110,7 +138,20 @@ type Model struct {
 	// ShowToolOutput expands every long tool output in the transcript; false
 	// keeps them folded to a summary plus head/tail lines.
 	ShowToolOutput bool
-	ScrollOffset   int // lines scrolled up from bottom; 0 follows latest output
+	// CollapseTraces folds completed turns' thought and tool entries behind
+	// their summary header until toggled open with Alt+E.
+	CollapseTraces       bool
+	TurnTraceOverride    map[int]bool
+	CurrentTurnID        int
+	TurnStartedAt        time.Time
+	TurnBaseInputTokens  int
+	TurnBaseOutputTokens int
+	TurnBaseCostUSD      float64
+	ActiveToolName       string
+	ActiveToolDetail     string
+	ActiveToolStartedAt  time.Time
+	HitRegions           []HitRegion
+	ScrollOffset         int // lines scrolled up from bottom; 0 follows latest output
 
 	IntroFrame  int
 	IntroActive bool
@@ -175,6 +216,9 @@ func (m *Model) ClearTranscript() {
 
 func (m *Model) ToggleThoughts() {
 	m.ShowThoughts = !m.ShowThoughts
+	for i := range m.Entries {
+		m.Entries[i].ThoughtOverride = 0
+	}
 	if m.ShowThoughts {
 		m.StatusNote = i18n.T("已展开思考过程（Ctrl+T 收起）")
 	} else {
@@ -185,6 +229,9 @@ func (m *Model) ToggleThoughts() {
 // ToggleToolOutput expands or folds every long tool output in the transcript.
 func (m *Model) ToggleToolOutput() {
 	m.ShowToolOutput = !m.ShowToolOutput
+	for i := range m.Entries {
+		m.Entries[i].ToolOverride = 0
+	}
 	foldable := m.FoldableToolOutputs()
 	if m.ShowToolOutput {
 		if foldable > 0 {
@@ -197,6 +244,182 @@ func (m *Model) ToggleToolOutput() {
 	}
 }
 
+// BeginTurn starts turn timing and records cumulative usage baselines.
+func (m *Model) BeginTurn(baseIn, baseOut int, baseCost float64) {
+	m.CurrentTurnID++
+	m.TurnStartedAt = time.Now()
+	m.TurnBaseInputTokens = baseIn
+	m.TurnBaseOutputTokens = baseOut
+	m.TurnBaseCostUSD = baseCost
+	m.ActiveToolName = ""
+	m.ActiveToolDetail = ""
+	m.ActiveToolStartedAt = time.Time{}
+}
+
+// ToggleTraces collapses or expands completed turns' thought and tool entries.
+func (m *Model) ToggleTraces() {
+	m.CollapseTraces = !m.CollapseTraces
+	m.TurnTraceOverride = nil
+	turns := 0
+	for _, e := range m.Entries {
+		if e.Role == RoleTurnSummary {
+			turns++
+		}
+	}
+	if m.CollapseTraces {
+		if turns > 0 {
+			m.StatusNote = fmt.Sprintf(i18n.T("已收起 %d 轮工具与思考轨迹（Alt+E 展开）"), turns)
+		} else {
+			m.StatusNote = i18n.T("已开启轨迹收起（Alt+E 展开）")
+		}
+	} else {
+		m.StatusNote = i18n.T("已展开全部工具与思考轨迹（Alt+E 收起）")
+	}
+}
+
+// IsTurnTraceCollapsed returns whether a specific turn's trace is collapsed.
+func (m *Model) IsTurnTraceCollapsed(turnID int) bool {
+	if turnID > 0 && m.TurnTraceOverride != nil {
+		if v, ok := m.TurnTraceOverride[turnID]; ok {
+			return v
+		}
+	}
+	return m.CollapseTraces
+}
+
+// ToggleTurnTrace toggles trace visibility for a single completed turn.
+func (m *Model) ToggleTurnTrace(turnID int) {
+	if turnID <= 0 {
+		return
+	}
+	if m.TurnTraceOverride == nil {
+		m.TurnTraceOverride = map[int]bool{}
+	}
+	next := !m.IsTurnTraceCollapsed(turnID)
+	m.TurnTraceOverride[turnID] = next
+	if next {
+		m.StatusNote = i18n.T("已收起本轮轨迹（点击或按 Alt+E 展开）")
+	} else {
+		m.StatusNote = i18n.T("已展开本轮轨迹（点击或按 Alt+E 收起）")
+	}
+}
+
+// IsThoughtExpanded returns the effective expansion state of one thought entry.
+func (m *Model) IsThoughtExpanded(e *Entry) bool {
+	if e != nil {
+		if e.ThoughtOverride > 0 {
+			return true
+		}
+		if e.ThoughtOverride < 0 {
+			return false
+		}
+	}
+	return m.ShowThoughts
+}
+
+// IsToolExpanded returns the effective expansion state of one tool entry.
+func (m *Model) IsToolExpanded(e *Entry) bool {
+	if e != nil {
+		if e.ToolOverride > 0 {
+			return true
+		}
+		if e.ToolOverride < 0 {
+			return false
+		}
+	}
+	return m.ShowToolOutput
+}
+
+// ToggleEntryThought toggles a single thought entry independently.
+func (m *Model) ToggleEntryThought(idx int) {
+	if idx < 0 || idx >= len(m.Entries) || m.Entries[idx].Role != RoleThought {
+		return
+	}
+	e := &m.Entries[idx]
+	if m.IsThoughtExpanded(e) {
+		e.ThoughtOverride = -1
+		m.StatusNote = i18n.T("已收起该思考过程")
+	} else {
+		e.ThoughtOverride = 1
+		m.StatusNote = i18n.T("已展开该思考过程")
+	}
+	e.cachedTLines = nil
+}
+
+// ToggleEntryTool toggles a single tool output independently.
+func (m *Model) ToggleEntryTool(idx int) {
+	if idx < 0 || idx >= len(m.Entries) || m.Entries[idx].Role != RoleTool {
+		return
+	}
+	e := &m.Entries[idx]
+	if m.IsToolExpanded(e) {
+		e.ToolOverride = -1
+		m.StatusNote = i18n.T("已收起该工具输出")
+	} else {
+		e.ToolOverride = 1
+		m.StatusNote = i18n.T("已展开该工具输出")
+	}
+	e.cachedTLines = nil
+}
+
+// SetActiveToolDetail records a live tool's argument preview (command or path).
+func (m *Model) SetActiveToolDetail(name, detail string) {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return
+	}
+	m.ActiveToolDetail = detail
+	for i := len(m.Entries) - 1; i >= 0; i-- {
+		e := &m.Entries[i]
+		if e.Role == RoleTool && e.Live {
+			if name == "" || strings.EqualFold(e.Title, name) || e.Command == "" {
+				e.Command = detail
+				e.cachedTLines = nil
+			}
+			break
+		}
+	}
+}
+
+// FinishTurnTrace inserts a RoleTurnSummary header right before the first
+// tool or thought entry belonging to turnID.
+func (m *Model) FinishTurnTrace(turnID int, stats *TurnStats) {
+	if turnID <= 0 || stats == nil {
+		return
+	}
+	insertAt := -1
+	for i, e := range m.Entries {
+		if e.TurnID == turnID && (e.Role == RoleTool || e.Role == RoleThought) {
+			insertAt = i
+			break
+		}
+	}
+	if insertAt < 0 {
+		return
+	}
+	summary := Entry{
+		Role:   RoleTurnSummary,
+		TurnID: turnID,
+		Stats:  stats,
+	}
+	m.Entries = append(m.Entries, Entry{})
+	copy(m.Entries[insertAt+1:], m.Entries[insertAt:])
+	m.Entries[insertAt] = summary
+	if len(m.Entries) > 400 {
+		m.Entries = m.Entries[len(m.Entries)-400:]
+	}
+}
+
+// LatestAssistantReply returns the body of the most recent non-empty assistant entry.
+func (m *Model) LatestAssistantReply() string {
+	for i := len(m.Entries) - 1; i >= 0; i-- {
+		if m.Entries[i].Role == RoleAssistant && strings.TrimSpace(m.Entries[i].Body) != "" {
+			return m.Entries[i].Body
+		}
+	}
+	return ""
+}
+
 // AppendToolCall opens a live tool entry that streamed output can attach to.
 // Any still-live entry from an earlier call never produced a result, so it is
 // closed as incomplete first.
@@ -206,8 +429,15 @@ func (m *Model) AppendToolCall(name string) {
 	if name == "" {
 		name = i18n.T("工具")
 	}
+	now := time.Now()
 	m.AppendEntry(RoleTool, name, "")
-	m.Entries[len(m.Entries)-1].Live = true
+	e := &m.Entries[len(m.Entries)-1]
+	e.Live = true
+	e.StartedAt = now
+	e.TurnID = m.CurrentTurnID
+	m.ActiveToolName = name
+	m.ActiveToolDetail = ""
+	m.ActiveToolStartedAt = now
 }
 
 // AppendToolLine appends one streamed output line to the live tool entry.
@@ -226,7 +456,7 @@ func (m *Model) AppendToolLine(line string) {
 	if lines := strings.Split(e.Body, "\n"); len(lines) > toolLiveMaxLines {
 		e.Body = strings.Join(lines[len(lines)-toolLiveMaxLines:], "\n")
 	}
-	e.cachedLines = nil
+	e.cachedTLines = nil
 }
 
 // AppendToolResult finalizes the latest tool entry with its result body,
@@ -239,9 +469,15 @@ func (m *Model) AppendToolResult(result string) {
 		if body != "" {
 			e.Body = body
 		}
+		if !e.StartedAt.IsZero() {
+			e.Duration = time.Since(e.StartedAt)
+		}
 		e.Live = false
 		e.Incomplete = false
-		e.cachedLines = nil
+		e.cachedTLines = nil
+		m.ActiveToolName = ""
+		m.ActiveToolDetail = ""
+		m.ActiveToolStartedAt = time.Time{}
 		return
 	}
 	if body == "" {
@@ -257,11 +493,17 @@ func (m *Model) FinalizeLiveTools() {
 	for i := range m.Entries {
 		e := &m.Entries[i]
 		if e.Role == RoleTool && e.Live {
+			if !e.StartedAt.IsZero() && e.Duration == 0 {
+				e.Duration = time.Since(e.StartedAt)
+			}
 			e.Live = false
 			e.Incomplete = true
-			e.cachedLines = nil
+			e.cachedTLines = nil
 		}
 	}
+	m.ActiveToolName = ""
+	m.ActiveToolDetail = ""
+	m.ActiveToolStartedAt = time.Time{}
 }
 
 // FoldableToolOutputs counts tool entries long enough to fold.

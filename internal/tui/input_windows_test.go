@@ -55,6 +55,7 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 		{'V', 0x16, KeyCtrlV},
 		{'W', 0x17, KeyCtrlW},
 		{'X', 0x18, KeyCtrlX},
+		{'Y', 0x19, KeyCtrlY},
 	}
 	for _, tc := range ctrlCases {
 		evs := decodeWindowsKeyEvent(winKeyEvent{
@@ -89,6 +90,12 @@ func TestDecodeWindowsKeyEventCombos(t *testing.T) {
 	}
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'P', UnicodeChar: 'p', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltP {
 		t.Fatalf("Alt+P got %+v", evs)
+	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'E', UnicodeChar: 'e', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltE {
+		t.Fatalf("Alt+E got %+v", evs)
+	}
+	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: 'T', UnicodeChar: 't', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyAltT {
+		t.Fatalf("Alt+T got %+v", evs)
 	}
 	if evs := decodeWindowsKeyEvent(winKeyEvent{KeyDown: 1, VirtualKeyCode: winVKBack, UnicodeChar: '\b', ControlKeyState: winLeftAltPressed}, &high); len(evs) != 1 || evs[0].Kind != KeyCtrlW {
 		t.Fatalf("Alt+Backspace got %+v", evs)
@@ -155,6 +162,9 @@ func TestDecodeWindowsMouseAndPasteBurst(t *testing.T) {
 	}
 	if _, ok := decodeWindowsMouseEvent(winMouseEvent{EventFlags: 0}); ok {
 		t.Fatal("non-wheel mouse event must be ignored")
+	}
+	if ev, ok := decodeWindowsMouseEvent(winMouseEvent{EventFlags: 0, ButtonState: winMouseLeftButton, PosX: 9, PosY: 4}); !ok || ev.Kind != KeyMouseLeftClick || ev.MouseX != 10 || ev.MouseY != 5 {
+		t.Fatalf("left-click got (%+v, %v), want (10,5)", ev, ok)
 	}
 
 	var burst []KeyEvent

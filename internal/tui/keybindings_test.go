@@ -18,6 +18,9 @@ func TestKeyBindingsLoadOverrideUnbindAndSample(t *testing.T) {
 	if kb.ActionFor(KeyAltA) != "colony.hub" || kb.ActionFor(KeyAltP) != "model.cycle" || kb.ActionFor(KeyShiftTab) != "mode.cycle" {
 		t.Fatalf("unexpected default bindings: alt+a=%q alt+p=%q shift+tab=%q", kb.ActionFor(KeyAltA), kb.ActionFor(KeyAltP), kb.ActionFor(KeyShiftTab))
 	}
+	if kb.ActionFor(KeyAltT) != "todo.panel" || kb.ActionFor(KeyAltE) != "trace.toggle" || kb.ActionFor(KeyCtrlY) != "reply.copy" {
+		t.Fatalf("unexpected new default bindings: alt+t=%q alt+e=%q ctrl+y=%q", kb.ActionFor(KeyAltT), kb.ActionFor(KeyAltE), kb.ActionFor(KeyCtrlY))
+	}
 
 	// Write sample template and reload cleanly
 	samplePath, err := WriteSampleKeyBindings(dir)

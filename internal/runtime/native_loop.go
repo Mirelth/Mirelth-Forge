@@ -224,15 +224,11 @@ func (e *Engine) runNativeLoopAttempt(
 		})
 		finalBuf.Reset()
 
-		results := e.executeNativeToolRound(ctx, reg, normalizedCalls)
+		results := e.executeNativeToolRound(ctx, reg, normalizedCalls, onTool)
 		for i, tc := range normalizedCalls {
 			res := results[i]
 			*toolCalls++
 			handoff.recordToolExecution(tc.ID, tc.Name, tc.Arguments, res.Content, res.IsError)
-			if onTool != nil {
-				onTool("call", tc.Name)
-				onTool("result", res.Content)
-			}
 			messages = append(messages, synth.ChatMessage{
 				Role:        "tool",
 				ToolCallID:  tc.ID,
@@ -244,7 +240,7 @@ func (e *Engine) runNativeLoopAttempt(
 	return fmt.Errorf("max turns exceeded (%d)", maxTurns)
 }
 
-func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall) []*synth.ToolResult {
+func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall, onTool func(name, detail string)) []*synth.ToolResult {
 	results := make([]*synth.ToolResult, len(calls))
 	execOne := func(tc synth.FunctionCall) *synth.ToolResult {
 		if reg == nil {
@@ -285,7 +281,16 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 
 	for i := 0; i < len(calls); {
 		if !isParallel(calls[i]) {
+			if onTool != nil {
+				onTool("call", calls[i].Name)
+			}
+			if d := extractToolDetail(calls[i]); d != "" {
+				e.emitToolDetail(calls[i].Name, d)
+			}
 			results[i] = execOne(calls[i])
+			if onTool != nil {
+				onTool("result", results[i].Content)
+			}
 			i++
 			continue
 		}
@@ -294,7 +299,16 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 			j++
 		}
 		if j-i == 1 {
+			if onTool != nil {
+				onTool("call", calls[i].Name)
+			}
+			if d := extractToolDetail(calls[i]); d != "" {
+				e.emitToolDetail(calls[i].Name, d)
+			}
 			results[i] = execOne(calls[i])
+			if onTool != nil {
+				onTool("result", results[i].Content)
+			}
 			i = j
 			continue
 		}
@@ -311,7 +325,67 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 			}()
 		}
 		wg.Wait()
+		if onTool != nil {
+			for idx := i; idx < j; idx++ {
+				onTool("call", calls[idx].Name)
+				if d := extractToolDetail(calls[idx]); d != "" {
+					e.emitToolDetail(calls[idx].Name, d)
+				}
+				onTool("result", results[idx].Content)
+			}
+		}
 		i = j
 	}
 	return results
+}
+
+func extractToolDetail(tc synth.FunctionCall) string {
+	raw := strings.TrimSpace(tc.Arguments)
+	if raw == "" {
+		return ""
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+		return ""
+	}
+	getStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok {
+				if s, ok := v.(string); ok {
+					if t := strings.TrimSpace(s); t != "" {
+						return t
+					}
+				}
+			}
+		}
+		return ""
+	}
+	clampRunes := func(s string, maxLen int) string {
+		rs := []rune(s)
+		if len(rs) <= maxLen {
+			return s
+		}
+		return string(rs[:maxLen-1]) + "…"
+	}
+	switch strings.ToLower(strings.TrimSpace(tc.Name)) {
+	case "bash", "shell", "run_command":
+		cmd := getStr("command", "cmd")
+		if cmd == "" {
+			return ""
+		}
+		cmd = strings.ReplaceAll(cmd, "\r\n", "\n")
+		cmd = strings.ReplaceAll(cmd, "\r", "\n")
+		cmd = strings.Join(strings.Split(cmd, "\n"), " ; ")
+		return clampRunes(cmd, 160)
+	case "read_file", "edit_file", "write_file", "apply_patch", "multi_edit", "delete_file", "list_dir", "glob", "grep", "search_files":
+		val := getStr("path", "file_path", "pattern", "dir")
+		if val == "" {
+			return ""
+		}
+		val = strings.ReplaceAll(val, "\r\n", " ")
+		val = strings.ReplaceAll(val, "\n", " ")
+		return clampRunes(val, 120)
+	default:
+		return ""
+	}
 }
