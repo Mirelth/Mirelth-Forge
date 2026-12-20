@@ -324,3 +324,57 @@ func TestRenderLiveSummaryNestedSubtaskAndBashCard(t *testing.T) {
 		t.Fatalf("nested active tool subtask bar missing:\n%s", frame)
 	}
 }
+
+func TestTwoTierStatusBarNoCrowdingAt80And110Cols(t *testing.T) {
+	meta := statusTestMeta()
+	meta.Model = "deepseek-v4.1-flash-1017"
+	meta.ContextLength = 1000000
+	meta.ContextTokens = 820000
+	meta.ContextPct = 82
+	meta.ThinkingEffort = config.ThinkingMedium
+	meta.CostUSD = 0.0123
+	sbLabel := "sb:" + security.SandboxStatusLabel()
+
+	for _, w := range []int{110, 80} {
+		m := NewModel(w, 24)
+		m.AppendEntry(RoleUser, "", "hi")
+		frame, _, _ := Render(m, meta)
+		lines := strings.Split(StripANSI(frame), "\r\n")
+		for i, l := range lines {
+			if dw := DisplayWidth(l); dw > w {
+				t.Fatalf("w=%d line %d overflow (%d>%d): %q", w, i+1, dw, w, l)
+			}
+		}
+		// Top divider is 4th line from bottom (topRule, input, bottomRule, footer).
+		topRule := lines[len(lines)-4]
+		footer := lines[len(lines)-1]
+		if !strings.Contains(topRule, "▸▸ build") || !strings.Contains(topRule, "medium") || !strings.Contains(topRule, "820k/1M (82%)") {
+			t.Fatalf("w=%d top rule missing metadata badges: %q", w, topRule)
+		}
+		if w == 110 && !strings.Contains(topRule, "deepseek-v4.1-flash-1017") {
+			t.Fatalf("w=%d top rule should show full model name: %q", w, topRule)
+		}
+		if !strings.Contains(footer, "? 快捷键") || !strings.Contains(footer, sbLabel) {
+			t.Fatalf("w=%d footer must keep left hint and sandbox badge unchopped: %q", w, footer)
+		}
+		// Verify clickable HitRegions sit on the top rule row.
+		topRuleRow := len(lines) - 3
+		hasMode, hasModel, hasThink := false, false, false
+		for _, r := range m.HitRegions {
+			if r.Row != topRuleRow {
+				continue
+			}
+			switch r.Kind {
+			case HitStatusMode:
+				hasMode = true
+			case HitStatusModel:
+				hasModel = true
+			case HitStatusThinking:
+				hasThink = true
+			}
+		}
+		if !hasMode || !hasModel || !hasThink {
+			t.Fatalf("w=%d missing clickable top-rule badge HitRegions: mode=%v model=%v think=%v", w, hasMode, hasModel, hasThink)
+		}
+	}
+}

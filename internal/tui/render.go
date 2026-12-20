@@ -138,8 +138,47 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		}
 	}
 
+	modeColor := "\x1b[1;38;2;255;156;54m" // warm amber for build
+	switch meta.Mode {
+	case config.ModePlan:
+		modeColor = "\x1b[1;38;2;64;214;178m" // mint cyan for plan
+	case config.ModeAsk:
+		modeColor = "\x1b[1;38;2;92;156;255m" // sky blue for ask
+	case config.ModeAuto:
+		modeColor = "\x1b[1;38;2;255;105;97m" // coral red-orange for auto
+	}
+	thinking := meta.ThinkingEffort
+	if thinking == "" {
+		thinking = config.ThinkingMedium
+	}
+	ctxLabel := config.FormatContextLength(meta.ContextLength)
+	ctxUsage := ctxLabel
+	if meta.ContextTokens > 0 {
+		pctColor := "\x1b[38;2;140;148;164m"
+		if meta.ContextPct >= 80 {
+			pctColor = "\x1b[38;2;255;110;110m"
+		} else if meta.ContextPct >= 60 {
+			pctColor = "\x1b[38;2;255;180;70m"
+		}
+		ctxUsage = fmt.Sprintf("%s%s/%s (%d%%)\x1b[0m", pctColor, config.FormatContextLength(meta.ContextTokens), ctxLabel, meta.ContextPct)
+	}
+	costPart := ""
+	if meta.CostUSD > 0 {
+		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
+	}
+
+	// Two-tier chrome: OMP-style embedded top divider carries mode/model/thinking/ctx/cost,
+	// freeing the bottom footer for airy left hints/streaming timers + sandbox badge.
 	rule := "\x1b[38;2;68;74;86m" + strings.Repeat("─", w) + "\x1b[0m"
-	bottomLines = append(bottomLines, rule)
+	ruleLeft := fmt.Sprintf("\x1b[38;2;68;74;86m─\x1b[0m %s▸▸ %s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;120;185;255m%s\x1b[0m ", modeColor, meta.Mode, meta.Model)
+	var ruleRight string
+	if m.CompactStatus {
+		ruleRight = fmt.Sprintf(" %s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage)
+	} else {
+		ruleRight = fmt.Sprintf(" \x1b[38;2;140;148;164m%s · %s%s \x1b[38;2;68;74;86m─\x1b[0m", thinking, ctxUsage, costPart)
+	}
+	topRuleIdx := len(bottomLines)
+	bottomLines = append(bottomLines, joinRuleLeftRight(ruleLeft, ruleRight, w))
 
 	// agy-inspired clean prompt area: supports multiline input (up to 6 visible lines)
 	promptPrefix := "> "
@@ -209,46 +248,10 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		leftStatus = i18n.T(" \x1b[38;2;255;162;54m配置向导中\x1b[0m \x1b[90m(↑/↓ 选择 · ←/→ 切换 · Enter 保存 · Esc 取消)\x1b[0m")
 	}
 
-	modeColor := "\x1b[1;38;2;255;156;54m" // warm amber for build
-	switch meta.Mode {
-	case config.ModePlan:
-		modeColor = "\x1b[1;38;2;64;214;178m" // mint cyan for plan
-	case config.ModeAsk:
-		modeColor = "\x1b[1;38;2;92;156;255m" // sky blue for ask
-	case config.ModeAuto:
-		modeColor = "\x1b[1;38;2;255;105;97m" // coral red-orange for auto
-	}
-	thinking := meta.ThinkingEffort
-	if thinking == "" {
-		thinking = config.ThinkingMedium
-	}
-	ctxLabel := config.FormatContextLength(meta.ContextLength)
-	ctxUsage := ctxLabel
-	if meta.ContextTokens > 0 {
-		pctColor := "\x1b[38;2;140;148;164m"
-		if meta.ContextPct >= 80 {
-			pctColor = "\x1b[38;2;255;110;110m"
-		} else if meta.ContextPct >= 60 {
-			pctColor = "\x1b[38;2;255;180;70m"
-		}
-		ctxUsage = fmt.Sprintf("%s%s/%s (%d%%)\x1b[0m", pctColor, config.FormatContextLength(meta.ContextTokens), ctxLabel, meta.ContextPct)
-	}
-	costPart := ""
-	if meta.CostUSD > 0 {
-		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
-	}
 	// The status bar always states the isolation level actually in effect, so a
 	// degraded host (jobobject-only / unsupported) is never shown as sandboxed.
-	// It leads the right-side badge group so narrow terminals keep it visible.
 	sandboxBadge := security.SandboxStatusLabel()
-	var rightStatus string
-	if m.CompactStatus {
-		rightStatus = fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m \x1b[90m·\x1b[0m %s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m %s ",
-			sandboxBadge, modeColor, meta.Mode, meta.Model, ctxUsage)
-	} else {
-		rightStatus = fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m \x1b[90m·\x1b[0m %s%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;185;193;208m%s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;140;148;164m%s · %s%s ",
-			sandboxBadge, modeColor, meta.Mode, meta.Model, thinking, ctxUsage, costPart)
-	}
+	rightStatus := fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m ", sandboxBadge)
 
 	footer := joinLeftRight(leftStatus, rightStatus, w)
 	bottomLines = append(bottomLines, footer)
@@ -420,28 +423,28 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 			ItemIdx:  bhs.hs.ItemIdx,
 		})
 	}
-	// Clickable status bar badges (mode / model / thinking)
-	footerRow := bottomStartRow + len(bottomLines) - 1
-	plainFooter := StripANSI(bottomLines[len(bottomLines)-1])
-	addFooterBadge := func(tok string, kind HitKind) {
+	// Clickable top-rule badges (mode / model / thinking)
+	topRuleRow := bottomStartRow + topRuleIdx
+	plainTopRule := StripANSI(bottomLines[topRuleIdx])
+	addRuleBadge := func(tok string, kind HitKind) {
 		if tok == "" {
 			return
 		}
-		if idx := strings.LastIndex(plainFooter, tok); idx >= 0 {
-			cs := DisplayWidth(plainFooter[:idx]) + 1
+		if idx := strings.LastIndex(plainTopRule, tok); idx >= 0 {
+			cs := DisplayWidth(plainTopRule[:idx]) + 1
 			ce := cs + DisplayWidth(tok) - 1
 			m.HitRegions = append(m.HitRegions, HitRegion{
-				Row:      footerRow,
+				Row:      topRuleRow,
 				ColStart: cs,
 				ColEnd:   ce,
 				Kind:     kind,
 			})
 		}
 	}
-	addFooterBadge(string(meta.Mode), HitStatusMode)
-	addFooterBadge(meta.Model, HitStatusModel)
+	addRuleBadge(string(meta.Mode), HitStatusMode)
+	addRuleBadge(meta.Model, HitStatusModel)
 	if !m.CompactStatus {
-		addFooterBadge(string(thinking), HitStatusThinking)
+		addRuleBadge(string(thinking), HitStatusThinking)
 	}
 
 	// 3. Assemble full frame
@@ -477,6 +480,24 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		frame.WriteString(fmt.Sprintf("\x1b[%d;%dH\x1b[?25h\x1b[?2026l", cursorRow, cursorCol))
 	}
 	return frame.String(), cursorRow, cursorCol
+}
+
+func joinRuleLeftRight(left, right string, width int) string {
+	lw := DisplayWidth(StripANSI(left))
+	rw := DisplayWidth(StripANSI(right))
+	if lw+rw+2 <= width {
+		return left + "\x1b[38;2;68;74;86m" + strings.Repeat("─", width-lw-rw) + "\x1b[0m" + right
+	}
+	if width > rw+6 {
+		availLeft := width - rw - 1
+		tLeft := left
+		if lw > availLeft {
+			tLeft = TruncateVisual(left, max(1, availLeft-1)) + "\x1b[90m…\x1b[0m"
+		}
+		pad := max(1, width-DisplayWidth(StripANSI(tLeft))-rw)
+		return tLeft + strings.Repeat(" ", pad) + right
+	}
+	return TruncateVisual(left, width)
 }
 
 func joinLeftRight(left, right string, width int) string {
