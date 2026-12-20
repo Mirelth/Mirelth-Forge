@@ -17,7 +17,7 @@ import (
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=X.Y.Z".
-var version = "1.1.0-rc1"
+var version = "1.1.0"
 
 func init() {
 	// Propagate the link-time version into runtime packages (ACP, MCP, HTTP

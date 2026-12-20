@@ -5,7 +5,7 @@ title: Forge 文档
 
 # Forge 文档
 
-零 CGO 单二进制终端 AI 编程助手：TUI、Plan/Build、快照回滚、多语言 LSP、MCP 客户端与 server、Ed25519 签名 WASM 插件、无头浏览器沙箱、本地匿名遥测（默认关闭）。
+零 CGO 单二进制终端 AI 编程助手：全屏 TUI、Build/Plan/Ask/Auto 四模式、Forge Colony（蚁群）多子代理协作、原生并发只读工具循环、快照回滚、多语言 LSP、MCP 客户端与 server、Ed25519 签名 WASM 插件、无头浏览器沙箱、本地匿名遥测（默认关闭）。
 
 ## 快速入口
 
@@ -20,6 +20,8 @@ title: Forge 文档
 | 评测与回归门禁 | [eval](eval.md) |
 | 真实模型评测基线 | [realworld-2026-12-12](eval-baselines/realworld-2026-12-12.md) |
 | v0.9 离线管线基线（非模型分数） | [realworld-v0.9-pre](eval-baselines/realworld-v0.9-pre.md) |
+| v1.1 路线图与验收附录 | [roadmap-v1.1-plan](roadmap-v1.1-plan.md) |
+| 评测基线总索引 | [eval-baselines/README](eval-baselines/README.md) |
 | v0.9 实施计划与收尾风险 | [roadmap-v0.9-plan](roadmap-v0.9-plan.md) |
 | 发版与自更新 | [release](release.md) |
 | 常见错误 | [troubleshooting](troubleshooting.md) |
@@ -52,7 +54,7 @@ title: Forge 文档
 
 ## 模块状态
 
-- **核心**：TUI、Plan/Build（`exit_plan_mode`）、文件与 Shell 工具、LSP、MCP、Append-only 会话、快照回滚、持久记忆、子代理与团队、Worktree 审查合并门禁、Managed Policy。
+- **核心**：全屏 TUI（两段式状态栏 + HitMap + Win32 原生输入）、Build/Plan/Ask/Auto 四模式（`exit_plan_mode`）、原生并发只读工具循环、默认延迟工具加载、文件与 Shell 工具、LSP、MCP、Append-only 会话、快照回滚、持久记忆、Forge Colony（蚁群）与团队、Worktree 审查合并门禁、Managed Policy。
 - **可选（冻结）**：`media` 媒体模块（音乐生成/理解、以图反搜、视频生成/理解）及配套图片/音频/视频工具。保留既有实现与配置兼容，不再投入新功能；相关需求优先通过 MCP 或外部工具接入。
 
 ## 约定

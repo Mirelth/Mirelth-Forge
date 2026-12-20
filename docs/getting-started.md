@@ -3,7 +3,7 @@
 ## 1. 只验证二进制
 
 ```bash
-forge --version        # 应输出 forge 0.7.0 ...
+forge --version        # 应输出 forge 1.1.0 ...
 forge --selftest       # 离线 10/10，通过后再接模型
 ```
 
@@ -34,7 +34,7 @@ forge --setup
 总结这个仓库的入口和测试方式，不要修改文件。
 ```
 
-计划类任务先按 `Ctrl+P` 切到 Plan（只读），确认方案后再切回 Build。
+计划类任务先按 `Shift+Tab` / `Ctrl+P` 在 `build` / `plan` / `ask` / `auto` 四模式间切换到 Plan（只读；首次切 `auto` 会弹确认框），确认方案后再切回 Build。输入 `/` 可实时检索所有斜杠命令与交互式选择器（如 `/thinking`、`/skills`、`/context`、`/model`、`/colony`）。
 
 ## 5. 验证改动
 
@@ -46,7 +46,7 @@ forge --setup
 
 ## 6. 常用斜杠命令
 
-`/help`、`/plan`、`/build`、`/agent explore`、`/skills init`、`/cost`、`/tree`、`/export md`、`/quit`。
+`/help`、`/build`、`/plan`、`/ask`、`/auto`、`/colony`、`/agent explore`、`/skills init`、`/cost`、`/tree`、`/export md`、`/quit`。
 
 ## 下一步
 

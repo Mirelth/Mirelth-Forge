@@ -13,7 +13,7 @@ Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型�
 ```mermaid
 flowchart TB
     UI["交互层：全屏终端 TUI / 行式 REPL (--no-tui) / 非交互 run (-p) / AG-UI SSE (--serve-agui)"]
-    CAP["Forge 工程能力层：Plan/Build 与 exit_plan_mode 审批 · 彩色 Diff 授权弹窗 · @文件/图片上下文 · 非线性会话树 (/fork /checkout) · Git 影子快照 (/undo) · Worktree 审查合并门禁"]
+    CAP["Forge 工程能力层：Build/Plan/Ask/Auto 四模式与 exit_plan_mode 审批 · 彩色 Diff 授权弹窗 · @文件/图片上下文 · 非线性会话树 (/fork /checkout) · Git 影子快照 (/undo) · Forge Colony 蚁群与 Worktree 审查合并门禁"]
     EXT["扩展与安全层：双语义命令沙箱 · Ed25519 签名 WASM 插件 · 信任门控 MCP · 常驻多语言 LSP (TS/Py/Go/Rust)"]
     SYNTH["Mirelth-Synth v8.0 运行时底座：10+ ResilientProvider · CapabilityAgent EventsSeq · FileLockManager · Pool 子代理池 · SQLite Memory · wazero"]
 
@@ -327,24 +327,34 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 - **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|observe|extract|click|type|screenshot|program`。`observe` 生成稳定的 `@e1…` ref，`program` 在 goja 沙箱中一次完成多步 `page.*` 操作；基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截，密码字段始终脱敏。详见 [docs/browser.md](docs/browser.md)。
 - **MCP OAuth 2.1**：HTTP MCP 服务器配置 `oauth` 后执行 `forge mcp auth <名称>`，使用 S256 PKCE + state + 回环回调，token 以 `0600` 保存并自动 refresh。详见 [docs/mcp.md](docs/mcp.md#http-服务器的-oauth-21pkce)。
 - **本地匿名遥测**：默认关闭，只写本机 `~/.forge/telemetry/events.jsonl`，不含提示词/路径/密钥，且没有任何上传逻辑。详见 [docs/telemetry.md](docs/telemetry.md)。
-- **中英双语界面**：541 条 locale 覆盖 TUI、Worktree/Plan 面板与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖；`forge --help` 与子命令 usage 仍为中文。详见 [docs/i18n.md](docs/i18n.md)。
+- **中英双语界面**：763 条 locale 覆盖 TUI、Colony Hub、四模式、交互选择器、Todo/Diff/Bash 富卡片、Worktree/Plan 面板与交互命令，`/language` 热切换、`forge language` 写入本机、`FORGE_LANG` 临时覆盖；`forge --help` 与子命令 usage 仍为中文。详见 [docs/i18n.md](docs/i18n.md)。
 
 ---
 
 ## 全屏终端 TUI 与快捷键
 
-直接运行 `forge` 默认进入零 CGO 全屏备用屏幕 TUI（支持 Windows Terminal / macOS / Linux，也可通过 `--no-tui` 回退为轻量行式 REPL）。长工具输出默认折叠为摘要 + 首尾上下文（`Ctrl+O` 展开），审批与 `/diff` 使用彩色 Diff 审阅视图；流式 token 合帧去重，粘贴文本会先归一化 CRLF/NUL 与括号标记，避免误触发快捷键：
+直接运行 `forge` 默认进入零 CGO 全屏备用屏幕 TUI（支持 Windows Terminal / macOS / Linux，也可通过 `--no-tui` 回退为轻量行式 REPL）。具备高清半块渐变 Logo 三阶段启动动画、两段式底部状态栏（OMP 风格顶部嵌入分隔线 + 底部清爽提示栏）、实时计时与回合统计脚标、行级富 Diff 与语法高亮 Bash 卡片、全屏左键 `HitMap` 点击交互（点状态栏切模式/模型/思考/沙箱，点卡片展开折叠、复制、重试与勾选 Todo）。Windows 端采用原生 `ReadConsoleInputW` 与鼠标滚轮模式，杜绝 `^[[Z` 泄漏并恢复滚轮翻页；交互模式默认开启延迟工具加载（`Ctrl+F` 切换），支持 `~/.forge/keybindings.json` 自定义快捷键并可通过 `/reload` 热重载。
 
 | 快捷键 | 作用 |
 | --- | --- |
-| `Tab` | 触发或切换 `@文件/@目录/@图片` 模糊补全与 `/斜杠命令` 自动补全 |
-| `↑` / `↓` | 在补全弹窗中选择候选；弹窗关闭时浏览历史输入 |
+| `Tab` | 触发或切换 `@文件/@目录/@图片` 模糊补全与 `/斜杠命令` 自动补全（支持排序检索与四方向选择） |
+| `↑` / `↓` | 在补全弹窗/选择器中移动（支持鼠标滚轮）；弹窗关闭时浏览历史输入 |
 | `Enter` / `Shift+Enter` | 提交消息（流式运行中提交即注入 **Mid-turn 实时纠偏**）；`Shift+Enter` / `Alt+Enter` 多行换行 |
-| `Ctrl+V` / `/paste` | 直接从系统剪贴板粘贴截图挂载到下一条多模态消息 |
+| `Shift+Tab` / `Ctrl+P` | 在 `build` / `plan` / `ask` / `auto` 四模式间循环切换（首次进入 `auto` 弹确认框；弹窗打开时 `Shift+Tab` 向上切换候选） |
+| `Alt+A` | 打开 / 关闭 **Forge Colony（蚁群）** 交互式协作面板 |
+| `Alt+T` | 打开 / 关闭交互式分组任务步骤清单（Todo）面板 |
+| `Alt+E` | 折叠 / 展开工具调用轨迹 |
+| `Alt+P` | 快速切换预设/近期模型 |
+| `Ctrl+F` | 切换延迟加载工具（默认开启 `defer` ↔ `full`） |
+| `Ctrl+Y` / `/copy` | 复制最新一条助手回复到剪贴板 |
+| `Ctrl+R` / `Ctrl+S` | 模糊检索历史输入 / 全文检索当前对话 |
+| `Ctrl+Z` / `Ctrl+←/→` / `Ctrl+Backspace` | 输入撤销 / 按词移动 / 按词删除 |
+| `Esc×2` | 空闲时双击 `Esc` 打开检查点回溯选择器 |
+| `Ctrl+V` / `/paste` | 直接从系统剪贴板粘贴文本或截图挂载到下一条多模态消息（亦支持拖拽图片） |
 | `Ctrl+X` / `/editor` | 唤起外部 `$VISUAL` / `$EDITOR` 编写长提示词并载入 |
+| `Ctrl+G` / `/setup` | 打开交互式环境引导向导 |
 | `Alt+M` / `/mouse` | 切换鼠标滚轮捕获与终端原生拖选复制 |
-| `Ctrl+P` / `Shift+Tab` | 在 Build（可读写）与 Plan（只读规划）模式间即时切换（弹窗打开时 `Shift+Tab` 向上切换候选） |
-| `Ctrl+T` | 展开 / 折叠模型推理思考过程（Thinking） |
+| `Ctrl+T` / `Ctrl+O` | 展开 / 折叠模型推理思考过程（Thinking） / 展开折叠长工具输出 |
 | `PgUp` / `PgDn` / 鼠标滚轮 | 上下滚动历史对话流；`End` 回到最新输出 |
 | `Ctrl+L` | 清空屏幕视图（不销毁后台非线性会话树与快照） |
 | `Ctrl+C` / `Esc` | 推理期间中止本轮生成；空闲时双击 `Ctrl+C` 或按 `Ctrl+D` 退出 |
@@ -357,18 +367,21 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 | 命令 | 说明 |
 | --- | --- |
-| `/plan` / `/build` | 切换到只读规划模式（拦截写工具与非只读 Bash）或可读写执行模式；Plan 中由 `exit_plan_mode` 提交方案并请求批准 |
+| `/build` / `/plan` / `/ask` / `/auto` | 切换四种工作模式（可读写执行 / 只读规划 / 写前逐次确认 / 全自动免确认）；首次进入 `/auto` 会弹出确认框 |
+| `/tools [defer\|full]` | 查看或切换延迟工具加载（交互模式默认开启 `defer`，快捷键 `Ctrl+F`） |
+| `/copy` | 复制最新一条助手回复到剪贴板（快捷键 `Ctrl+Y`） |
+| `/reload` | 热重载 `~/.forge/keybindings.json` 与相关配置 |
 | `/setup`（或 `Ctrl+G`） | 打开交互式环境引导向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度） |
-| `/thinking <级别>` | 查看或热切换思考强度（`off` / `low` / `medium` / `high`） |
-| `/context <长度>` | 查看或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`） |
+| `/thinking [级别]` | 查看、选择或热切换思考强度（`off` / `low` / `medium` / `high`，无参数打开交互选择器） |
+| `/context [长度]` | 查看、选择或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`，无参数打开交互选择器） |
 | `/compact [重点]` | 语义压缩早期对话，释放上下文窗口（原历史保留在 `pre-compact-*` 分支） |
 | `/cost` | 查看本会话 Token 用量、上下文占用比例与估算费用 |
 | `/resume [id\|latest\|all\|search <词>]` | 列出/恢复历史会话；`all` 跨工作区，`search` 全文检索标题与对话片段 |
 | `/tasks [output\|kill]` | 查看、读取输出或终止 `bash(background=true)` 后台任务 |
-| `/todo` | 查看当前会话的任务步骤清单 |
+| `/todo` | 打开交互式分组任务步骤清单面板（快捷键 `Alt+T`，支持切换状态） |
 | `/commands` | 查看 `~/.forge/commands/*.md` 与 `.forge/commands/*.md` 自定义斜杠模板命令 |
 | `/agents` | 查看内置（`explorer`/`architect`/`coder`/`reviewer`/`tester`）与 `.forge/agents/*.md` 自定义子代理角色 |
-| `/colony <目标>`（别名 `/ants`、`/team`） | 启动 **Forge Colony（蚁群）** 多子代理协作（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 门禁合并交付），TUI 实时展示进度看板 |
+| `/colony <目标>`（别名 `/ants`、`/team`） | 启动 **Forge Colony（蚁群）** 多子代理协作（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 门禁合并交付），按 `Alt+A` 打开交互式 Colony Hub 面板 |
 | `/colony board` / `/colony apply <成员>` | 查看蚁群共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
 | `/worktree [list\|create\|switch\|cleanup]` | 管理命名分支 Worktree；退出时询问保留/删除目录与分支 |
 | `/debate <议题>` | 调用 Synth v8.0 原生 `NewDebate` 启动正反双代理结构化架构辩论 |

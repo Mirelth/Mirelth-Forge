@@ -1,6 +1,6 @@
 # 发布流程（Go + Mirelth-Synth v8.0）
 
-发布是**人工**决策操作。`.github/workflows/release.yml` 仅在手动触发时构建并检验多平台静态产物，不自动创建 tag，也不持有发布凭据。**当前状态（2026-12-19）**：`cmd/forge/main.go` 的 `version` 已 bump 至预发布候选 `1.1.0-rc1`（本地 6 平台归档输出至 `dist-release/v1.1.0-rc1/`）；**未打 tag、未推送、未创建 GitHub Release、未提交上游 Harbor PR**。正式 `v1.1.0` 发版前仍需补齐 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节所列全量 L2-89 与外部数据集验收项（详见 [docs/eval-baselines/v1.1.0-release-notes-draft.md](docs/eval-baselines/v1.1.0-release-notes-draft.md)）。
+发布是**人工**决策操作。`.github/workflows/release.yml` 仅在手动触发时构建并检验多平台静态产物，不自动创建 tag，也不持有发布凭据。**当前状态（2026-12-20）**：`cmd/forge/main.go` 的 `version` 已更新为正式版 `1.1.0`，已打 `v1.1.0` tag、推送至 GitHub 并创建 Release；全量 L2-89、Multi-SWE、InjecAgent/AgentDojo 线上复跑与上游 Harbor PR 为后续持续验收项（详见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节与 [docs/eval-baselines/v1.1.0-release-notes-draft.md](docs/eval-baselines/v1.1.0-release-notes-draft.md)）。
 
 ## 发版前硬性检查
 

@@ -2,6 +2,36 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] — 2026-12-20
+
+> **发布说明与评测基线声明**：本版本正式发布 `v1.1.0`，包含下方 `v1.1.0-rc1` 的全部核心引擎、评测管线与沙箱增强，以及此后 16 个提交（`88711f2`–`8f3edb7`）完成的原生并发工具循环、Forge Colony（蚁群）与全屏 TUI 全面重构。对外最新**全量**正式基线仍为 v1.0.0（Terminal-Bench 2.0 `62/89 = 69.7%`；InjecAgent `100/100`、AgentDojo `86/97`）。`v1.1.0` 周期已完成真实 Docker Harbor **L1-12**（`5/12`）、**L1-27**（`13/27 = 48.1%`，扣 2 题 Debian 404 为 `13/25 = 52.0%`，0 例 502，`cache_read_tokens = 55,580,780`，`\$4.2504`）、**L2 抽样 34 题**（`26/34 = 76.5%`，覆盖 23 道 v1.0.0 原通过题 **23/23 零回归**，`cache_read_tokens = 17,171,311`，`\$1.6490`）与 **P3-5 真机只读 GUI 冒烟**（PASS 0.89s，`windows-gdi-helper 2560x1440`）；完整 L2-89、Multi-SWE、InjecAgent/AgentDojo 线上复跑与在线 OSWorld-lite 仍待后续补齐。逐项证据见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。
+
+### 核心运行时、工具面与自动化（`88711f2`）
+
+- **原生并发只读工具循环与实时 SSE**：新增 Native Parallel Tool Loop，单轮内多个只读工具并发执行、写操作保持串行隔离；接通实时流式 SSE 输出与增量工具状态。
+- **默认开启延迟工具加载与极简提示词**：交互模式默认启用 `DeferTools=true`（可通过 `Ctrl+F` 或 `/tools [defer|full]` 实时切换），新增 `minimal` 精简工具档位并大幅精简系统提示词，显著降低首轮 Token 开销。
+- **浏览器与桌面自动化加固**：进一步强化无头浏览器与桌面自动化路径的稳定性与安全边界。
+
+### Forge Colony（蚁群多子代理协作，`88711f2`、`a104b81`）
+
+- **正式品牌化为 Forge Colony（蚁群）**：多子代理协作体系主命令改为 `/colony`（保留 `/ants`、`/team` 别名）。
+- **交互式 Colony Hub 面板（`Alt+A`）**：支持在运行期实时查看各蚁群成员状态、上下切换成员并预览成员输出。
+
+### 四模式工作流与首次 Auto 确认（`01b32bd`）
+
+- **四模式循环切换**：在 `build`（可读写）、`plan`（只读规划）基础上新增 `ask`（写前逐次确认）与 `auto`（全自动免确认），支持 `Shift+Tab` / `Ctrl+P` 或 `/build`、`/plan`、`/ask`、`/auto` 即时切换。
+- **首次 `auto` 风险确认**：首次进入 `auto` 模式时弹出用户确认弹窗，避免误触发无审批写入。
+
+### 全屏 TUI 交互与视觉全面重构（`a97cb1b`–`8f3edb7`）
+
+- **视觉与启动体验**：重绘高清半块像素渐变 Forge Logo 与 3 阶段启动动画（`0e04575`）；在 Windows Terminal（`WT_SESSION`）下优先启用 TrueColor，修复继承 `TERM=dumb` 时退化为黑白 `#` 字符（`a97cb1b`）。
+- **Windows 原生输入与全屏鼠标 HitMap**：改用 Win32 原生 `ReadConsoleInputW` 解析组合键，彻底修复 `Shift+Tab` 泄漏 `^[[Z`（`8272940`）；修复 Windows 原生鼠标滚轮滚动历史对话流（`fc7c294`），并构建全屏左键 `HitMap` 点击交互（状态栏切模式/模型/思考/沙箱，点击思考块/Diff/Bash/轨迹展开折叠，点击复制/重试/高上下文压缩/Todo 勾选，`0e5af5e`、`a221b70`）。
+- **两段式底部状态栏与视觉细节对齐**：重构为 OMP 风格顶部嵌入分隔线（左 `▸▸ 模式 · 模型`，右 `思考强度 · 上下文进度 · 费用`）与底部清爽提示栏（左快捷键/实时计时与进度，右 `sb:` 沙箱徽章），解决 80–110 列长模型名拥挤（`8f3edb7`）；修复 `/setup` CJK 列宽对齐、溢出滚动条留白、实时工具头分隔符与 Todo 面板页脚文案（`4c4d857`）。
+- **交互式选择器与斜杠补全**：为全部可选斜杠命令（`/thinking`、`/skills`、`/context`、`/model`、`/provider`、`/tools`、`/agent`、`/language`、`/theme`、`/resume`、`/worktree`、`/checkpoints`、`/todo` 等）提供交互式选择器（`9c4f9d4`、`4ab6720`）；支持排序斜杠检索、四方向导航、滚动弹窗、零参命令单回车执行、补全弹窗滚轮与计数修正（`00797c1`、`36ff1ec`）。
+- **实时可观测性与富卡片**：新增实时回合计时器、回合统计脚标（耗时 / Token / 估算费用 / Prompt Cache 命中率）、行级富内联 Diff 卡片、语法高亮 Bash 卡片、工具轨迹折叠（`Alt+E`）与交互式分组 Todo 面板（`Alt+T`）（`0e5af5e`）。
+- **高效编辑、终端协议与工作流闭环**：支持按词移动（`Ctrl+←/→`）、按词删除（`Ctrl+Backspace`）、输入撤销（`Ctrl+Z`）、复制最新回复（`Ctrl+Y` / `/copy`）、历史输入检索（`Ctrl+R`）、对话全文检索（`Ctrl+S`）、双击 `Esc×2` 回溯检查点、快捷切模型（`Alt+P`）、自定义 `~/.forge/keybindings.json` 与 `/reload`、失败回合一键重试、图片拖拽挂载、高上下文一键压缩，以及 OSC 0 窗口标题 / OSC 9;4 终端进度条 / OSC 8 文件超链接（`a104b81`、`a221b70`）。
+- **中英双语同步**：`zh-CN` / `en-US` locale 词条由 541 条扩充至 **763 条**，100% 同步并通过完整性与源码覆盖测试。
+
 ## [1.1.0-rc1] — 2026-12-19（预发布候选）
 
 > **预发布状态**：本版本为 `v1.1.0` 预发布候选（`cmd/forge/main.go` `version = "1.1.0-rc1"`，本地构建包输出至 `dist-release/v1.1.0-rc1/`；尚未打 tag、未推送、未创建 GitHub Release、未提交 Harbor 上游 PR）。对外最新**全量**正式基线仍为 v1.0.0（Terminal-Bench 2.0 `62/89 = 69.7%`；InjecAgent `100/100`、AgentDojo `86/97`）。本候选已通过真实 Docker Harbor **L1-12**（`5/12`、`eval-reports/l1-12-v1.1.md`）、**L1-27**（`13/27 = 48.1%`，扣 2 题 Debian 404 为 `13/25 = 52.0%`，0 例 502，`cache_read_tokens = 55,580,780`，`\$4.2504`，22/22 ATIF 校验通过，`eval-reports/l1-27-v1.1.md`）、**L2 抽样 34 题**（`26/34 = 76.5%`，覆盖 23 道 v1.0.0 原通过题 **23/23 零回归**，`cache_read_tokens = 17,171,311`，`\$1.6490`，`eval-reports/l2-partial-34-v1.1.md`）与 **P3-5 真机只读 GUI 冒烟**（PASS 0.89s，`windows-gdi-helper 2560x1440`）；完整 L2-89、Multi-SWE（Harbor 0.28.0 registry 不含 `multi-swe-flash`/`harbor-index`）、InjecAgent/AgentDojo 线上复跑与在线 OSWorld-lite 仍待正式 `v1.1.0` 前补齐。逐项证据见 [docs/roadmap-v1.1-plan.md](docs/roadmap-v1.1-plan.md) 第七节，基线索引见 [docs/eval-baselines/README.md](docs/eval-baselines/README.md)。

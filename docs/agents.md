@@ -57,7 +57,7 @@ forge -w feature-x --worktree-base D:/worktrees
 /debate <议题>         多代理正反论证
 ```
 
-`/colony`（以及别名 `/ants`、`/team`）的写角色在各自命名分支完成后：
+`/colony`（以及别名 `/ants`、`/team`）在全屏 TUI 中可通过 `Alt+A` 打开交互式 **Colony Hub** 面板实时查看成员状态与输出；主循环同时支持原生并发只读工具调用（写操作串行隔离）。其写角色在各自命名分支完成后：
 
 1. 协调器持久化 `MissionRecord`（分支、worktree、状态、审查结论、合并结果）；
 2. 自动派发**只读** reviewer，基于该分支 diff、改动文件与测试结果独立审查；
