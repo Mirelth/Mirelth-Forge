@@ -165,6 +165,17 @@ func sameCleanPath(a, b string) bool {
 	if aerr != nil || berr != nil {
 		return filepath.Clean(a) == filepath.Clean(b)
 	}
+	if st1, err1 := os.Stat(aa); err1 == nil {
+		if st2, err2 := os.Stat(bb); err2 == nil {
+			return os.SameFile(st1, st2)
+		}
+	}
+	if ra, rerr := filepath.EvalSymlinks(aa); rerr == nil {
+		aa = ra
+	}
+	if rb, rerr := filepath.EvalSymlinks(bb); rerr == nil {
+		bb = rb
+	}
 	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
 }
 

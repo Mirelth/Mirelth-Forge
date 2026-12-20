@@ -137,7 +137,36 @@ func landlockClassifyChild(child string, denyDirs, denyFiles []string) (allow bo
 // rule; a directory that contains a denied path is descended so the denied
 // entries can be omitted. It never descends into a denied subtree, and symlinks
 // are resolved first so a link cannot reintroduce a denied target.
+func expandWithSymlinks(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(paths)*2)
+	out := make([]string, 0, len(paths)*2)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	for _, p := range paths {
+		add(p)
+		if realP, err := filepath.EvalSymlinks(p); err == nil {
+			add(realP)
+		}
+	}
+	return out
+}
+
 func landlockAllowlist(root string, denyDirs, denyFiles []string, readDir func(string) ([]os.DirEntry, error)) (dirs, files []string) {
+	return landlockAllowlistWalk(root, expandWithSymlinks(denyDirs), expandWithSymlinks(denyFiles), readDir)
+}
+
+func landlockAllowlistWalk(root string, denyDirs, denyFiles []string, readDir func(string) ([]os.DirEntry, error)) (dirs, files []string) {
 	entries, err := readDir(root)
 	if err != nil {
 		return nil, nil
@@ -168,7 +197,7 @@ func landlockAllowlist(root string, denyDirs, denyFiles []string, readDir func(s
 			continue
 		}
 		if descend {
-			subDirs, subFiles := landlockAllowlist(child, denyDirs, denyFiles, readDir)
+			subDirs, subFiles := landlockAllowlistWalk(child, denyDirs, denyFiles, readDir)
 			dirs = append(dirs, subDirs...)
 			files = append(files, subFiles...)
 			continue

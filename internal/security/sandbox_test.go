@@ -1,6 +1,8 @@
 package security
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -119,6 +121,26 @@ func TestSandboxPlansRealLaunchers(t *testing.T) {
 		if sep < 0 || !boundExe {
 			t.Fatalf("bwrap seccomp plan must --ro-bind the wrapper executable before --: %v", bwrap.Args)
 		}
+	}
+}
+
+func TestSeatbeltProfileResolvesWritableSymlinks(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	linkDir := filepath.Join(root, "link")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	profile := SeatbeltProfile(SandboxOptions{Cwd: linkDir})
+	if !strings.Contains(profile, SeatbeltQuote(filepath.Clean(linkDir))) {
+		t.Fatalf("SeatbeltProfile missing symlinked cwd %q:\n%s", linkDir, profile)
+	}
+	resolved, err := filepath.EvalSymlinks(linkDir)
+	if err == nil && !strings.Contains(profile, SeatbeltQuote(filepath.Clean(resolved))) {
+		t.Fatalf("SeatbeltProfile missing resolved cwd %q:\n%s", resolved, profile)
 	}
 }
 

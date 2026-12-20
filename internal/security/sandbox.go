@@ -293,8 +293,26 @@ func SeatbeltProfile(opts SandboxOptions) string {
 	for _, f := range denyFiles {
 		lines = append(lines, fmt.Sprintf("(deny file-read* (literal %s))", SeatbeltQuote(f)))
 	}
+	seenWrite := map[string]bool{}
+	addWrite := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seenWrite[clean] {
+			seenWrite[clean] = true
+			lines = append(lines, fmt.Sprintf("(allow file-write* (subpath %s))", SeatbeltQuote(clean)))
+		}
+		if realP, rerr := filepath.EvalSymlinks(clean); rerr == nil {
+			realP = filepath.Clean(realP)
+			if !seenWrite[realP] {
+				seenWrite[realP] = true
+				lines = append(lines, fmt.Sprintf("(allow file-write* (subpath %s))", SeatbeltQuote(realP)))
+			}
+		}
+	}
 	for _, p := range writable {
-		lines = append(lines, fmt.Sprintf("(allow file-write* (subpath %s))", SeatbeltQuote(p)))
+		addWrite(p)
 	}
 	lines = append(lines,
 		`(allow file-write-data (literal "/dev/null"))`,

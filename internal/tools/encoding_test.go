@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -57,6 +58,9 @@ func TestReadFileDecodesLegacyEncodings(t *testing.T) {
 }
 
 func TestShellDetectionHonoursOverride(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific shell override test")
+	}
 	t.Setenv("FORGE_SHELL", "cmd")
 	if got := detectShell(); got.Kind != "cmd" {
 		t.Fatalf("kind = %q, want cmd", got.Kind)

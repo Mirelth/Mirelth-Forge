@@ -142,9 +142,12 @@ func TestWorktreeNamedBranchIncludeReuseAndDirtyRefusal(t *testing.T) {
 }
 
 func samePathForTest(a, b string) bool {
-	aa, _ := filepath.Abs(a)
-	bb, _ := filepath.Abs(b)
-	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
+	if st1, err1 := os.Stat(a); err1 == nil {
+		if st2, err2 := os.Stat(b); err2 == nil {
+			return os.SameFile(st1, st2)
+		}
+	}
+	return normalizePathForCompare(a) == normalizePathForCompare(b)
 }
 
 func TestMergeGateRebaseVerifyAndBlock(t *testing.T) {

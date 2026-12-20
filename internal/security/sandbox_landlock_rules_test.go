@@ -163,7 +163,7 @@ func TestSandboxWritablePathsDedup(t *testing.T) {
 	if got[0] != cwd {
 		t.Fatalf("cwd must come first: %v", got)
 	}
-	if got[1] != extra || got[2] != os.TempDir() {
+	if got[1] != extra || got[2] != filepath.Clean(os.TempDir()) {
 		t.Fatalf("extra writable dir and temp must follow cwd: %v", got)
 	}
 }

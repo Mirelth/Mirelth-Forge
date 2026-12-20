@@ -312,11 +312,30 @@ func summarizeFileList(files []string, max int) string {
 	return strings.Join(files[:max], ", ") + fmt.Sprintf(" …(+%d)", len(files)-max)
 }
 
+func resolvePathBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	ancestor := filepath.Dir(p)
+	rest := []string{filepath.Base(p)}
+	for {
+		if realAnc, err := filepath.EvalSymlinks(ancestor); err == nil {
+			return filepath.Join(append([]string{realAnc}, rest...)...)
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return p
+		}
+		rest = append([]string{filepath.Base(ancestor)}, rest...)
+		ancestor = parent
+	}
+}
+
 func normalizePathForCompare(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
-	p = filepath.Clean(p)
+	p = filepath.Clean(resolvePathBestEffort(p))
 	if os.PathSeparator == '\\' {
 		p = strings.ToLower(p)
 	}

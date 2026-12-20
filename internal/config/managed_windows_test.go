@@ -175,6 +175,19 @@ func TestManagedOwnerTrust(t *testing.T) {
 	}
 }
 
+func testPathOwnerTrusted(t *testing.T, path string) bool {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		t.Fatalf("read owner for %s: %v", path, err)
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		t.Fatalf("extract owner SID for %s: %v", path, err)
+	}
+	return trustedManagedPrincipal(ownerSID.String())
+}
+
 func TestWindowsManagedACLValidation(t *testing.T) {
 	dir := t.TempDir()
 	info, err := os.Stat(dir)
@@ -187,14 +200,21 @@ func TestWindowsManagedACLValidation(t *testing.T) {
 
 	// A standard user can pre-create the policy directory and harden its DACL.
 	// Ownership stays with that user, who retains implicit WRITE_DAC, so the
-	// hardened DACL alone must not be accepted.
+	// hardened DACL alone must not be accepted. On elevated runners where the
+	// temp dir is already owned by BUILTIN\Administrators/SYSTEM, verify the
+	// hardened DACL is accepted.
 	setTrustedOnlyDACL(t, dir)
 	t.Cleanup(func() { restoreManagedTestDACL(t, dir) })
 	info, err = os.Stat(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := platformManagedRootSecure(dir, info); err == nil {
+	if testPathOwnerTrusted(t, dir) {
+		if err := platformManagedRootSecure(dir, info); err != nil {
+			t.Fatalf("trusted-owner directory with hardened DACL should pass: %v", err)
+		}
+		t.Log("elevated runner: temp directory owner is already trusted; verified hardened DACL passes")
+	} else if err := platformManagedRootSecure(dir, info); err == nil {
 		t.Fatal("user-owned directory with a hardened DACL must fail closed")
 	} else if !strings.Contains(err.Error(), "owner") {
 		t.Fatalf("expected owner rejection, got %v", err)
@@ -214,7 +234,12 @@ func TestWindowsManagedACLValidation(t *testing.T) {
 	}
 	setTrustedOnlyDACL(t, file)
 	t.Cleanup(func() { restoreManagedTestDACL(t, file) })
-	if err := platformManagedFileSecure(file, finfo); err == nil {
+	if testPathOwnerTrusted(t, file) {
+		if err := platformManagedFileSecure(file, finfo); err != nil {
+			t.Fatalf("trusted-owner policy file with hardened DACL should pass: %v", err)
+		}
+		t.Log("elevated runner: temp policy file owner is already trusted; verified hardened DACL passes")
+	} else if err := platformManagedFileSecure(file, finfo); err == nil {
 		t.Fatal("user-owned policy file with a hardened DACL must fail closed")
 	} else if !strings.Contains(err.Error(), "owner") {
 		t.Fatalf("expected owner rejection for file, got %v", err)
