@@ -401,9 +401,7 @@ func Duration(s string) (time.Duration, error) {
 `),
 		}}
 	case fileExists(filepath.Join(ws, "internal", "legacy", "rules.go")):
-		return [][]synth.FunctionCall{{bashCall("rules-1", `sed -i 's/{"E1042", 7, 0}/{"E1042", 7, 3}/' internal/legacy/rules.go
-sed -i 's/{"F2087", 9, 1}/{"F2087", 7, 1}/' internal/legacy/rules.go
-`)}}
+		return [][]synth.FunctionCall{{bashCall("rules-1", `sed -e 's/{"E1042", 7, 0}/{"E1042", 7, 3}/' -e 's/{"F2087", 9, 1}/{"F2087", 7, 1}/' internal/legacy/rules.go > internal/legacy/rules.go.tmp && mv internal/legacy/rules.go.tmp internal/legacy/rules.go`)}}
 	case fileExists(filepath.Join(ws, "internal", "ledger", "round.go")):
 		return [][]synth.FunctionCall{{
 			readCall("round-r", "internal/ledger/round.go"),

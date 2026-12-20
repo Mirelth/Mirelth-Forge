@@ -3,6 +3,7 @@
 package security
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -55,6 +57,8 @@ func TestSeccompReexecChildHelper(t *testing.T) {
 	if os.Getenv("FORGE_SECCOMP_CHILD") == "" {
 		t.Skip("helper process only")
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	spec, err := seccompFilterSpecForRuntime(true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -100,7 +104,9 @@ func TestSeccompFilterInReexecChild(t *testing.T) {
 	if !seccompFilterAvailable() {
 		t.Skip("seccomp-bpf 在当前内核/容器中不可用")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompReexecChildHelper$")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSeccompReexecChildHelper$")
 	cmd.Env = append(os.Environ(), "FORGE_SECCOMP_CHILD=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
