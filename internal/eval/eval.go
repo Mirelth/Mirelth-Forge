@@ -416,22 +416,26 @@ func TestCounterConcurrent(t *testing.T) {
 		runtime.GOMAXPROCS(4)
 	}
 	c := NewCounter()
-	const workers = 32
-	const iters = 500
+	const workers = 64
+	const iters = 2000
 	start := make(chan struct{})
+	var ready sync.WaitGroup
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
+			ready.Done()
 			<-start
 			for j := 0; j < iters; j++ {
 				c.Inc("hits")
-				c.Inc(fmt.Sprintf("k-%d-%d", id%4, j%16))
+				c.Inc(fmt.Sprintf("k-%d-%d", id, j%256))
 				_ = c.Get("hits")
 			}
 		}(i)
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
 	if got := c.Get("hits"); got != workers*iters {
