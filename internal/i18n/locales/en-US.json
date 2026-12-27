@@ -255,6 +255,8 @@
   "⏰ 空闲唤醒": "⏰ Idle wake",
   "⏳ 已排队 1 条追问": "⏳ 1 queued prompt",
   "⚠ Forge · 等待授权": "⚠ Forge · Approval needed",
+  "⚡ 已中断当前命令并注入纠偏指令": "⚡ Interrupted running command and injected steering instruction",
+  "⚡ 已中断当前命令并注入纠偏指令：": "⚡ Interrupted running command and injected steering instruction: ",
   "⚡ 已注入实时纠偏指令（将在当前工具完成后生效）": "⚡ Live correction injected (applies after the running tool finishes)",
   "⚡ 已注入实时纠偏指令：": "⚡ Live correction injected: ",
   "✓ 主题已更新": "✓ Theme updated",
