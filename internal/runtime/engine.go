@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/browser"
 	"github.com/Mirelth/Mirelth-Forge/internal/computeruse"
@@ -31,51 +32,67 @@ const PromptVersion = "v2.2"
 // basePrompt is defined in prompts.go, which embeds prompts/base.md.
 
 type Engine struct {
-	Cfg               config.Config
-	Provider          synth.Provider
-	Multimodal        synth.MultimodalProvider
-	Policy            *security.Policy
-	Snapshots         *snapshot.Store
-	Tree              *session.Tree
-	MCP               *mcpext.Manager
-	WASM              *security.WASMHost
-	Guard             *tools.Guard
-	Registry          *synth.ToolRegistry
-	Memory            synth.Memory
-	Cost              *synth.CostTracker
-	Agent             *synth.CapabilityAgent
-	builtAgent        *synth.CapabilityAgent
-	loopProvider      synth.Provider
-	loopSysPrompt     string
-	Locks             *synth.FileLockManager
-	TeamBoard         *team.Board
-	Tasks             *tools.TaskManager
-	Todos             *tools.TodoStore
-	Outputs           *tools.OutputStore
-	Files             *tools.FileReadTracker
-	Computer          *computeruse.Session
-	Browser           *browser.Session
-	Audit             *security.AuditLogger
-	Trace             *TraceRecorder
-	metaMu            sync.RWMutex
-	onToolDetail      func(name, detail string)
-	sysPromptTokens   int
-	agentBranch       string
-	syncedHeadID      string
-	costRecSeen       int
-	goalDepth         int
-	goalLoop          goalLoopState
-	goalTurnSig       string
-	advertisedMu      sync.Mutex
-	advertised        *synth.ToolRegistry
-	promptGuard       *promptGuardState
-	thoughtMu         sync.Mutex
-	thoughtHandler    func(string)
-	providerReasoning strings.Builder
-	bgCtx             context.Context
-	bgCancel          context.CancelFunc
-	memoryRunnerOnce  sync.Once
-	memoryRunner      *session.MemoryExtractionRunner
+	Cfg                   config.Config
+	Provider              synth.Provider
+	Multimodal            synth.MultimodalProvider
+	Policy                *security.Policy
+	Snapshots             *snapshot.Store
+	Tree                  *session.Tree
+	MCP                   *mcpext.Manager
+	WASM                  *security.WASMHost
+	Guard                 *tools.Guard
+	Registry              *synth.ToolRegistry
+	Memory                synth.Memory
+	Cost                  *synth.CostTracker
+	Agent                 *synth.CapabilityAgent
+	builtAgent            *synth.CapabilityAgent
+	loopProvider          synth.Provider
+	loopSysPrompt         string
+	Locks                 *synth.FileLockManager
+	TeamBoard             *team.Board
+	Tasks                 *tools.TaskManager
+	Todos                 *tools.TodoStore
+	Outputs               *tools.OutputStore
+	Files                 *tools.FileReadTracker
+	Computer              *computeruse.Session
+	Browser               *browser.Session
+	Audit                 *security.AuditLogger
+	Trace                 *TraceRecorder
+	metaMu                sync.RWMutex
+	onToolDetail          func(name, detail string)
+	onToolEvent           func(ToolEvent)
+	sysPromptTokens       int
+	agentBranch           string
+	syncedHeadID          string
+	costRecSeen           int
+	goalDepth             int
+	goalLoop              goalLoopState
+	goalTurnSig           string
+	advertisedMu          sync.Mutex
+	advertised            *synth.ToolRegistry
+	promptGuard           *promptGuardState
+	thoughtMu             sync.Mutex
+	thoughtHandler        func(string)
+	providerReasoning     strings.Builder
+	bgCtx                 context.Context
+	bgCancel              context.CancelFunc
+	memoryRunnerOnce      sync.Once
+	memoryRunner          *session.MemoryExtractionRunner
+	progressMu            sync.Mutex
+	progressResume        string
+	progressResumePath    string
+	progressResumeMirror  string
+	progressResumePending bool
+	progressBannerVisible bool
+	progressRestoredGoal  string
+	progressRestoredTodos bool
+	progressEditLauncher  ProgressEditLauncher
+	steerMu               sync.Mutex
+	steerCancel           context.CancelFunc
+	steerPending          atomic.Bool
+	toolCancelMu          sync.Mutex
+	toolCancel            context.CancelFunc
+	toolSteerInterrupted  atomic.Bool
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -359,6 +376,7 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		eng.restoreSessionState()
 		_ = eng.SyncMemoryFromTree(ctx)
 	}
+	eng.initWorkspaceProgress()
 	_ = tools.RunLifecycleHooks(ctx, eng.Cfg, tools.HookSessionStart, map[string]any{
 		"sessionId": eng.Tree.ID,
 		"branch":    eng.Tree.CurrentBranch,
@@ -598,6 +616,44 @@ func (e *Engine) emitToolDetail(name, detail string) {
 	e.metaMu.RUnlock()
 	if fn != nil {
 		fn(name, detail)
+	}
+}
+
+// ToolEvent carries structured tool-call data (parsed arguments and raw
+// results) for protocol adapters that render richer tool cards than the
+// concise detail string. Emitted synchronously on the turn goroutine: the
+// "call" event fires before the tool executes (so file contents still
+// reflect the pre-edit state), the "result" event after it finishes.
+type ToolEvent struct {
+	Phase      string         // "call" when a tool call starts, "result" when it finishes.
+	ToolCallID string         // provider-assigned call id (empty when the provider has none).
+	Name       string         // tool name.
+	RawInput   map[string]any // parsed tool arguments ("call" phase only).
+	Detail     string         // concise human-readable summary.
+	RawOutput  string         // result text ("result" phase only).
+	IsError    bool           // result phase: the tool failed (rejection or execution error).
+}
+
+// SetOnToolEvent registers a thread-safe callback receiving structured
+// tool-call events (parsed arguments, raw results) for rich tool cards.
+func (e *Engine) SetOnToolEvent(fn func(ToolEvent)) {
+	if e == nil {
+		return
+	}
+	e.metaMu.Lock()
+	e.onToolEvent = fn
+	e.metaMu.Unlock()
+}
+
+func (e *Engine) emitToolEvent(ev ToolEvent) {
+	if e == nil {
+		return
+	}
+	e.metaMu.RLock()
+	fn := e.onToolEvent
+	e.metaMu.RUnlock()
+	if fn != nil {
+		fn(ev)
 	}
 }
 

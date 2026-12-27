@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
 
 func TestProviderFactoriesCoverPresets(t *testing.T) {
 	for name := range Presets {
@@ -27,5 +32,31 @@ func TestUnknownProviderFallsBackToOpenAI(t *testing.T) {
 	}
 	if p == nil {
 		t.Fatal("BuildProvider returned a nil provider")
+	}
+}
+
+func TestForgeDemoProviderSanitizesBranding(t *testing.T) {
+	p, err := BuildProvider(Config{Provider: "demo"})
+	if err != nil {
+		t.Fatalf("BuildProvider(demo): %v", err)
+	}
+	if !IsDemoProvider(p) {
+		t.Fatalf("expected IsDemoProvider(true) for %T", p)
+	}
+	for _, prompt := range []string{"hello", "status check"} {
+		resp, cerr := p.Complete(t.Context(), &synth.CompletionRequest{
+			Messages: []synth.ChatMessage{{Role: "user", Content: prompt}},
+		})
+		if cerr != nil {
+			t.Fatalf("Complete(%q): %v", prompt, cerr)
+		}
+		for _, leaked := range []string{"SYNTH_LLM_API_KEY", "synth config set", "synth profile"} {
+			if strings.Contains(resp.Content, leaked) {
+				t.Fatalf("demo output leaked %q:\n%s", leaked, resp.Content)
+			}
+		}
+		if !strings.Contains(resp.Content, "FORGE_API_KEY") {
+			t.Fatalf("demo output missing FORGE_API_KEY:\n%s", resp.Content)
+		}
 	}
 }

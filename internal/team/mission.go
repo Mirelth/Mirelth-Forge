@@ -34,26 +34,64 @@ const (
 	ReviewUnknown = "unknown"
 )
 
+// Checkpoint states persisted when a writable worker stops before review.
+const (
+	MissionCheckpointFailed    = "failed"
+	MissionCheckpointTimeout   = "timeout"
+	MissionCheckpointCancelled = "cancelled"
+)
+
 // MissionRecord is the lightweight persistent state file for one team worker.
 type MissionRecord struct {
-	ID           string    `json:"id"`
-	TeamID       string    `json:"teamId,omitempty"`
-	Worker       string    `json:"worker"`
-	WorkerID     string    `json:"workerId,omitempty"`
-	Role         string    `json:"role"`
-	Goal         string    `json:"goal,omitempty"`
-	Branch       string    `json:"branch"`
-	WorktreePath string    `json:"worktreePath"`
-	BaseRef      string    `json:"baseRef,omitempty"`
-	Status       string    `json:"status"`
-	ReviewStatus string    `json:"reviewStatus,omitempty"`
-	ReviewOutput string    `json:"reviewOutput,omitempty"`
-	TestOutput   string    `json:"testOutput,omitempty"`
-	ChangedFiles []string  `json:"changedFiles,omitempty"`
-	MergeError   string    `json:"mergeError,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	ID              string    `json:"id"`
+	TeamID          string    `json:"teamId,omitempty"`
+	Worker          string    `json:"worker"`
+	WorkerID        string    `json:"workerId,omitempty"`
+	Role            string    `json:"role"`
+	Goal            string    `json:"goal,omitempty"`
+	Task            string    `json:"task,omitempty"`
+	Branch          string    `json:"branch"`
+	WorktreePath    string    `json:"worktreePath"`
+	BaseRef         string    `json:"baseRef,omitempty"`
+	Status          string    `json:"status"`
+	ReviewStatus    string    `json:"reviewStatus,omitempty"`
+	ReviewOutput    string    `json:"reviewOutput,omitempty"`
+	TestOutput      string    `json:"testOutput,omitempty"`
+	ChangedFiles    []string  `json:"changedFiles,omitempty"`
+	MergeError      string    `json:"mergeError,omitempty"`
+	Error           string    `json:"error,omitempty"`
+	ResumeID        string    `json:"resumeId,omitempty"`
+	CheckpointState string    `json:"checkpointState,omitempty"`
+	Attempts        int       `json:"attempts,omitempty"`
+	PartialOutput   string    `json:"partialOutput,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
+// Retryable reports whether the mission stopped with a preserved checkpoint
+// that /colony retry can resume in place. A stale MissionRunning record that
+// still carries a checkpoint and worktree (interrupted retry) stays retryable.
+func (r *MissionRecord) Retryable() bool {
+	if r == nil {
+		return false
+	}
+	if r.Status != MissionFailed && r.Status != MissionRunning {
+		return false
+	}
+	if strings.TrimSpace(r.CheckpointState) == "" {
+		return false
+	}
+	return strings.TrimSpace(r.WorktreePath) != "" || strings.TrimSpace(r.Branch) != ""
+}
+
+// NextResumeID returns the checkpoint token for the current attempt. It is
+// saved on failure and passed back as SubagentTask.ResumeID on retry.
+func (r *MissionRecord) NextResumeID() string {
+	attempt := r.Attempts
+	if attempt < 1 {
+		attempt = 1
+	}
+	return fmt.Sprintf("%s-a%d", r.ID, attempt)
 }
 
 // MissionStore writes mission records under <dataDir>/team/missions.
@@ -150,6 +188,56 @@ func (s *MissionStore) List() ([]MissionRecord, error) {
 	return out, nil
 }
 
+// FindByResumeID returns the newest mission record carrying resumeID as its
+// latest checkpoint token.
+func (s *MissionStore) FindByResumeID(resumeID string) (*MissionRecord, error) {
+	resumeID = strings.TrimSpace(resumeID)
+	if s == nil || resumeID == "" {
+		return nil, nil
+	}
+	all, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	var match *MissionRecord
+	for i := range all {
+		rec := all[i]
+		if rec.ResumeID != resumeID {
+			continue
+		}
+		if match == nil || rec.UpdatedAt.After(match.UpdatedAt) {
+			cp := rec
+			match = &cp
+		}
+	}
+	return match, nil
+}
+
+// FindByWorker returns the newest mission record matching a worker name,
+// worker id, or mission id (case-insensitive).
+func (s *MissionStore) FindByWorker(query string) (*MissionRecord, error) {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if s == nil || query == "" {
+		return nil, nil
+	}
+	all, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	var match *MissionRecord
+	for i := range all {
+		rec := all[i]
+		if strings.ToLower(rec.Worker) != query && strings.ToLower(rec.WorkerID) != query && strings.ToLower(rec.ID) != query {
+			continue
+		}
+		if match == nil || rec.UpdatedAt.After(match.UpdatedAt) {
+			cp := rec
+			match = &cp
+		}
+	}
+	return match, nil
+}
+
 // MissionSummary renders a compact human-readable state for the board/report.
 func MissionSummary(rec *MissionRecord) string {
 	if rec == nil {
@@ -161,6 +249,9 @@ func MissionSummary(rec *MissionRecord) string {
 	}
 	if rec.MergeError != "" {
 		parts = append(parts, "merge-blocked")
+	}
+	if rec.Retryable() && rec.ResumeID != "" {
+		parts = append(parts, "resume:"+rec.ResumeID)
 	}
 	return strings.Join(parts, " · ")
 }

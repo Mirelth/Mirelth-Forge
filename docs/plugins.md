@@ -50,7 +50,16 @@ WASM 之外，插件还可以用清单打包技能、斜杠命令、MCP Server �
 }
 ```
 
-安装入口是会话内命令（`cmd/forge` **没有** manifest 安装子命令）：
+安装入口同时支持 CLI 与会话内命令：
+
+```bash
+# CLI：安装、列出与移除统一清单插件
+forge plugin install-manifest <目录或 forge.plugin.json> [--project] [--force] [--key <市场公钥>]
+forge plugin remove-manifest <名称> [--project]
+forge plugin list   # 统一展示 WASM 与 manifest 两类插件（SCOPE/TYPE/NAME/VERSION/TRUSTLEVEL/FINGERPRINT/PATH）
+```
+
+会话内命令：
 
 ```text
 /plugins install <目录或 forge.plugin.json> [--project] [--force] [--key <市场公钥>]

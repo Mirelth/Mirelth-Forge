@@ -139,7 +139,7 @@ func renderBatchReadPattern(cwd string, req batchReadRequest, text string, maxCh
 	}
 	used := 0
 	for _, h := range hits {
-		rendered := renderReadLine(h.line, h.text)
+		rendered := renderReadLine(h.line, h.text, false)
 		if h.ctx {
 			rendered = strings.Replace(rendered, "|", "-", 1)
 		}

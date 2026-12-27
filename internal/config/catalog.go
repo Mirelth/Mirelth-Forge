@@ -38,6 +38,10 @@ type CatalogModel struct {
 	Reasoning  bool    `json:"reasoning"`
 	ToolCall   bool    `json:"tool_call"`
 	Vision     bool    `json:"vision"`
+	// Local marks entries synthesized for providers the snapshot does not
+	// cover (demo, mock, custom gateways); pricing and context stay zero and
+	// callers render "unknown" instead of fabricated numbers.
+	Local bool `json:"local,omitempty"`
 }
 
 // CatalogSnapshot is the generated file format.
@@ -171,6 +175,26 @@ func FormatCatalog(query, provider string, limit int) string {
 		fmt.Fprintf(&sb, "\n筛选：query=%q provider=%q，命中 %d 条", strings.TrimSpace(query), strings.TrimSpace(provider), len(matches))
 	}
 	if len(matches) == 0 {
+		if p := strings.TrimSpace(provider); p != "" && !ProviderInCatalog(p) {
+			cfg := Load(Overrides{Provider: p})
+			local := LocalCatalogModels(p, cfg.Model)
+			shown := make([]CatalogModel, 0, len(local))
+			for _, m := range local {
+				if m.MatchesQuery(query) {
+					shown = append(shown, m)
+				}
+			}
+			if len(shown) > 0 {
+				fmt.Fprintf(&sb, "\n服务商 %s 未收录于 models.dev 目录，以下为本地配置的模型：", p)
+				for _, m := range shown {
+					fmt.Fprintf(&sb, "\n  %-22s %-46s ctx=%-6s in=%-9s out=%-9s [本地]",
+						m.Provider, m.ID, "—", "—", "—")
+				}
+				return strings.TrimRight(sb.String(), "\n")
+			}
+			fmt.Fprintf(&sb, "\n服务商 %s 未收录于 models.dev 目录，且没有匹配 %q 的本地模型。", p, strings.TrimSpace(query))
+			return sb.String()
+		}
 		sb.WriteString("\n未找到匹配项。试试 forge models claude，或 forge models --provider openai")
 		return sb.String()
 	}
@@ -201,4 +225,61 @@ func FormatCatalog(query, provider string, limit int) string {
 		fmt.Fprintf(&sb, "… 仅显示前 %d 条（共 %d 条）；用 --limit 0 或更精确的关键词查看其余。\n", len(shown), len(matches))
 	}
 	return strings.TrimRight(sb.String(), "\n")
+}
+
+// MatchesQuery reports whether m matches a search query the same way
+// SearchCatalog does: a case-insensitive substring of the model id, display
+// name, or provider id. An empty query matches everything.
+func (m CatalogModel) MatchesQuery(query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(m.ID), q) ||
+		strings.Contains(strings.ToLower(m.Name), q) ||
+		strings.Contains(strings.ToLower(m.Provider), q)
+}
+
+// ProviderInCatalog reports whether the offline snapshot contains any model
+// for provider (case-insensitive exact match on the provider id). Local
+// providers like demo and mock are absent, as are custom gateways.
+func ProviderInCatalog(provider string) bool {
+	data := loadCatalogData()
+	if catalogErr != nil {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return false
+	}
+	for _, m := range data.Models {
+		if strings.ToLower(m.Provider) == p {
+			return true
+		}
+	}
+	return false
+}
+
+// LocalCatalogModels builds placeholder entries for a provider the models.dev
+// snapshot does not cover (demo, mock, custom gateways), so the models surface
+// and CLI listing still show the provider's effective model. model comes from
+// the config.Load/Overrides resolution the ACP model options use; empty falls
+// back to the provider preset default (demo/mock → synth-demo). Pricing and
+// context stay zero — the snapshot has no data for these providers — and the
+// Local flag lets callers mark the rows instead of inventing numbers.
+func LocalCatalogModels(provider, model string) []CatalogModel {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return nil
+	}
+	m := strings.TrimSpace(model)
+	if m == "" {
+		if preset, ok := Presets[p]; ok {
+			m = preset.Model
+		}
+	}
+	if m == "" {
+		return nil
+	}
+	return []CatalogModel{{ID: m, Provider: p, Name: m, Local: true}}
 }

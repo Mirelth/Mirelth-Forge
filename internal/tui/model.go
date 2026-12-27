@@ -15,30 +15,30 @@ import (
 type EntryRole string
 
 const (
-	RoleSystem    EntryRole = "system"
-	RoleUser      EntryRole = "user"
-	RoleAssistant EntryRole = "assistant"
-	RoleThought   EntryRole = "thought"
-	RoleTool      EntryRole = "tool"
+	RoleSystem      EntryRole = "system"
+	RoleUser        EntryRole = "user"
+	RoleAssistant   EntryRole = "assistant"
+	RoleThought     EntryRole = "thought"
+	RoleTool        EntryRole = "tool"
 	RoleNotice      EntryRole = "notice"
 	RoleError       EntryRole = "error"
 	RoleTurnSummary EntryRole = "turn_summary"
 )
 
 type TurnStats struct {
-	Duration     time.Duration
+	Duration        time.Duration
 	InputTokens     int
 	OutputTokens    int
 	CacheReadTokens int
 	CostUSD         float64
-	ToolCalls    int
-	ReadTools    int
-	EditTools    int
-	CmdTools     int
-	OtherTools   int
-	LinesAdded   int
-	LinesRemoved int
-	ThoughtLines int
+	ToolCalls       int
+	ReadTools       int
+	EditTools       int
+	CmdTools        int
+	OtherTools      int
+	LinesAdded      int
+	LinesRemoved    int
+	ThoughtLines    int
 }
 
 type Entry struct {
@@ -47,6 +47,9 @@ type Entry struct {
 	Body  string
 	// Command stores an optional argument preview (bash command or file path).
 	Command string
+	// ToolCallID carries the provider tool-call id so parallel tool events can
+	// be correlated by id instead of transcript position.
+	ToolCallID string
 	// Live marks a tool entry that is still receiving streamed output; the
 	// streaming preview is replaced by the final tool result.
 	Live bool
@@ -91,6 +94,7 @@ type HeaderMeta struct {
 }
 
 type BannerCard struct {
+	Kind  string
 	Title string
 	Body  string
 	Hint  string
@@ -142,8 +146,8 @@ type Model struct {
 	ShowToolOutput bool
 	// CollapseTraces folds completed turns' thought and tool entries behind
 	// their summary header until toggled open with Alt+E.
-	CollapseTraces       bool
-	TurnTraceOverride    map[int]bool
+	CollapseTraces          bool
+	TurnTraceOverride       map[int]bool
 	CurrentTurnID           int
 	TurnStartedAt           time.Time
 	TurnBaseInputTokens     int
@@ -164,8 +168,8 @@ type Model struct {
 	LastEsc                 time.Time
 	SearchQuery             string
 
-	IntroFrame  int
-	IntroActive bool
+	IntroFrame    int
+	IntroActive   bool
 	Banner        *BannerCard
 	suspendTerm   func() func()
 	runQuickShell func(cmdText string)
@@ -505,6 +509,91 @@ func (m *Model) AppendToolResult(result string) {
 		return
 	}
 	m.AppendEntry(RoleTool, i18n.T("工具输出"), body)
+}
+
+// AppendToolCallEvent opens a live tool entry for a structured tool call.
+// Parallel read-only batches emit all call events before any result, so this
+// keeps peer entries live instead of finalizing them as incomplete; results
+// correlate back through ToolCallID.
+func (m *Model) AppendToolCallEvent(id, name, detail string) {
+	id = strings.TrimSpace(id)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = i18n.T("工具")
+	}
+	detail = strings.TrimSpace(detail)
+	now := time.Now()
+	m.AppendEntry(RoleTool, name, "")
+	e := &m.Entries[len(m.Entries)-1]
+	e.ToolCallID = id
+	e.Live = true
+	e.StartedAt = now
+	e.TurnID = m.CurrentTurnID
+	if detail != "" {
+		e.Command = detail
+	}
+	m.ActiveToolName = name
+	m.ActiveToolDetail = detail
+	m.ActiveToolStartedAt = now
+}
+
+// AppendToolResultEvent finalizes the live tool entry matching id, falling
+// back to the earliest live entry (results are emitted in call order) when the
+// provider supplied no id.
+func (m *Model) AppendToolResultEvent(id, result string) {
+	body := ClampToolBody(strings.TrimRight(result, "\r\n"))
+	id = strings.TrimSpace(id)
+	idx := -1
+	if id != "" {
+		for i := len(m.Entries) - 1; i >= 0; i-- {
+			e := &m.Entries[i]
+			if e.Role == RoleTool && e.ToolCallID == id {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		for i := range m.Entries {
+			if m.Entries[i].Role == RoleTool && m.Entries[i].Live {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx >= 0 {
+		e := &m.Entries[idx]
+		if body != "" {
+			e.Body = body
+		}
+		if e.Live && !e.StartedAt.IsZero() {
+			e.Duration = time.Since(e.StartedAt)
+		}
+		e.Live = false
+		e.Incomplete = false
+		e.cachedTLines = nil
+		m.refreshActiveTool()
+		return
+	}
+	if body == "" {
+		return
+	}
+	m.AppendEntry(RoleTool, i18n.T("工具输出"), body)
+}
+
+func (m *Model) refreshActiveTool() {
+	for i := len(m.Entries) - 1; i >= 0; i-- {
+		e := &m.Entries[i]
+		if e.Role == RoleTool && e.Live {
+			m.ActiveToolName = e.Title
+			m.ActiveToolDetail = e.Command
+			m.ActiveToolStartedAt = e.StartedAt
+			return
+		}
+	}
+	m.ActiveToolName = ""
+	m.ActiveToolDetail = ""
+	m.ActiveToolStartedAt = time.Time{}
 }
 
 // FinalizeLiveTools closes every tool entry that is still marked as streaming.

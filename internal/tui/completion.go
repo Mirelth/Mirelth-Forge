@@ -14,9 +14,9 @@ type CompletionItem struct {
 }
 
 var SlashCatalog = []CompletionItem{
-	{Insert: "/colony", Label: "/colony <目标|board|apply|steer>", Detail: "启动蚁群多子代理协作、查看看板、合回改动或注入纠偏（别名 /ants、/team）"},
+	{Insert: "/colony", Label: "/colony <目标|board|apply|steer|retry>", Detail: "启动蚁群多子代理协作、查看看板、合回改动、注入纠偏或断点重试（别名 /ants、/team）"},
 	{Insert: "/ants", Label: "/ants <目标|board|apply>", Detail: "Colony 蚁群命令别名（同 /colony）"},
-	{Insert: "/team", Label: "/team <目标|board|apply|steer>", Detail: "启动蚁群多子代理协作、查看看板、合回改动或注入纠偏（别名 /colony、/ants）"},
+	{Insert: "/team", Label: "/team <目标|board|apply|steer|retry>", Detail: "启动蚁群多子代理协作、查看看板、合回改动、注入纠偏或断点重试（别名 /colony、/ants）"},
 	{Insert: "/worktree", Label: "/worktree [list|create|switch|cleanup]", Detail: "Worktree 管理面板：列表、创建、切换、清理（退出时询问保留或删除）"},
 	{Insert: "/agents", Label: "/agents", Detail: "列出内置与 .forge/agents/*.md 自定义子代理角色"},
 	{Insert: "/agent", Label: "/agent [预设]", Detail: "切换顶层 Agent 预设（default / explore / worker / verifier）"},
@@ -30,6 +30,7 @@ var SlashCatalog = []CompletionItem{
 	{Insert: "/resume", Label: "/resume [id|latest]", Detail: "列出或恢复历史会话（亦支持 forge -c / --resume）"},
 	{Insert: "/tasks", Label: "/tasks [output|kill]", Detail: "查看、读取日志或终止后台 shell 任务"},
 	{Insert: "/todo", Label: "/todo", Detail: "打开交互式任务步骤清单面板（快捷键 Alt+T）"},
+	{Insert: "/progress", Label: "/progress [show|edit|done|archive]", Detail: "查看、编辑或完成归档跨会话工作区进度账本"},
 	{Insert: "/copy", Label: "/copy", Detail: "复制最新一条助手回复到剪贴板（快捷键 Ctrl+Y）"},
 	{Insert: "/commands", Label: "/commands", Detail: "查看 .forge/commands/*.md 自定义模板命令"},
 	{Insert: "/plan", Label: "/plan", Detail: "切换到 Plan（只读规划，拦截写操作）"},

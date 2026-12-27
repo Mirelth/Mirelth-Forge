@@ -34,7 +34,7 @@ type streamFlushMsg struct {
 	thought string
 	epoch   uint64
 }
-type streamToolMsg struct{ kind, detail string }
+type toolEventMsg struct{ ev runtime.ToolEvent }
 type toolDetailMsg struct{ name, detail string }
 type shellLineMsg struct{ line string }
 type quickShellDoneMsg struct{ cmd, out string }
@@ -193,6 +193,8 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				Body:  warn + i18n.T(" 输入 /setup 或按 Ctrl+G 可直接交互填写。"),
 				Hint:  "esc to dismiss",
 			}
+		} else if info, ok := eng.ProgressResumeInfo(); ok {
+			m.Banner = buildProgressResumeBanner(info)
 		} else {
 			m.Banner = nil
 		}
@@ -255,13 +257,13 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			}
 		}
 	}
-	eng.SetOnToolDetail(func(name, detail string) {
+	eng.SetOnToolEvent(func(ev runtime.ToolEvent) {
 		select {
-		case msgCh <- toolDetailMsg{name: name, detail: detail}:
-		default:
+		case msgCh <- toolEventMsg{ev: ev}:
+		case <-loopCtx.Done():
 		}
 	})
-	defer eng.SetOnToolDetail(nil)
+	defer eng.SetOnToolEvent(nil)
 	if eng.Todos != nil {
 		eng.Todos.SetOnUpdate(func(items []tools.TodoItem) {
 			select {
@@ -411,7 +413,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			out, terr := eng.RunTurn(tctx, prompt, imgs,
 				func(tok string) { stream.PushAnswer(tok) },
 				func(th string) { stream.PushThought(th) },
-				func(kind, detail string) { msgCh <- streamToolMsg{kind: kind, detail: detail} },
+				nil,
 			)
 			msgCh <- turnDoneMsg{out: out, err: terr}
 		}()
@@ -579,11 +581,22 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				m.StreamAnswer += ev.answer
 				m.StreamThought += ev.thought
 			}
-		case streamToolMsg:
-			if ev.kind == "call" {
-				m.AppendToolCall(ev.detail)
-			} else {
-				m.AppendToolResult(ev.detail)
+		case toolEventMsg:
+			te := ev.ev
+			switch te.Phase {
+			case "call":
+				m.AppendToolCallEvent(te.ToolCallID, te.Name, te.Detail)
+			case "result":
+				m.AppendToolResultEvent(te.ToolCallID, te.RawOutput)
+			case "progress":
+				// Progress marks one parallel tool as finished before the
+				// ordered result batch; the card completes on its result event.
+			case "delta":
+				if note := formatToolDeltaStatus(te.Name, te.Detail); note != "" {
+					m.StatusNote = note
+				}
+			default:
+				// Ignore unknown event phases.
 			}
 		case toolDetailMsg:
 			m.SetActiveToolDetail(ev.name, ev.detail)

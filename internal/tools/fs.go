@@ -293,7 +293,7 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 		name:     "read_file",
 		desc:     "Read a file (text, .ipynb, or png/jpg/gif/webp image) with line numbers; images attach directly for vision models or fall back to AnalyzeImage. Use offset/limit for large files and max_chars (default/max 100000) to cap output; lines >2000 chars are truncated.",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"hashlines":{"type":"boolean","description":"若为 true，每行附带 #3位内容哈希 锚点（供 edit_file/multi_edit start_anchor/end_anchor 精确编辑）"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"]}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
@@ -348,11 +348,16 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 				}
 			}
 
+			useHash := hashlineEnvEnabled()
+			if rawHash, ok := args["hashlines"].(bool); ok {
+				useHash = rawHash
+			}
+
 			note, body := "", ""
 			lastLine, totalLines := 0, 0
 			hasMore, beyond := false, false
 			if info.Size() > readFileStreamThreshold {
-				page, serr := readFileStreamed(abs, offset, limit, maxChars)
+				page, serr := readFileStreamed(abs, offset, limit, maxChars, useHash)
 				if guard != nil && guard.Files != nil && page.sumValid {
 					guard.Files.RecordSum(abs, page.sum)
 				}
@@ -374,7 +379,7 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 					guard.Files.MarkRead(abs, data)
 				}
 				note = encNote
-				body, lastLine, totalLines, hasMore = pageReadLines(text, offset, limit, maxChars)
+				body, lastLine, totalLines, hasMore = pageReadLines(text, offset, limit, maxChars, useHash)
 			}
 
 			hint := ""
@@ -420,19 +425,31 @@ func decodeReadableText(abs string, data []byte) (text, note, errMsg string) {
 }
 
 // renderReadLine formats one numbered line, truncating over-long lines so a
-// minified file cannot monopolize the context window.
-func renderReadLine(no int, line string) string {
+// minified file cannot monopolize the context window. When useHash is true, the
+// line carries a #xxx content hash derived from the untruncated line.
+func renderReadLine(no int, line string, useHash bool) string {
 	line = strings.TrimSuffix(line, "\r")
+	hash := ""
+	if useHash {
+		hash = lineHash(line)
+	}
 	if n := utf8.RuneCountInString(line); n > readFileMaxLineChars {
 		head, _ := textutil.TruncateRunes(line, readFileMaxLineChars)
+		if useHash {
+			return fmt.Sprintf("%4d#%s | %s …[单行超长，已省略 %d 字符]", no, hash, head, n-readFileMaxLineChars)
+		}
 		return fmt.Sprintf("%4d | %s …[单行超长，已省略 %d 字符]", no, head, n-readFileMaxLineChars)
 	}
-	return fmt.Sprintf("%4d | %s", no, line)
+	if useHash {
+		return fmt.Sprintf("%4d#%s | %s", no, hash, line)
+	}
+	return formatLineWithHash(no, line, false)
 }
 
 // pageReadLines renders at most limit lines starting at offset, stopping once
 // the maxChars rune budget is exhausted. It always returns at least one line.
-func pageReadLines(text string, offset, limit, maxChars int) (body string, lastLine, totalLines int, hasMore bool) {
+func pageReadLines(text string, offset, limit, maxChars int, useHash ...bool) (body string, lastLine, totalLines int, hasMore bool) {
+	hashEnabled := len(useHash) > 0 && useHash[0]
 	lines := strings.Split(text, "\n")
 	totalLines = len(lines)
 	start := offset - 1
@@ -447,7 +464,7 @@ func pageReadLines(text string, offset, limit, maxChars int) (body string, lastL
 	used := 0
 	lastLine = start
 	for i := start; i < end; i++ {
-		rendered := renderReadLine(i+1, lines[i])
+		rendered := renderReadLine(i+1, lines[i], hashEnabled)
 		cost := utf8.RuneCountInString(rendered) + 1
 		if used+cost > maxChars {
 			if lastLine == start {
@@ -514,7 +531,8 @@ type streamPage struct {
 // readFileStreamed pages a very large text file without loading it whole. It
 // hashes the file first so a fingerprint is available even when the encoding is
 // unsupported and the caller must bail out.
-func readFileStreamed(abs string, offset, limit, maxChars int) (streamPage, error) {
+func readFileStreamed(abs string, offset, limit, maxChars int, useHash ...bool) (streamPage, error) {
+	hashEnabled := len(useHash) > 0 && useHash[0]
 	var page streamPage
 	f, oerr := os.Open(abs)
 	if oerr != nil {
@@ -576,11 +594,18 @@ func readFileStreamed(abs string, offset, limit, maxChars int) (streamPage, erro
 			break
 		}
 		line := strings.TrimSuffix(string(raw), "\r")
+		rawHash := ""
+		if hashEnabled {
+			rawHash = lineHash(line)
+		}
 		if truncated || utf8.RuneCountInString(line) > readFileMaxLineChars {
 			head, _ := textutil.TruncateRunes(line, readFileMaxLineChars)
 			line = head + " …[单行超长，已截断]"
 		}
-		rendered := fmt.Sprintf("%4d | %s", lineNo, line)
+		rendered := formatLineWithHash(lineNo, line, false)
+		if hashEnabled {
+			rendered = fmt.Sprintf("%4d#%s | %s", lineNo, rawHash, line)
+		}
 		cost := utf8.RuneCountInString(rendered) + 1
 		if used+cost > maxChars {
 			if !emitted {

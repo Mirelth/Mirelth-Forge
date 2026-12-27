@@ -107,12 +107,16 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 		newLSPReferencesTool(targetCwd),
 		newLSPHoverTool(targetCwd),
 		newLSPSymbolsTool(targetCwd),
+		newLSPWorkspaceSymbolTool(targetCwd),
 	}
 	if !readOnly {
 		builtins = append(builtins,
 			newWriteFileTool(targetCwd, subGuard),
 			newEditFileTool(targetCwd, subGuard),
+			newMultiEditTool(targetCwd, subGuard),
 			newApplyPatchTool(targetCwd, subGuard),
+			newLSPRenameTool(targetCwd),
+			newLSPCodeActionTool(targetCwd),
 			newBashTool(&subCfg, subGuard),
 		)
 	}
@@ -281,6 +285,7 @@ func RegisterAll(
 		newReadFileTool(cfg.Cwd, guard),
 		newWriteFileTool(cfg.Cwd, guard),
 		newEditFileTool(cfg.Cwd, guard),
+		newMultiEditTool(cfg.Cwd, guard),
 		newApplyPatchTool(cfg.Cwd, guard),
 		newListDirTool(cfg.Cwd),
 		newGlobTool(cfg.Cwd),
@@ -295,6 +300,9 @@ func RegisterAll(
 		newLSPReferencesTool(cfg.Cwd),
 		newLSPHoverTool(cfg.Cwd),
 		newLSPSymbolsTool(cfg.Cwd),
+		newLSPWorkspaceSymbolTool(cfg.Cwd),
+		newLSPRenameTool(cfg.Cwd),
+		newLSPCodeActionTool(cfg.Cwd),
 		newBashTool(cfg, guard),
 	}
 	if cfg != nil {
@@ -356,7 +364,7 @@ func RegisterAll(
 		}
 	}
 	if guard != nil {
-		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard), newAskUserTool(guard))
+		builtins = append(builtins, newToolSearchTool(reg, guard), newGoalTool(guard), newAskUserTool(guard), newProgressNoteTool(cfg, guard))
 		if cfg != nil && cfg.Mode == config.ModePlan {
 			builtins = append(builtins, newExitPlanModeTool(cfg, guard))
 		}

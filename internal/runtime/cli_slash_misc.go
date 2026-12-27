@@ -11,6 +11,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/team"
 )
 
 func slashMiscCommands(sc *slashContext) (bool, bool) {
@@ -81,6 +82,48 @@ func slashMiscCommands(sc *slashContext) (bool, bool) {
 		sc.out.WriteString(i18n.T("支持常驻 LSP 扩展名：") + strings.Join(lsp.SupportedExtensions(), ", "))
 	default:
 		return false, false
+	}
+	return true, false
+}
+
+// handleColonyRetry implements `/colony retry <成员>`: it resumes a failed or
+// timed-out writable subagent in place using the ResumeID checkpoint and
+// preserved worktree saved on its MissionRecord.
+func handleColonyRetry(sc *slashContext) (bool, bool) {
+	member := ""
+	if len(sc.args) >= 2 {
+		member = strings.TrimSpace(sc.args[1])
+	}
+	if member == "" {
+		sc.out.WriteString(i18n.T("用法：/colony retry <成员名>（可先用 /colony board 查看失败成员）"))
+		return true, false
+	}
+	res, err := sc.eng.TeamCoordinator().RetryWorker(sc.ctx, member)
+	if err != nil {
+		fmt.Fprintf(&sc.out, i18n.T("续跑失败：%v"), err)
+		return true, false
+	}
+	if res.Err != nil {
+		fmt.Fprintf(&sc.out, i18n.T("续跑再次失败：%v"), res.Err)
+		if res.ResumeID != "" || res.WorktreePath != "" {
+			fmt.Fprintf(&sc.out, "\n[断点: %s · 分支: %s · worktree: %s]", res.ResumeID, res.Branch, res.WorktreePath)
+		}
+		return true, false
+	}
+	if out := strings.TrimSpace(res.Output); out != "" {
+		sc.out.WriteString(out)
+	}
+	if len(res.ChangedFiles) > 0 {
+		fmt.Fprintf(&sc.out, "\n[改动文件: %s]", strings.Join(res.ChangedFiles, ", "))
+	}
+	if res.Branch != "" || res.WorktreePath != "" {
+		fmt.Fprintf(&sc.out, "\n[分支: %s · worktree: %s]", res.Branch, res.WorktreePath)
+	}
+	if res.ReviewStatus != "" || res.MergeStatus != "" {
+		fmt.Fprintf(&sc.out, "\n[审查: %s · 合并: %s]", res.ReviewStatus, res.MergeStatus)
+	}
+	if len(res.ChangedFiles) > 0 && res.MergeStatus != team.MissionMerged {
+		fmt.Fprintf(&sc.out, "\n可执行 /colony apply %s 将改动经快照保护合回主工作区。", res.Name)
 	}
 	return true, false
 }

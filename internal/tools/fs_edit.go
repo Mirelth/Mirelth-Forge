@@ -297,16 +297,16 @@ func diagnoseEditMiss(original, oldStr string) string {
 			indentSuffix = "缩进差异：" + indentHint + "。"
 		}
 		if len(needle) == 1 {
-			return fmt.Sprintf("；提示：文件第 %d 行在忽略空白后包含相同片段「%s」，但整行并不完全一致。%s请用 read_file 查看第 %d 行，复制完整行或精确子串作为 old_str；若只是缩进/空白不同，请按文件原样复制。", i+1, snippet, indentSuffix, i+1)
+			return fmt.Sprintf("；提示：文件第 %d 行在忽略空白后包含相同片段「%s」，但整行并不完全一致。%s请用 read_file(hashlines=true) 查看第 %d 行，用 start_anchor/end_anchor 锚点编辑或复制完整行作为 old_str。", i+1, snippet, indentSuffix, i+1)
 		}
-		return fmt.Sprintf("；提示：old_str 中的「%s」在忽略空白后出现在文件第 %d 行，但整段未能按行对齐。%s请用 read_file 查看第 %d 行附近，核对是否缺行/多行、空行或缩进不同，再复制原样多行文本重试。", snippet, i+1, indentSuffix, i+1)
+		return fmt.Sprintf("；提示：old_str 中的「%s」在忽略空白后出现在文件第 %d 行，但整段未能按行对齐。%s请用 read_file(hashlines=true) 查看第 %d 行附近，改用 start_anchor/end_anchor 或复制原样多行文本重试。", snippet, i+1, indentSuffix, i+1)
 	}
 
 	if hint, ok := closestHint(); ok {
 		return hint
 	}
 
-	return fmt.Sprintf("；提示：文件共 %d 行，未发现近似片段。请调用 read_file 查看目标位置并复制原文（注意缩进、空行与换行），确认 old_str 来自当前文件内容后再重试。", len(origLines))
+	return fmt.Sprintf("；提示：文件共 %d 行，未发现近似片段。请调用 read_file(hashlines=true) 查看目标位置并使用 start_anchor/end_anchor（或 multi_edit）精确替换，也可复制原样 old_str 重试。", len(origLines))
 }
 
 type editBlockLine struct {
@@ -489,18 +489,23 @@ func collectIndentDiffs(needle, aligned []editBlockLine) string {
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "edit_file",
-		desc:     "Replace a text snippet in a file (falls back to fuzzy matching with ambiguity checks), preserving original encoding, BOM, and line endings.",
+		desc:     "Replace a text snippet in a file (falls back to fuzzy matching with ambiguity checks) or replace a verified line range using start_anchor/end_anchor (from read_file hashlines=true), preserving original encoding, BOM, and line endings.",
 		readOnly: false,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_str","new_str"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"},"start_anchor":{"type":"string","description":"起始行锚点，例如 42#a3f（配合 read_file hashlines=true）"},"end_anchor":{"type":"string","description":"结束行锚点（含）；省略则仅替换 start_anchor 单行"}},"required":["path","new_str"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
 				return synth.NewToolErrorResult("缺少 path 参数"), nil
 			}
-			oldStr, _ := strArg(args, "old_str")
+			oldStr, hasOld := strArg(args, "old_str")
+			startAnchor, _ := strArg(args, "start_anchor")
+			endAnchor, _ := strArg(args, "end_anchor")
 			newStr, hasNew := strArg(args, "new_str")
 			if !hasNew {
 				return synth.NewToolErrorResult("缺少 new_str 参数，未改动任何文件。"), nil
+			}
+			if strings.TrimSpace(startAnchor) == "" && !hasOld {
+				return synth.NewToolErrorResult("缺少 old_str 或 start_anchor 参数，未改动任何文件。"), nil
 			}
 			abs, err := security.ResolveWithin(cwd, target)
 			if err != nil {
@@ -525,7 +530,12 @@ func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 			if format.Encoding == "" {
 				original = string(raw)
 			}
-			upd, note, errMsg := computeEditResult(original, oldStr, newStr, boolArg(args, "replace_all"))
+			var upd, note, errMsg string
+			if strings.TrimSpace(startAnchor) != "" {
+				upd, note, errMsg = computeAnchorEditResult(original, startAnchor, endAnchor, newStr)
+			} else {
+				upd, note, errMsg = computeEditResult(original, oldStr, newStr, boolArg(args, "replace_all"))
+			}
 			if errMsg != "" {
 				return synth.NewToolErrorResult(errMsg), nil
 			}
@@ -553,6 +563,166 @@ func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 				guard.Files.Record(abs, out)
 			}
 			return synth.NewToolResult(fmt.Sprintf("已修改 %s（%s%s）", security.RelativeDisplay(cwd, abs), note, encNote)), nil
+		},
+	}
+}
+
+type multiEditItem struct {
+	OldStr      string
+	NewStr      string
+	ReplaceAll  bool
+	StartAnchor string
+	EndAnchor   string
+}
+
+// computeMultiEditResult applies edits sequentially in memory (or against
+// original line hashes when all items use start_anchor) so the entire batch
+// succeeds or fails atomically without writing partial changes.
+func computeMultiEditResult(original string, edits []multiEditItem) (string, []string, string) {
+	if len(edits) == 0 {
+		return "", nil, "edits 不能为空，未改动任何文件。"
+	}
+	anchorCount := 0
+	for _, item := range edits {
+		if strings.TrimSpace(item.StartAnchor) != "" {
+			anchorCount++
+		}
+	}
+	if anchorCount == len(edits) {
+		return computeAnchorMultiEditResult(original, edits)
+	}
+	if anchorCount > 0 {
+		return "", nil, "multi_edit 不允许混用 old_str 与 start_anchor（请统一使用其中一种模式），未改动任何文件。"
+	}
+	cur := original
+	notes := make([]string, 0, len(edits))
+	for i, item := range edits {
+		upd, note, errMsg := computeEditResult(cur, item.OldStr, item.NewStr, item.ReplaceAll)
+		if errMsg != "" {
+			return "", nil, fmt.Sprintf("第 %d 处修改失败：%s（未改动任何文件）", i+1, errMsg)
+		}
+		cur = upd
+		notes = append(notes, note)
+	}
+	return cur, notes, ""
+}
+
+func parseMultiEditItems(raw any) ([]multiEditItem, string) {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil, "edits 必须是非空数组，未改动任何文件。"
+	}
+	items := make([]multiEditItem, 0, len(arr))
+	for i, entry := range arr {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			return nil, fmt.Sprintf("第 %d 处修改必须是对象 {old_str|start_anchor,end_anchor?,new_str,replace_all?}", i+1)
+		}
+		oldStr, hasOld := strArg(m, "old_str")
+		startAnchor, _ := strArg(m, "start_anchor")
+		endAnchor, _ := strArg(m, "end_anchor")
+		newStr, hasNew := strArg(m, "new_str")
+		if strings.TrimSpace(startAnchor) == "" && !hasOld {
+			return nil, fmt.Sprintf("第 %d 处修改缺少 old_str 或 start_anchor 参数，未改动任何文件。", i+1)
+		}
+		if !hasNew {
+			return nil, fmt.Sprintf("第 %d 处修改缺少 new_str 参数，未改动任何文件。", i+1)
+		}
+		items = append(items, multiEditItem{
+			OldStr:      oldStr,
+			NewStr:      newStr,
+			ReplaceAll:  boolArg(m, "replace_all"),
+			StartAnchor: startAnchor,
+			EndAnchor:   endAnchor,
+		})
+	}
+	return items, ""
+}
+
+func newMultiEditTool(cwd string, guard *Guard) *simpleTool {
+	return &simpleTool{
+		name:     "multi_edit",
+		desc:     "Atomically apply multiple sequential text replacements (or verified hashline start_anchor/end_anchor replacements from one read_file(hashlines=true) snapshot) to a single file (all-or-nothing), preserving original encoding, BOM, and line endings.",
+		readOnly: false,
+		params: json.RawMessage(`{
+			"type":"object",
+			"properties":{
+				"path":{"type":"string"},
+				"edits":{
+					"type":"array",
+					"items":{
+						"type":"object",
+						"properties":{
+							"old_str":{"type":"string"},
+							"new_str":{"type":"string"},
+							"replace_all":{"type":"boolean"},
+							"start_anchor":{"type":"string"},
+							"end_anchor":{"type":"string"}
+						},
+						"required":["new_str"]
+					}
+				}
+			},
+			"required":["path","edits"]
+		}`),
+		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if target == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			edits, parseErr := parseMultiEditItems(args["edits"])
+			if parseErr != "" {
+				return synth.NewToolErrorResult(parseErr), nil
+			}
+			abs, err := security.ResolveWithin(cwd, target)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			if guard != nil && guard.Files != nil {
+				if serr := guard.Files.CheckNotStale(abs); serr != nil {
+					return synth.NewToolErrorResult(serr.Error()), nil
+				}
+			}
+			raw, err := os.ReadFile(abs)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			format := textutil.DetectTextFormat(raw)
+			if format.Encoding == "latin1" {
+				format.Encoding = ""
+			}
+			original := format.Decode(raw)
+			if format.Encoding == "" {
+				original = string(raw)
+			}
+			upd, notes, errMsg := computeMultiEditResult(original, edits)
+			if errMsg != "" {
+				return synth.NewToolErrorResult(errMsg), nil
+			}
+			if format.CRLF {
+				upd = textutil.NormalizeNewlines(upd, true)
+			} else if !strings.Contains(original, "\r") {
+				upd = textutil.NormalizeNewlines(upd, false)
+			}
+			out := []byte(upd)
+			encNote := ""
+			if format.Encoding != "" {
+				encoded, encErr := format.Encode(upd)
+				if encErr != nil {
+					return synth.NewToolErrorResult(encErr.Error()), nil
+				}
+				out = encoded
+				if format.Encoding != "utf-8" {
+					encNote = "，" + format.Encoding + " 编码已保留"
+				}
+			}
+			if err := os.WriteFile(abs, out, 0o644); err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			if guard != nil && guard.Files != nil {
+				guard.Files.Record(abs, out)
+			}
+			return synth.NewToolResult(fmt.Sprintf("已原子修改 %s（共 %d 处：%s%s）", security.RelativeDisplay(cwd, abs), len(edits), strings.Join(notes, "；"), encNote)), nil
 		},
 	}
 }

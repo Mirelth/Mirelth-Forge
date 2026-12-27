@@ -273,7 +273,34 @@ func (t *usageTracker) finish(runErr error) {
 	t.flush(true, runErr)
 }
 
+var runOnceSlashAllowlist = map[string]bool{
+	"/help": true, "/progress": true, "/goal": true, "/skills": true,
+	"/agents": true, "/status": true, "/cost": true, "/models": true,
+	"/mcp": true, "/memory": true, "/plugins": true, "/tree": true,
+	"/doctor": true, "/telemetry": true, "/language": true,
+	"/colony": true, "/team": true, "/ants": true,
+}
+
+func isRunOnceSlashCommand(prompt string) bool {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	return runOnceSlashAllowlist[strings.ToLower(fields[0])]
+}
+
 func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []string) int {
+	// One-shot runs are always non-interactive (including piped stdin such as
+	// `echo prompt | forge`): keep workspace progress auto-injection/sync off
+	// unless FORGE_PROGRESS_LEDGER=1 explicitly opts in.
+	cfg.Interactive = false
 	printThought := func(delta string) {
 		if delta != "" {
 			fmt.Fprintf(os.Stderr, "[thought] %s", delta)
@@ -290,6 +317,14 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		return 1
 	}
 	defer eng.Close()
+
+	if isRunOnceSlashCommand(prompt) {
+		slashOut, _ := ExecuteSlash(ctx, eng, strings.TrimSpace(prompt), nil)
+		if slashOut != "" {
+			fmt.Println(slashOut)
+		}
+		return 0
+	}
 
 	usagePath := strings.TrimSpace(os.Getenv("FORGE_USAGE_JSON"))
 	var tracker *usageTracker

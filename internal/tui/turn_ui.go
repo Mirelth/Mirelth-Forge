@@ -207,6 +207,22 @@ func RenderLiveTurnSummaryLine(m *Model, spinner string, width int) string {
 	return TruncateVisual(line, max(12, width))
 }
 
+// FormatCacheBadge renders the cache hit percentage and appends a warning
+// badge when a large prompt (>=8k tokens) suffers a low (<30%) cache hit rate.
+func FormatCacheBadge(inputTokens, cacheReadTokens int) string {
+	if inputTokens <= 0 {
+		return ""
+	}
+	pct := min(100, (max(0, cacheReadTokens)*100)/inputTokens)
+	if inputTokens >= 8000 && pct < 30 {
+		return fmt.Sprintf("cache %d%% ⚠", pct)
+	}
+	if cacheReadTokens > 0 {
+		return fmt.Sprintf("cache %d%%", pct)
+	}
+	return ""
+}
+
 // RenderTurnStatsFooterAnnotated renders the assistant reply footer with a
 // clickable [复制] button ahead of the per-turn timing/token/cost metrics.
 func RenderTurnStatsFooterAnnotated(stats *TurnStats, replyBody string, width int) (transcriptLine, bool) {
@@ -222,9 +238,8 @@ func RenderTurnStatsFooterAnnotated(stats *TurnStats, replyBody string, width in
 		if cost := FormatCostBrief(stats.CostUSD); cost != "" {
 			parts = append(parts, cost)
 		}
-		if stats.CacheReadTokens > 0 && stats.InputTokens > 0 {
-			pct := min(100, (stats.CacheReadTokens*100)/stats.InputTokens)
-			parts = append(parts, fmt.Sprintf("cache %d%%", pct))
+		if badge := FormatCacheBadge(stats.InputTokens, stats.CacheReadTokens); badge != "" {
+			parts = append(parts, badge)
 		}
 		if stats.ToolCalls > 0 {
 			parts = append(parts, fmt.Sprintf(i18n.T("%d 次工具"), stats.ToolCalls))
@@ -320,9 +335,8 @@ func RenderTurnStatsFooter(stats *TurnStats, width int) string {
 	if cost := FormatCostBrief(stats.CostUSD); cost != "" {
 		parts = append(parts, cost)
 	}
-	if stats.CacheReadTokens > 0 && stats.InputTokens > 0 {
-		pct := min(100, (stats.CacheReadTokens*100)/stats.InputTokens)
-		parts = append(parts, fmt.Sprintf("cache %d%%", pct))
+	if badge := FormatCacheBadge(stats.InputTokens, stats.CacheReadTokens); badge != "" {
+		parts = append(parts, badge)
 	}
 	if stats.ToolCalls > 0 {
 		parts = append(parts, fmt.Sprintf(i18n.T("%d 次工具"), stats.ToolCalls))

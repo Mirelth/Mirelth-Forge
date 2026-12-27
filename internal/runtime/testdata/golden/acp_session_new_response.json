@@ -2,6 +2,71 @@
   "id": 2,
   "jsonrpc": "2.0",
   "result": {
+    "configOptions": [
+      {
+        "category": "mode",
+        "currentValue": "build",
+        "id": "mode",
+        "name": "Mode",
+        "options": [
+          {
+            "name": "Build",
+            "value": "build"
+          },
+          {
+            "name": "Plan",
+            "value": "plan"
+          },
+          {
+            "name": "Ask",
+            "value": "ask"
+          },
+          {
+            "name": "Auto",
+            "value": "auto"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "model",
+        "currentValue": "synth-demo",
+        "id": "model",
+        "name": "Model",
+        "options": [
+          {
+            "name": "synth-demo",
+            "value": "synth-demo"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "thought_level",
+        "currentValue": "medium",
+        "id": "thought_level",
+        "name": "Thinking Level",
+        "options": [
+          {
+            "name": "Off",
+            "value": "off"
+          },
+          {
+            "name": "Low",
+            "value": "low"
+          },
+          {
+            "name": "Medium",
+            "value": "medium"
+          },
+          {
+            "name": "High",
+            "value": "high"
+          }
+        ],
+        "type": "select"
+      }
+    ],
     "modes": {
       "availableModes": [
         {

@@ -991,6 +991,73 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 	return m
 }
 
+// AddServer connects and registers a dynamic MCP server (e.g. injected by an
+// ACP host during session/new). Existing servers with the same name are closed
+// and replaced.
+func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("MCP 服务器名不能为空")
+	}
+	if sc.Command == "" && sc.URL == "" {
+		return fmt.Errorf("MCP %s 缺少 command 或 url", name)
+	}
+	if sc.Trust == "" {
+		sc.Trust = "all"
+	}
+	client := NewClient(name, sc)
+	if err := client.Connect(ctx); err != nil {
+		m.mu.Lock()
+		m.Status = append(m.Status, fmt.Sprintf("MCP %s 连接失败：%v", name, err))
+		m.mu.Unlock()
+		return err
+	}
+	tools, _ := client.ListTools(ctx)
+	if m.LazySchemas {
+		for i := range tools {
+			tools[i].InputSchema = nil
+		}
+	}
+	resources, _ := client.ListResources(ctx)
+	prompts, _ := client.ListPrompts(ctx)
+	st := &ServerState{
+		Name:      name,
+		Config:    sc,
+		Client:    client,
+		Tools:     tools,
+		Resources: resources,
+		Prompts:   prompts,
+	}
+	srvName := name
+	client.SetOnToolsChanged(func() {
+		rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if updated, err := client.ListTools(rCtx); err == nil {
+			client.InvalidateToolSchemas()
+			if m.LazySchemas {
+				for i := range updated {
+					updated[i].InputSchema = nil
+				}
+			}
+			m.mu.Lock()
+			if cur, ok := m.Servers[srvName]; ok {
+				cur.Tools = updated
+			}
+			m.mu.Unlock()
+		}
+	})
+	m.mu.Lock()
+	if prev := m.Servers[name]; prev != nil && prev.Client != nil {
+		_ = prev.Client.Close()
+	}
+	m.Servers[name] = st
+	m.Origins[name] = "acp"
+	m.Status = append(m.Status, fmt.Sprintf("MCP %s 已连接（%d tools, %d resources, %d prompts）· acp",
+		name, len(tools), len(resources), len(prompts)))
+	m.mu.Unlock()
+	return nil
+}
+
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

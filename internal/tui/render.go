@@ -60,6 +60,13 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 		bottomLines = append(bottomLines, cLines...)
 	} else if m.Team != nil && len(m.Team.Workers) > 0 && (m.Team.Status == team.StatusRunning || m.ShowTeamPanel) {
 		bottomLines = append(bottomLines, renderTeamPanel(*m.Team, m.SpinnerIdx, w)...)
+		if len(m.Team.Messages) > 0 {
+			if drawer := RenderColonyDrawer(*m.Team, w); drawer != "" {
+				if idx := strings.Index(drawer, "  Messages:"); idx >= 0 {
+					bottomLines = append(bottomLines, strings.Split(drawer[idx:], "\n")...)
+				}
+			}
+		}
 	}
 	if len(m.Todos) > 0 {
 		todoRowOffset = len(bottomLines)

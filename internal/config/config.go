@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 type Mode string
@@ -458,15 +461,18 @@ type Config struct {
 	Compaction     CompactionOptions `json:"compaction"`
 	ThinkingEffort ThinkingEffort    `json:"thinkingEffort"`
 	MaxTurns       int               `json:"maxTurns"`
-	MaxTokens      int               `json:"maxTokens,omitempty"`
-	Temperature    float64           `json:"temperature"`
-	Mode           Mode              `json:"mode"`
-	Approval       ApprovalMode      `json:"approval"`
-	Cwd            string            `json:"-"`
-	DataDir        string            `json:"-"`
-	Sandbox        bool              `json:"sandbox"`
-	SandboxNetwork bool              `json:"sandboxNetwork"`
-	ComputerUse    bool              `json:"computerUse"`
+	// TurnTimeBudgetSec bounds the wall-clock time of a turn in seconds and
+	// drives the 75%/90% <time-budget-reminder> watermarks. 0 disables it.
+	TurnTimeBudgetSec int          `json:"turnTimeBudgetSec,omitempty"`
+	MaxTokens         int          `json:"maxTokens,omitempty"`
+	Temperature       float64      `json:"temperature"`
+	Mode              Mode         `json:"mode"`
+	Approval          ApprovalMode `json:"approval"`
+	Cwd               string       `json:"-"`
+	DataDir           string       `json:"-"`
+	Sandbox           bool         `json:"sandbox"`
+	SandboxNetwork    bool         `json:"sandboxNetwork"`
+	ComputerUse       bool         `json:"computerUse"`
 	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
 	BrowserUse bool `json:"browserUse"`
 	// BrowserAllowLoopback explicitly authorizes browser navigation to loopback
@@ -490,6 +496,9 @@ type Config struct {
 	// ToolProfile scopes the advertised tool surface: full, coding, headless,
 	// desktop or minimal. Empty behaves as full.
 	ToolProfile string `json:"toolProfile,omitempty"`
+	// ToolSearchMode selects the tool_search reveal strategy: native (default,
+	// reveal through guard.RevealTool) or proxy (static core + invoke_tool).
+	ToolSearchMode string `json:"toolSearchMode,omitempty"`
 	// RunCode enables the run_code tool (programmatic multi-step execution).
 	RunCode bool `json:"runCode"`
 	// ShellTimeout is the default foreground `bash` deadline in seconds
@@ -518,6 +527,13 @@ type Config struct {
 	// GoalContinuations is how many times a goal-checked turn may auto-continue
 	// when the independent evaluator says the goal is not met (0 disables).
 	GoalContinuations int `json:"goalContinuations,omitempty"`
+	// WorkspaceProgressMirror mirrors the workspace progress ledger to
+	// <cwd>/.forge/progress.md when true (subject to workspace trust).
+	WorkspaceProgressMirror bool `json:"workspaceProgressMirror,omitempty"`
+	// Interactive marks an interactive session. Automatic workspace progress
+	// ledger behaviors (resume injection, goal/todo/compact sync) stay disabled
+	// in headless/eval/non-interactive runs.
+	Interactive bool `json:"-"`
 	// AutoVerify controls the independent verifier pass: off, auto (default)
 	// or always.
 	AutoVerify string `json:"autoVerify,omitempty"`
@@ -581,11 +597,20 @@ type Overrides struct {
 	DeferTools           bool
 	NoDeferTools         bool
 	ToolProfile          string
+	ToolSearchMode       string
 	// PrintMode marks non-interactive -p/run invocations so an unset tool
 	// profile defaults to headless.
-	PrintMode         bool
-	RunCode           bool
-	GoalContinuations int
+	PrintMode bool
+	// NonInteractive marks non-interactive server/eval modes (rpc/acp/agui/eval)
+	// so automatic workspace progress behavior stays disabled.
+	NonInteractive          bool
+	WorkspaceProgressMirror bool
+	RunCode                 bool
+	GoalContinuations       int
+	// TurnTimeBudgetSec overrides the wall-clock turn budget in seconds when
+	// positive; TurnTimeBudgetSet=true lets an explicit 0 disable env/file values.
+	TurnTimeBudgetSec int
+	TurnTimeBudgetSet bool
 	AutoVerify        string
 	Theme             string
 	StatuslineCompact bool
@@ -594,48 +619,51 @@ type Overrides struct {
 }
 
 type fileConfig struct {
-	Provider             string          `json:"provider"`
-	BaseURL              string          `json:"baseURL"`
-	Model                string          `json:"model"`
-	ContextLength        int             `json:"contextLength,omitempty"`
-	Compaction           *compactionFile `json:"compaction,omitempty"`
-	ThinkingEffort       ThinkingEffort  `json:"thinkingEffort,omitempty"`
-	MaxTurns             int             `json:"maxTurns"`
-	MaxTokens            int             `json:"maxTokens"`
-	Temperature          *float64        `json:"temperature"`
-	Mode                 Mode            `json:"mode"`
-	Approval             ApprovalMode    `json:"approval"`
-	Sandbox              *bool           `json:"sandbox"`
-	SandboxNetwork       *bool           `json:"sandboxNetwork"`
-	ComputerUse          *bool           `json:"computerUse,omitempty"`
-	BrowserUse           *bool           `json:"browserUse,omitempty"`
-	BrowserAllowLoopback *bool           `json:"browserAllowLoopback,omitempty"`
-	ComputerUseScope     string          `json:"computerUseScope,omitempty"`
-	ComputerUseConfirm   string          `json:"computerUseConfirm,omitempty"`
-	MemoryPath           string          `json:"memoryPath"`
-	AutoMemory           *bool           `json:"autoMemory,omitempty"`
-	MemoryExtraction     string          `json:"memoryExtraction,omitempty"`
-	DeferTools           *bool           `json:"deferTools,omitempty"`
-	ToolProfile          string          `json:"toolProfile,omitempty"`
-	RunCode              bool            `json:"runCode,omitempty"`
-	ShellTimeout         int             `json:"shellTimeout,omitempty"`
-	CronMaxTasks         int             `json:"cronMaxTasks,omitempty"`
-	CronTTLDays          int             `json:"cronTTLDays,omitempty"`
-	WebSearchBackend     string          `json:"webSearchBackend,omitempty"`
-	SearXNGURL           string          `json:"searxngURL,omitempty"`
-	SearXNGAllowPrivate  bool            `json:"searxngAllowPrivate,omitempty"`
-	SearXNGAPIKey        string          `json:"searxngAPIKey,omitempty"`
-	TavilyAPIKey         string          `json:"tavilyAPIKey,omitempty"`
-	GoalContinuations    int             `json:"goalContinuations,omitempty"`
-	AutoVerify           string          `json:"autoVerify,omitempty"`
-	AutoVerifySnake      string          `json:"auto_verify,omitempty"`
-	Theme                string          `json:"theme,omitempty"`
-	StatuslineCompact    bool            `json:"statuslineCompact,omitempty"`
-	Agent                string          `json:"agent,omitempty"`
-	SystemPrompt         string          `json:"systemPrompt"`
-	ExtraSkillDirs       []string        `json:"extra_skill_dirs,omitempty"`
-	DisabledSkills       []string        `json:"disabled_skills,omitempty"`
-	MCPLazySchemas       *bool           `json:"mcpLazySchemas,omitempty"`
+	Provider                string          `json:"provider"`
+	BaseURL                 string          `json:"baseURL"`
+	Model                   string          `json:"model"`
+	ContextLength           int             `json:"contextLength,omitempty"`
+	Compaction              *compactionFile `json:"compaction,omitempty"`
+	ThinkingEffort          ThinkingEffort  `json:"thinkingEffort,omitempty"`
+	MaxTurns                int             `json:"maxTurns"`
+	MaxTokens               int             `json:"maxTokens"`
+	Temperature             *float64        `json:"temperature"`
+	Mode                    Mode            `json:"mode"`
+	Approval                ApprovalMode    `json:"approval"`
+	Sandbox                 *bool           `json:"sandbox"`
+	SandboxNetwork          *bool           `json:"sandboxNetwork"`
+	ComputerUse             *bool           `json:"computerUse,omitempty"`
+	BrowserUse              *bool           `json:"browserUse,omitempty"`
+	BrowserAllowLoopback    *bool           `json:"browserAllowLoopback,omitempty"`
+	ComputerUseScope        string          `json:"computerUseScope,omitempty"`
+	ComputerUseConfirm      string          `json:"computerUseConfirm,omitempty"`
+	MemoryPath              string          `json:"memoryPath"`
+	AutoMemory              *bool           `json:"autoMemory,omitempty"`
+	MemoryExtraction        string          `json:"memoryExtraction,omitempty"`
+	DeferTools              *bool           `json:"deferTools,omitempty"`
+	ToolProfile             string          `json:"toolProfile,omitempty"`
+	ToolSearchMode          string          `json:"toolSearchMode,omitempty"`
+	RunCode                 bool            `json:"runCode,omitempty"`
+	ShellTimeout            int             `json:"shellTimeout,omitempty"`
+	CronMaxTasks            int             `json:"cronMaxTasks,omitempty"`
+	CronTTLDays             int             `json:"cronTTLDays,omitempty"`
+	WebSearchBackend        string          `json:"webSearchBackend,omitempty"`
+	SearXNGURL              string          `json:"searxngURL,omitempty"`
+	SearXNGAllowPrivate     bool            `json:"searxngAllowPrivate,omitempty"`
+	SearXNGAPIKey           string          `json:"searxngAPIKey,omitempty"`
+	TavilyAPIKey            string          `json:"tavilyAPIKey,omitempty"`
+	GoalContinuations       int             `json:"goalContinuations,omitempty"`
+	TurnTimeBudgetSec       int             `json:"turnTimeBudgetSec,omitempty"`
+	WorkspaceProgressMirror bool            `json:"workspaceProgressMirror,omitempty"`
+	AutoVerify              string          `json:"autoVerify,omitempty"`
+	AutoVerifySnake         string          `json:"auto_verify,omitempty"`
+	Theme                   string          `json:"theme,omitempty"`
+	StatuslineCompact       bool            `json:"statuslineCompact,omitempty"`
+	Agent                   string          `json:"agent,omitempty"`
+	SystemPrompt            string          `json:"systemPrompt"`
+	ExtraSkillDirs          []string        `json:"extra_skill_dirs,omitempty"`
+	DisabledSkills          []string        `json:"disabled_skills,omitempty"`
+	MCPLazySchemas          *bool           `json:"mcpLazySchemas,omitempty"`
 }
 
 type credentialsFile struct {
@@ -836,6 +864,43 @@ func NormalizeToolProfile(v string) string {
 	default:
 		return ""
 	}
+}
+
+// ToolSearchMode selects how tool_search exposes discovered optional tools:
+// native reveals them through guard.RevealTool (stable on later turns), while
+// proxy keeps the top-level tool list static and routes calls through
+// invoke_tool.
+const (
+	ToolSearchModeNative = "native"
+	ToolSearchModeProxy  = "proxy"
+)
+
+// NormalizeToolSearchMode returns a valid tool search mode, or "" when unknown.
+func NormalizeToolSearchMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case ToolSearchModeNative:
+		return ToolSearchModeNative
+	case ToolSearchModeProxy:
+		return ToolSearchModeProxy
+	default:
+		return ""
+	}
+}
+
+// ToolDefinitionWithDefer reserves the native deferred-loading marker for
+// providers that support it (for example Anthropic's `defer_loading`). Upstream
+// Synth's ToolDefinition does not model the field yet; embedding it here keeps
+// the JSON shape flat so a supporting endpoint can pass the flag straight
+// through once the upstream type gains it (ToolDefinition.DeferLoading).
+type ToolDefinitionWithDefer struct {
+	synth.ToolDefinition
+	DeferLoading bool `json:"defer_loading,omitempty"`
+}
+
+// WithDeferLoading marks an upstream tool definition as deferred for endpoints
+// that natively understand deferred tool loading.
+func WithDeferLoading(def synth.ToolDefinition, deferLoading bool) ToolDefinitionWithDefer {
+	return ToolDefinitionWithDefer{ToolDefinition: def, DeferLoading: deferLoading}
 }
 
 // NormalizeComputerConfirm returns a valid confirmation mode, defaulting to session.
@@ -1152,6 +1217,18 @@ func Load(ov Overrides) Config {
 	if toolProfile == ToolProfileMinimal && !deferToolsExplicit {
 		deferTools = false
 	}
+	toolSearchMode := ToolSearchModeNative
+	for _, cand := range []string{ov.ToolSearchMode, os.Getenv("FORGE_TOOL_SEARCH_MODE"), fc.ToolSearchMode} {
+		if m := NormalizeToolSearchMode(cand); m != "" {
+			toolSearchMode = m
+			break
+		}
+	}
+	if toolSearchMode == ToolSearchModeProxy && !deferToolsExplicit {
+		// proxy mode ships a fixed top-level schema (core tools + invoke_tool),
+		// so deferred loading is implied unless explicitly switched off.
+		deferTools = true
+	}
 	runCode := fc.RunCode
 	if ov.RunCode {
 		runCode = true
@@ -1180,6 +1257,27 @@ func Load(ov Overrides) Config {
 	} else if goalContinuations > 5 {
 		goalContinuations = 5
 	}
+	turnTimeBudgetSec := NormalizeTurnTimeBudgetSec(fc.TurnTimeBudgetSec)
+	if v := strings.TrimSpace(os.Getenv("FORGE_TURN_TIME_BUDGET_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			turnTimeBudgetSec = NormalizeTurnTimeBudgetSec(n)
+		}
+	}
+	if ov.TurnTimeBudgetSet || ov.TurnTimeBudgetSec > 0 {
+		turnTimeBudgetSec = NormalizeTurnTimeBudgetSec(ov.TurnTimeBudgetSec)
+	}
+	setActiveTurnTimeBudgetSec(turnTimeBudgetSec)
+	workspaceProgressMirror := fc.WorkspaceProgressMirror
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PROGRESS_MIRROR"))) {
+	case "1", "on", "true", "yes":
+		workspaceProgressMirror = true
+	case "0", "off", "false", "no":
+		workspaceProgressMirror = false
+	}
+	if ov.WorkspaceProgressMirror {
+		workspaceProgressMirror = true
+	}
+	interactive := !ov.PrintMode && !ov.NonInteractive
 	autoVerify := VerifyAuto
 	if m := NormalizeVerifyMode(firstNonEmpty(fc.AutoVerify, fc.AutoVerifySnake)); m != "" {
 		autoVerify = m
@@ -1274,58 +1372,88 @@ func Load(ov Overrides) Config {
 		theme = t
 	}
 	return Config{
-		Provider:             provider,
-		BaseURL:              baseURL,
-		APIKey:               apiKey,
-		Model:                model,
-		ContextLength:        contextLength,
-		Compaction:           compaction,
-		ThinkingEffort:       thinking,
-		MaxTurns:             maxTurns,
-		MaxTokens:            maxTokens,
-		Temperature:          temp,
-		Mode:                 mode,
-		Approval:             approval,
-		Cwd:                  cwd,
-		DataDir:              dataDir,
-		Sandbox:              sandbox,
-		SandboxNetwork:       sandboxNet,
-		ComputerUse:          computerUse,
-		BrowserUse:           browserUse,
-		BrowserAllowLoopback: browserAllowLoopback,
-		ComputerUseScope:     computerScope,
-		ComputerUseConfirm:   computerConfirm,
-		MemoryPath:           memPath,
-		AutoMemory:           autoMemory,
-		MemoryExtraction:     memoryExtraction,
-		DeferTools:           deferTools,
-		ToolProfile:          toolProfile,
-		RunCode:              runCode,
-		ShellTimeout:         shellTimeout,
-		CronMaxTasks:         cronMaxTasks,
-		CronTTLDays:          cronTTLDays,
-		WebSearchBackend:     webSearch.Backend,
-		SearXNGURL:           webSearch.SearXNGURL,
-		SearXNGAllowPrivate:  webSearch.SearXNGAllowPrivate,
-		SearXNGAPIKey:        webSearch.SearXNGAPIKey,
-		TavilyAPIKey:         webSearch.TavilyAPIKey,
-		BraveAPIKey:          webSearch.BraveAPIKey,
-		BingAPIKey:           webSearch.BingAPIKey,
-		GoalContinuations:    goalContinuations,
-		AutoVerify:           autoVerify,
-		Theme:                theme,
-		StatuslineCompact:    fc.StatuslineCompact || ov.StatuslineCompact,
-		SystemPromptExtra:    fc.SystemPrompt,
-		ExtraSkillDirs:       skillSettings.ExtraDirs,
-		DisabledSkills:       skillSettings.Disabled,
-		MCPLazySchemas:       mcpLazySchemas,
-		PromptAgent:          agent,
-		ResumeSession:        ov.ResumeSession,
-		Managed:              managed,
-		ManagedViolation:     managedViolation,
-		toolProfileExplicit:  toolProfileExplicit,
-		deferToolsExplicit:   deferToolsExplicit,
+		Provider:                provider,
+		BaseURL:                 baseURL,
+		APIKey:                  apiKey,
+		Model:                   model,
+		ContextLength:           contextLength,
+		Compaction:              compaction,
+		ThinkingEffort:          thinking,
+		MaxTurns:                maxTurns,
+		MaxTokens:               maxTokens,
+		Temperature:             temp,
+		Mode:                    mode,
+		Approval:                approval,
+		Cwd:                     cwd,
+		DataDir:                 dataDir,
+		Sandbox:                 sandbox,
+		SandboxNetwork:          sandboxNet,
+		ComputerUse:             computerUse,
+		BrowserUse:              browserUse,
+		BrowserAllowLoopback:    browserAllowLoopback,
+		ComputerUseScope:        computerScope,
+		ComputerUseConfirm:      computerConfirm,
+		MemoryPath:              memPath,
+		AutoMemory:              autoMemory,
+		MemoryExtraction:        memoryExtraction,
+		DeferTools:              deferTools,
+		ToolProfile:             toolProfile,
+		ToolSearchMode:          toolSearchMode,
+		RunCode:                 runCode,
+		ShellTimeout:            shellTimeout,
+		CronMaxTasks:            cronMaxTasks,
+		CronTTLDays:             cronTTLDays,
+		WebSearchBackend:        webSearch.Backend,
+		SearXNGURL:              webSearch.SearXNGURL,
+		SearXNGAllowPrivate:     webSearch.SearXNGAllowPrivate,
+		SearXNGAPIKey:           webSearch.SearXNGAPIKey,
+		TavilyAPIKey:            webSearch.TavilyAPIKey,
+		BraveAPIKey:             webSearch.BraveAPIKey,
+		BingAPIKey:              webSearch.BingAPIKey,
+		GoalContinuations:       goalContinuations,
+		TurnTimeBudgetSec:       turnTimeBudgetSec,
+		WorkspaceProgressMirror: workspaceProgressMirror,
+		Interactive:             interactive,
+		AutoVerify:              autoVerify,
+		Theme:                   theme,
+		StatuslineCompact:       fc.StatuslineCompact || ov.StatuslineCompact,
+		SystemPromptExtra:       fc.SystemPrompt,
+		ExtraSkillDirs:          skillSettings.ExtraDirs,
+		DisabledSkills:          skillSettings.Disabled,
+		MCPLazySchemas:          mcpLazySchemas,
+		PromptAgent:             agent,
+		ResumeSession:           ov.ResumeSession,
+		Managed:                 managed,
+		ManagedViolation:        managedViolation,
+		toolProfileExplicit:     toolProfileExplicit,
+		deferToolsExplicit:      deferToolsExplicit,
 	}
+}
+
+// NormalizeTurnTimeBudgetSec treats negative wall-clock budgets as disabled.
+func NormalizeTurnTimeBudgetSec(sec int) int {
+	if sec < 0 {
+		return 0
+	}
+	return sec
+}
+
+// activeTurnTimeBudgetSec mirrors the resolved TurnTimeBudgetSec of the most
+// recent Load so the runtime turn guard can read it without threading the
+// value through every entry point.
+var activeTurnTimeBudgetSec atomic.Int64
+
+func setActiveTurnTimeBudgetSec(sec int) {
+	activeTurnTimeBudgetSec.Store(int64(NormalizeTurnTimeBudgetSec(sec)))
+}
+
+// ActiveTurnTimeBudgetSec returns the wall-clock turn budget (seconds)
+// resolved by the most recent Load; 0 disables time-budget reminders.
+func ActiveTurnTimeBudgetSec() int {
+	if n := activeTurnTimeBudgetSec.Load(); n > 0 {
+		return int(n)
+	}
+	return 0
 }
 
 // NormalizeShellTimeout clamps the default foreground bash deadline to 1-600s.
@@ -1397,48 +1525,55 @@ func SaveNonSensitive(cfg Config) error {
 		v := cfg.DeferTools
 		savedDeferTools = &v
 	}
+	savedToolSearchMode := ""
+	if mode := NormalizeToolSearchMode(cfg.ToolSearchMode); mode == ToolSearchModeProxy {
+		savedToolSearchMode = mode
+	}
 	fc := fileConfig{
-		Provider:             cfg.Provider,
-		BaseURL:              cfg.BaseURL,
-		Model:                cfg.Model,
-		ContextLength:        cfg.ContextLength,
-		Compaction:           &compactionFile{TriggerRatio: &triggerRatio, ReservedTokens: compaction.ReservedTokens, KeepRecentTokens: compaction.KeepRecentTokens, Model: compaction.Model},
-		ThinkingEffort:       cfg.ThinkingEffort,
-		MaxTurns:             cfg.MaxTurns,
-		MaxTokens:            cfg.MaxTokens,
-		Temperature:          &cfg.Temperature,
-		Mode:                 cfg.Mode,
-		Approval:             cfg.Approval,
-		Sandbox:              &cfg.Sandbox,
-		SandboxNetwork:       &cfg.SandboxNetwork,
-		ComputerUse:          &cfg.ComputerUse,
-		BrowserUse:           &cfg.BrowserUse,
-		BrowserAllowLoopback: &cfg.BrowserAllowLoopback,
-		ComputerUseScope:     cfg.ComputerUseScope,
-		ComputerUseConfirm:   cfg.ComputerUseConfirm,
-		MemoryPath:           cfg.MemoryPath,
-		AutoMemory:           &cfg.AutoMemory,
-		MemoryExtraction:     cfg.MemoryExtraction,
-		DeferTools:           savedDeferTools,
-		ToolProfile:          savedToolProfile,
-		RunCode:              cfg.RunCode,
-		ShellTimeout:         cfg.ShellTimeout,
-		CronMaxTasks:         cfg.CronMaxTasks,
-		CronTTLDays:          cfg.CronTTLDays,
-		WebSearchBackend:     searchBackend,
-		SearXNGURL:           cfg.SearXNGURL,
-		SearXNGAllowPrivate:  cfg.SearXNGAllowPrivate,
-		SearXNGAPIKey:        existing.SearXNGAPIKey,
-		TavilyAPIKey:         existing.TavilyAPIKey,
-		GoalContinuations:    cfg.GoalContinuations,
-		AutoVerify:           NormalizeVerifyMode(cfg.AutoVerify),
-		Theme:                cfg.Theme,
-		StatuslineCompact:    cfg.StatuslineCompact,
-		Agent:                cfg.PromptAgent,
-		SystemPrompt:         cfg.SystemPromptExtra,
-		ExtraSkillDirs:       cfg.ExtraSkillDirs,
-		DisabledSkills:       cfg.DisabledSkills,
-		MCPLazySchemas:       &cfg.MCPLazySchemas,
+		Provider:                cfg.Provider,
+		BaseURL:                 cfg.BaseURL,
+		Model:                   cfg.Model,
+		ContextLength:           cfg.ContextLength,
+		Compaction:              &compactionFile{TriggerRatio: &triggerRatio, ReservedTokens: compaction.ReservedTokens, KeepRecentTokens: compaction.KeepRecentTokens, Model: compaction.Model},
+		ThinkingEffort:          cfg.ThinkingEffort,
+		MaxTurns:                cfg.MaxTurns,
+		MaxTokens:               cfg.MaxTokens,
+		Temperature:             &cfg.Temperature,
+		Mode:                    cfg.Mode,
+		Approval:                cfg.Approval,
+		Sandbox:                 &cfg.Sandbox,
+		SandboxNetwork:          &cfg.SandboxNetwork,
+		ComputerUse:             &cfg.ComputerUse,
+		BrowserUse:              &cfg.BrowserUse,
+		BrowserAllowLoopback:    &cfg.BrowserAllowLoopback,
+		ComputerUseScope:        cfg.ComputerUseScope,
+		ComputerUseConfirm:      cfg.ComputerUseConfirm,
+		MemoryPath:              cfg.MemoryPath,
+		AutoMemory:              &cfg.AutoMemory,
+		MemoryExtraction:        cfg.MemoryExtraction,
+		DeferTools:              savedDeferTools,
+		ToolProfile:             savedToolProfile,
+		ToolSearchMode:          savedToolSearchMode,
+		RunCode:                 cfg.RunCode,
+		ShellTimeout:            cfg.ShellTimeout,
+		CronMaxTasks:            cfg.CronMaxTasks,
+		CronTTLDays:             cfg.CronTTLDays,
+		WebSearchBackend:        searchBackend,
+		SearXNGURL:              cfg.SearXNGURL,
+		SearXNGAllowPrivate:     cfg.SearXNGAllowPrivate,
+		SearXNGAPIKey:           existing.SearXNGAPIKey,
+		TavilyAPIKey:            existing.TavilyAPIKey,
+		GoalContinuations:       cfg.GoalContinuations,
+		TurnTimeBudgetSec:       cfg.TurnTimeBudgetSec,
+		WorkspaceProgressMirror: cfg.WorkspaceProgressMirror,
+		AutoVerify:              NormalizeVerifyMode(cfg.AutoVerify),
+		Theme:                   cfg.Theme,
+		StatuslineCompact:       cfg.StatuslineCompact,
+		Agent:                   cfg.PromptAgent,
+		SystemPrompt:            cfg.SystemPromptExtra,
+		ExtraSkillDirs:          cfg.ExtraSkillDirs,
+		DisabledSkills:          cfg.DisabledSkills,
+		MCPLazySchemas:          &cfg.MCPLazySchemas,
 	}
 	raw, err := json.MarshalIndent(fc, "", "  ")
 	if err != nil {

@@ -462,3 +462,37 @@ func TestOpenAIToolPayloadSortsDefinitions(t *testing.T) {
 		t.Fatal("openAIToolPayload must not mutate caller slice")
 	}
 }
+
+func TestOpenAIPromptCacheKey(t *testing.T) {
+	t.Setenv("FORGE_PROMPT_CACHE_KEY", "")
+	pOpen := newToolStreamProvider(&stubProvider{}, Config{Provider: "openai", Model: "gpt-5", Cwd: "/repo"}).(*toolStreamProvider)
+	pAzure := newToolStreamProvider(&stubProvider{}, Config{Provider: "azure", Model: "gpt-5", Cwd: "/repo"}).(*toolStreamProvider)
+	pDeep := newToolStreamProvider(&stubProvider{}, Config{Provider: "deepseek", Model: "deepseek-chat", Cwd: "/repo"}).(*toolStreamProvider)
+	pOllama := newToolStreamProvider(&stubProvider{}, Config{Provider: "ollama", Model: "qwen2.5", Cwd: "/repo"}).(*toolStreamProvider)
+
+	req := &synth.CompletionRequest{Messages: testMessages()}
+	openKey, _ := pOpen.openAIPayload(context.Background(), req, nil)["prompt_cache_key"].(string)
+	openKey2, _ := pOpen.openAIPayload(context.Background(), req, nil)["prompt_cache_key"].(string)
+	if !strings.HasPrefix(openKey, "forge-") || openKey != openKey2 {
+		t.Fatalf("openai prompt_cache_key = %q / %q, want deterministic forge-*", openKey, openKey2)
+	}
+	azureKey, _ := pAzure.openAIPayload(context.Background(), req, nil)["prompt_cache_key"].(string)
+	if !strings.HasPrefix(azureKey, "forge-") || azureKey == openKey {
+		t.Fatalf("azure prompt_cache_key = %q, want distinct forge-*", azureKey)
+	}
+	if _, ok := pDeep.openAIPayload(context.Background(), req, nil)["prompt_cache_key"]; ok {
+		t.Fatal("deepseek must not receive prompt_cache_key by default")
+	}
+	if _, ok := pOllama.openAIPayload(context.Background(), req, nil)["prompt_cache_key"]; ok {
+		t.Fatal("ollama must not receive prompt_cache_key by default")
+	}
+
+	t.Setenv("FORGE_PROMPT_CACHE_KEY", "off")
+	if _, ok := pOpen.openAIPayload(context.Background(), req, nil)["prompt_cache_key"]; ok {
+		t.Fatal("FORGE_PROMPT_CACHE_KEY=off must suppress prompt_cache_key")
+	}
+	t.Setenv("FORGE_PROMPT_CACHE_KEY", "custom-key-42")
+	if got, _ := pDeep.openAIPayload(context.Background(), req, nil)["prompt_cache_key"].(string); got != "custom-key-42" {
+		t.Fatalf("custom override = %q, want custom-key-42", got)
+	}
+}

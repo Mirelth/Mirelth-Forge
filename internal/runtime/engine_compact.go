@@ -160,6 +160,8 @@ func (e *Engine) ResumeSession(ctx context.Context, t *session.Tree) error {
 	e.metaMu.Lock()
 	e.Tree = t
 	e.metaMu.Unlock()
+	e.clearProgressResumeMarks()
+	e.clearRestoredProgressState()
 	e.Snapshots = snapshot.NewStore(e.Cfg.Cwd, e.Cfg.DataDir, t.ID)
 	if e.Guard != nil {
 		e.Guard.Snapshots = e.Snapshots
@@ -615,6 +617,7 @@ func (e *Engine) compact(ctx context.Context, focus string, skipTailFromMemory i
 	if savedTokens < 0 {
 		savedTokens = 0
 	}
+	e.checkpointProgressFromCompact(summary, focus, compactedNodes, savedTokens)
 	return summary, compactedNodes, savedTokens, nil
 }
 

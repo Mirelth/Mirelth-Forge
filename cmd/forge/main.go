@@ -122,7 +122,7 @@ func run(args []string) int {
 	}
 
 	if len(opts.positional) > 0 && opts.positional[0] == "models" {
-		return runModels(ov, opts.positional[1:], opts.modelsLimit)
+		return runModels(ctx, ov, opts.positional[1:], opts.modelsLimit, surfaceEnabled(opts))
 	}
 
 	if len(opts.positional) > 0 && opts.positional[0] == "import-sessions" {
@@ -137,7 +137,7 @@ func run(args []string) int {
 	}
 
 	if opts.evalCompare[0] != "" && opts.evalCompare[1] != "" {
-		return runEvalCompare(opts.evalCompare[0], opts.evalCompare[1])
+		return runEvalCompare(ctx, opts.evalCompare[0], opts.evalCompare[1], opts)
 	}
 
 	cfg := config.Load(ov)
@@ -148,6 +148,10 @@ func run(args []string) int {
 		return runMCP(ctx, cfg, opts.positional, ov.Yes)
 	}
 
+	if len(opts.positional) > 0 && opts.positional[0] == "tree" {
+		return runTree(ctx, cfg, opts.positional[1:], surfaceEnabled(opts))
+	}
+
 	if opts.evalMode {
 		return runEval(ctx, cfg, opts)
 	}
@@ -156,9 +160,14 @@ func run(args []string) int {
 	}
 
 	if opts.worktree {
-		if _, werr := applyCLIWorktree(&cfg, opts); werr != nil {
+		wt, werr := applyCLIWorktree(&cfg, opts)
+		if werr != nil {
 			fmt.Fprintf(os.Stderr, "worktree 启动失败：%v\n", werr)
 			return 1
+		}
+		if wt != nil {
+			// The native TSP status bar names the worktree branch.
+			opts.worktreeBranch = wt.Branch
 		}
 	}
 

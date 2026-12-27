@@ -139,6 +139,7 @@ func newTodoWriteTool(guard *Guard) *simpleTool {
 				return synth.NewToolErrorResult("items 格式无效：" + err.Error()), nil
 			}
 			guard.Todos.Set(items)
+			syncTodoProgress(guard)
 			return synth.NewToolResult(guard.Todos.Render()), nil
 		},
 	}

@@ -157,3 +157,32 @@ func TestCoordinatorTeamAndDebateWithDemoProvider(t *testing.T) {
 		t.Fatalf("unexpected debate report:\n%s", debateOut)
 	}
 }
+
+func TestBoardBidirectionalInbox(t *testing.T) {
+	b := NewBoard()
+	b.StartRun("t1", "team", "goal")
+	b.AddWorker(WorkerState{ID: "w-1", Name: "explorer-1", Role: "explorer", Status: StatusRunning})
+	b.AddWorker(WorkerState{ID: "w-2", Name: "worker-1", Role: "worker", Status: StatusRunning})
+
+	if !b.SendDirect("explorer-1", "worker-1", "API moved to pkg/v2") {
+		t.Fatal("expected SendDirect to worker-1 to succeed")
+	}
+	if !b.SendDirect("worker-1", "coordinator", "need approval for migration") {
+		t.Fatal("expected SendDirect to coordinator to succeed")
+	}
+	if b.SendDirect("worker-1", "unknown-member", "hello") {
+		t.Fatal("expected SendDirect to unknown member to fail")
+	}
+
+	wMsgs := b.PollInbox("w-2")
+	if len(wMsgs) != 1 || wMsgs[0].Content != "API moved to pkg/v2" {
+		t.Fatalf("worker inbox = %+v", wMsgs)
+	}
+	if again := b.PollInbox("worker-1"); len(again) != 0 {
+		t.Fatalf("expected drained worker inbox, got %+v", again)
+	}
+	cMsgs := b.PollInbox("coordinator")
+	if len(cMsgs) != 1 || cMsgs[0].From != "worker-1" {
+		t.Fatalf("coordinator inbox = %+v", cMsgs)
+	}
+}

@@ -486,6 +486,8 @@ func TestRunCodeJavaScriptDescriptionStatesPTCBoundary(t *testing.T) {
 		"默认 language=javascript",
 		"JS PTC 隔离边界",
 		"tools.read_file",
+		"tools.batch_read",
+		"tools.progress_note",
 		"tools.write_file",
 		"tools.parallel",
 		"同步批量编排",
@@ -495,12 +497,23 @@ func TestRunCodeJavaScriptDescriptionStatesPTCBoundary(t *testing.T) {
 		"审批策略",
 		"写前快照",
 		"16KB",
+		"多文件聚合",
+		"大日志分析",
+		"批量变换",
+		"默认关闭",
 		"不适用（直接调用原生工具）",
 		"不要为了“统一入口”用 run_code 包一层",
 		"遇到语法错误时修正一次或改回原生工具",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("description missing %q: %s", want, desc)
+		}
+	}
+	// The prompt is narrowed to high-ROI batch scenarios instead of advertising
+	// generic multi-step scripting.
+	for _, bad := range []string{"执行一段脚本完成多步操作", "数据处理、批量文件变换、计算"} {
+		if strings.Contains(desc, bad) {
+			t.Fatalf("description still advertises generic scripting %q: %s", bad, desc)
 		}
 	}
 	// The JS path must not inherit host-mode isolation claims.

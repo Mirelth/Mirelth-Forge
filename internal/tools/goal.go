@@ -126,6 +126,7 @@ func newGoalTool(guard *Guard) *simpleTool {
 					return synth.NewToolErrorResult("action=set 需要 text 参数"), nil
 				}
 				guard.SetGoal(text)
+				SyncGoalProgress(guard.Cfg, text, false)
 				msg := "✓ 已设置会话目标：" + strings.TrimSpace(text)
 				if budget := ParseGoalBudget(text); !budget.Empty() {
 					msg += "\n解析到预算上限：" + budget.String()
@@ -150,6 +151,7 @@ func newGoalTool(guard *Guard) *simpleTool {
 				return synth.NewToolResult(sb.String()), nil
 			case "clear":
 				guard.SetGoal("")
+				SyncGoalProgress(guard.Cfg, "", true)
 				return synth.NewToolResult("已清除会话目标"), nil
 			case "check":
 				goal := guard.Goal()

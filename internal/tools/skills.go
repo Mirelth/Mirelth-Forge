@@ -330,15 +330,114 @@ func samePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(ca), filepath.Clean(cb))
 }
 
-// SkillIndexText renders progressive-disclosure skill metadata for the system prompt.
-func SkillIndexText(skills []SkillSpec) string {
+// skillFeatureHints maps top-level workspace feature files to lowercase
+// technology keywords. A skill whose name or description contains a keyword as
+// a whole token is treated as relevant to the detected stack.
+var skillFeatureHints = []struct {
+	file     string
+	keywords []string
+}{
+	{"go.mod", []string{"go", "golang", "goroutine", "goroutines"}},
+	{"package.json", []string{"javascript", "typescript", "node", "nodejs", "npm", "yarn", "pnpm", "js", "ts"}},
+	{"Cargo.toml", []string{"rust", "cargo", "crate", "crates"}},
+	{"pyproject.toml", []string{"python", "pyproject", "pip", "pytest"}},
+	{"Dockerfile", []string{"docker", "dockerfile", "container", "containers", "containerize", "containerized", "kubernetes", "k8s", "devops", "sre", "runbook"}},
+	{"Makefile", []string{"makefile", "makefiles", "cmake", "gnumake"}},
+}
+
+func skillTokens(s string) map[string]bool {
+	tokens := map[string]bool{}
+	var b strings.Builder
+	flush := func() {
+		if b.Len() > 0 {
+			tokens[b.String()] = true
+			b.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+func skillWorkspaceHints(workspace []string) map[string]bool {
+	dir := ""
+	if len(workspace) > 0 {
+		dir = strings.TrimSpace(workspace[0])
+	}
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil
+		}
+		dir = wd
+	}
+	hints := map[string]bool{}
+	for _, feature := range skillFeatureHints {
+		info, err := os.Stat(filepath.Join(dir, feature.file))
+		if err != nil || info.IsDir() {
+			continue
+		}
+		for _, kw := range feature.keywords {
+			hints[kw] = true
+		}
+	}
+	if len(hints) == 0 {
+		return nil
+	}
+	return hints
+}
+
+// rankSkillsForWorkspace stably sorts workspace-matching skills ahead of the
+// rest. It only reorders skills, so the rendered index keeps the exact same
+// entries and token count.
+func rankSkillsForWorkspace(skills []SkillSpec, workspace []string) []SkillSpec {
+	hints := skillWorkspaceHints(workspace)
+	if len(hints) == 0 || len(skills) < 2 {
+		return skills
+	}
+	type rankedSkill struct {
+		spec  SkillSpec
+		score int
+	}
+	ranked := make([]rankedSkill, len(skills))
+	for i, s := range skills {
+		tokens := skillTokens(s.Name + " " + s.Description)
+		score := 0
+		for kw := range hints {
+			if tokens[kw] {
+				score++
+			}
+		}
+		ranked[i] = rankedSkill{spec: s, score: score}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+	out := make([]SkillSpec, len(skills))
+	for i := range ranked {
+		out[i] = ranked[i].spec
+	}
+	return out
+}
+
+// SkillIndexText renders progressive-disclosure skill metadata for the system
+// prompt. It scans the workspace top-level feature files (go.mod,
+// package.json, Cargo.toml, pyproject.toml, Dockerfile, Makefile) and moves
+// skills matching the detected stack to the front without adding entries or
+// tokens. workspace is optional and defaults to the current working directory.
+func SkillIndexText(skills []SkillSpec, workspace ...string) string {
 	if len(skills) == 0 {
 		return ""
 	}
-	lines := make([]string, 0, len(skills)+3)
+	ranked := rankSkillsForWorkspace(skills, workspace)
+	lines := make([]string, 0, len(ranked)+3)
 	lines = append(lines, "<skills>",
 		"Available skills. When a task matches a skill description, call use_skill with its name to load the full instructions BEFORE acting.")
-	for _, s := range skills {
+	for _, s := range ranked {
 		lines = append(lines, fmt.Sprintf("- %s: %s", s.Name, s.Description))
 	}
 	lines = append(lines, "</skills>")

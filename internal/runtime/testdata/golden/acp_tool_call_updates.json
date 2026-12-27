@@ -5,9 +5,19 @@
     "params": {
       "sessionId": "<SESSION_ID>",
       "update": {
+        "kind": "edit",
+        "locations": [
+          {
+            "path": "<TMPDIR>/rpc_out.txt"
+          }
+        ],
+        "rawInput": {
+          "content": "rpc-ok",
+          "path": "rpc_out.txt"
+        },
         "sessionUpdate": "tool_call",
         "status": "in_progress",
-        "title": "write_file",
+        "title": "rpc_out.txt",
         "toolCallId": "<TOOL_CALL_ID>"
       }
     }
@@ -18,6 +28,15 @@
     "params": {
       "sessionId": "<SESSION_ID>",
       "update": {
+        "content": [
+          {
+            "newText": "rpc-ok",
+            "oldText": null,
+            "path": "<TMPDIR>/rpc_out.txt",
+            "type": "diff"
+          }
+        ],
+        "rawOutput": "已创建 rpc_out.txt（6 字符，1 行）",
         "sessionUpdate": "tool_call_update",
         "status": "completed",
         "toolCallId": "<TOOL_CALL_ID>"

@@ -132,3 +132,18 @@ func TestSearchSessionsHundredSessions(t *testing.T) {
 		t.Errorf("nodeCount = %d, want 2", hits[0].NodeCount)
 	}
 }
+
+func TestSearchSessionsBilingualTokenMatching(t *testing.T) {
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	target := saveTestSession(t, dataDir, cwd, "数据库排查", "修复 PostgreSQL 连接池超时问题并补充重试")
+	saveTestSession(t, dataDir, cwd, "样式调整", "优化按钮间距和字体大小")
+
+	hits, err := SearchSessions(dataDir, cwd, "PostgreSQL 连接池怎么修", 10)
+	if err != nil {
+		t.Fatalf("SearchSessions bilingual: %v", err)
+	}
+	if len(hits) == 0 || hits[0].ID != target.ID {
+		t.Fatalf("expected %s first for bilingual query, got %+v", target.ID, hits)
+	}
+}

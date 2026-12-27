@@ -550,7 +550,7 @@ func readStreamAttempt(ctx context.Context, events <-chan toolStreamEvent) ([]to
 				retryable := !permanent && !isIdleStreamError(err)
 				return nil, &streamFailure{err: err, retryable: retryable, permanent: permanent}
 			}
-			if ev.Content != "" || len(ev.Calls) > 0 {
+			if toolStreamEventHasData(ev) {
 				hasData = true
 			}
 			buffered = append(buffered, ev)

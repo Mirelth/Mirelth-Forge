@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 // TestPTCUsageSeparatesModelAndBridgeCalls locks the two-layer metric: one
@@ -417,5 +419,179 @@ const hits = rs.filter(r => String(r).indexOf("ERROR") >= 0).length;
 	}
 	if avg(single, func(m ptcSampleMetrics) int { return m.BridgedCalls }) != avg(batch, func(m ptcSampleMetrics) int { return m.BridgedCalls }) {
 		t.Fatal("both grep policies must execute the same number of bridge calls")
+	}
+}
+
+func hasToolName(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// overridePTCBridgeTool replaces (or, with nil, removes) a registered optional
+// bridge factory for one test and restores the previous state on cleanup.
+func overridePTCBridgeTool(t *testing.T, name string, factory func(*config.Config, *Guard) *simpleTool) {
+	t.Helper()
+	ptcBridgeToolMu.Lock()
+	prev, had := ptcBridgeToolFactories[name]
+	if factory == nil {
+		delete(ptcBridgeToolFactories, name)
+	} else {
+		ptcBridgeToolFactories[name] = factory
+	}
+	ptcBridgeToolMu.Unlock()
+	t.Cleanup(func() {
+		ptcBridgeToolMu.Lock()
+		if had {
+			ptcBridgeToolFactories[name] = prev
+		} else {
+			delete(ptcBridgeToolFactories, name)
+		}
+		ptcBridgeToolMu.Unlock()
+	})
+}
+
+func TestPTCBridgeExposesBatchReadThroughGuard(t *testing.T) {
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	for name, content := range map[string]string{"a.txt": "ALPHA", "b.txt": "BETA"} {
+		if err := os.WriteFile(filepath.Join(cfg.Cwd, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("read-only batch_read bridge call must not require approval")
+		return ChoiceNo
+	})
+	exec := newPTCExecutor(&cfg, guard)
+	if !hasToolName(exec.Names(), "batch_read") {
+		t.Fatalf("batch_read missing from PTC bridge: %v", exec.Names())
+	}
+	if !exec.ReadOnly("batch_read") {
+		t.Fatal("batch_read must be allowed inside tools.parallel read-only batches")
+	}
+
+	res := runJSPTC(context.Background(), `tools.batch_read({requests:[{path:"a.txt"},{path:"b.txt"}]})`, 10, exec)
+	if res.IsError || !strings.Contains(res.Content, "ALPHA") || !strings.Contains(res.Content, "BETA") {
+		t.Fatalf("batch_read bridge failed: %+v", res)
+	}
+	res = runJSPTC(context.Background(), `tools.parallel([{tool:"batch_read",args:{requests:[{path:"a.txt"}]}}]).join("")`, 10, exec)
+	if res.IsError || !strings.Contains(res.Content, "ALPHA") {
+		t.Fatalf("batch_read in tools.parallel failed: %+v", res)
+	}
+
+	// The Guard boundary still applies inside the bridge: workspace escapes
+	// must error out instead of leaking file contents.
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("OUTSIDE-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = runJSPTC(context.Background(), fmt.Sprintf(`tools.batch_read({requests:[{path:%q}]})`, outside), 10, exec)
+	if strings.Contains(res.Content, "OUTSIDE-SECRET") || !strings.Contains(res.Content, "[error]") {
+		t.Fatalf("batch_read bridge bypassed the workspace sandbox: %+v", res)
+	}
+}
+
+func TestPTCBridgeProgressNoteSkipsWhenUnregistered(t *testing.T) {
+	overridePTCBridgeTool(t, "progress_note", nil)
+	cfg := runCodeTestConfig(t, config.ApprovalNever)
+	guard := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice {
+		t.Error("unregistered progress_note must not reach approval")
+		return ChoiceNo
+	})
+	exec := newPTCExecutor(&cfg, guard)
+	if hasToolName(exec.Names(), "progress_note") {
+		t.Fatalf("progress_note must be skipped when unregistered: %v", exec.Names())
+	}
+	res := runJSPTC(context.Background(), `typeof tools.progress_note`, 10, exec)
+	if res.IsError || !strings.Contains(res.Content, "undefined") {
+		t.Fatalf("unregistered progress_note must not be mounted: %+v", res)
+	}
+	direct := exec.Execute(context.Background(), "progress_note", map[string]any{"action": "read"})
+	if !direct.IsError || !strings.Contains(direct.Content, "PTC 沙箱未挂载工具") {
+		t.Fatalf("direct call to unregistered progress_note must fail closed: %+v", direct)
+	}
+}
+
+func TestPTCBridgeProgressNoteRegisteredUsesGuardAndNestedLock(t *testing.T) {
+	var calls []string
+	factory := func(*config.Config, *Guard) *simpleTool {
+		return &simpleTool{
+			name:     "progress_note",
+			desc:     "test progress note",
+			readOnly: false,
+			params: json.RawMessage(`{"type":"object","properties":{
+				"action":{"type":"string"},
+				"note":{"type":"string"}
+			},"required":["action"]}`),
+			fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
+				action, _ := strArg(args, "action")
+				note, _ := strArg(args, "note")
+				calls = append(calls, action+":"+note)
+				return synth.NewToolResult("progress:" + action + ":" + note), nil
+			},
+		}
+	}
+	overridePTCBridgeTool(t, "progress_note", factory)
+
+	cfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var prompts []string
+	guard := runCodeTestGuard(&cfg, func(req ApprovalPrompt) ApprovalChoice {
+		prompts = append(prompts, req.ToolName)
+		return ChoiceYes
+	})
+	exec := newPTCExecutor(&cfg, guard)
+	if !hasToolName(exec.Names(), "progress_note") {
+		t.Fatalf("registered progress_note missing from PTC bridge: %v", exec.Names())
+	}
+	if exec.ReadOnly("progress_note") {
+		t.Fatal("progress_note mutates the ledger and must not enter tools.parallel")
+	}
+
+	res := runJSPTC(context.Background(), `tools.progress_note({action:"update", note:"hello"})`, 10, exec)
+	if res.IsError || !strings.Contains(res.Content, "progress:update:hello") {
+		t.Fatalf("progress_note bridge failed: %+v", res)
+	}
+	if len(prompts) == 0 || prompts[0] != "progress_note" {
+		t.Fatalf("progress_note must be approved through Guard, prompts=%v", prompts)
+	}
+	res = runJSPTC(context.Background(), `tools.parallel([{tool:"progress_note",args:{action:"read"}}])`, 10, exec)
+	if !res.IsError || !strings.Contains(res.Content, "只读") {
+		t.Fatalf("progress_note must be rejected inside tools.parallel: %+v", res)
+	}
+
+	// Denied writes still surface the Guard refusal.
+	denied := runCodeTestGuard(&cfg, func(ApprovalPrompt) ApprovalChoice { return ChoiceNo })
+	res = runJSPTC(context.Background(), `tools.progress_note({action:"update", note:"nope"})`, 10, newPTCExecutor(&cfg, denied))
+	if !res.IsError || !strings.Contains(res.Content, "用户拒绝") {
+		t.Fatalf("denied progress_note must surface the Guard refusal: %+v", res)
+	}
+
+	// A guarded run_code holds Guard.rwBarrier for the whole call; the nested
+	// progress_note call (non-read-only) must not self-deadlock on it.
+	nestedCfg := runCodeTestConfig(t, config.ApprovalWrites)
+	var nestedPrompts []string
+	nestedGuard := runCodeTestGuard(&nestedCfg, func(req ApprovalPrompt) ApprovalChoice {
+		nestedPrompts = append(nestedPrompts, req.ToolName)
+		return ChoiceYes
+	})
+	raw, _ := json.Marshal(map[string]any{
+		"language": "javascript",
+		"code":     `tools.progress_note({action:"checkpoint", note:"nested"})`,
+	})
+	nres := executeToolWithin(t, guardedRunCode(t, &nestedCfg, nestedGuard), raw, 10*time.Second)
+	if nres.IsError || !strings.Contains(nres.Content, "progress:checkpoint:nested") {
+		t.Fatalf("nested progress_note through locked run_code failed: %+v", nres)
+	}
+	found := false
+	for _, name := range nestedPrompts {
+		if name == "progress_note" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("nested progress_note bypassed Guard approval, prompts=%v", nestedPrompts)
 	}
 }

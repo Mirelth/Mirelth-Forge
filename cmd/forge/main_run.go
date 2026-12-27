@@ -9,7 +9,9 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
+	"github.com/Mirelth/Mirelth-Forge/internal/ternui"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"github.com/Mirelth/Mirelth-Forge/internal/tui"
 )
@@ -52,13 +54,6 @@ func runPrompt(ctx context.Context, cfg config.Config, opts cliOptions) int {
 	stat, _ := os.Stdin.Stat()
 	isTTY := stat != nil && (stat.Mode()&os.ModeCharDevice) != 0
 
-	// First-run opt-in question for the local-only telemetry counters. It is
-	// only shown on an interactive terminal with no initial prompt, and the
-	// answer is persisted either way so it is never asked twice.
-	if isTTY && !printMode && prompt == "" && cfg.DataDir != "" {
-		telemetry.AskFirstRun(os.Stdin, os.Stdout, cfg.DataDir)
-	}
-
 	if printMode || !isTTY {
 		if prompt == "" && !isTTY {
 			raw, _ := io.ReadAll(os.Stdin)
@@ -72,7 +67,48 @@ func runPrompt(ctx context.Context, cfg config.Config, opts cliOptions) int {
 	}
 
 	if opts.noTUI {
+		if prompt == "" && cfg.DataDir != "" {
+			telemetry.AskFirstRun(os.Stdin, os.Stdout, cfg.DataDir)
+		}
 		return runtime.RunInteractive(ctx, cfg, prompt, opts.images)
 	}
+	// Try Forge's native Go TSP surface first (like omp) before touching stdin
+	// for telemetry opt-in, so Tern's hello reply is never consumed.
+	if surfaceEnabled(opts) {
+		if ran, code := ternui.RunChat(ctx, cfg, prompt, opts.images, version, opts.openSetup, opts.worktreeBranch); ran {
+			return code
+		}
+	}
+	if prompt == "" && cfg.DataDir != "" {
+		telemetry.AskFirstRun(os.Stdin, os.Stdout, cfg.DataDir)
+	}
 	return tui.Run(ctx, cfg, prompt, opts.images, version, opts.openSetup)
+}
+
+// runTree implements `forge tree [sessionID]`.
+func runTree(ctx context.Context, cfg config.Config, args []string, allowSurface bool) int {
+	sessionID := ""
+	if len(args) > 0 {
+		sessionID = strings.TrimSpace(args[0])
+	}
+	if allowSurface {
+		if ran, code := ternui.RunTree(ctx, cfg, sessionID, version); ran {
+			return code
+		}
+	}
+	var (
+		tree *session.Tree
+		err  error
+	)
+	if sessionID != "" {
+		tree, err = session.Load(cfg.DataDir, sessionID)
+	} else {
+		tree, err = session.LatestSession(cfg.DataDir, cfg.Cwd)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "未找到会话：%v\n", err)
+		return 1
+	}
+	fmt.Println(tree.RenderTree())
+	return 0
 }

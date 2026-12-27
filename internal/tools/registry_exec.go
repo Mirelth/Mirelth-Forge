@@ -137,6 +137,9 @@ func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
 	if g.inner.Name() == "spawn_agent" {
 		return spawnAgentIsReadOnly(g.guard, args)
 	}
+	if g.inner.Name() == ProgressNoteToolName {
+		return ProgressNoteReadOnly(args)
+	}
 	if g.readOnly {
 		return true
 	}
@@ -169,13 +172,25 @@ func ToolParallelReadOnlyAllowed(tool synth.Tool, raw json.RawMessage) bool {
 	if !ok || gt == nil {
 		return false
 	}
+	return gt.ParallelReadOnlyAllowed(raw)
+}
+
+// ParallelReadOnlyAllowed reports whether a call to this guarded tool with the
+// given raw JSON arguments may run concurrently inside one read-only batch. It
+// is the single source of truth behind ToolParallelReadOnlyAllowed and is also
+// detected by internal/team (which cannot import this package) via an
+// interface assertion.
+func (g *guardedTool) ParallelReadOnlyAllowed(raw json.RawMessage) bool {
+	if g == nil || g.inner == nil {
+		return false
+	}
 	args := map[string]any{}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return false
 		}
 	}
-	return gt.parallelReadOnlyAllowed(args)
+	return g.parallelReadOnlyAllowed(args)
 }
 
 func isUntrustedSourceTool(name string) bool {
@@ -201,7 +216,7 @@ func governanceExemptTool(name string) bool {
 }
 
 func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
-	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "apply_patch" {
+	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" {
 		return true
 	}
 	if name == "bash" && !effReadOnly {
@@ -392,7 +407,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 
 	// 3. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
 	approvalReadOnly := g.readOnly
-	if name == "spawn_agent" {
+	if name == "spawn_agent" || name == ProgressNoteToolName {
 		approvalReadOnly = effReadOnly
 	}
 	decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly)
@@ -479,7 +494,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	// is added there. Host python/node/bash run_code never sets the marker.
 	nestedLock := nestedGuardLockHeld(ctx, g.guard)
 	if !effReadOnly && g.guard.Locks != nil {
-		if name == "write_file" || name == "edit_file" {
+		if name == "write_file" || name == "edit_file" || name == "multi_edit" {
 			if !nestedLock {
 				g.guard.rwBarrier.RLock()
 				defer g.guard.rwBarrier.RUnlock()
@@ -534,7 +549,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			if !boolArg(args, "background") {
 				g.guard.recordCommandObservation(name, args, res)
 			}
-		case "write_file", "edit_file", "apply_patch":
+		case "write_file", "edit_file", "multi_edit", "apply_patch", "lsp_rename", "lsp_code_action":
 			if !res.IsError {
 				g.guard.mu.Lock()
 				g.guard.workspaceMutations++
@@ -547,7 +562,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			g.guard.resetReadOnlyCallSignatures()
 		}
 	}
-	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
+	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
 		var diagParts []string
 		for _, mp := range extractModifiedPaths(name, args) {
 			if diag := lsp.AutoDiagnoseIfAvailable(ctx, g.guard.Cfg.Cwd, mp); diag != "" {
@@ -572,7 +587,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		res.Content = strings.TrimRight(res.Content, "\n") + fmt.Sprintf(
 			"\n\n[重复调用提示] 本回合已第 %d 次用相同参数调用 %s；如无新信息请改用其他策略，避免浪费轮次。", dupCount, name)
 	}
-	if g.guard != nil && res != nil {
+	if g.guard != nil && res != nil && !g.guard.LoopSteerOwned() {
 		if steers := g.guard.DrainSteer(); len(steers) > 0 {
 			res.Content = strings.TrimRight(res.Content, "\n") +
 				"\n\n<user-steering-instruction>\n" +
@@ -596,8 +611,8 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			if consec >= 2 && res != nil {
 				var hint string
 				switch name {
-				case "edit_file":
-					hint = fmt.Sprintf("\n\n[熔断提示] edit_file 已连续失败 %d 次。请先 read_file 核对最新文件内容，或改用 write_file 一次性写入，切勿重复相同的失败匹配。", consec)
+				case "edit_file", "multi_edit":
+					hint = fmt.Sprintf("\n\n[熔断提示] %s 已连续失败 %d 次。请先 read_file 核对最新文件内容，或改用 write_file 一次性写入，切勿重复相同的失败匹配。", name, consec)
 				case "bash":
 					hint = fmt.Sprintf("\n\n[熔断提示] bash 已连续失败 %d 次。请停止盲目重试，先仔细分析上方报错根因（当前平台 %s），定位根因后再修改或重试。", consec, runtime.GOOS)
 				default:
@@ -677,9 +692,10 @@ func managedToolDenial(cfg *config.Config, name string) string {
 }
 
 var pathArgTools = map[string]bool{
-	"read_file": true, "write_file": true, "edit_file": true, "list_dir": true,
+	"read_file": true, "write_file": true, "edit_file": true, "multi_edit": true, "list_dir": true,
 	"grep": true, "glob": true, "repo_map": true, "diagnostics": true,
 	"lsp_definition": true, "lsp_references": true, "lsp_hover": true, "lsp_symbols": true,
+	"lsp_workspace_symbol": true, "lsp_rename": true, "lsp_code_action": true,
 }
 
 // revalidateHookInput re-checks paths and patch targets after a hook rewrites
@@ -712,7 +728,7 @@ func revalidateHookInput(cfg *config.Config, name string, args map[string]any) e
 }
 
 func extractModifiedPaths(toolName string, args map[string]any) []string {
-	if toolName == "write_file" || toolName == "edit_file" {
+	if toolName == "write_file" || toolName == "edit_file" || toolName == "multi_edit" {
 		if p, _ := strArg(args, "path"); strings.TrimSpace(p) != "" {
 			return []string{p}
 		}

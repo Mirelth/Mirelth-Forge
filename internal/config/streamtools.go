@@ -45,15 +45,27 @@ type toolStreamEvent struct {
 	Reasoning string
 	Calls     []toolCallDelta
 	Usage     *synth.Usage
-	// CacheReadTokens and CacheMissTokens carry provider prompt-cache telemetry
-	// from the final usage frame.
-	CacheReadTokens int
-	CacheMissTokens int
-	Done            bool
-	Error           string
+	// CacheReadTokens, CacheCreationTokens and CacheMissTokens carry provider
+	// prompt-cache telemetry from the final usage frame.
+	CacheReadTokens     int
+	CacheCreationTokens int
+	CacheMissTokens     int
+	Done                bool
+	Error               string
 	// Permanent marks an in-stream error that retrying or a non-streaming
 	// fallback cannot fix (bad request, auth failure, content policy...).
 	Permanent bool
+}
+
+// toolStreamEventHasData reports whether one protocol event carries
+// user-visible payload. Reasoning deltas count only while reasoning emission is
+// enabled so buffered retry classification and the live forwarders agree on
+// reasoning-only streams when FORGE_REASONING_STRATEGY=off.
+func toolStreamEventHasData(ev toolStreamEvent) bool {
+	if ev.Content != "" || len(ev.Calls) > 0 {
+		return true
+	}
+	return ev.Reasoning != "" && reasoningStrategyFromEnv() != ReasoningStrategyOff
 }
 
 // toolCallAccumulator merges deltas by index, mirroring the OpenAI streaming
@@ -174,6 +186,23 @@ func (s *scopedToolProvider) SetReasoningHandler(fn func(string)) {
 	}
 }
 
+// StreamTurn forwards the single-stream turn to the wrapped provider (or its
+// legacy adapter) with the scoped tool definitions attached.
+func (s *scopedToolProvider) StreamTurn(ctx context.Context, req *TurnStreamRequest) (<-chan TurnStreamEvent, error) {
+	if req == nil {
+		return nil, fmt.Errorf("config: nil TurnStreamRequest")
+	}
+	cp := *req
+	if len(cp.Tools) == 0 && len(s.defs) > 0 {
+		cp.Tools = append([]synth.ToolDefinition(nil), s.defs...)
+	}
+	streamer := AsNativeToolStreamer(s.Provider)
+	if streamer == nil {
+		return nil, fmt.Errorf("config: nil provider")
+	}
+	return streamer.StreamTurn(WithRequestTools(ctx, cp.Tools), &cp)
+}
+
 // toolStreamProvider decorates any Synth provider with the single-request
 // behaviour described above.
 type toolStreamProvider struct {
@@ -219,6 +248,41 @@ func (p *toolStreamProvider) currentTools() []synth.ToolDefinition {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.tools
+}
+
+// requestModel resolves the model for one request, falling back to the
+// provider configuration when the request carries none.
+func (p *toolStreamProvider) requestModel(req *synth.CompletionRequest) string {
+	if req != nil && strings.TrimSpace(req.Model) != "" {
+		return req.Model
+	}
+	return p.cfg.Model
+}
+
+// requestMaxTokens resolves the per-request max_tokens override.
+func (p *toolStreamProvider) requestMaxTokens(req *synth.CompletionRequest) int {
+	if req != nil && req.MaxTokens > 0 {
+		return req.MaxTokens
+	}
+	return p.cfg.MaxTokens
+}
+
+// requestTemperature resolves the per-request sampling temperature override.
+func (p *toolStreamProvider) requestTemperature(req *synth.CompletionRequest) float64 {
+	if req != nil && req.Temperature != nil {
+		return *req.Temperature
+	}
+	return p.cfg.Temperature
+}
+
+// effectiveReasoningEffort resolves reasoning_effort for a request. Legacy
+// Stream calls keep using the configured effort; TurnStreamRequest explicitly
+// disables it when ThinkingEnabled is false.
+func (p *toolStreamProvider) effectiveReasoningEffort(ctx context.Context) string {
+	if req := turnStreamRequestFromContext(ctx); req != nil && !req.ThinkingEnabled {
+		return ""
+	}
+	return string(p.cfg.ThinkingEffort)
 }
 
 func (p *toolStreamProvider) storeCached(key string, resp *synth.ToolCallResponse) {
@@ -417,7 +481,6 @@ func (p *toolStreamProvider) forwardDelegatedEvents(ctx context.Context, events 
 		defer close(ch)
 		var usage synth.Usage
 		gotUsage := false
-		var cacheRead, cacheMiss int
 		send := func(c synth.Chunk) bool {
 			select {
 			case ch <- c:
@@ -439,19 +502,11 @@ func (p *toolStreamProvider) forwardDelegatedEvents(ctx context.Context, events 
 				usage = *ev.Usage
 				gotUsage = true
 			}
-			if ev.CacheReadTokens > 0 {
-				cacheRead = ev.CacheReadTokens
-			}
-			if ev.CacheMissTokens > 0 {
-				cacheMiss = ev.CacheMissTokens
-			}
 			if ev.Error != "" {
 				_ = send(synth.Chunk{Error: ev.Error})
 				return
 			}
 			if ev.Done {
-				p.addCacheStats(0, cacheRead)
-				p.addCacheMiss(cacheMiss)
 				var usagePtr *synth.Usage
 				if gotUsage {
 					usagePtr = &usage
@@ -544,7 +599,6 @@ func (p *toolStreamProvider) liveEventStream(
 			var reasoning strings.Builder
 			var usage synth.Usage
 			gotUsage := false
-			var cacheRead, cacheMiss int
 			hasData := false
 			var attemptErr error
 			retryable := false
@@ -568,8 +622,10 @@ func (p *toolStreamProvider) liveEventStream(
 						finished = true
 						break
 					}
-					if ev.Content != "" {
+					if toolStreamEventHasData(ev) {
 						hasData = true
+					}
+					if ev.Content != "" {
 						emittedVisible = true
 						content.WriteString(ev.Content)
 						if !send(synth.Chunk{Content: ev.Content}) {
@@ -577,26 +633,18 @@ func (p *toolStreamProvider) liveEventStream(
 						}
 					}
 					if ev.Reasoning != "" && p.reasoningEnabled() {
-						hasData = true
 						emittedVisible = true
 						reasoning.WriteString(ev.Reasoning)
 						p.p15Reasoning.emit(ev.Reasoning)
 					}
 					if cacheCalls {
 						for _, d := range ev.Calls {
-							hasData = true
 							acc.add(d)
 						}
 					}
 					if ev.Usage != nil {
 						usage = *ev.Usage
 						gotUsage = true
-					}
-					if ev.CacheReadTokens > 0 {
-						cacheRead = ev.CacheReadTokens
-					}
-					if ev.CacheMissTokens > 0 {
-						cacheMiss = ev.CacheMissTokens
 					}
 					if ev.Error != "" {
 						attemptErr = fmt.Errorf("%s", ev.Error)
@@ -612,8 +660,6 @@ func (p *toolStreamProvider) liveEventStream(
 							finished = true
 							break
 						}
-						p.addCacheStats(0, cacheRead)
-						p.addCacheMiss(cacheMiss)
 						if cacheCalls {
 							calls := acc.result()
 							if p.reasoningReplayEnabled() && reasoning.Len() > 0 {
@@ -913,7 +959,6 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStr
 		var reasoning strings.Builder
 		var usage synth.Usage
 		gotUsage := false
-		var cacheRead, cacheMiss int
 		send := func(c synth.Chunk) bool {
 			select {
 			case ch <- c:
@@ -940,20 +985,12 @@ func (p *toolStreamProvider) forwardEvents(ctx context.Context, events []toolStr
 				usage = *ev.Usage
 				gotUsage = true
 			}
-			if ev.CacheReadTokens > 0 {
-				cacheRead = ev.CacheReadTokens
-			}
-			if ev.CacheMissTokens > 0 {
-				cacheMiss = ev.CacheMissTokens
-			}
 			if ev.Error != "" {
 				_ = send(synth.Chunk{Error: ev.Error})
 				return
 			}
 			if ev.Done {
 				calls := acc.result()
-				p.addCacheStats(0, cacheRead)
-				p.addCacheMiss(cacheMiss)
 				if p.reasoningReplayEnabled() && reasoning.Len() > 0 {
 					p.p15Reasoning.store(assistantReasoningFingerprint(content.String(), calls), reasoning.String())
 				}

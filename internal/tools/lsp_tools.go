@@ -92,3 +92,70 @@ func newLSPSymbolsTool(cwd string) *simpleTool {
 		},
 	}
 }
+
+func newLSPWorkspaceSymbolTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_workspace_symbol",
+		desc:     "Search symbols across the whole workspace via persistent LSP (workspace/symbol).",
+		readOnly: true,
+		params:   json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"符号名关键词"},"path":{"type":"string","description":"可选，用于选择对应语言 LSP 服务器的源文件路径"}},"required":["query"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			query, _ := strArg(args, "query")
+			if strings.TrimSpace(query) == "" {
+				return synth.NewToolErrorResult("缺少 query 参数"), nil
+			}
+			pathHint, _ := strArg(args, "path")
+			out, err := lsp.WorkspaceSymbols(ctx, cwd, query, pathHint)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
+func newLSPRenameTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_rename",
+		desc:     "Safely rename a symbol across workspace files via persistent LSP (textDocument/rename); writes stay sandboxed to cwd.",
+		readOnly: false,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"},"new_name":{"type":"string","description":"新符号名"}},"required":["path","line","character","new_name"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			newName, _ := strArg(args, "new_name")
+			if strings.TrimSpace(target) == "" || strings.TrimSpace(newName) == "" {
+				return synth.NewToolErrorResult("缺少 path 或 new_name 参数"), nil
+			}
+			out, err := lsp.RenameSymbol(ctx, cwd, target, intArg(args, "line", 1), intArg(args, "character", 1), newName)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
+func newLSPCodeActionTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_code_action",
+		desc:     "List or apply LSP code actions (imports, quick fixes, refactors) for a 1-based range via textDocument/codeAction. Omit apply_index to list; pass 1-based apply_index to apply.",
+		readOnly: false,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"起始 1-based 行号"},"character":{"type":"integer","description":"起始 1-based 列号"},"end_line":{"type":"integer","description":"结束 1-based 行号（默认同 line）"},"end_character":{"type":"integer","description":"结束 1-based 列号（默认同 character）"},"apply_index":{"type":"integer","description":"可选，1-based；传入后应用对应 code action 的 WorkspaceEdit"}},"required":["path","line","character"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if strings.TrimSpace(target) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			startLine := intArg(args, "line", 1)
+			startCol := intArg(args, "character", 1)
+			endLine := intArg(args, "end_line", startLine)
+			endCol := intArg(args, "end_character", startCol)
+			applyIdx := intArg(args, "apply_index", 0)
+			out, err := lsp.CodeActions(ctx, cwd, target, startLine, startCol, endLine, endCol, applyIdx)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}

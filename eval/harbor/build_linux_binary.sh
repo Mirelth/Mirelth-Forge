@@ -9,5 +9,5 @@ OUT_BIN="${OUT_DIR}/forge-linux-${ARCH}"
 
 echo "Building ${OUT_BIN} (linux/${ARCH})..."
 cd "${REPO_ROOT}"
-CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -o "${OUT_BIN}" ./cmd/forge
+CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags "-s -w" -o "${OUT_BIN}" ./cmd/forge
 echo "Built ${OUT_BIN}"

@@ -141,6 +141,23 @@ func (t *Tree) SetState(st SessionState) {
 	t.UpdatedAt = time.Now().UnixMilli()
 }
 
+// SetCwd retargets the session's working directory. The change persists as a
+// cwd journal event on the next Save, so session/list cwd filtering sees it
+// even when no node was appended since.
+func (t *Tree) SetCwd(cwd string) {
+	if t == nil {
+		return
+	}
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.Cwd = cwd
+	t.UpdatedAt = time.Now().UnixMilli()
+}
+
 // GetState safely returns a copy of persisted SessionState, if any.
 func (t *Tree) GetState() (SessionState, bool) {
 	if t == nil {
@@ -447,6 +464,80 @@ func (t *Tree) Fork(branchName, fromNodeID string) error {
 	t.HeadID = target
 	t.UpdatedAt = time.Now().UnixMilli()
 	return nil
+}
+
+// CloneActiveToNewSession creates an independent saved-ready session Tree
+// containing a copy of the active path from root to HeadID.
+func (t *Tree) CloneActiveToNewSession(cwd string) *Tree {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now().UnixMilli()
+	if strings.TrimSpace(cwd) == "" {
+		cwd = t.Cwd
+	}
+	cloned := &Tree{
+		ID:            newID(),
+		Title:         t.Title,
+		Cwd:           cwd,
+		CurrentBranch: "main",
+		Branches:      map[string]string{"main": ""},
+		Nodes:         map[string]*Node{},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	var path []*Node
+	seen := map[string]bool{}
+	cur := t.HeadID
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		n := t.Nodes[cur]
+		if n == nil {
+			break
+		}
+		path = append(path, n)
+		cur = n.ParentID
+	}
+	for i, j := 0, len(path)-1; i < j; i, j = i+1, j-1 {
+		path[i], path[j] = path[j], path[i]
+	}
+	prev := ""
+	for i, n := range path {
+		id := fmt.Sprintf("n%d", i+1)
+		var imgs []string
+		if len(n.Images) > 0 {
+			imgs = append([]string(nil), n.Images...)
+		}
+		cloned.Nodes[id] = &Node{
+			ID:         id,
+			ParentID:   prev,
+			Branch:     "main",
+			Role:       n.Role,
+			Content:    n.Content,
+			Reasoning:  n.Reasoning,
+			SnapshotID: n.SnapshotID,
+			Images:     imgs,
+			CreatedAt:  n.CreatedAt,
+		}
+		cloned.Order = append(cloned.Order, id)
+		prev = id
+	}
+	cloned.seq = len(path)
+	cloned.HeadID = prev
+	cloned.Branches["main"] = prev
+	if t.State != nil {
+		st := *t.State
+		if len(t.State.Todos) > 0 {
+			st.Todos = append([]SavedTodo(nil), t.State.Todos...)
+		}
+		if len(t.State.OutputFiles) > 0 {
+			st.OutputFiles = make(map[string]string, len(t.State.OutputFiles))
+			for k, v := range t.State.OutputFiles {
+				st.OutputFiles[k] = v
+			}
+		}
+		cloned.State = &st
+	}
+	return cloned
 }
 
 func (t *Tree) Checkout(target string) error {

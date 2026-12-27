@@ -34,6 +34,7 @@ const (
 	eventBranch = "branch"
 	eventHead   = "head"
 	eventTitle  = "title"
+	eventCwd    = "cwd"
 	eventState  = "state"
 	eventUsage  = "usage"
 	eventSource = "source"
@@ -94,6 +95,12 @@ type titleEvent struct {
 	Title string `json:"title"`
 }
 
+// cwdEvent records a working-directory retarget after the session was first
+// saved (the init event's cwd is immutable once written).
+type cwdEvent struct {
+	Cwd string `json:"cwd"`
+}
+
 type usageEvent struct {
 	Input  int     `json:"input"`
 	Output int     `json:"output"`
@@ -136,6 +143,7 @@ type logJournal struct {
 	head          string
 	currentBranch string
 	title         string
+	cwd           string
 	stateJSON     string
 	usageInput    int
 	usageOutput   int
@@ -273,6 +281,7 @@ type logPlan struct {
 	head          string
 	currentBranch string
 	title         string
+	cwd           string
 	stateJSON     string
 	usageInput    int
 	usageOutput   int
@@ -295,6 +304,7 @@ func (p *logPlan) commit(j *logJournal) {
 	j.head = p.head
 	j.currentBranch = p.currentBranch
 	j.title = p.title
+	j.cwd = p.cwd
 	j.stateJSON = p.stateJSON
 	j.usageInput = p.usageInput
 	j.usageOutput = p.usageOutput
@@ -311,6 +321,7 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 		head:          j.head,
 		currentBranch: j.currentBranch,
 		title:         j.title,
+		cwd:           j.cwd,
 		stateJSON:     j.stateJSON,
 		usageInput:    j.usageInput,
 		usageOutput:   j.usageOutput,
@@ -336,6 +347,7 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 			CreatedAt:     t.CreatedAt,
 		})
 		plan.initialized = true
+		plan.cwd = t.Cwd
 	}
 
 	nodeSeen := map[string]bool{}
@@ -411,6 +423,11 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 	if t.Title != j.title {
 		add(eventTitle, titleEvent{Title: t.Title})
 		plan.title = t.Title
+	}
+
+	if t.Cwd != plan.cwd {
+		add(eventCwd, cwdEvent{Cwd: t.Cwd})
+		plan.cwd = t.Cwd
 	}
 
 	stateJSON := canonicalStateJSON(t.State)
@@ -798,6 +815,7 @@ func loadLogTree(dataDir, id string) (tree *Tree, ok bool, err error) {
 		head:          tree.HeadID,
 		currentBranch: tree.CurrentBranch,
 		title:         tree.Title,
+		cwd:           tree.Cwd,
 		stateJSON:     canonicalStateJSON(tree.State),
 		usageInput:    tree.UsageInput,
 		usageOutput:   tree.UsageOutput,
@@ -878,6 +896,12 @@ func replayEvents(t *Tree, events []sessionEvent) int {
 				continue
 			}
 			t.Title = p.Title
+		case eventCwd:
+			var p cwdEvent
+			if json.Unmarshal(ev.Data, &p) != nil || p.Cwd == "" {
+				continue
+			}
+			t.Cwd = p.Cwd
 		case eventState:
 			if string(bytes.TrimSpace(ev.Data)) == "null" || len(ev.Data) == 0 {
 				t.State = nil

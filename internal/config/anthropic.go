@@ -342,8 +342,16 @@ func applyHistoryCacheBreakpoint(msgs []map[string]any) {
 	blocks[len(blocks)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
 }
 
+const anthropicAdvancedToolUseBeta = "advanced-tool-use-2025-11-20"
+
 func convertAnthropicTools(tools []synth.ToolDefinition) []map[string]any {
+	out, _ := convertAnthropicToolsWithDefer(tools, nil)
+	return out
+}
+
+func convertAnthropicToolsWithDefer(tools []synth.ToolDefinition, deferred map[string]bool) ([]map[string]any, bool) {
 	out := make([]map[string]any, 0, len(tools))
+	hasDeferred := false
 	for _, t := range tools {
 		schema := map[string]any{"type": "object"}
 		if t.Function.Parameters != nil {
@@ -357,16 +365,21 @@ func convertAnthropicTools(tools []synth.ToolDefinition) []map[string]any {
 				schema = cp
 			}
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":         t.Function.Name,
 			"description":  t.Function.Description,
 			"input_schema": schema,
-		})
+		}
+		if deferred != nil && deferred[t.Function.Name] {
+			entry["defer_loading"] = true
+			hasDeferred = true
+		}
+		out = append(out, entry)
 	}
 	if len(out) > 0 {
 		out[len(out)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
 	}
-	return out
+	return out, hasDeferred
 }
 
 func (p *nativeAnthropicProvider) resolveTemperature(override *float64) *float64 {

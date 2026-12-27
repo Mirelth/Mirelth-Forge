@@ -124,6 +124,48 @@ func RunSelftest(ctx context.Context) int {
 	_, hasRs := lsp.SpecFor("a.rs")
 	check(i18n.T("多语言 LSP 支持 TS/JS/Py/Go/Rust"), hasGo && hasRs, "")
 
+	// 8. Workspace Progress Ledger roundtrip + archive
+	goal := "selftest-goal"
+	_, pErr := session.UpdateProgress(home, cwd, session.ProgressPatch{
+		ActiveGoal: &goal,
+		Status:     session.ProgressStatusActive,
+		Trail:      "selftest checkpoint",
+	}, session.ProgressOptions{})
+	loadedProg, lErr := session.LoadProgress(home, cwd)
+	archPath, aErr := session.ArchiveProgress(home, cwd, session.ProgressOptions{})
+	check(i18n.T("Workspace Progress Ledger 写入/读取/归档闭环"),
+		pErr == nil && lErr == nil && loadedProg != nil && len(loadedProg.ActiveGoal) > 0 && aErr == nil && archPath != "", "")
+
+	// 9. SQLite FTS5 v3 CJK hybrid search
+	memIdx, mErr := session.OpenMemoryIndex(home)
+	if mErr == nil {
+		_ = memIdx.Add("project", cwd, "修复 PostgreSQL 连接池超时配置", "db,postgres")
+		memHits, sErr := memIdx.Search(cwd, "PostgreSQL 连接池", 5)
+		_ = memIdx.Close()
+		check(i18n.T("SQLite FTS5 v3 中英混合分词检索"),
+			sErr == nil && len(memHits) > 0 && strings.Contains(memHits[0].Content, "PostgreSQL"), "")
+	} else {
+		check(i18n.T("SQLite FTS5 v3 中英混合分词检索"), false, mErr.Error())
+	}
+
+	// 10. Hashline anchor read + atomic multi_edit
+	hlPath := filepath.Join(cwd, "hl.txt")
+	_ = os.WriteFile(hlPath, []byte("one\ntwo\nthree\n"), 0o644)
+	hlCfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: home, Mode: config.ModeBuild, Yes: true})
+	hlEng, rErr := NewEngine(ctx, hlCfg, EngineOptions{})
+	if rErr == nil {
+		defer hlEng.Close()
+		hlExec := synth.NewToolExecutor(hlEng.Registry)
+		rRes, _ := hlExec.Execute(ctx, &synth.ToolFunctionCall{ID: "hl1", Name: "read_file", Args: `{"path":"hl.txt","hashlines":true}`})
+		mRes, _ := hlExec.Execute(ctx, &synth.ToolFunctionCall{ID: "hl2", Name: "multi_edit", Args: `{"path":"hl.txt","edits":[{"old_str":"one","new_str":"ONE"},{"old_str":"three","new_str":"THREE"}]}`})
+		after, _ := os.ReadFile(hlPath)
+		check(i18n.T("Hashline 锚点读取与原子 multi_edit"),
+			rRes != nil && !rRes.IsError && strings.Contains(rRes.Content, "#") &&
+				mRes != nil && !mRes.IsError && string(after) == "ONE\ntwo\nTHREE\n", "")
+	} else {
+		check(i18n.T("Hashline 锚点读取与原子 multi_edit"), false, rErr.Error())
+	}
+
 	fmt.Printf(i18n.T("\n  %d/%d 项通过\n"), passed, passed+failed)
 	if failed > 0 {
 		return 1

@@ -5,6 +5,7 @@ go 1.26.10
 require (
 	github.com/Mirelth/Mirelth-Synth/v8 v8.0.0
 	github.com/dop251/goja v0.0.0-20261211211448-69b1258aead8
+	github.com/stencil-hq/tern/sdk/go/tern v1.0.4
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	golang.org/x/text v0.44.0

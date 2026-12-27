@@ -33,6 +33,21 @@ func historyBudgetForContext(ctxLen int) (maxNodes int, maxRunesPerNode int) {
 	}
 }
 
+// supportsVisionToolLoop reports whether the active provider/model pair can
+// carry native sidecar image payloads and call tools in the native loop.
+func (e *Engine) supportsVisionToolLoop() bool {
+	if e == nil {
+		return false
+	}
+	return config.ModelSupports(e.Cfg.Model, "vision") &&
+		config.ModelSupports(e.Cfg.Model, "tools") &&
+		config.MainModelSupportsVision(e.Cfg)
+}
+
+// runMultimodalTurn is the legacy standalone multimodal path. It is used only
+// for vision models that lack tool calling (or when the native loop is
+// unavailable); vision+tools turns stay in the native loop via the tool image
+// sidecar so tool calling and token-budget history folding are preserved.
 func (e *Engine) runMultimodalTurn(
 	ctx context.Context,
 	msg synth.Message,
@@ -358,11 +373,25 @@ func (e *Engine) SpawnSubagents(ctx context.Context, prompts []string) ([]string
 	return out, nil
 }
 
-// Steer injects a live mid-turn user steering instruction to be surfaced to
-// the active agent loop right after the current tool call finishes.
+// Steer injects a live mid-turn user steering instruction. During an active
+// native-loop model stream it also soft-preempts the current stream so pure
+// text or long reasoning turns can react before finishing; during tool
+// execution it queues the correction for delivery after the whole tool batch.
 func (e *Engine) Steer(msg string) {
-	if e != nil && e.Guard != nil {
+	if e == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	if e.Guard != nil {
 		e.Guard.PushSteer(msg)
+	}
+	e.steerMu.Lock()
+	cancel := e.steerCancel
+	if cancel != nil {
+		e.steerPending.Store(true)
+	}
+	e.steerMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,10 +74,39 @@ func (u *ptcUsage) addParallelBatches(n int) {
 // network tools stay serial so approvals and snapshots keep a deterministic
 // order.
 var ptcReadOnlyTools = map[string]bool{
-	"read_file": true,
-	"grep":      true,
-	"glob":      true,
-	"list_dir":  true,
+	"read_file":  true,
+	"grep":       true,
+	"glob":       true,
+	"list_dir":   true,
+	"batch_read": true,
+}
+
+// ptcOptionalBridgeTools are exposed under tools.<name> only when their
+// factory is registered by name. progress_note (S1-2) may not be compiled in
+// yet; unregistered optional tools are skipped so the bridge still builds.
+var ptcOptionalBridgeTools = []string{"progress_note"}
+
+var (
+	ptcBridgeToolMu        sync.RWMutex
+	ptcBridgeToolFactories = map[string]func(*config.Config, *Guard) *simpleTool{}
+)
+
+// registerPTCBridgeTool registers a guarded factory for an optional bridge
+// tool. The factory must return a tool whose name equals the registered name.
+func registerPTCBridgeTool(name string, factory func(*config.Config, *Guard) *simpleTool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || factory == nil {
+		return
+	}
+	ptcBridgeToolMu.Lock()
+	ptcBridgeToolFactories[name] = factory
+	ptcBridgeToolMu.Unlock()
+}
+
+func lookupPTCBridgeTool(name string) func(*config.Config, *Guard) *simpleTool {
+	ptcBridgeToolMu.RLock()
+	defer ptcBridgeToolMu.RUnlock()
+	return ptcBridgeToolFactories[name]
 }
 
 // ptcRegistryExecutor adapts a synth.ToolRegistry to the sandbox runtime.
@@ -88,11 +118,11 @@ type ptcRegistryExecutor struct {
 }
 
 // newPTCExecutor builds the guarded tool registry for one run_code tool
-// instance: read_file, grep, glob, list_dir, write_file, edit_file, bash,
-// web_search. Every call is routed through the same guardedTool wrappers as a
-// direct model call, so path sandboxing, approval rules, snapshots, hooks and
-// audit keep applying. guard must be non-nil; the JS path fails closed
-// otherwise.
+// instance: read_file, grep, glob, list_dir, batch_read, write_file, edit_file,
+// bash, web_search, plus any registered optional tool (progress_note). Every
+// call is routed through the same guardedTool wrappers as a direct model call,
+// so path sandboxing, approval rules, snapshots, hooks and audit keep
+// applying. guard must be non-nil; the JS path fails closed otherwise.
 func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 	reg := synth.NewToolRegistry()
 	builtins := []*simpleTool{
@@ -100,10 +130,22 @@ func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 		newGrepTool(cfg.Cwd, guard),
 		newGlobTool(cfg.Cwd),
 		newListDirTool(cfg.Cwd),
+		newBatchReadTool(cfg.Cwd, guard),
 		newWriteFileTool(cfg.Cwd, guard),
 		newEditFileTool(cfg.Cwd, guard),
 		newBashTool(cfg, guard),
 		newWebSearchTool(cfg),
+	}
+	for _, name := range ptcOptionalBridgeTools {
+		factory := lookupPTCBridgeTool(name)
+		if factory == nil {
+			continue
+		}
+		tool := factory(cfg, guard)
+		if tool == nil || tool.name != name {
+			continue
+		}
+		builtins = append(builtins, tool)
 	}
 	names := make([]string, 0, len(builtins))
 	for _, bt := range builtins {

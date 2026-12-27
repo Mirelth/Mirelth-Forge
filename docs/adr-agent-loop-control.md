@@ -1,9 +1,9 @@
 # ADR: Agent Loop Control — Overflow Handoff and Synth v8 Execution-Loop Boundaries
 
-- **Status**: Accepted (v1.1 interim handoff + v1.2 native-loop decision)
-- **Date**: 2026-12-18
+- **Status**: Implemented (v1.1.0+ native loop default on; `FORGE_NATIVE_LOOP=0` fallback to Synth `ReActAgent` retained for `demo`/`mock` and rollback safety)
+- **Date**: 2026-12-18 (updated 2026-12-27)
 - **Related roadmap item**: P2-4 (`docs/roadmap-v1.1-plan.md`)
-- **Related code**: `internal/runtime/engine_loop.go`, `internal/runtime/engine_compact.go`, `internal/runtime/p2_4_handoff.go`
+- **Related code**: `internal/runtime/native_loop.go`, `internal/runtime/engine_loop.go`, `internal/runtime/engine_compact.go`, `internal/runtime/handoff.go`, `internal/runtime/handoff_targets.go`, `internal/runtime/convergence.go`, `internal/runtime/convergence_shell.go`
 - **Audited dependency**: `github.com/Mirelth/Mirelth-Synth/v8 v8.0.0` (Go module cache; module-relative paths below start at `synth/`)
 
 ## Context
@@ -50,16 +50,18 @@ Synth v8's `StreamingToolCallProvider` extension (`react_reasoning.go:43-56`) is
 
 While the loop still runs on Synth, Forge keeps the handoff logic in its own turn driver:
 
-- `internal/runtime/p2_4_handoff.go` adds `handoffRedlineProvider`, a provider middleware that estimates request tokens (`session.EstimateTokens`) before each request — counting messages, advertised tool schemas, and prompt-guard-injected tail reminders (the middleware sits inside `promptGuardProvider`) — and, once at least one tool call has executed in the current attempt, rejects a request at or above 90% of `Cfg.ContextLength` with an error carrying the `context_length_exceeded` marker. A real provider 413/`ContextLengthExceeded` is handled by the same classifier.
+- `internal/runtime/handoff.go` (and `handoff_targets.go`) adds `handoffRedlineProvider`, a provider middleware that estimates request tokens (`session.EstimateTokens`) before each request — counting messages, advertised tool schemas, and prompt-guard-injected tail reminders (the middleware sits inside `promptGuardProvider`) — and, once at least one tool call has executed in the current attempt, rejects a request at or above 90% of `Cfg.ContextLength` with an error carrying the `context_length_exceeded` marker. A real provider 413/`ContextLengthExceeded` is handled by the same classifier.
 - In `engine_loop.go`, when `toolCalls > 0` and the attempt ends with a context overflow (real 413 or the 90% redline), `RunTurn`:
   1. builds a deterministic structured checkpoint summary with the four required sections — **原始目标**, **已修改文件清单**, **已确认事实**, **剩余步骤** (tool observations are captured from `StreamEventToolCall`/`StreamEventToolResult` and paired with `TodoStore` pending items; modified files are derived from `write_file`/`edit_file`/`apply_patch` plus shell redirection/`sed`/`perl -i`/`tee`/`cp`/`mv`/`gofmt -w`/`goimports -w`/`git apply`/`go mod tidy` and `run_code` JS/PTC, Python, Node, and bash scripts; when a successful mutating call yields no parseable path the list emits an honest caveat to verify the workspace instead of claiming no modifications; secrets are redacted; each section and each fact is byte-budgeted before assembly so all four sections always survive the 8 KiB cap, and any omitted earlier observations are marked as not persisted in the session archive branch);
   2. archives the current context path and inserts the summary via `Tree.Compact(summary, 0)`, re-syncs Synth Memory, rebuilds the Agent (`RebuildAgent`), and appends a continuation user node;
   3. re-enters `EventsSeq` with a continuation prompt in the clean context, capped at `maxTurnHandoffs = 2` per user turn. Cumulative `ToolCalls` are reported across attempts and already-executed tools are never replayed.
 - The pre-existing tool-free reactive compaction path (`toolCalls == 0` → compact once and retry) is unchanged.
 
-## Decision: v1.2 builds a Forge-native standard agent loop
+## Decision & implementation status: Forge-native standard agent loop
 
-**Decision**: In v1.2, Forge will build a native agent-loop core inside `internal/runtime` to drive the main coding turn, replacing Synth's `ReActAgent` as the turn driver behind a feature flag first and removing the Synth loop dependency after parity. Forge will continue to consume Synth's provider adapters, tool registry/types, memory store, cost tracker, and hook interfaces as libraries; this is a loop-ownership change, not a rewrite of providers, tools, or memory.
+**Status (2026-12-27)**: Implemented ahead of schedule in `internal/runtime/native_loop.go` and enabled by default for non-`demo`/`mock` providers. Set `FORGE_NATIVE_LOOP=0` to fall back to Synth's `ReActAgent` if needed.
+
+**Decision**: Forge builds a native agent-loop core inside `internal/runtime` to drive the main coding turn, replacing Synth's `ReActAgent` as the turn driver behind a feature flag first and removing the Synth loop dependency after parity. Forge will continue to consume Synth's provider adapters, tool registry/types, memory store, cost tracker, and hook interfaces as libraries; this is a loop-ownership change, not a rewrite of providers, tools, or memory.
 
 ### Why now
 

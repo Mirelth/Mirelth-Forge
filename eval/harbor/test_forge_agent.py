@@ -17,6 +17,7 @@ from eval.harbor.forge_agent import (
     parse_forge_version,
     resolve_base_url,
     resolve_provider_and_model,
+    resolve_turn_time_budget_sec,
     rewrite_localhost_url,
     validate_forge_binary_identity,
     validate_forge_version_output,
@@ -174,6 +175,63 @@ class ForgeAgentUnitTests(unittest.TestCase):
                 sandboxed.build_forge_config(),
                 {"sandbox": True, "sandboxNetwork": True},
             )
+
+    def test_turn_time_budget_derived_from_agent_timeout(self):
+        import os
+        from unittest import mock
+
+        self.assertEqual(resolve_turn_time_budget_sec(900), 810)
+        self.assertEqual(resolve_turn_time_budget_sec("900"), 810)
+        self.assertEqual(resolve_turn_time_budget_sec(1800.0), 1620)
+        self.assertEqual(resolve_turn_time_budget_sec(30), 60)
+        self.assertEqual(resolve_turn_time_budget_sec(66), 60)
+        self.assertIsNone(resolve_turn_time_budget_sec(None))
+        self.assertIsNone(resolve_turn_time_budget_sec(""))
+        self.assertIsNone(resolve_turn_time_budget_sec(0))
+        with self.assertRaises(ValueError):
+            resolve_turn_time_budget_sec("not-a-number")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FORGE_AGENT_TIMEOUT_SEC", None)
+                default_agent = ForgeAgent(logs_dir=Path(tmp))
+                self.assertNotIn(
+                    "FORGE_TURN_TIME_BUDGET_SEC",
+                    default_agent.build_container_env(host_env={}),
+                )
+
+                agent = ForgeAgent(logs_dir=Path(tmp), agent_timeout_sec=900)
+                env = agent.build_container_env(host_env={})
+                self.assertEqual(env["FORGE_TURN_TIME_BUDGET_SEC"], "810")
+
+                floored = ForgeAgent(logs_dir=Path(tmp), agent_timeout_sec="30")
+                self.assertEqual(
+                    floored.build_container_env(host_env={})[
+                        "FORGE_TURN_TIME_BUDGET_SEC"
+                    ],
+                    "60",
+                )
+
+            with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "1800"}):
+                from_env = ForgeAgent(logs_dir=Path(tmp))
+                self.assertEqual(
+                    from_env.build_container_env(host_env={})[
+                        "FORGE_TURN_TIME_BUDGET_SEC"
+                    ],
+                    "1620",
+                )
+                override = ForgeAgent(logs_dir=Path(tmp), agent_timeout_sec=600)
+                self.assertEqual(
+                    override.build_container_env(host_env={})[
+                        "FORGE_TURN_TIME_BUDGET_SEC"
+                    ],
+                    "540",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "junk"}):
+                with self.assertRaises(ValueError):
+                    ForgeAgent(logs_dir=Path(tmp))
 
     def test_tool_profile_default_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:

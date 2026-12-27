@@ -143,7 +143,8 @@ type RunOptions struct {
 	Judge       Judge
 	Concurrency int       // parallel eval workers (<=1 runs sequentially)
 	Runs        int       // repeated samples of the whole suite (--eval-runs; <=1 means a single sample)
-	Progress    io.Writer // optional live per-case progress writer (e.g. os.Stderr)
+	Progress    io.Writer        // optional live per-case progress writer (e.g. os.Stderr)
+	OnResult    func(CaseResult) // optional thread-safe callback fired as each case finishes
 }
 
 // EngineFactory constructs an Engine for a given EvalCase workspace configuration.
@@ -1179,6 +1180,9 @@ func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, 
 		for i, tc := range cases {
 			res := runOne(ctx, baseCfg, tc, opts.Factory, opts.Judge)
 			results[i] = res
+			if opts.OnResult != nil {
+				opts.OnResult(res)
+			}
 			if opts.Progress != nil {
 				st := "PASS"
 				if !res.Passed {
@@ -1203,14 +1207,19 @@ func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, 
 				defer func() { <-sem }()
 				res := runOne(ctx, baseCfg, c, opts.Factory, opts.Judge)
 				results[idx] = res
-				if opts.Progress != nil {
+				if opts.OnResult != nil || opts.Progress != nil {
 					progMu.Lock()
-					doneCount++
-					st := "PASS"
-					if !res.Passed {
-						st = "FAIL"
+					if opts.OnResult != nil {
+						opts.OnResult(res)
 					}
-					fmt.Fprintf(opts.Progress, "[%d/%d] %s %s (%d calls, %dms)\n", doneCount, n, st, res.ID, res.ToolCalls, res.DurationMs)
+					if opts.Progress != nil {
+						doneCount++
+						st := "PASS"
+						if !res.Passed {
+							st = "FAIL"
+						}
+						fmt.Fprintf(opts.Progress, "[%d/%d] %s %s (%d calls, %dms)\n", doneCount, n, st, res.ID, res.ToolCalls, res.DurationMs)
+					}
 					progMu.Unlock()
 				}
 			}(i, tc)

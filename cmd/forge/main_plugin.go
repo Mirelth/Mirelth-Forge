@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
@@ -12,7 +13,93 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/upgrade"
 )
 
-// runPlugin implements `forge plugin list|search|install|update|remove|index`.
+type pluginListEntry struct {
+	Scope       string
+	Kind        string
+	Name        string
+	Version     string
+	Trust       string
+	Fingerprint string
+	Path        string
+	Details     string
+	Warning     string
+}
+
+func shortPluginFingerprint(fp string) string {
+	fp = strings.TrimSpace(fp)
+	if len(fp) > 16 {
+		return fp[:16]
+	}
+	return fp
+}
+
+// collectInstalledPlugins unifies WASM plugins (<dataDir>/wasm, .forge/wasm)
+// and manifest packages (<dataDir>/plugins, .forge/plugins) for `plugin list`.
+func collectInstalledPlugins(dataDir, cwd string) []pluginListEntry {
+	wasmDirs := map[string]string{
+		"global":  filepath.Join(dataDir, "wasm"),
+		"project": filepath.Join(cwd, ".forge", "wasm"),
+	}
+	var out []pluginListEntry
+	for _, p := range plugins.ListInstalledWithOptions(wasmDirs, plugins.RecordLoadOptions{}) {
+		if p.Kind == "manifest" {
+			continue
+		}
+		kind := p.Kind
+		if kind == "" {
+			kind = "wasm"
+		}
+		trust := "pinned-index"
+		if lvl := plugins.ParseTrustLevel(p.Trust); lvl != "" {
+			trust = string(lvl)
+		}
+		out = append(out, pluginListEntry{
+			Scope:       p.Scope,
+			Kind:        kind,
+			Name:        p.Name,
+			Version:     p.Version,
+			Trust:       trust,
+			Fingerprint: shortPluginFingerprint(p.Fingerprint),
+			Path:        p.Path,
+			Warning:     p.Warning,
+		})
+	}
+	manifestDirs := plugins.PluginDirs(dataDir, cwd)
+	loadOpts := plugins.RecordLoadOptions{
+		CustomKeys:     plugins.LoadTrustedManifestKeys(dataDir),
+		ProjectTrusted: plugins.ProjectPluginsTrusted(dataDir, manifestDirs["project"]),
+	}
+	for _, rec := range plugins.LoadManifestRecordsWithOptions(manifestDirs, loadOpts) {
+		trust := string(rec.Trust)
+		if trust == "" {
+			trust = string(plugins.TrustLocal)
+		}
+		out = append(out, pluginListEntry{
+			Scope:       rec.Scope,
+			Kind:        "manifest",
+			Name:        rec.Name,
+			Version:     rec.Version,
+			Trust:       trust,
+			Fingerprint: shortPluginFingerprint(rec.ContentSHA256),
+			Path:        rec.Path,
+			Details: fmt.Sprintf("skills=%d commands=%d mcp=%d prompt=%d chars",
+				len(rec.Skills), len(rec.SlashCmds), len(rec.MCPServers), len([]rune(rec.Prompt))),
+			Warning: rec.Warning,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Scope != out[j].Scope {
+			return out[i].Scope < out[j].Scope
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// runPlugin implements `forge plugin list|search|install|update|remove|index|install-manifest|remove-manifest`.
 func runPlugin(ctx context.Context, args []string, dataDir, cwd, indexRef, keyB64 string, trust, project, force bool) int {
 	sub := "list"
 	if len(args) > 0 {
@@ -37,14 +124,89 @@ func runPlugin(ctx context.Context, args []string, dataDir, cwd, indexRef, keyB6
 
 	switch sub {
 	case "list":
-		installed := plugins.ListInstalled(map[string]string{"global": globalDir, "project": projectDir})
-		if len(installed) == 0 {
-			fmt.Println("尚未安装插件。使用 `forge plugin install <名称> --index <索引地址> --key <公钥>` 安装。")
+		entries := collectInstalledPlugins(dataDir, cwd)
+		if len(entries) == 0 {
+			fmt.Println("尚未安装插件。使用 `forge plugin install <名称> --index <索引地址> --key <公钥>` 安装 WASM 插件，或 `forge plugin install-manifest <目录>` 安装统一清单插件。")
 			return 0
 		}
-		for _, p := range installed {
-			fmt.Printf("%-8s %-24s %-10s %s\n  %s\n", p.Scope, p.Name, p.Version, p.Fingerprint, p.Path)
+		fmt.Printf("%-8s %-9s %-24s %-10s %-12s %-18s %s\n", "SCOPE", "TYPE", "NAME", "VERSION", "TRUSTLEVEL", "FINGERPRINT", "PATH")
+		for _, e := range entries {
+			fmt.Printf("%-8s %-9s %-24s %-10s %-12s %-18s %s\n", e.Scope, e.Kind, e.Name, e.Version, e.Trust, e.Fingerprint, e.Path)
+			if e.Details != "" {
+				fmt.Printf("  %s\n", e.Details)
+			}
+			if e.Warning != "" {
+				fmt.Printf("  ⚠ %s\n", e.Warning)
+			}
 		}
+		return 0
+	case "install-manifest":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法：forge plugin install-manifest <目录|forge.plugin.json> [--project] [--key <市场公钥>] [--force]")
+			return 1
+		}
+		src := strings.TrimSpace(args[1])
+		if src == "" {
+			fmt.Fprintln(os.Stderr, "缺少插件清单目录")
+			return 1
+		}
+		if !filepath.IsAbs(src) && strings.TrimSpace(cwd) != "" {
+			src = filepath.Join(cwd, src)
+		}
+		var customKeys [][]byte
+		if strings.TrimSpace(keyB64) != "" {
+			keys, kerr := plugins.TrustedKeysFromB64([]string{keyB64})
+			if kerr != nil {
+				fmt.Fprintf(os.Stderr, "市场公钥无效：%v\n", kerr)
+				return 1
+			}
+			customKeys = keys
+		}
+		scope := "global"
+		if project {
+			scope = "project"
+		}
+		res, err := plugins.InstallManifest(plugins.ManifestInstallOptions{
+			SourceDir:    src,
+			DestDir:      plugins.PluginDirs(dataDir, cwd)[scope],
+			Scope:        scope,
+			DataDir:      dataDir,
+			OfficialKeys: plugins.DefaultOfficialKeys(),
+			CustomKeys:   customKeys,
+			Force:        force,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "安装 Manifest 插件失败：%v\n", err)
+			return 1
+		}
+		fmt.Printf("✓ 已安装 Manifest 插件 %s v%s（scope=%s，trustLevel=%s）\n", res.Name, res.Version, scope, res.Trust)
+		fmt.Printf("  路径：%s\n", res.Path)
+		fmt.Printf("  skills=%d commands=%d mcp=%d prompt=%d chars\n", len(res.Skills), len(res.Commands), len(res.MCPServers), res.PromptChars)
+		if res.ContentSHA256 != "" {
+			fmt.Printf("  内容指纹：%s\n", shortPluginFingerprint(res.ContentSHA256))
+		}
+		if res.Warning != "" {
+			fmt.Printf("  ⚠ %s\n", res.Warning)
+		}
+		if project {
+			fmt.Println("提示：项目插件若包含 MCP 服务器，需在会话中执行 /mcp-trust 后才会加载；/mcp-trust 前项目清单一律按 local 处理。")
+		}
+		return 0
+	case "remove-manifest":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法：forge plugin remove-manifest <名称> [--project]")
+			return 1
+		}
+		prefer := "global"
+		if project {
+			prefer = "project"
+		}
+		removedDir, err := plugins.RemoveManifestFromDirs(plugins.PluginDirs(dataDir, cwd), prefer, args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Printf("✓ 已从 %s 移除 Manifest 插件 %s\n", removedDir, args[1])
 		return 0
 	case "install":
 		if len(args) < 2 {
@@ -272,7 +434,7 @@ func runPlugin(ctx context.Context, args []string, dataDir, cwd, indexRef, keyB6
 		}
 		return 0
 	default:
-		fmt.Fprintln(os.Stderr, "用法：forge plugin [list|search|install|update|remove|index] ...")
+		fmt.Fprintln(os.Stderr, "用法：forge plugin [list|search|install|update|remove|index|install-manifest|remove-manifest] ...")
 		return 1
 	}
 }

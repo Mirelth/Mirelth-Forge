@@ -1,0 +1,417 @@
+package lsp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+)
+
+type lspTextEdit struct {
+	Range   lspRange `json:"range"`
+	NewText string   `json:"newText"`
+}
+
+type lspTextDocumentEdit struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Edits []lspTextEdit `json:"edits"`
+}
+
+type lspWorkspaceEdit struct {
+	Changes         map[string][]lspTextEdit `json:"changes,omitempty"`
+	DocumentChanges []json.RawMessage        `json:"documentChanges,omitempty"`
+}
+
+type lspCodeAction struct {
+	Title       string            `json:"title"`
+	Kind        string            `json:"kind,omitempty"`
+	Edit        *lspWorkspaceEdit `json:"edit,omitempty"`
+	IsPreferred bool              `json:"isPreferred,omitempty"`
+}
+
+func uriToLocalPath(rawURI string) (string, error) {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "file" {
+		return "", fmt.Errorf("不支持非 file:// URI：%s", rawURI)
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p), nil
+}
+
+func collectWorkspaceChanges(edit lspWorkspaceEdit) map[string][]lspTextEdit {
+	merged := make(map[string][]lspTextEdit, len(edit.Changes)+len(edit.DocumentChanges))
+	for uri, edits := range edit.Changes {
+		if len(edits) > 0 {
+			merged[uri] = append(merged[uri], edits...)
+		}
+	}
+	for _, raw := range edit.DocumentChanges {
+		var tde lspTextDocumentEdit
+		if json.Unmarshal(raw, &tde) == nil && tde.TextDocument.URI != "" && len(tde.Edits) > 0 {
+			merged[tde.TextDocument.URI] = append(merged[tde.TextDocument.URI], tde.Edits...)
+		}
+	}
+	return merged
+}
+
+func utf16ColToByteOffset(line string, colUTF16 int) int {
+	if colUTF16 <= 0 {
+		return 0
+	}
+	units := 0
+	for i, r := range line {
+		if units >= colUTF16 {
+			return i
+		}
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return len(line)
+}
+
+func lspPosToOffset(text string, lineStarts []int, pos lspPosition) int {
+	if pos.Line < 0 {
+		return 0
+	}
+	if pos.Line >= len(lineStarts) {
+		return len(text)
+	}
+	start := lineStarts[pos.Line]
+	end := len(text)
+	if pos.Line+1 < len(lineStarts) {
+		end = lineStarts[pos.Line+1]
+	}
+	lineText := strings.TrimSuffix(text[start:end], "\n")
+	return start + utf16ColToByteOffset(lineText, pos.Character)
+}
+
+func computeLineStarts(text string) []int {
+	starts := []int{0}
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
+}
+
+func applyTextEditsInMemory(original string, edits []lspTextEdit) string {
+	norm := strings.ReplaceAll(original, "\r\n", "\n")
+	sorted := append([]lspTextEdit(nil), edits...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Range.Start.Line != sorted[j].Range.Start.Line {
+			return sorted[i].Range.Start.Line > sorted[j].Range.Start.Line
+		}
+		return sorted[i].Range.Start.Character > sorted[j].Range.Start.Character
+	})
+	cur := norm
+	for _, ed := range sorted {
+		starts := computeLineStarts(cur)
+		s := lspPosToOffset(cur, starts, ed.Range.Start)
+		e := lspPosToOffset(cur, starts, ed.Range.End)
+		if s > e {
+			s, e = e, s
+		}
+		if s < 0 {
+			s = 0
+		}
+		if e > len(cur) {
+			e = len(cur)
+		}
+		repl := strings.ReplaceAll(ed.NewText, "\r\n", "\n")
+		cur = cur[:s] + repl + cur[e:]
+	}
+	return cur
+}
+
+// ApplyWorkspaceEdit applies an LSP WorkspaceEdit atomically across workspace
+// files. Every target URI must resolve inside cwd; out-of-workspace edits fail
+// closed before any file is written.
+func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error) {
+	byURI := collectWorkspaceChanges(edit)
+	if len(byURI) == 0 {
+		return nil, 0, nil
+	}
+	uris := make([]string, 0, len(byURI))
+	for uri := range byURI {
+		uris = append(uris, uri)
+	}
+	sort.Strings(uris)
+
+	type preparedFile struct {
+		abs  string
+		disp string
+		out  []byte
+		cnt  int
+	}
+	prepared := make([]preparedFile, 0, len(uris))
+	totalEdits := 0
+	for _, uri := range uris {
+		localPath, err := uriToLocalPath(uri)
+		if err != nil {
+			return nil, 0, err
+		}
+		abs, err := security.ResolveWithin(cwd, localPath)
+		if err != nil {
+			return nil, 0, fmt.Errorf("拒绝修改工作区外文件 %s：%w", localPath, err)
+		}
+		raw, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, 0, err
+		}
+		format := textutil.DetectTextFormat(raw)
+		if format.Encoding == "latin1" {
+			format.Encoding = ""
+		}
+		original := string(raw)
+		if format.Encoding != "" {
+			original = format.Decode(raw)
+		}
+		edits := byURI[uri]
+		updated := applyTextEditsInMemory(original, edits)
+		if format.CRLF {
+			updated = textutil.NormalizeNewlines(updated, true)
+		} else if !strings.Contains(original, "\r") {
+			updated = textutil.NormalizeNewlines(updated, false)
+		}
+		out := []byte(updated)
+		if format.Encoding != "" {
+			encoded, encErr := format.Encode(updated)
+			if encErr != nil {
+				return nil, 0, encErr
+			}
+			out = encoded
+		}
+		prepared = append(prepared, preparedFile{
+			abs:  abs,
+			disp: security.RelativeDisplay(cwd, abs),
+			out:  out,
+			cnt:  len(edits),
+		})
+		totalEdits += len(edits)
+	}
+
+	changed := make([]string, 0, len(prepared))
+	for _, pf := range prepared {
+		if err := os.WriteFile(pf.abs, pf.out, 0o644); err != nil {
+			return changed, totalEdits, err
+		}
+		changed = append(changed, pf.disp)
+	}
+	return changed, totalEdits, nil
+}
+
+func findWorkspaceLSPHint(cwd string) string {
+	skip := map[string]bool{
+		".git": true, "node_modules": true, "vendor": true, "dist": true,
+		"build": true, "target": true, ".venv": true, "__pycache__": true,
+	}
+	found := ""
+	_ = filepath.WalkDir(cwd, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return fs.SkipDir
+		}
+		if d.IsDir() {
+			if path != cwd && skip[d.Name()] {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if _, ok := SpecFor(path); ok {
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func formatWorkspaceSymbols(cwd string, syms []lspSymbolInfo, query string, maxCount int) string {
+	if len(syms) == 0 {
+		return fmt.Sprintf("未找到匹配 %q 的工作区符号", query)
+	}
+	if maxCount <= 0 {
+		maxCount = 30
+	}
+	var sb strings.Builder
+	limit := len(syms)
+	if limit > maxCount {
+		limit = maxCount
+	}
+	for i := 0; i < limit; i++ {
+		s := syms[i]
+		disp := uriToDisplayPath(cwd, s.Location.URI)
+		fmt.Fprintf(&sb, "- %s (%s) — %s:%d:%d\n",
+			s.Name, symbolKindName(s.Kind), disp,
+			s.Location.Range.Start.Line+1, s.Location.Range.Start.Character+1)
+	}
+	if len(syms) > limit {
+		fmt.Fprintf(&sb, "… 仅显示前 %d/%d 个符号", limit, len(syms))
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+// WorkspaceSymbols queries workspace/symbol across the project. When pathHint
+// is empty, the first supported source file in cwd selects the language server.
+func WorkspaceSymbols(ctx context.Context, cwd, query, pathHint string) (string, error) {
+	hint := strings.TrimSpace(pathHint)
+	if hint == "" {
+		hint = findWorkspaceLSPHint(cwd)
+	}
+	if hint == "" {
+		return "", fmt.Errorf("未在工作区找到支持 LSP 的源码文件（可传入 path 参数指定）")
+	}
+	client, _, _, err := acquireDocClient(ctx, cwd, hint)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "workspace/symbol", map[string]any{"query": query})
+	if err != nil {
+		return "", err
+	}
+	var syms []lspSymbolInfo
+	if err := json.Unmarshal(raw, &syms); err != nil {
+		return "", fmt.Errorf("解析 workspace/symbol 响应失败：%w", err)
+	}
+	return formatWorkspaceSymbols(cwd, syms, query, 30), nil
+}
+
+// RenameSymbol invokes textDocument/rename and applies the returned workspace
+// edit across files inside cwd.
+func RenameSymbol(ctx context.Context, cwd, target string, line, col int, newName string) (string, error) {
+	if strings.TrimSpace(newName) == "" {
+		return "", fmt.Errorf("new_name 不能为空")
+	}
+	if line < 1 {
+		line = 1
+	}
+	if col < 1 {
+		col = 1
+	}
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/rename", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"position":     map[string]any{"line": line - 1, "character": col - 1},
+		"newName":      newName,
+	})
+	if err != nil {
+		return "", err
+	}
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" {
+		return "LSP 未返回任何重命名变更", nil
+	}
+	var edit lspWorkspaceEdit
+	if err := json.Unmarshal(raw, &edit); err != nil {
+		return "", fmt.Errorf("解析 rename WorkspaceEdit 失败：%w", err)
+	}
+	changed, total, err := ApplyWorkspaceEdit(cwd, edit)
+	if err != nil {
+		return "", err
+	}
+	if len(changed) == 0 {
+		return "LSP 重命名未产生文件变更", nil
+	}
+	return fmt.Sprintf("✓ 已重命名为 %q（%d 个文件，%d 处修改）：%s", newName, len(changed), total, strings.Join(changed, ", ")), nil
+}
+
+// CodeActions queries textDocument/codeAction for a 1-based range. When
+// applyIndex <= 0 it lists available actions; when > 0 it applies the
+// 1-based selected action's WorkspaceEdit inside cwd.
+func CodeActions(ctx context.Context, cwd, target string, startLine, startCol, endLine, endCol, applyIndex int) (string, error) {
+	if startLine < 1 {
+		startLine = 1
+	}
+	if startCol < 1 {
+		startCol = 1
+	}
+	if endLine < startLine {
+		endLine = startLine
+	}
+	if endCol < 1 {
+		endCol = startCol
+	}
+	client, _, uri, err := acquireDocClient(ctx, cwd, target)
+	if err != nil {
+		return "", err
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, err := client.request(qCtx, "textDocument/codeAction", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"range": map[string]any{
+			"start": map[string]any{"line": startLine - 1, "character": startCol - 1},
+			"end":   map[string]any{"line": endLine - 1, "character": endCol - 1},
+		},
+		"context": map[string]any{"diagnostics": []any{}},
+	})
+	if err != nil {
+		return "", err
+	}
+	var actions []lspCodeAction
+	if err := json.Unmarshal(raw, &actions); err != nil {
+		return "", fmt.Errorf("解析 codeAction 响应失败：%w", err)
+	}
+	if len(actions) == 0 {
+		return "当前位置没有可用的 LSP code actions", nil
+	}
+	if applyIndex <= 0 {
+		var sb strings.Builder
+		sb.WriteString("可用 LSP code actions（传入 apply_index 应用对应项）：\n")
+		for i, a := range actions {
+			meta := ""
+			if a.Kind != "" {
+				meta = " [" + a.Kind + "]"
+			}
+			editable := "（需客户端命令，暂不可直接应用）"
+			if a.Edit != nil && len(collectWorkspaceChanges(*a.Edit)) > 0 {
+				editable = "（可应用 edit）"
+			}
+			fmt.Fprintf(&sb, "%d. %s%s %s\n", i+1, a.Title, meta, editable)
+		}
+		return strings.TrimRight(sb.String(), "\n"), nil
+	}
+	if applyIndex > len(actions) {
+		return "", fmt.Errorf("apply_index=%d 超出范围（共 %d 项）", applyIndex, len(actions))
+	}
+	selected := actions[applyIndex-1]
+	if selected.Edit == nil {
+		return "", fmt.Errorf("所选 code action %q 不包含可直接应用的 WorkspaceEdit", selected.Title)
+	}
+	changed, total, err := ApplyWorkspaceEdit(cwd, *selected.Edit)
+	if err != nil {
+		return "", err
+	}
+	if len(changed) == 0 {
+		return fmt.Sprintf("code action %q 未产生文件变更", selected.Title), nil
+	}
+	return fmt.Sprintf("✓ 已应用 code action %q（%d 个文件，%d 处修改）：%s", selected.Title, len(changed), total, strings.Join(changed, ", ")), nil
+}

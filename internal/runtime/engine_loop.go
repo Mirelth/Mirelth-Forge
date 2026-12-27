@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -180,6 +181,9 @@ func (e *Engine) RebuildAgent() error {
 	// tools already ran so RunTurn can hand off instead of losing the turn to a
 	// provider 413 mid-turn. It sits inside promptGuardProvider so its estimate
 	// includes guard-injected reminders as well as the advertised tool schemas.
+	// User image sidecars are injected below this middleware so they never
+	// distort guard progress tracking or redline estimates.
+	agentProvider = &multimodalLoopProvider{Provider: agentProvider}
 	agentProvider = &handoffRedlineProvider{
 		Provider:        agentProvider,
 		contextLength:   e.Cfg.ContextLength,
@@ -217,25 +221,24 @@ func sanitizeTurnError(err error) error {
 	return errors.New(msg)
 }
 
-// RunTurn executes a single user turn through Synth's EventsSeq iterator while
-// expanding @refs/multimodal images and recording results in the nonlinear session Tree.
-
-func (e *Engine) RunTurn(
+// runSynthAgentAttempt is the Synth ReActAgent fallback used only when the
+// native loop is disabled (FORGE_NATIVE_LOOP=0). Provider reasoning arrives
+// out of band through the engine-wide thought handler on this path, so the
+// swap lives here; the Forge-native loop consumes first-class ReasoningDelta
+// events instead.
+func (e *Engine) runSynthAgentAttempt(
 	ctx context.Context,
-	userInput string,
-	imagePaths []string,
-	onToken func(string),
+	msg synth.Message,
+	handoff *turnHandoffState,
+	thoughts *thoughtStream,
+	answerBuf *strings.Builder,
+	finalBuf *strings.Builder,
+	completeText *string,
+	toolCalls *int,
 	onThought func(string),
+	onToken func(string),
 	onTool func(name, detail string),
-) (*TurnOutput, error) {
-	turnStart := time.Now()
-	// P1-5: provider reasoning_content/reasoning arrives out of band through
-	// the provider hook during the stream. Reset it for this turn, route it
-	// through the turn's thought stream, and restore the engine-wide handler
-	// afterwards. RunTurn's onThought callback is authoritative while set; the
-	// engine-wide handler only fires as a fallback when onThought is nil.
-	e.ResetProviderReasoning()
-	thoughts := newThoughtStream(onThought)
+) error {
 	var prevThoughtHandler func(string)
 	prevThoughtHandler = e.swapThoughtHandler(func(delta string) {
 		if delta == "" {
@@ -251,6 +254,70 @@ func (e *Engine) RunTurn(
 		}
 	})
 	defer e.swapThoughtHandler(prevThoughtHandler)
+
+	var streamErr error
+	for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
+		if evErr != nil {
+			return evErr
+		}
+		switch ev.Type {
+		case synth.StreamEventThought:
+			thoughts.emit(ev.Content)
+		case synth.StreamEventToken:
+			if ev.Content != "" {
+				answerBuf.WriteString(ev.Content)
+				finalBuf.WriteString(ev.Content)
+				if onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventToolCall:
+			(*toolCalls)++
+			handoff.observeToolCall(ev)
+			// Reset final-turn buffer so pre-tool-call narration or intermediate
+			// chatter is not concatenated onto the final assistant answer.
+			finalBuf.Reset()
+			if onTool != nil {
+				onTool("call", ev.Content)
+			}
+			e.emitToolEvent(acpToolCallEventFromStream(ev))
+		case synth.StreamEventToolResult:
+			handoff.observeToolResult(ev)
+			if onTool != nil {
+				onTool("result", ev.Content)
+			}
+			e.emitToolEvent(acpToolResultEventFromStream(ev))
+		case synth.StreamEventComplete:
+			if c := strings.TrimSpace(ev.Content); c != "" {
+				*completeText = c
+				if answerBuf.Len() == 0 && onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventError:
+			streamErr = fmt.Errorf("%s", ev.Content)
+		}
+	}
+	return streamErr
+}
+
+// RunTurn executes a single user turn through Synth's EventsSeq iterator while
+// expanding @refs/multimodal images and recording results in the nonlinear session Tree.
+
+func (e *Engine) RunTurn(
+	ctx context.Context,
+	userInput string,
+	imagePaths []string,
+	onToken func(string),
+	onThought func(string),
+	onTool func(name, detail string),
+) (*TurnOutput, error) {
+	turnStart := time.Now()
+	// Attachment context belongs to the outer turn that created it; nested
+	// RunTurn calls inherit ctx but must not re-inject stale sidecar images.
+	ctx = withoutUserImageAttachments(ctx)
+	e.ResetProviderReasoning()
+	thoughts := newThoughtStream(onThought)
 	st := verifyStateFromContext(ctx)
 	if st == nil {
 		st = &verifyLoopState{}
@@ -258,6 +325,7 @@ func (e *Engine) RunTurn(
 	}
 	handoff := newTurnHandoffState()
 	ctx = withTurnHandoffState(ctx, handoff)
+	defer e.syncProgressGoalFromGuard()
 	// Snapshot workspace mutations at the start of a top-level turn so the
 	// non-git Modified fallback uses this turn's delta rather than the
 	// session-cumulative counter (rework turns reuse the same baseline).
@@ -324,6 +392,12 @@ func (e *Engine) RunTurn(
 	if err != nil {
 		return nil, err
 	}
+	if resume := e.takeProgressResumeHint(); resume != "" {
+		msg.Content = resume + "\n\n" + msg.Content
+		if onThought != nil {
+			onThought(i18n.T("[进度续接] 检测到工作区活跃进度账本，已注入轻量续接提示\n"))
+		}
+	}
 	if reminder := e.planModeReminder(); reminder != "" {
 		injectPlanReminder(&msg, reminder)
 	}
@@ -361,9 +435,16 @@ func (e *Engine) RunTurn(
 			}
 		}
 		if !hasCodeRef {
-			return e.runMultimodalTurn(ctx, msg, userInput, imagePaths, active, refs, warnings, onToken)
-		}
-		if visionObs, verr := e.describeMultimodalParts(ctx, msg, userInput); verr == nil && strings.TrimSpace(visionObs) != "" {
+			// Vision+tools models stay in the native loop with the attached image
+			// carried by the tool image sidecar (direct image + tools + budgeted
+			// history folding). Models without tool calling keep the legacy
+			// standalone multimodal turn.
+			preparedCtx, useNative := e.prepareNativeMultimodalTurn(ctx, &msg, imagePaths, refs)
+			if !useNative {
+				return e.runMultimodalTurn(ctx, msg, userInput, imagePaths, active, refs, warnings, onToken)
+			}
+			ctx = preparedCtx
+		} else if visionObs, verr := e.describeMultimodalParts(ctx, msg, userInput); verr == nil && strings.TrimSpace(visionObs) != "" {
 			if onThought != nil {
 				onThought(i18n.T("[视觉分析]\n") + visionObs + "\n")
 			}
@@ -402,49 +483,9 @@ func (e *Engine) RunTurn(
 		handoff.resetAttempt()
 
 		if e.shouldUseNativeLoop() {
-			streamErr = e.runNativeLoopAttempt(ctx, msg, handoff, &answerBuf, &finalBuf, &completeText, &toolCalls, onToken, onTool)
+			streamErr = e.runNativeLoopAttempt(ctx, msg, handoff, &answerBuf, &finalBuf, &completeText, &toolCalls, thoughts, onToken, onTool)
 		} else {
-			for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
-				if evErr != nil {
-					streamErr = evErr
-					break
-				}
-				switch ev.Type {
-				case synth.StreamEventThought:
-					thoughts.emit(ev.Content)
-				case synth.StreamEventToken:
-					if ev.Content != "" {
-						answerBuf.WriteString(ev.Content)
-						finalBuf.WriteString(ev.Content)
-						if onToken != nil {
-							onToken(ev.Content)
-						}
-					}
-				case synth.StreamEventToolCall:
-					toolCalls++
-					handoff.observeToolCall(ev)
-					// Reset final-turn buffer so pre-tool-call narration or intermediate
-					// chatter is not concatenated onto the final assistant answer.
-					finalBuf.Reset()
-					if onTool != nil {
-						onTool("call", ev.Content)
-					}
-				case synth.StreamEventToolResult:
-					handoff.observeToolResult(ev)
-					if onTool != nil {
-						onTool("result", ev.Content)
-					}
-				case synth.StreamEventComplete:
-					if c := strings.TrimSpace(ev.Content); c != "" {
-						completeText = c
-						if answerBuf.Len() == 0 && onToken != nil {
-							onToken(ev.Content)
-						}
-					}
-				case synth.StreamEventError:
-					streamErr = fmt.Errorf("%s", ev.Content)
-				}
-			}
+			streamErr = e.runSynthAgentAttempt(ctx, msg, handoff, thoughts, &answerBuf, &finalBuf, &completeText, &toolCalls, onThought, onToken, onTool)
 		}
 		totalToolCalls += toolCalls
 
@@ -650,9 +691,9 @@ func (e *Engine) RunTurn(
 }
 
 // injectPlanReminder prepends the Plan-mode reminder to both the plain content
-// and the first text part. Image-only turns are executed from ContentParts by
-// runMultimodalTurn, so updating Content alone would silently drop the
-// persisted <current-plan> context.
+// and the first text part. Legacy image-only turns are executed from
+// ContentParts by runMultimodalTurn, so updating Content alone would silently
+// drop the persisted <current-plan> context.
 func injectPlanReminder(msg *synth.Message, reminder string) {
 	if msg == nil || reminder == "" {
 		return
@@ -766,4 +807,47 @@ func (e *Engine) recordTurnUsage(promptText, answerText string) {
 		costUSD = config.EstimateCostUSD(e.Cfg.Model, inTok, outTok, 0)
 	}
 	e.Tree.RecordUsage(inTok, outTok, costUSD)
+}
+
+// acpToolCallEventFromStream converts a synth tool-call stream event into a
+// structured ToolEvent, pulling the provider call id and raw JSON arguments
+// out of the event payload when the agent attached them.
+func acpToolCallEventFromStream(ev synth.StreamEvent) ToolEvent {
+	out := ToolEvent{Phase: "call", Name: ev.Content}
+	switch tc := ev.Data.(type) {
+	case synth.ToolCall:
+		out.Name, out.ToolCallID = tc.Name, tc.ID
+		out.RawInput = parseToolArgs(tc.Args)
+		out.Detail = toolDetailFromArgs(out.Name, tc.Args)
+	case *synth.ToolCall:
+		if tc != nil {
+			out.Name, out.ToolCallID = tc.Name, tc.ID
+			out.RawInput = parseToolArgs(tc.Args)
+			out.Detail = toolDetailFromArgs(out.Name, tc.Args)
+		}
+	}
+	return out
+}
+
+// acpToolResultEventFromStream converts a synth tool-result stream event into
+// a structured ToolEvent. The event payload carries the provider result
+// (call id, content, error flag); reading it back through JSON keeps the
+// conversion working across the agent's internal result types.
+func acpToolResultEventFromStream(ev synth.StreamEvent) ToolEvent {
+	out := ToolEvent{Phase: "result", RawOutput: ev.Content}
+	if ev.Data != nil {
+		var payload struct {
+			ToolCallID string `json:"tool_call_id"`
+			Content    string `json:"content"`
+			IsError    bool   `json:"is_error"`
+		}
+		if b, err := json.Marshal(ev.Data); err == nil && json.Unmarshal(b, &payload) == nil {
+			out.ToolCallID = payload.ToolCallID
+			if payload.Content != "" {
+				out.RawOutput = payload.Content
+			}
+			out.IsError = payload.IsError
+		}
+	}
+	return out
 }

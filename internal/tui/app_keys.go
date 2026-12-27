@@ -323,6 +323,9 @@ func handleKeyEvent(
 					} else {
 						return false
 					}
+				case "progress_resume":
+					applyProgressResumeAction(eng, m, sel.ID)
+					refreshBanner()
 				case "tree":
 					if err := eng.Tree.Checkout(sel.ID); err != nil {
 						m.AppendEntry(RoleError, "", i18n.T("切换节点失败：")+err.Error())
@@ -660,7 +663,11 @@ func handleKeyEvent(
 			return false
 		}
 		if m.Banner != nil {
-			m.Banner = nil
+			if m.Banner.Kind == progressResumeKind {
+				applyProgressResumeAction(eng, m, "ignore")
+			} else {
+				m.Banner = nil
+			}
 			return false
 		}
 		if m.SearchQuery != "" {
@@ -810,13 +817,26 @@ func handleKeyEvent(
 		m.Input.Clear()
 		m.CloseCompletions()
 		if line == "" {
+			if !m.Streaming && m.Banner != nil && m.Banner.Kind == progressResumeKind {
+				if info, ok := eng.ProgressResumeInfo(); ok {
+					m.Picker = buildProgressResumePicker(info)
+				} else {
+					m.Banner = nil
+				}
+			}
 			return false
 		}
 		if m.Streaming {
 			m.Input.PushHistory(line)
-			eng.Steer(line)
-			m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已注入实时纠偏指令：")+line)
-			m.StatusNote = i18n.T("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）")
+			if eng.HasCancellableTool() {
+				eng.InterruptToolAndSteer(line)
+				m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已中断当前命令并注入纠偏指令：")+line)
+				m.StatusNote = i18n.T("⚡ 已中断当前命令并注入纠偏指令")
+			} else {
+				eng.Steer(line)
+				m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已注入实时纠偏指令：")+line)
+				m.StatusNote = i18n.T("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）")
+			}
 			return false
 		}
 		if strings.HasPrefix(line, "!") {

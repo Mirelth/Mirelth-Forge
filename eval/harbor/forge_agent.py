@@ -164,6 +164,39 @@ def _coerce_int(value: Any, default: int) -> int:
     return int(value)
 
 
+_TURN_TIME_BUDGET_FLOOR_SEC = 60
+_TURN_TIME_BUDGET_RATIO = 0.90
+
+
+def resolve_turn_time_budget_sec(agent_timeout_sec: Any) -> int | None:
+    """Compute FORGE_TURN_TIME_BUDGET_SEC from Harbor's agent_timeout_sec.
+
+    Returns ``max(60, int(timeout * 0.90))`` for a positive timeout, or ``None``
+    when no timeout is configured (leaving the in-CLI budget disabled).
+    """
+    if agent_timeout_sec is None:
+        return None
+    if isinstance(agent_timeout_sec, bool):
+        raise ValueError(f"Invalid agent_timeout_sec: {agent_timeout_sec!r}")
+    if isinstance(agent_timeout_sec, str):
+        text = agent_timeout_sec.strip()
+        if not text:
+            return None
+        try:
+            timeout = float(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid agent_timeout_sec: {agent_timeout_sec!r}"
+            ) from exc
+    elif isinstance(agent_timeout_sec, (int, float)):
+        timeout = float(agent_timeout_sec)
+    else:
+        raise ValueError(f"Invalid agent_timeout_sec: {agent_timeout_sec!r}")
+    if timeout <= 0:
+        return None
+    return max(_TURN_TIME_BUDGET_FLOOR_SEC, int(timeout * _TURN_TIME_BUDGET_RATIO))
+
+
 def normalize_container_arch(uname_m: str) -> str:
     raw = uname_m.strip().lower()
     if raw in {"x86_64", "amd64"}:
@@ -1023,6 +1056,7 @@ class ForgeAgent(BaseInstalledAgent):
         base_url: str | None = None,
         rewrite_localhost: bool | str = True,
         max_turns: int | str = _DEFAULT_MAX_TURNS,
+        agent_timeout_sec: int | float | str | None = None,
         thinking: str = "medium",
         run_code: bool | str = False,
         defer_tools: bool | str = False,
@@ -1041,6 +1075,13 @@ class ForgeAgent(BaseInstalledAgent):
         self._explicit_base_url = base_url
         self._rewrite_localhost = _coerce_bool(rewrite_localhost, default=True)
         self._max_turns = _coerce_int(max_turns, default=_DEFAULT_MAX_TURNS)
+        raw_agent_timeout = agent_timeout_sec
+        if raw_agent_timeout is None or (
+            isinstance(raw_agent_timeout, str) and not raw_agent_timeout.strip()
+        ):
+            raw_agent_timeout = os.environ.get("FORGE_AGENT_TIMEOUT_SEC", "")
+        self._agent_timeout_sec = raw_agent_timeout
+        self._turn_time_budget_sec = resolve_turn_time_budget_sec(raw_agent_timeout)
         self._thinking = (thinking or "medium").strip().lower()
         self._run_code = _coerce_bool(run_code, default=False)
         self._defer_tools = _coerce_bool(defer_tools, default=False)
@@ -1152,6 +1193,8 @@ class ForgeAgent(BaseInstalledAgent):
             "FORGE_USAGE_JSON": (EnvironmentPaths.agent_dir / "forge-usage.json").as_posix(),
             "FORGE_SANDBOX": "1" if self._sandbox else "0",
         }
+        if self._turn_time_budget_sec is not None:
+            container_env["FORGE_TURN_TIME_BUDGET_SEC"] = str(self._turn_time_budget_sec)
         shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
         if shell_persist:
             container_env["FORGE_SHELL_PERSIST"] = shell_persist

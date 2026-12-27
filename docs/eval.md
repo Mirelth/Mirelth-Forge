@@ -32,14 +32,14 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 | 层级 | 脚本 | 触发时机 | 内容与目标 |
 | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（34）、失败聚类与分层脚本单测（18+26）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`（含 P2-5 守卫组）；离线、$0，默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 66.5s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（34）、失败聚类与分层脚本单测（18+26）、S+ 守卫接入校验（3 项）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`（含 P2-5 守卫组与 S+ 守卫组）；离线、$0，默认 fast 模式本机实测 46.5s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 99.7s，其中完整 `go test ./internal/eval` 80.0s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 优化引擎/工具/Prompt 后 | 从 v1.0.0 基线提取 27 道非 PASS 错题（11 撞 `max_turns`、5 流式/Agent 异常、8 正常退出未过 Verifier、3 超时未出分），按类别轮询 `--select N` 抽样或 `--tasks` 指定，Harbor 运行后自动失败聚类；15–30 分钟 / $2–4 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md`；4–5 小时 / $10–20 |
 
 ```bash
 # L0：默认 fast 模式（< 1 分钟）；默认复用 bin/forge[.exe]，缺失时临时 go build
 python scripts/eval_l0_gate.py
-# 发版前全量门禁（完整 go test ./internal/eval，约 70s）
+# 发版前全量门禁（完整 go test ./internal/eval，约 100s）
 python scripts/eval_l0_gate.py --full
 # L1：列出错题 / 预览命令 / 指定子集运行
 python scripts/eval_l1_errorset.py --list
@@ -90,6 +90,18 @@ go test ./internal/eval -run TestRealworldRegressionSuite -count=1 -v
 ```
 
 P2-5 另将 v1.1 关键行为沉淀为 `TestRealworldRegressionSuiteP25Guards` 的 7 个子守卫（回合内观测折叠、零修改中段检查点、`task_output` 长等待、实时观测免重复拦截、工具参数自愈、独立 Verifier 返工、OpenAI 缓存/思考链记账），随同一 `go test ./internal/eval -run TestRealworldRegressionSuite` 默认运行。
+
+### S+ 专项守卫（S4-1，v1.2）
+
+`TestRealworldRegressionSuiteSPlusGuards` 将 v1.2 的三条 S+ 主线沉淀为 3 个离线子守卫（随同一 `-run TestRealworldRegressionSuite` 默认运行，并接入 `scripts/eval_l0_gate.py`）：
+
+| ID | 覆盖内容 |
+| --- | --- |
+| `regression-progress-ledger-multi-session` | 3 次彻底清空会话树与内存的新会话只共享工作区进度账本，接力恢复 Goal / Todo / Findings / Next Action，第 3 次会话验收并归档，第 4 次会话干净无残留；账本与归档中的密钥均已脱敏 |
+| `regression-memory-fts-cjk-hybrid` | 2 字中文词、4 字短语、长自然语言问句、中英混查的 Top-5 召回率 ≥95%；真实 v2 SQLite FTS5 索引原地迁移到 v3 后旧记录与 token 化列完整保留 |
+| `regression-native-loop-steer-and-time-budget` | 并发只读批量在启动前发出全部 `call` 事件、并发 Steering 以单个独立 `user` 帧在所有工具结果之后送达且无丢失/重复、纯文本流式 <100ms 软抢占、75%/90% 墙钟预算各离散提醒一次且仅追加在尾部、缓存前缀字节稳定 |
+
+`scripts/eval_l0_gate.py` 会在任何 Go 测试之前校验上述 3 个守卫 ID 同时存在于 `internal/eval/realworld_regression_test.go` 与本节列表，任一缺失即门禁失败。
 
 这些用例不计入 `smoke`/`realworld`，也不产生模型分数；它们是 Bug 回归门禁。如何把新的真实卡点沉淀成这类用例，见 [self-bootstrap.md](self-bootstrap.md)。
 

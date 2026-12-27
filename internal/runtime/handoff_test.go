@@ -890,6 +890,36 @@ func dumpMessages(messages []synth.ChatMessage) string {
 	return b.String()
 }
 
+func TestBuildTurnHandoffBundleAndRenderMarkdown(t *testing.T) {
+	cwd := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: cwd, DataDir: cwd, Yes: true})
+	eng, err := NewEngine(context.Background(), cfg, EngineOptions{AllowUnconfigured: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	eng.Todos.Set([]tools.TodoItem{{ID: "t1", Content: "补充回归测试", Status: "pending"}})
+
+	hs := newTurnHandoffState()
+	hs.recordToolExecution("c1", "edit_file", `{"path":"pkg/foo.go","old_str":"a","new_str":"b"}`, "已修改 pkg/foo.go", false)
+	hs.recordToolExecution("c2", "bash", `{"command":"go test ./pkg/..."}`, "ok pkg", false)
+
+	bundle := eng.BuildTurnHandoffBundle("修复 foo", hs, 1)
+	if bundle.Goal != "修复 foo" || len(bundle.ChangedFiles) != 1 || len(bundle.VerifiedChecks) != 1 || len(bundle.Unresolved) != 1 {
+		t.Fatalf("unexpected bundle: %+v", bundle)
+	}
+	md := bundle.RenderMarkdown()
+	for _, want := range []string{"## 目标", "pkg/foo.go", "go test ./pkg/...", "补充回归测试"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("rendered bundle missing %q:\n%s", want, md)
+		}
+	}
+	summary := eng.buildTurnHandoffSummary("修复 foo", hs, 1)
+	if !strings.Contains(summary, "已验证命令:") || !strings.Contains(summary, "go test ./pkg/...") {
+		t.Fatalf("buildTurnHandoffSummary did not surface VerifiedChecks from bundle:\n%s", summary)
+	}
+}
+
 func nodeRoles(nodes []*session.Node) []string {
 	roles := make([]string, 0, len(nodes))
 	for _, n := range nodes {

@@ -17,24 +17,24 @@ import (
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
-const runCodeBaseDescription = "执行一段脚本完成多步操作（数据处理、批量文件变换、计算），只产生一次工具往返。" +
+const runCodeBaseDescription = "仅用于高 ROI 批量场景的 opt-in 脚本工具（默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启）：多文件聚合、大日志分析、批量变换，用一个脚本调用替代 N 次工具往返。" +
 	"默认 language=javascript（别名 js）走 PTC 主路径：脚本在 Forge 进程内的纯 Go JS VM（goja，零 CGO）中执行，不启动宿主 python/node 进程；" +
-	"可用 tools.<name>(args) 调用 Forge 工具、Promise.all 做同步批量编排（顺序执行，无实际重叠）、tools.parallel([{tool,args},...]) 做真正并发的只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
+	"可用 tools.<name>(args) 调用 Forge 工具（含 tools.batch_read，以及注册后挂载的 tools.progress_note）、Promise.all 做同步批量编排（顺序执行，无实际重叠）、tools.parallel([{tool,args},...]) 做真正并发的只读批处理、store(key,value)/load(key) 在单次程序内缓存大结果。" +
 	"language=python/node/bash 仍在宿主解释器中运行，受 OS 沙箱与审批策略约束。"
 
 // runCodeUsageGuidance is the applicability boundary the model needs: PTC only
-// pays off when one program replaces many tool round trips. Wrapping a single
-// native call (or retrying syntax) adds a round trip and token overhead without
-// reducing bridge calls, which is exactly the degradation seen in the
-// realworld baseline.
-const runCodeUsageGuidance = "适用场景（仅在批量时使用）：跨多个文件/目录的批量检索（grep/glob/read_file）、聚合、过滤、去重、计数、排序或重复变换，把 N 次工具调用合并成一次模型往返。" +
-	"不适用（直接调用原生工具）：单次读取/写入/编辑/搜索、只需一个 read_file/write_file/edit_file/grep/glob/list_dir 即可完成的任务；不要为了“统一入口”用 run_code 包一层。" +
+// pays off in high-ROI batch scenarios where one program replaces many tool
+// round trips. Wrapping a single native call (or retrying syntax) adds a round
+// trip and token overhead without reducing bridge calls, which is exactly the
+// degradation seen in the realworld baseline.
+const runCodeUsageGuidance = "仅在这些高 ROI 场景使用：多文件聚合（跨多个文件/目录的 grep/glob/read_file/batch_read 合并检索、过滤、去重、计数、排序）、大日志分析（对数万行日志批量匹配、统计与摘录，只回传摘要）、批量变换（对多个文件执行重复的格式化/改写/计算）；把 N 次工具调用合并成一次模型往返。" +
+	"不适用（直接调用原生工具）：单次读取/写入/编辑/搜索、只需一个 read_file/write_file/edit_file/grep/glob/list_dir/batch_read 即可完成的任务；不要为了“统一入口”用 run_code 包一层。" +
 	"批量脚本优先 tools.parallel([{tool,args},...]) 并发只读调用，并用 store(key,value)/load(key) 或 tools.<name>(args,{store:\"key\"}) 把大结果留在程序内，只把过滤/聚合后的摘要返回。" +
 	"脚本保持短小、一次写对；遇到语法错误时修正一次或改回原生工具，不要反复试错。"
 
 // runCodePTCDescription states the JS sandbox boundary: the VM itself has no
 // host capabilities, and every tool call re-enters the normal Guard path.
-const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.write_file / tools.edit_file / tools.bash / tools.web_search 发起。" +
+const runCodePTCDescription = "JS PTC 隔离边界：VM 自身没有文件系统、网络、进程或 Go 运行时访问能力；所有读写与命令只能经 tools.read_file / tools.grep / tools.glob / tools.list_dir / tools.batch_read / tools.progress_note（未注册时自动省略）/ tools.write_file / tools.edit_file / tools.bash / tools.web_search 发起。" +
 	"这些调用与直接调用工具走完全相同的 Guard 路径：路径沙箱、审批策略（写文件与执行命令照常按规则询问）、写前快照与审计。" +
 	"资源上限：墙钟超时（默认 60s，上限 300s）、CPU 时间片配额（默认 60s，只在执行 JS 时计时，比墙钟更紧时才会先触发）、工具调用配额、采样式内存上限（非硬上限，单次超大分配可能在采样前越过）、单次工具结果（4MB）与总输出（16KB 级）截断；超限会终止 VM 并返回明确错误。"
 

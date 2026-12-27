@@ -432,3 +432,39 @@ func TestRunOncePrintsProviderReasoningOnce(t *testing.T) {
 		t.Fatalf("missing thought line in stderr: %q", raw)
 	}
 }
+
+func TestRunOnceSlashCommands(t *testing.T) {
+	if !isRunOnceSlashCommand("/progress") || !isRunOnceSlashCommand("/goal 完成验收") {
+		t.Fatal("expected /progress and /goal to be recognized as slash commands")
+	}
+	if isRunOnceSlashCommand("/etc/hosts") || isRunOnceSlashCommand("/progress\nnext line") {
+		t.Fatal("Unix paths and multi-line prompts must not be treated as slash commands")
+	}
+	t.Setenv("FORGE_PROGRESS_LEDGER", "1")
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	cfg := config.Config{
+		Provider: "demo",
+		Cwd:      cwd,
+		DataDir:  dataDir,
+		Approval: config.ApprovalNever,
+		MaxTurns: 2,
+	}
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := RunOnce(context.Background(), cfg, "/progress", nil)
+	os.Stdout = oldStdout
+	_ = w.Close()
+	raw, _ := io.ReadAll(r)
+	_ = r.Close()
+	if code != 0 {
+		t.Fatalf("RunOnce(/progress) exit=%d out=%s", code, raw)
+	}
+	if !strings.Contains(string(raw), "进度账本") {
+		t.Fatalf("expected /progress output, got %q", string(raw))
+	}
+}

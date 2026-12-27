@@ -31,7 +31,8 @@ var ignoredDirs = map[string]bool{
 }
 
 var writeTools = map[string]bool{
-	"write_file": true, "edit_file": true, "apply_patch": true,
+	"write_file": true, "edit_file": true, "multi_edit": true, "apply_patch": true,
+	"lsp_rename": true, "lsp_code_action": true,
 }
 
 type Snapshot struct {

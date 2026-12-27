@@ -233,3 +233,50 @@ func TestEditFileMissDiagnoseClosestBlockWithoutIndentHintsStillReportsRange(t *
 	}
 	mustUnchanged(t, path, orig)
 }
+
+func TestMultiEditAtomicSuccessAndRollbackOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	orig := "alpha = 1\r\nbeta = 2\r\ngamma = 3\r\n"
+	path := filepath.Join(dir, "cfg.ini")
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guard := &Guard{Files: NewFileReadTracker()}
+	tool := newMultiEditTool(dir, guard)
+
+	// Failure on the 2nd hunk must leave the file completely untouched.
+	resFail := runSimpleTool(t, tool, map[string]any{
+		"path": "cfg.ini",
+		"edits": []any{
+			map[string]any{"old_str": "alpha = 1", "new_str": "alpha = 10"},
+			map[string]any{"old_str": "nonexistent = 99", "new_str": "nope = 0"},
+		},
+	})
+	if !resFail.IsError || !strings.Contains(resFail.Content, "第 2 处修改失败") {
+		t.Fatalf("expected atomic failure on hunk 2, got %+v", resFail)
+	}
+	mustUnchanged(t, path, orig)
+
+	// Successful multi-hunk edit applies all edits atomically and preserves CRLF.
+	resOK := runSimpleTool(t, tool, map[string]any{
+		"path": "cfg.ini",
+		"edits": []any{
+			map[string]any{"old_str": "alpha = 1", "new_str": "alpha = 10"},
+			map[string]any{"old_str": "gamma = 3", "new_str": "gamma = 30"},
+		},
+	})
+	if resOK.IsError {
+		t.Fatalf("expected multi_edit success, got %+v", resOK)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "alpha = 10\r\nbeta = 2\r\ngamma = 30\r\n"
+	if string(got) != want {
+		t.Fatalf("content = %q, want %q", string(got), want)
+	}
+	if err := guard.Files.CheckNotStale(path); err != nil {
+		t.Fatalf("guard.Files tracker not updated after multi_edit: %v", err)
+	}
+}

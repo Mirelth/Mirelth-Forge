@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -65,24 +67,47 @@ func (p *toolStreamProvider) streamOpenAITools(ctx context.Context, req *synth.C
 	}), nil
 }
 
-func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools []synth.ToolDefinition) map[string]any {
+// openAIPromptCacheKey returns a stable prompt_cache_key for OpenAI / Azure
+// endpoints (or an explicit FORGE_PROMPT_CACHE_KEY override). Third-party
+// OpenAI-compatible gateways receive no key by default to stay compatible.
+func openAIPromptCacheKey(cfg Config) string {
+	if raw := strings.TrimSpace(os.Getenv("FORGE_PROMPT_CACHE_KEY")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "0", "false", "off", "no":
+			return ""
+		default:
+			return raw
+		}
+	}
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if provider != "openai" && provider != "azure" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(provider + "\x00" + strings.TrimSpace(cfg.Model) + "\x00" + strings.TrimSpace(cfg.Cwd)))
+	return "forge-" + hex.EncodeToString(sum[:])[:16]
+}
+
+func (p *toolStreamProvider) openAIPayload(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition) map[string]any {
 	payload := map[string]any{
-		"model":    p.cfg.Model,
+		"model":    p.requestModel(req),
 		"messages": p.openAIWireMessages(req.Messages),
 		"stream":   true,
+	}
+	if key := openAIPromptCacheKey(p.cfg); key != "" {
+		payload["prompt_cache_key"] = key
 	}
 	if len(tools) > 0 {
 		payload["tools"] = openAIToolPayload(tools)
 	}
-	if p.cfg.Temperature > 0 {
-		payload["temperature"] = p.cfg.Temperature
+	if temp := p.requestTemperature(req); temp > 0 {
+		payload["temperature"] = temp
 	}
-	if p.cfg.MaxTokens > 0 {
-		payload["max_tokens"] = p.cfg.MaxTokens
+	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {
+		payload["max_tokens"] = maxTokens
 	}
-	if p.cfg.ThinkingEffort != "" {
+	if effort := p.effectiveReasoningEffort(ctx); effort != "" {
 		// Mirror the reasoning_effort Synth passes through its Extra map.
-		payload["reasoning_effort"] = string(p.cfg.ThinkingEffort)
+		payload["reasoning_effort"] = effort
 	}
 	// Ask for a final usage frame so streaming turns can be costed. Providers
 	// that reject the field are retried without it below.
@@ -93,7 +118,10 @@ func (p *toolStreamProvider) openAIPayload(req *synth.CompletionRequest, tools [
 }
 
 func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
-	payload := p.openAIPayload(req, tools)
+	if useOpenAIResponsesAPI(p.cfg) {
+		return p.openOpenAIResponses(ctx, req, tools, budget)
+	}
+	payload := p.openAIPayload(ctx, req, tools)
 	build := func() (*http.Request, error) {
 		body, err := json.Marshal(payload)
 		if err != nil {
@@ -158,6 +186,7 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 		}
 		sawData := false
 		sawDone := false
+		var cacheRead, cacheMiss int
 		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
@@ -171,7 +200,15 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			}
 			if data == "[DONE]" {
 				sawDone = true
-				_ = send(toolStreamEvent{Done: true})
+				if sawData {
+					p.addCacheStats(0, cacheRead)
+					p.addCacheMiss(cacheMiss)
+				}
+				_ = send(toolStreamEvent{
+					Done:            true,
+					CacheReadTokens: cacheRead,
+					CacheMissTokens: cacheMiss,
+				})
 				return
 			}
 			var chunk openAIStreamChunk
@@ -196,8 +233,10 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			ev := toolStreamEvent{}
 			if chunk.Usage != nil {
 				ev.Usage = chunk.Usage.toSynthUsage()
-				ev.CacheReadTokens = chunk.Usage.cacheReadTokens()
-				ev.CacheMissTokens = chunk.Usage.cacheMissTokens()
+				cacheRead = chunk.Usage.cacheReadTokens()
+				cacheMiss = chunk.Usage.cacheMissTokens()
+				ev.CacheReadTokens = cacheRead
+				ev.CacheMissTokens = cacheMiss
 			}
 			for _, choice := range chunk.Choices {
 				if choice.Delta.Content != "" {
@@ -257,10 +296,13 @@ func (p *toolStreamProvider) openAIJSONEvents(resp *http.Response) (<-chan toolS
 	}
 	events := make(chan toolStreamEvent, 4)
 	ev := toolStreamEvent{Done: true}
+	read, miss := 0, 0
 	if parsed.Usage != nil {
 		ev.Usage = parsed.Usage.toSynthUsage()
-		ev.CacheReadTokens = parsed.Usage.cacheReadTokens()
-		ev.CacheMissTokens = parsed.Usage.cacheMissTokens()
+		read = parsed.Usage.cacheReadTokens()
+		miss = parsed.Usage.cacheMissTokens()
+		ev.CacheReadTokens = read
+		ev.CacheMissTokens = miss
 	}
 	if len(parsed.Choices) > 0 {
 		ev.Content = parsed.Choices[0].Message.Content
@@ -273,6 +315,10 @@ func (p *toolStreamProvider) openAIJSONEvents(resp *http.Response) (<-chan toolS
 				Arguments: tc.Function.Arguments,
 			})
 		}
+	}
+	if ev.Content != "" || ev.Reasoning != "" || len(ev.Calls) > 0 {
+		p.addCacheStats(0, read)
+		p.addCacheMiss(miss)
 	}
 	events <- ev
 	close(events)

@@ -499,6 +499,13 @@ func normalizeGoldenValue(v any, path, tmpDir string) any {
 				out[k] = "<FORGE_VERSION>"
 			default:
 				out[k] = normalizeGoldenValue(val, child, tmpDir)
+				if k == "path" {
+					// File paths carry platform separators; normalize to
+					// forward slashes so goldens match on every OS.
+					if s, ok := out[k].(string); ok {
+						out[k] = strings.ReplaceAll(s, `\`, "/")
+					}
+				}
 			}
 		}
 		return out

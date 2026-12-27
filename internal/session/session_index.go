@@ -274,7 +274,13 @@ func SearchSessions(dataDir, cwdFilter, query string, limit int) ([]SessionSumma
 	if strings.TrimSpace(cwdFilter) != "" {
 		normFilter = filepath.Clean(cwdFilter)
 	}
-	var out []SessionSummary
+	type rankedSession struct {
+		summary SessionSummary
+		score   float64
+	}
+	qLower := strings.ToLower(q)
+	qTokens := sessionSearchTokens(q)
+	var ranked []rankedSession
 	for _, entry := range entries {
 		summary, text, ok := loadSessionSummaryAndText(dataDir, entry)
 		if !ok {
@@ -284,21 +290,118 @@ func SearchSessions(dataDir, cwdFilter, query string, limit int) ([]SessionSumma
 			continue
 		}
 		snippet := makeSessionSnippet(text, q, 60)
-		titleHit := strings.Contains(strings.ToLower(summary.Title), strings.ToLower(q))
-		if snippet == "" && !titleHit {
+		titleHit := strings.Contains(strings.ToLower(summary.Title), qLower)
+		score := 0.0
+		if titleHit {
+			score += 3.0
+		}
+		if snippet != "" {
+			score += 4.0
+		}
+		if len(qTokens) > 1 {
+			docTokens := make(map[string]struct{})
+			for _, tok := range sessionSearchTokens(summary.Title + " " + text) {
+				docTokens[tok] = struct{}{}
+			}
+			matched := 0.0
+			firstHitTok := ""
+			for _, tok := range qTokens {
+				if _, ok := docTokens[tok]; ok {
+					matched += ftsTokenWeight(tok)
+					if firstHitTok == "" {
+						firstHitTok = tok
+					}
+				}
+			}
+			if matched > 0 {
+				totalW := 0.0
+				for _, tok := range qTokens {
+					totalW += ftsTokenWeight(tok)
+				}
+				if totalW > 0 {
+					score += (matched / totalW) * 5.0
+				}
+				if snippet == "" && firstHitTok != "" {
+					snippet = makeSessionSnippet(text, firstHitTok, 60)
+				}
+			}
+		}
+		if score <= 0 {
 			continue
 		}
 		if snippet == "" {
 			snippet = summary.Title
 		}
 		summary.Snippet = snippet
-		out = append(out, summary)
+		ranked = append(ranked, rankedSession{summary: summary, score: score})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt > out[j].UpdatedAt
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].summary.UpdatedAt > ranked[j].summary.UpdatedAt
 	})
-	if len(out) > limit {
-		out = out[:limit]
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	out := make([]SessionSummary, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.summary
 	}
 	return out, nil
+}
+
+// sessionSearchTokens keeps kebab-case/snake_case identifiers intact while
+// splitting CJK runs into overlapping 2-grams for bilingual transcript recall.
+func sessionSearchTokens(text string) []string {
+	tokens := make([]string, 0, 12)
+	seen := make(map[string]struct{})
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	runes := []rune(text)
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		switch {
+		case isCJKRune(r):
+			j := i
+			for j < len(runes) && isCJKRune(runes[j]) {
+				j++
+			}
+			if j-i == 1 {
+				add(string(runes[i:j]))
+			} else {
+				for k := i; k+1 < j; k++ {
+					add(string(runes[k : k+2]))
+				}
+			}
+			i = j
+		case isFTSWordRune(r):
+			j := i
+			for j < len(runes) {
+				rr := runes[j]
+				if isFTSWordRune(rr) {
+					j++
+					continue
+				}
+				if (rr == '_' || rr == '-') && j+1 < len(runes) && isFTSWordRune(runes[j+1]) {
+					j++
+					continue
+				}
+				break
+			}
+			add(strings.ToLower(string(runes[i:j])))
+			i = j
+		default:
+			i++
+		}
+	}
+	return tokens
 }

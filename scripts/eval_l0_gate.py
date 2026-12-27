@@ -3,12 +3,14 @@
 
 默认（fast 模式）：
 1. Harbor 适配器 + 失败聚类/分层脚本的离线单元测试；
-2. ``forge --eval --eval-suite realworld --eval-scripted`` 管线自检
+2. S+ 守卫接入校验（3 项 S+ 守卫须同时存在于 `internal/eval` 测试与
+   ``docs/eval.md`` 守卫列表）；
+3. ``forge --eval --eval-suite realworld --eval-scripted`` 管线自检
    （脚本化 provider 固定 11/18 通过，零工具错误、零截断）；
-3. ``go test ./internal/eval -count=1 -run 'TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline'``
-   （离线守卫回归 + 脚本化 realworld 基线，约 13s）。
+4. ``go test ./internal/eval -count=1 -run 'TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline'``
+   （离线守卫回归 + P2-5/S+ 守卫组 + 脚本化 realworld 基线）。
 
-加 ``--full`` 时第 3 步改为完整 ``go test ./internal/eval -count=1``（约 50s，
+加 ``--full`` 时第 4 步改为完整 ``go test ./internal/eval -count=1``（完整套件约 80s，
 含全部 realworld 种子结构与验证测试），用于发版前全量门禁。``--fast`` 保留为
 兼容别名（与默认等价）。
 
@@ -40,6 +42,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 EXPECTED_TOTAL = 18
 EXPECTED_PASSED = 11
 TARGET_SECONDS = 60.0
+GO_EVAL_TEST_PATTERN = "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline"
+SPLUS_GUARD_TEST = "TestRealworldRegressionSuiteSPlusGuards"
+SPLUS_GUARD_IDS = (
+    "regression-progress-ledger-multi-session",
+    "regression-memory-fts-cjk-hybrid",
+    "regression-native-loop-steer-and-time-budget",
+)
 
 
 def default_forge_bin() -> Path | None:
@@ -105,6 +114,32 @@ def verify_scripted_report(report_path: Path) -> list[str]:
     return errors
 
 
+def verify_splus_guards_wiring() -> list[str]:
+    """Keep the 3 S+ L0 guards wired into the Go suite and docs/eval.md."""
+    errors: list[str] = []
+    test_file = REPO_ROOT / "internal" / "eval" / "realworld_regression_test.go"
+    docs_file = REPO_ROOT / "docs" / "eval.md"
+    try:
+        test_src = test_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"cannot read {test_file.relative_to(REPO_ROOT)}: {exc}"]
+    try:
+        docs_src = docs_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"cannot read {docs_file.relative_to(REPO_ROOT)}: {exc}")
+        docs_src = ""
+    if SPLUS_GUARD_TEST not in test_src:
+        errors.append(f"missing {SPLUS_GUARD_TEST} in {test_file.relative_to(REPO_ROOT)}")
+    if "TestRealworldRegressionSuite" not in GO_EVAL_TEST_PATTERN:
+        errors.append("go eval -run pattern no longer selects the S+ guard suite")
+    for guard_id in SPLUS_GUARD_IDS:
+        if guard_id not in test_src:
+            errors.append(f"guard {guard_id} missing from {test_file.relative_to(REPO_ROOT)}")
+        if guard_id not in docs_src:
+            errors.append(f"guard {guard_id} missing from {docs_file.relative_to(REPO_ROOT)}")
+    return errors
+
+
 def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     env = dict(os.environ)
@@ -142,6 +177,12 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
             [sys.executable, str(SCRIPTS_DIR / "test_eval_tiers.py")],
             timeout=60.0,
         )
+    add(
+        "python: S+ guard wiring check",
+        ["<SPLUS_GUARD_CHECK>"],
+        kind="splus_wiring",
+        timeout=10.0,
+    )
     if not args.skip_forge:
         add(
             "forge: scripted realworld eval",
@@ -164,12 +205,7 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
     if not args.skip_go_test:
         go_cmd = ["go", "test", "./internal/eval", "-count=1"]
         if not getattr(args, "full", False):
-            go_cmd.extend(
-                [
-                    "-run",
-                    "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline",
-                ]
-            )
+            go_cmd.extend(["-run", GO_EVAL_TEST_PATTERN])
         add("go: internal/eval tests", go_cmd, timeout=args.go_test_timeout)
     return steps
 
@@ -184,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--full",
         action="store_true",
-        help="跑完整 go test ./internal/eval（约 50s；不适用于 1 分钟 PR 门禁目标）",
+        help="跑完整 go test ./internal/eval（约 80s；不适用于 1 分钟 PR 门禁目标）",
     )
     mode.add_argument(
         "--fast",
@@ -220,15 +256,38 @@ def main(argv: list[str] | None = None) -> int:
         report_path = Path(tmp_dir) / "scripted.json"
         steps = build_steps(args)
         for step in steps:
+            print(f"\n== {step['name']}")
+            sys.stdout.flush()
+            t0 = time.monotonic()
+            if step["kind"] == "splus_wiring":
+                step_errors = verify_splus_guards_wiring()
+                elapsed = time.monotonic() - t0
+                code = 0 if not step_errors else 1
+                ok = code == 0
+                results.append(
+                    {
+                        "name": step["name"],
+                        "command": ["<builtin:verify_splus_guards_wiring>"],
+                        "exit_code": code,
+                        "elapsed_sec": round(elapsed, 2),
+                        "ok": ok,
+                        "errors": step_errors,
+                        "note": "",
+                    }
+                )
+                print(f"-- {'OK' if ok else 'FAIL'} ({elapsed:.1f}s)")
+                for err in step_errors:
+                    print(f"   error: {err}")
+                if not ok:
+                    failed = True
+                continue
             cmd = [
                 str(forge_bin) if c == "<FORGE_BIN>" and forge_bin is not None else
                 str(report_path) if c == "<TMP_REPORT>" else c
                 for c in step["cmd"]
             ]
-            print(f"\n== {step['name']}")
             print("$ " + " ".join(cmd))
             sys.stdout.flush()
-            t0 = time.monotonic()
             try:
                 proc = subprocess.run(
                     cmd,

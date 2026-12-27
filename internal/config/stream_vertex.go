@@ -22,7 +22,11 @@ func (p *toolStreamProvider) streamVertexTools(ctx context.Context, req *synth.C
 }
 
 func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
-	endpoint, err := vertexStreamEndpoint(p.cfg)
+	vcfg := p.cfg
+	if model := p.requestModel(req); strings.TrimSpace(model) != "" {
+		vcfg.Model = model
+	}
+	endpoint, err := vertexStreamEndpoint(vcfg)
 	if err != nil {
 		return nil, err
 	}
@@ -35,11 +39,11 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
 	}
 	gen := map[string]any{}
-	if p.cfg.MaxTokens > 0 {
-		gen["maxOutputTokens"] = p.cfg.MaxTokens
+	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {
+		gen["maxOutputTokens"] = maxTokens
 	}
-	if p.cfg.Temperature > 0 {
-		gen["temperature"] = p.cfg.Temperature
+	if temp := p.requestTemperature(req); temp > 0 {
+		gen["temperature"] = temp
 	}
 	if len(gen) > 0 {
 		payload["generationConfig"] = gen

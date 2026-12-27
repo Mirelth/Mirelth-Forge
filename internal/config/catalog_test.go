@@ -130,3 +130,79 @@ func TestBuildMultimodalProviderRejectsNonVisionModel(t *testing.T) {
 		t.Fatal("expected nil multimodal provider for a text-only catalog model")
 	}
 }
+
+func TestProviderInCatalog(t *testing.T) {
+	data := loadCatalogData()
+	if len(data.Models) == 0 {
+		t.Fatal("empty catalog")
+	}
+	if !ProviderInCatalog(data.Models[0].Provider) {
+		t.Fatalf("ProviderInCatalog(%q) = false, want true for a snapshot provider", data.Models[0].Provider)
+	}
+	if ProviderInCatalog("zz-local-test-provider") {
+		t.Fatal("ProviderInCatalog returned true for an absent provider")
+	}
+	if ProviderInCatalog("demo") || ProviderInCatalog("mock") {
+		t.Fatal("demo/mock are local providers and must stay absent from the snapshot")
+	}
+	if ProviderInCatalog("  ") {
+		t.Fatal("empty provider must not match")
+	}
+}
+
+func TestLocalCatalogModels(t *testing.T) {
+	for _, p := range []string{"demo", "mock"} {
+		got := LocalCatalogModels(p, "")
+		if len(got) != 1 {
+			t.Fatalf("LocalCatalogModels(%q, \"\") = %d rows, want 1", p, len(got))
+		}
+		m := got[0]
+		if m.Provider != p || m.ID != "synth-demo" || m.Name != "synth-demo" || !m.Local {
+			t.Fatalf("LocalCatalogModels(%q) = %+v, want local %s/synth-demo", p, m, p)
+		}
+		if m.Context != 0 || m.Output != 0 || m.Input != 0 || m.OutputCost != 0 || m.CacheRead != 0 {
+			t.Fatalf("local row %q fabricates pricing/context: %+v", m.ID, m)
+		}
+	}
+	if got := LocalCatalogModels(" Demo ", "  custom-synth  "); len(got) != 1 || got[0].Provider != "demo" || got[0].ID != "custom-synth" {
+		t.Fatalf("LocalCatalogModels normalization failed: %+v", got)
+	}
+	if got := LocalCatalogModels("zz-local-test-provider", ""); len(got) != 0 {
+		t.Fatalf("unknown provider without preset/model should yield no rows: %+v", got)
+	}
+	if got := LocalCatalogModels("", "x"); len(got) != 0 {
+		t.Fatal("empty provider should yield no rows")
+	}
+}
+
+func TestCatalogModelMatchesQuery(t *testing.T) {
+	m := CatalogModel{ID: "GPT-4o", Name: "GPT-4o mini", Provider: "openai"}
+	for _, q := range []string{"", "gpt", "MINI", "OpenAI", "  gpt-4o  "} {
+		if !m.MatchesQuery(q) {
+			t.Fatalf("MatchesQuery(%q) = false, want true", q)
+		}
+	}
+	for _, q := range []string{"claude", "zzz"} {
+		if m.MatchesQuery(q) {
+			t.Fatalf("MatchesQuery(%q) = true, want false", q)
+		}
+	}
+}
+
+func TestFormatCatalogLocalProviderFallback(t *testing.T) {
+	t.Setenv("FORGE_HOME", t.TempDir())
+	t.Setenv("FORGE_MODEL", "")
+	t.Setenv("SYNTH_LLM_MODEL", "")
+
+	out := FormatCatalog("", "demo", 0)
+	if !strings.Contains(out, "未收录于 models.dev") || !strings.Contains(out, "synth-demo") {
+		t.Fatalf("demo fallback missing from output:\n%s", out)
+	}
+	if strings.Contains(out, "$0.00") {
+		t.Fatalf("demo fallback fabricated pricing:\n%s", out)
+	}
+	out = FormatCatalog("zzz-no-match-9x8y7z", "demo", 0)
+	if !strings.Contains(out, "未收录于 models.dev") || strings.Contains(out, "synth-demo") {
+		t.Fatalf("filtered-out local model should keep the catalog notice:\n%s", out)
+	}
+}

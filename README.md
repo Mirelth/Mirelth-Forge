@@ -4,6 +4,8 @@
 
 Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
 
+**核心差异化定位（v1.2）**：零 CGO 单二进制交付 · 三平台 OS 沙箱 + 污点升级防 Prompt Injection · **Workspace Progress Ledger** 跨会话/跨多天统一进度账本 + **SQLite FTS5 v3** 中英混合分词长期记忆 · 中英双语加权 `tool_search` 与 `native`/`proxy` 零击穿缓存双模式 · `NativeToolStreamer` 单流执行内核（并发只读实时事件 + 独立 `user` 帧 Steering + 纯文本软抢占 + 墙钟 `<time-budget-reminder>` 守卫）。
+
 📚 使用文档与 cookbook：[`docs/`](docs/README.md) · 安全披露：[`SECURITY.md`](SECURITY.md)
 
 ---
@@ -24,14 +26,16 @@ flowchart TB
 
 ## 为什么选择 Forge × Mirelth-Synth v8.0
 
-| 维度 | Forge (Synth v8.0 底座) | Claude Code | OpenCode | Codex CLI | Pi |
-| --- | --- | --- | --- | --- | --- |
-| **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
-| **模型底座与容灾** | **15 个内置适配器（含 Azure OpenAI / Bedrock Converse / Vertex AI）+ models.dev 离线目录（203 provider / 7,352 模型）+ 定价/缓存优化 + 流式重试/超时/空流检测** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
-| **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/AppContainer) + Managed Policy + 三态规则(Allow/Ask/Deny) + Ed25519 WASM/清单插件 + SHA-256 MCP/Hooks** | OS 沙箱 + 三态规则 | MCP / LSP | Seatbelt / Landlock | JS Extension |
-| **会话与记忆** | **Append-only 事件日志 (`events.jsonl`+快照) + 分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照回退 + FTS5 记忆 + `/export` 脱敏导出 + Claude Code/Codex 会话导入** | 线性+检查点+记忆 | 会话历史 + Undo | 线性会话 | 树状会话 |
-| **代码与检索** | **全语言语法高亮/表格/多行/$EDITOR/Ctrl+V贴图 + 实时纠偏 + `.gitignore`/`rg` + 5 项常驻 LSP + 自动诊断** | TUI + LSP + `rg` | TUI + LSP + `rg` | TUI | 极简 TUI |
-| **生态协议** | **原生 `--acp` (Zed/JetBrains) + 双向 `--rpc` + `--serve-agui` SSE (Bearer 鉴权) + `forge mcp serve` (MCP stdio server)** | 封闭 CLI + IDE | ACP + Server | 封闭 CLI | RPC |
+| 维度 | Forge v1.2 (Synth v8.0 底座) | Claude Code | OMP (oh-my-pi) | OpenCode | Codex CLI | Pi |
+| --- | --- | --- | --- | --- | --- | --- |
+| **交付形态** | **零 CGO 单个静态二进制**（约 52 MB，待上游 Synth 瘦身） | Node/Native 安装 | TypeScript / Bun | Go/TS | Rust 二进制 | 极轻 Node 包 |
+| **执行内核与流式** | **`NativeToolStreamer` 单流 + 并发只读（≤8）实时事件 + 纯文本软抢占 + 墙钟时间预算守卫** | 原生单流 + 后台任务 + 实时中断 | 流式循环 + 细粒度调度 | 原生循环 + LSP 闭环 | 原生单流 | 极简 Agent Loop |
+| **工具发现与缓存** | **12 核心延迟加载 + 中英双语加权 `tool_search` + `native`/`proxy` 双模式（30+ MCP 下 0% 击穿缓存）** | 原生 `defer_loading` + Tool Search | 预设 + 按需扩展 | 全量/配置精简 | 内置精简工具集 | 极简 4–7 工具 |
+| **模型底座与容灾** | **15 个内置适配器（含 Azure / Bedrock / Vertex）+ models.dev 离线目录（203 provider / 7,352 模型）+ 429 快速失败/流式重试** | Anthropic 为主 | 多家兼容 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/AppContainer) + 污点升级 + Managed Policy + 三态规则 + Ed25519 WASM/清单插件 + Goja JS PTC** | OS 沙箱 + 三态规则 + MCP 生态 | 常规审批 + 扩展 | MCP / LSP | Seatbelt / Landlock | JS Extension |
+| **会话与记忆** | **五段式跨会话进度账本（Goal/Todo/Compact/Handoff 四合一联动）+ SQLite FTS5 v3 中英混合分词 + 分支树 + Git 快照 + 导入 Claude Code/Codex** | `CLAUDE.md` + Auto Memory + 检查点 | 会话树 + 任务状态 | 会话历史 + Undo | 线性会话 | 树状 JSONL 会话 |
+| **代码与理解** | **语法高亮/表格/多行/$EDITOR/贴图 + 实时纠偏 + `.gitignore`/`rg` + `batch_read`/`repo_map` + 4 项只读常驻 LSP** | TUI + LSP + `rg` | **Hashline 锚点编辑** + 深度 LSP/AST | TUI + LSP + `rg` | TUI | 极简 TUI |
+| **多智能体与协议** | **Colony Worktree + DAG + Reviewer 门禁 + `/colony retry` + 默认单流 `NativeToolStreamer`；ACP / RPC / AG-UI / `forge mcp serve`** | 原生 Subagents / Teams | 多代理协同 | 多 Agent 委派 + ACP | 封闭 CLI | RPC / 扩展实现 |
 
 ---
 
@@ -49,7 +53,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/forge ./cmd/forge
 ./bin/forge --version
 ```
 
-> 亦可通过 `go install github.com/Mirelth/Mirelth-Forge/cmd/forge@latest` 直接安装（Go 1.26+）。
+> 亦可通过 `go install github.com/Mirelth/Mirelth-Forge/cmd/forge@latest` 直接安装（Go 1.26+）。独立构建不依赖任何本地工作区路径。
 
 ---
 
@@ -117,44 +121,44 @@ forge --computer-use
 forge --computer-use --computer-use-scope control
 forge --computer-use --computer-use-confirm always
 
-# 11. 安装 19 个内置 Agent Skills（全局或当前项目；含按需 mcp-config）
+# 13. 安装 19 个内置 Agent Skills（全局或当前项目；含按需 mcp-config）
 forge skills init
 forge skills init --project
 forge skills list
 
-# 11b. 在命名 Worktree 中启动（分支 forge/<名称>），或导入 Claude Code / Codex 历史会话
+# 14. 在命名 Worktree 中启动（分支 forge/<名称>），或导入 Claude Code / Codex 历史会话
 forge -w feature-x
 forge -w feature-x --worktree-base D:/worktrees
 forge import-sessions --since 30d --limit 20 --dry-run
 forge import-sessions --source claude --json
 
-# 12. 把 Forge 作为 MCP stdio server 暴露给编辑器（默认只读，--yes 放开写操作）
+# 15. 把 Forge 作为 MCP stdio server 暴露给编辑器（默认只读，--yes 放开写操作）
 forge mcp serve
 forge mcp serve --yes
 
-# 13. 媒体（可选模块，已冻结，不再新增功能）：图片/语音/视频/音乐生成与理解（需 FORGE_MEDIA_API_KEY；反搜需 BING_VISUAL_SEARCH_KEY）
+# 16. 媒体（可选模块，已冻结，不再新增功能）：图片/语音/视频/音乐生成与理解（需 FORGE_MEDIA_API_KEY；反搜需 BING_VISUAL_SEARCH_KEY）
 forge run "把 @ui.png 交给 images_understand 找问题，然后 generate_image 出一版深色稿"
 
-# 14. 自更新（需 GitHub）
+# 17. 自更新（需 GitHub）
 forge upgrade --check
 forge upgrade --yes
 FORGE_MEDIA_API_KEY=sk-... forge media image "深色终端 UI 概念图" --out ui.png
 FORGE_MEDIA_API_KEY=sk-... forge media transcribe meeting.mp3 --language zh
 
-# 14. 签名 WASM 插件（索引与产物双重 Ed25519 校验）
+# 18. 签名 WASM 插件（索引与产物双重 Ed25519 校验）
 forge plugin install audit --index https://plugins.example.com/index.json --key <公钥base64> --trust
 forge plugin list
 
-# 15. 对 HTTP MCP 服务器执行 OAuth 2.1 + PKCE
+# 19. 对 HTTP MCP 服务器执行 OAuth 2.1 + PKCE
 forge mcp auth remote
 
-# 16. 无头浏览器（显式 opt-in；内网/回环请求自动拦截）
+# 20. 无头浏览器（显式 opt-in；内网/回环请求自动拦截）
 forge --browser
 
-# 17. 本地匿名遥测（默认关闭，绝不上传）
+# 21. 本地匿名遥测（默认关闭，绝不上传）
 forge telemetry status
 
-# 18. 中英界面切换（立即生效；auto 跟随系统 locale）
+# 22. 中英界面切换（立即生效；auto 跟随系统 locale）
 forge language en
 ```
 

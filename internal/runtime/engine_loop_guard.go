@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -25,6 +26,25 @@ const (
 const (
 	budgetReminderTag         = "<budget-reminder>"
 	reflectionInterruptionTag = "<reflection-interruption>"
+	timeBudgetReminderTag     = "<time-budget-reminder>"
+)
+
+// Wall-clock turn budget watermarks (percent of TurnTimeBudgetSec elapsed).
+const (
+	timeBudgetWarnPct     = 75
+	timeBudgetCriticalPct = 90
+)
+
+// Static reminder bodies: they never embed elapsed seconds so crossing a
+// watermark appends deterministic tail bytes and prompt prefixes stay stable.
+const (
+	timeBudgetWarn75Text = timeBudgetReminderTag + `
+75% of the wall-clock turn budget is used. Stop starting new exploration: finish the current edit, keep the patch minimal, and prepare to verify.
+` + timeBudgetReminderTag
+
+	timeBudgetWarn90Text = timeBudgetReminderTag + `
+90% of the wall-clock turn budget is used. Converge immediately: save all artifacts, run the most critical verification now, and report an honest status of what works and what remains.
+` + timeBudgetReminderTag
 )
 
 // promptGuardState tracks the progress of a single RunTurn and decides when
@@ -53,12 +73,60 @@ type promptGuardState struct {
 	editsCount             int
 	hasVerifyAfterLastEdit bool
 	editCheckpointSent     bool
+
+	// Wall-clock turn budget tracking. startedAt is captured at turn reset and
+	// now is injectable for deterministic tests.
+	startedAt       time.Time
+	now             func() time.Time
+	timeBudgetSec   int
+	timeBudgetStage int
 }
 
 func newPromptGuardState(maxTurns int) *promptGuardState {
-	s := &promptGuardState{obsCfg: obsMaskConfigFromEnv(), obsMaskCache: map[string]string{}, obsMaskIDs: map[string]string{}}
+	s := &promptGuardState{
+		obsCfg:        obsMaskConfigFromEnv(),
+		obsMaskCache:  map[string]string{},
+		obsMaskIDs:    map[string]string{},
+		now:           time.Now,
+		timeBudgetSec: config.ActiveTurnTimeBudgetSec(),
+	}
+	s.startedAt = s.nowTime()
 	s.setMaxTurns(maxTurns)
 	return s
+}
+
+func (s *promptGuardState) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// setClock swaps the time source and restarts the turn timer at the new now.
+func (s *promptGuardState) setClock(now func() time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+	s.startedAt = now()
+	s.timeBudgetStage = 0
+	s.mu.Unlock()
+}
+
+// setTurnTimeBudget configures the wall-clock budget for this guard state
+// (seconds; <=0 disables the reminder) and restarts the watermark tracking.
+func (s *promptGuardState) setTurnTimeBudget(sec int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.timeBudgetSec = sec
+	s.timeBudgetStage = 0
+	s.mu.Unlock()
 }
 
 func (s *promptGuardState) setOutputStore(store *tools.OutputStore) {
@@ -117,7 +185,45 @@ func (s *promptGuardState) reset(maxTurns int) {
 	s.editsCount = 0
 	s.hasVerifyAfterLastEdit = false
 	s.editCheckpointSent = false
+	s.startedAt = s.nowTime()
+	s.timeBudgetStage = 0
 	s.mu.Unlock()
+}
+
+// timeBudgetNotesLocked returns the reminder bodies for any newly crossed
+// wall-clock watermarks. Each of the 75%/90% thresholds fires at most once per
+// turn, and only the tail gains new bytes when a threshold is crossed.
+func (s *promptGuardState) timeBudgetNotesLocked() []string {
+	if s.timeBudgetSec <= 0 || s.startedAt.IsZero() {
+		return nil
+	}
+	nowTime := s.nowTime()
+	if nowTime.Before(s.startedAt) {
+		return nil
+	}
+	elapsed := nowTime.Sub(s.startedAt)
+	budget := time.Duration(s.timeBudgetSec) * time.Second
+	warn75 := budget * timeBudgetWarnPct / 100
+	warn90 := budget * timeBudgetCriticalPct / 100
+	level := 0
+	switch {
+	case elapsed >= warn90:
+		level = 2
+	case elapsed >= warn75:
+		level = 1
+	}
+	if level <= s.timeBudgetStage {
+		return nil
+	}
+	var notes []string
+	if s.timeBudgetStage < 1 && level >= 1 {
+		notes = append(notes, timeBudgetWarn75Text)
+	}
+	if s.timeBudgetStage < 2 && level >= 2 {
+		notes = append(notes, timeBudgetWarn90Text)
+	}
+	s.timeBudgetStage = level
+	return notes
 }
 
 func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMessage {
@@ -173,6 +279,7 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 	} else {
 		s.loopSig = ""
 	}
+	notes = append(notes, s.timeBudgetNotesLocked()...)
 
 	out := make([]synth.ChatMessage, 0, len(projected)+len(notes))
 	out = append(out, projected...)

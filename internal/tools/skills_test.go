@@ -234,3 +234,154 @@ func TestLoadSkillsPluginSkillsAndPromptFragment(t *testing.T) {
 		t.Fatalf("inline fragment body missing: %+v", out)
 	}
 }
+
+func skillIndexOrder(t *testing.T, index string) []string {
+	t.Helper()
+	var names []string
+	for _, line := range strings.Split(index, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "- ")
+		name, _, ok := strings.Cut(rest, ":")
+		if !ok {
+			t.Fatalf("malformed skill index line: %q", line)
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+func assertSameIndexEntries(t *testing.T, got, want string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("skill index byte length changed: got %d, want %d\n%s", len(got), len(want), got)
+	}
+	counts := map[string]int{}
+	for _, line := range strings.Split(want, "\n") {
+		counts[line]++
+	}
+	for _, line := range strings.Split(got, "\n") {
+		counts[line]--
+	}
+	for line, n := range counts {
+		if n != 0 {
+			t.Fatalf("skill index entries changed for %q (delta %d); ranking must only reorder", line, n)
+		}
+	}
+}
+
+func TestSkillIndexTextRanksMatchingFeatureFileStacks(t *testing.T) {
+	base := []SkillSpec{
+		{Name: "code-review", Description: "Review a diff or pull request for correctness."},
+		{Name: "go-concurrency", Description: "Design and review goroutines, channels, and contexts safely."},
+		{Name: "typescript-types", Description: "Make TypeScript types precise in a TS/JS codebase."},
+		{Name: "python-packaging", Description: "Package, pin, and reproduce Python environments cleanly."},
+		{Name: "rust-async", Description: "Design Rust async tasks and Cargo workspace layout."},
+		{Name: "container-deploy", Description: "Write Dockerfiles and Kubernetes deployment manifests."},
+		{Name: "makefile-tuning", Description: "Speed up Makefile builds."},
+	}
+	emptyDir := t.TempDir()
+	wantAll := SkillIndexText(base, emptyDir)
+	if wantAll == "" {
+		t.Fatal("SkillIndexText returned empty for non-empty skills")
+	}
+	if got := skillIndexOrder(t, wantAll); strings.Join(got, ",") != "code-review,go-concurrency,typescript-types,python-packaging,rust-async,container-deploy,makefile-tuning" {
+		t.Fatalf("empty workspace must preserve caller order, got %v", got)
+	}
+
+	cases := []struct {
+		file       string
+		wantTop    []string
+		wantBefore string
+	}{
+		{"go.mod", []string{"go-concurrency"}, "code-review"},
+		{"package.json", []string{"typescript-types"}, "code-review"},
+		{"Cargo.toml", []string{"rust-async"}, "code-review"},
+		{"pyproject.toml", []string{"python-packaging"}, "code-review"},
+		{"Dockerfile", []string{"container-deploy"}, "code-review"},
+		{"Makefile", []string{"makefile-tuning"}, "code-review"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.file), []byte("marker\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got := SkillIndexText(base, dir)
+			assertSameIndexEntries(t, got, wantAll)
+			order := skillIndexOrder(t, got)
+			if len(order) != len(base) {
+				t.Fatalf("skill index dropped entries: %v", order)
+			}
+			for i, want := range tc.wantTop {
+				if order[i] != want {
+					t.Fatalf("%s: index[%d] = %q, want %q (order=%v)", tc.file, i, order[i], want, order)
+				}
+			}
+			topCount := len(tc.wantTop)
+			if order[topCount] != tc.wantBefore {
+				t.Fatalf("%s: unmatched skills must keep caller order: index[%d] = %q, want %q (order=%v)", tc.file, topCount, order[topCount], tc.wantBefore, order)
+			}
+		})
+	}
+
+	// Feature files are only recognized at the workspace top level.
+	nested := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(nested, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "sub", "go.mod"), []byte("module x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := SkillIndexText(base, nested); got != wantAll {
+		t.Fatalf("nested feature file must not change ranking: %v", skillIndexOrder(t, got))
+	}
+}
+
+func TestSkillIndexTextMultipleStacksAndWholeTokenMatching(t *testing.T) {
+	base := []SkillSpec{
+		{Name: "category-notes", Description: "Categorize algorithms and catalog entries."},
+		{Name: "code-review", Description: "Review a diff for correctness."},
+		{Name: "python-packaging", Description: "Package Python environments cleanly."},
+		{Name: "go-concurrency", Description: "Design goroutines and shared state safely."},
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"go.mod", "pyproject.toml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("marker\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := SkillIndexText(base, dir)
+	order := skillIndexOrder(t, got)
+	// go-concurrency matches both "go" and "goroutines", so it ranks first;
+	// python-packaging matches next; whole-token matching keeps category-notes
+	// ("category"/"algorithms") out of the promoted prefix.
+	want := []string{"go-concurrency", "python-packaging", "category-notes", "code-review"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("multi-stack order = %v, want %v", order, want)
+	}
+	assertSameIndexEntries(t, got, SkillIndexText(base, t.TempDir()))
+}
+
+func TestSkillIndexTextDefaultsToWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]\nname = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	skills := []SkillSpec{
+		{Name: "code-review", Description: "Review a diff."},
+		{Name: "rust-async", Description: "Design Rust async tasks."},
+	}
+	order := skillIndexOrder(t, SkillIndexText(skills))
+	if len(order) != 2 || order[0] != "rust-async" {
+		t.Fatalf("default cwd ranking failed: %v", order)
+	}
+}
+
+func TestSkillIndexTextEmpty(t *testing.T) {
+	if got := SkillIndexText(nil, t.TempDir()); got != "" {
+		t.Fatalf("empty skills must render empty index, got %q", got)
+	}
+}

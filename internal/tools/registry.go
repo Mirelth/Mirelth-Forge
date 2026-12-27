@@ -2,8 +2,10 @@ package tools
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/browser"
@@ -63,6 +65,7 @@ type Guard struct {
 	Files               *FileReadTracker
 	steerMu             sync.Mutex
 	steerQueue          []string
+	loopSteerMode       atomic.Int32
 	tainted             bool
 	taintSource         string
 	turnReadPaths       map[string]int
@@ -260,6 +263,41 @@ func (g *Guard) PushSteer(msg string) {
 	g.steerMu.Lock()
 	g.steerQueue = append(g.steerQueue, strings.TrimSpace(msg))
 	g.steerMu.Unlock()
+}
+
+// SetLoopSteerOwned records whether the native agent loop owns steering
+// delivery (independent user frame after the tool batch) instead of the legacy
+// guardedTool path appending steering to whichever tool result finishes first.
+func (g *Guard) SetLoopSteerOwned(owned bool) {
+	if g == nil {
+		return
+	}
+	if owned {
+		g.loopSteerMode.Store(1)
+		return
+	}
+	g.loopSteerMode.Store(2)
+}
+
+// LoopSteerOwned reports whether steering instructions are delivered by the
+// agent loop as independent user frames. An unconfigured Guard keeps legacy
+// tool-result injection unless FORGE_NATIVE_LOOP is explicitly enabled.
+func (g *Guard) LoopSteerOwned() bool {
+	if g == nil {
+		return false
+	}
+	switch g.loopSteerMode.Load() {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_NATIVE_LOOP"))) {
+	case "", "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
 }
 
 // DrainSteer consumes and returns all pending mid-turn steering instructions.

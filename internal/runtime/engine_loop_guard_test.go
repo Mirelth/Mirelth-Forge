@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -282,6 +283,120 @@ func TestPromptGuardStateDedupPrefixAndReset(t *testing.T) {
 		if i == 18 && got != 1 {
 			t.Fatalf("budget reminder should inject again in a new turn after reset, got %d", got)
 		}
+	}
+}
+
+func TestPromptGuardTimeBudgetWatermarksUseControllableClock(t *testing.T) {
+	state := newPromptGuardState(64)
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	state.setClock(func() time.Time { return now })
+	state.setTurnTimeBudget(100) // 75s / 90s watermarks
+	state.reset(64)
+
+	msgs := func(step int) []synth.ChatMessage {
+		return []synth.ChatMessage{
+			{Role: "system", Content: "static prompt prefix"},
+			{Role: "user", Content: "solve the task"},
+			{Role: "assistant", Content: fmt.Sprintf("round %d", step)},
+			{Role: "user", Content: "continue"},
+		}
+	}
+
+	// 0-74%: no reminder and no injected tail bytes.
+	for _, pct := range []int{0, 25, 50, 74} {
+		now = base.Add(time.Duration(pct) * time.Second)
+		in := msgs(pct)
+		out := state.prepare(in)
+		if !sameMessages(out, in) {
+			t.Fatalf("%d%%: prepare modified messages before the 75%% watermark", pct)
+		}
+		if got := hasTag(out, timeBudgetReminderTag); got != 0 {
+			t.Fatalf("%d%%: time-budget reminders = %d, want 0", pct, got)
+		}
+	}
+
+	// 75%: exactly one reminder appended at the tail; existing prefix intact.
+	now = base.Add(75 * time.Second)
+	in75 := msgs(75)
+	out75 := state.prepare(in75)
+	if got := hasTag(out75, timeBudgetReminderTag); got != 1 {
+		t.Fatalf("75%%: time-budget reminders = %d, want 1", got)
+	}
+	if !sameMessages(out75[:len(in75)], in75) {
+		t.Fatal("75%: prepare rewrote the existing conversation prefix")
+	}
+	last := out75[len(out75)-1]
+	if last.Role != "system" || !strings.Contains(last.Content, timeBudgetReminderTag) {
+		t.Fatalf("75%%: reminder must be the trailing system message, got %+v", last)
+	}
+	firstReminder := last.Content
+
+	// Same watermark: repeated prepare for the same request returns identical
+	// bytes, and subsequent rounds at 76-89% receive no extra bytes.
+	if same := state.prepare(in75); !sameMessages(out75, same) {
+		t.Fatal("75%: repeated prepare for the same conversation diverged")
+	}
+	for _, pct := range []int{76, 80, 89} {
+		now = base.Add(time.Duration(pct) * time.Second)
+		in := msgs(pct)
+		out := state.prepare(in)
+		if !sameMessages(out, in) {
+			t.Fatalf("%d%%: reminder re-injected inside the same watermark", pct)
+		}
+	}
+
+	// 90%: the second, stronger reminder fires once.
+	now = base.Add(90 * time.Second)
+	in90 := msgs(90)
+	out90 := state.prepare(in90)
+	if got := hasTag(out90, timeBudgetReminderTag); got != 1 {
+		t.Fatalf("90%%: time-budget reminders = %d, want 1 (second watermark)", got)
+	}
+	if !sameMessages(out90[:len(in90)], in90) {
+		t.Fatal("90%: prepare rewrote the existing conversation prefix")
+	}
+	second := out90[len(out90)-1]
+	if second.Role != "system" || !strings.Contains(second.Content, timeBudgetReminderTag) {
+		t.Fatalf("90%%: reminder must be trailing system message, got %+v", second)
+	}
+	if second.Content == firstReminder {
+		t.Fatal("90% reminder must differ from the 75% reminder")
+	}
+
+	// Past 90%: no repeated injections.
+	now = base.Add(99 * time.Second)
+	in99 := msgs(99)
+	if out := state.prepare(in99); !sameMessages(out, in99) {
+		t.Fatal("99%: reminder repeated after the 90% watermark")
+	}
+
+	// reset starts a new turn timer and re-arms both watermarks.
+	now = base.Add(200 * time.Second)
+	state.reset(64)
+	now = base.Add(274 * time.Second) // 74s into the new turn
+	inReset := msgs(274)
+	if out := state.prepare(inReset); !sameMessages(out, inReset) {
+		t.Fatal("new turn injected a reminder before 75%")
+	}
+	now = base.Add(291 * time.Second) // 91s into the new turn
+	inReset90 := msgs(291)
+	if got := hasTag(state.prepare(inReset90), timeBudgetReminderTag); got != 2 {
+		t.Fatalf("new turn jump past both watermarks injected %d reminders, want 2", got)
+	}
+}
+
+func TestPromptGuardTimeBudgetDisabled(t *testing.T) {
+	state := newPromptGuardState(64)
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	state.setClock(func() time.Time { return now })
+	state.setTurnTimeBudget(0)
+	state.reset(64)
+	now = base.Add(time.Hour)
+	in := []synth.ChatMessage{{Role: "user", Content: "task"}}
+	if out := state.prepare(in); !sameMessages(out, in) {
+		t.Fatal("disabled time budget must not inject reminders")
 	}
 }
 

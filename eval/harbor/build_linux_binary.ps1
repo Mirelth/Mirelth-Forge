@@ -23,7 +23,7 @@ try {
 
     Push-Location $RepoRoot
     Write-Host "Building $OutBin (linux/$Arch)..."
-    & go build -trimpath -o $OutBin ./cmd/forge
+    & go build -trimpath -ldflags "-s -w" -o $OutBin ./cmd/forge
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

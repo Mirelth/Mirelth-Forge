@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -66,10 +67,11 @@ func OpenMemoryIndex(dataDir string) (*MemoryIndex, error) {
 	return &MemoryIndex{db: db}, nil
 }
 
-// memorySchemaVersion is stamped into PRAGMA user_version once the v2 schema is
-// in place. Openers that see the current version skip DDL entirely, so a
-// background writer and a recall reader can open the index concurrently.
-const memorySchemaVersion = 2
+// memorySchemaVersion is stamped into PRAGMA user_version once the v3 schema is
+// in place (Go-side hybrid tokenizer indexed through fts_content / fts_tags).
+// Openers that see the current version skip DDL entirely, so a background
+// writer and a recall reader can open the index concurrently.
+const memorySchemaVersion = 3
 
 func initMemorySchema(db *sql.DB) error {
 	// busy_timeout is connection-scoped, not schema state, so it must apply on
@@ -79,8 +81,11 @@ func initMemorySchema(db *sql.DB) error {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err == nil && version >= memorySchemaVersion {
 		return nil
 	}
-	stmts := []string{
-		`PRAGMA journal_mode=WAL;`,
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
+		// A concurrent opener already holds the database; WAL is a persistent
+		// file property, so keep the existing mode.
+	}
+	for _, s := range []string{
 		`CREATE TABLE IF NOT EXISTS memories (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			scope TEXT NOT NULL,
@@ -91,35 +96,13 @@ func initMemorySchema(db *sql.DB) error {
 			created_at INTEGER NOT NULL
 		);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup ON memories(scope, project_key, norm_content);`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-			content,
-			tags,
-			content='memories',
-			content_rowid='id',
-			tokenize='unicode61'
-		);`,
-		`CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-			INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
-		END;`,
-		`CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-			INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES('delete', old.id, old.content, old.tags);
-		END;`,
-		`CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-			INSERT INTO memories_fts(memories_fts, rowid, content, tags) VALUES('delete', old.id, old.content, old.tags);
-			INSERT INTO memories_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
-		END;`,
-	}
-	for _, s := range stmts {
+	} {
 		if err := execMemoryDDL(db, s); err != nil {
-			if strings.Contains(s, "journal_mode") {
-				// A concurrent opener already holds the database; WAL is a
-				// persistent file property, so keep the existing mode.
-				continue
-			}
 			return err
 		}
 	}
-	// v2 lifecycle columns. ALTER TABLE is not idempotent, so check first.
+	// v2 added lifecycle columns and v3 adds the tokenized FTS columns. ALTER
+	// TABLE is not idempotent, so check first; this also upgrades v1 indexes.
 	for _, col := range []struct {
 		name string
 		ddl  string
@@ -128,6 +111,8 @@ func initMemorySchema(db *sql.DB) error {
 		{"last_used_at", `ALTER TABLE memories ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0`},
 		{"use_count", `ALTER TABLE memories ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0`},
 		{"expires_at", `ALTER TABLE memories ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
+		{"fts_content", `ALTER TABLE memories ADD COLUMN fts_content TEXT NOT NULL DEFAULT ''`},
+		{"fts_tags", `ALTER TABLE memories ADD COLUMN fts_tags TEXT NOT NULL DEFAULT ''`},
 	} {
 		ok, err := memoryColumnExists(db, col.name)
 		if err != nil {
@@ -139,10 +124,101 @@ func initMemorySchema(db *sql.DB) error {
 			}
 		}
 	}
-	if err := execMemoryDDL(db, fmt.Sprintf(`PRAGMA user_version = %d`, memorySchemaVersion)); err != nil {
+	// Drop pre-v3 FTS triggers/table before rewriting the tokenized columns so
+	// the backfill UPDATE below does not fire stale triggers.
+	for _, s := range []string{
+		`DROP TRIGGER IF EXISTS memories_ai;`,
+		`DROP TRIGGER IF EXISTS memories_ad;`,
+		`DROP TRIGGER IF EXISTS memories_au;`,
+		`DROP TABLE IF EXISTS memories_fts;`,
+	} {
+		if err := execMemoryDDL(db, s); err != nil {
+			return err
+		}
+	}
+	if err := backfillMemoryFTS(db); err != nil {
 		return err
 	}
-	return nil
+	for _, s := range []string{
+		`CREATE VIRTUAL TABLE memories_fts USING fts5(
+			fts_content,
+			fts_tags,
+			content='memories',
+			content_rowid='id',
+			tokenize='unicode61'
+		);`,
+		`CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+			INSERT INTO memories_fts(rowid, fts_content, fts_tags) VALUES (new.id, new.fts_content, new.fts_tags);
+		END;`,
+		`CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+			INSERT INTO memories_fts(memories_fts, rowid, fts_content, fts_tags) VALUES('delete', old.id, old.fts_content, old.fts_tags);
+		END;`,
+		`CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN
+			INSERT INTO memories_fts(memories_fts, rowid, fts_content, fts_tags) VALUES('delete', old.id, old.fts_content, old.fts_tags);
+			INSERT INTO memories_fts(rowid, fts_content, fts_tags) VALUES (new.id, new.fts_content, new.fts_tags);
+		END;`,
+		`INSERT INTO memories_fts(memories_fts) VALUES('rebuild');`,
+	} {
+		if err := execMemoryDDL(db, s); err != nil {
+			return err
+		}
+	}
+	return execMemoryDDL(db, fmt.Sprintf(`PRAGMA user_version = %d`, memorySchemaVersion))
+}
+
+// backfillMemoryFTS tokenizes every existing row with tokenizeForFTS so v1/v2
+// indexes upgrade in place without losing records. Triggers are absent while
+// this runs, so the updates cannot touch the (newly dropped) FTS index.
+func backfillMemoryFTS(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id, content, tags FROM memories`)
+	if err != nil {
+		return err
+	}
+	type rowFTS struct {
+		id      int64
+		content string
+		tags    string
+	}
+	var pending []rowFTS
+	for rows.Next() {
+		var r rowFTS
+		if err := rows.Scan(&r.id, &r.content, &r.tags); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`UPDATE memories SET fts_content=?, fts_tags=? WHERE id=?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for _, r := range pending {
+		if _, err := stmt.Exec(tokenizeForFTS(r.content), tokenizeForFTS(r.tags), r.id); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 // execMemoryDDL retries schema statements that lose a lock race with another
@@ -309,8 +385,8 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 		}
 		tags := mergeMemoryTags(old.Tags, c.Tags)
 		if _, err := m.db.Exec(
-			`UPDATE memories SET content=?, norm_content=?, tags=?, importance=?, expires_at=?, created_at=? WHERE id=?`,
-			merged, normalizeMemoryContent(merged), tags, imp, expires, createdAt, old.ID,
+			`UPDATE memories SET content=?, norm_content=?, tags=?, fts_content=?, fts_tags=?, importance=?, expires_at=?, created_at=? WHERE id=?`,
+			merged, normalizeMemoryContent(merged), tags, tokenizeForFTS(merged), tokenizeForFTS(tags), imp, expires, createdAt, old.ID,
 		); err != nil {
 			return rec, false, err
 		}
@@ -323,14 +399,16 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 	}
 
 	norm := normalizeMemoryContent(content)
+	trimmedTags := strings.TrimSpace(c.Tags)
 	res, err := m.db.Exec(
-		`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at, importance, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at, importance, expires_at, fts_content, fts_tags)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(scope, project_key, norm_content)
 		 DO UPDATE SET content=excluded.content, tags=excluded.tags,
+		               fts_content=excluded.fts_content, fts_tags=excluded.fts_tags,
 		               importance=MAX(memories.importance, excluded.importance),
 		               expires_at=MAX(memories.expires_at, excluded.expires_at)`,
-		sc, pKey, content, norm, strings.TrimSpace(c.Tags), now, importance, c.ExpiresAt,
+		sc, pKey, content, norm, trimmedTags, now, importance, c.ExpiresAt, tokenizeForFTS(content), tokenizeForFTS(trimmedTags),
 	)
 	if err != nil {
 		return rec, false, err
@@ -501,30 +579,223 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 	return rep, nil
 }
 
-func buildFTSQuery(raw string) string {
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) == 0 {
-		return ""
+// memoryFTSStopWords are high-frequency function words that would otherwise
+// pull BM25 ranking toward boilerplate matches. Entries are lowercase tokens:
+// Latin words plus the CJK bigrams produced by tokenizeForFTSTokens.
+var memoryFTSStopWords = map[string]struct{}{
+	// English
+	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {}, "be": {}, "but": {},
+	"by": {}, "can": {}, "could": {}, "did": {}, "do": {}, "does": {}, "for": {},
+	"from": {}, "how": {}, "i": {}, "in": {}, "into": {}, "is": {}, "it": {},
+	"me": {}, "my": {}, "of": {}, "on": {}, "or": {}, "please": {}, "should": {},
+	"that": {}, "the": {}, "this": {}, "to": {}, "we": {}, "what": {}, "when": {},
+	"where": {}, "which": {}, "why": {}, "with": {}, "would": {}, "you": {},
+	// Chinese (bigrams and standalone function characters)
+	"帮我": {}, "帮忙": {}, "请帮": {}, "一下": {}, "怎么": {}, "怎样": {}, "如何": {},
+	"请问": {}, "什么": {}, "为什么": {}, "可以": {}, "能不能": {}, "是否": {},
+	"这个": {}, "那个": {}, "这些": {}, "那些": {}, "我们": {}, "你们": {}, "他们": {},
+	"我的": {}, "需要": {}, "想要": {}, "一个": {}, "现在": {}, "已经": {}, "就是": {},
+	"还是": {}, "因为": {}, "所以": {}, "但是": {}, "如果": {}, "然后": {}, "以及": {},
+	"或者": {}, "没有": {}, "不是": {}, "可能": {}, "应该": {}, "麻烦": {}, "谢谢": {},
+	"哪个": {}, "哪些": {}, "多少": {}, "我该": {}, "该怎": {},
+	"的": {}, "了": {}, "吗": {}, "呢": {}, "啊": {}, "吧": {}, "是": {}, "在": {},
+	"和": {}, "与": {}, "把": {},
+}
+
+func isCJKRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+func isFTSWordRune(r rune) bool {
+	return !isCJKRune(r) && (unicode.IsLetter(r) || unicode.IsDigit(r))
+}
+
+func isCJKToken(tok string) bool {
+	if tok == "" {
+		return false
 	}
-	var terms []string
-	for _, f := range fields {
-		clean := strings.Map(func(r rune) rune {
-			if r == '"' || r == '*' || r == '(' || r == ')' || r == ':' || r == '^' || r == '-' {
-				return ' '
+	for _, r := range tok {
+		if !isCJKRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// tokenizeForFTSTokens is the shared hybrid tokenizer for indexing and query:
+// ASCII/alphanumeric words are lowercased as whole tokens and snake_case /
+// kebab-case words also emit their subwords, while each consecutive CJK run
+// expands into overlapping 2-grams (single-character runs stay as-is).
+// Duplicates are dropped while preserving first-seen order.
+func tokenizeForFTSTokens(text string) []string {
+	tokens := make([]string, 0, 16)
+	seen := make(map[string]struct{})
+	add := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; ok {
+			return
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	runes := []rune(text)
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		switch {
+		case isCJKRune(r):
+			j := i
+			for j < len(runes) && isCJKRune(runes[j]) {
+				j++
 			}
-			return r
-		}, f)
-		clean = strings.TrimSpace(clean)
-		if clean == "" {
+			if j-i == 1 {
+				add(string(runes[i:j]))
+			} else {
+				for k := i; k+1 < j; k++ {
+					add(string(runes[k : k+2]))
+				}
+			}
+			i = j
+		case isFTSWordRune(r):
+			j := i
+			for j < len(runes) {
+				rr := runes[j]
+				if isFTSWordRune(rr) {
+					j++
+					continue
+				}
+				if (rr == '_' || rr == '-') && j+1 < len(runes) && isFTSWordRune(runes[j+1]) {
+					j++
+					continue
+				}
+				break
+			}
+			word := string(runes[i:j])
+			add(strings.ToLower(word))
+			for _, part := range strings.FieldsFunc(word, func(r rune) bool { return r == '_' || r == '-' }) {
+				add(strings.ToLower(part))
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return tokens
+}
+
+// tokenizeForFTS renders the normalized token stream stored in fts_content /
+// fts_tags and consumed by the memories_fts (unicode61) index.
+func tokenizeForFTS(text string) string {
+	return strings.Join(tokenizeForFTSTokens(text), " ")
+}
+
+// memoryFTSQuery carries the parsed query tokens for MATCH construction and
+// Go-side coverage rescoring.
+type memoryFTSQuery struct {
+	tokens []string
+	latin  []string
+	cjk    []string
+}
+
+func parseMemoryFTSQuery(raw string) memoryFTSQuery {
+	var q memoryFTSQuery
+	seen := make(map[string]struct{})
+	for _, tok := range tokenizeForFTSTokens(raw) {
+		if _, stop := memoryFTSStopWords[tok]; stop {
 			continue
 		}
-		terms = append(terms, `"`+clean+`"`)
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		q.tokens = append(q.tokens, tok)
+		if isCJKToken(tok) {
+			q.cjk = append(q.cjk, tok)
+		} else {
+			q.latin = append(q.latin, tok)
+		}
 	}
-	return strings.Join(terms, " OR ")
+	return q
+}
+
+func (q memoryFTSQuery) expr() string {
+	quoteGroup := func(toks []string) string {
+		parts := make([]string, 0, len(toks))
+		for _, tok := range toks {
+			parts = append(parts, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"`)
+		}
+		return strings.Join(parts, " OR ")
+	}
+	var groups []string
+	if len(q.latin) > 0 {
+		groups = append(groups, "("+quoteGroup(q.latin)+")")
+	}
+	if len(q.cjk) > 0 {
+		groups = append(groups, "("+quoteGroup(q.cjk)+")")
+	}
+	return strings.Join(groups, " OR ")
+}
+
+// buildFTSQuery builds a grouped FTS5 MATCH expression from raw text using the
+// same hybrid tokenizer as the index: Latin tokens and CJK bigrams are grouped
+// separately, stopwords are dropped, and tokens are quoted so FTS operators in
+// user input cannot break the query.
+func buildFTSQuery(raw string) string {
+	return parseMemoryFTSQuery(raw).expr()
+}
+
+func ftsTokenWeight(tok string) float64 {
+	if isCJKToken(tok) {
+		if utf8.RuneCountInString(tok) == 1 {
+			return 0.8
+		}
+		return 1.2
+	}
+	return 1.0
+}
+
+// rescore replaces BM25-only ranks with a combined coverage + BM25 score so a
+// record matching more query tokens (especially both English and CJK halves of
+// a mixed query) outranks one that only hits a single term.
+func (q memoryFTSQuery) rescore(recs []MemoryRecord) {
+	if len(q.tokens) == 0 {
+		return
+	}
+	total := 0.0
+	for _, tok := range q.tokens {
+		total += ftsTokenWeight(tok)
+	}
+	if total <= 0 {
+		return
+	}
+	for i := range recs {
+		tokens := make(map[string]struct{})
+		for _, tok := range tokenizeForFTSTokens(recs[i].Content) {
+			tokens[tok] = struct{}{}
+		}
+		for _, tok := range tokenizeForFTSTokens(recs[i].Tags) {
+			tokens[tok] = struct{}{}
+		}
+		matched := 0.0
+		for _, tok := range q.tokens {
+			if _, ok := tokens[tok]; ok {
+				matched += ftsTokenWeight(tok)
+			}
+		}
+		bm25 := -recs[i].rank
+		if bm25 < 0 {
+			bm25 = 0
+		}
+		bm25Part := bm25 / (bm25 + 1)
+		recs[i].rank = -((matched/total)*8.0 + bm25Part)
+	}
 }
 
 // Search retrieves relevant project + global memories using SQLite FTS5 BM25
-// ranking, falling back to substring LIKE matching for CJK or punctuation queries.
+// ranking over hybrid-tokenized content; LIKE substring matching is kept only
+// as a fallback for very short symbol/punctuation queries.
 func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, error) {
 	return m.search(cwd, query, limit, true)
 }
@@ -563,35 +834,75 @@ func (m *MemoryIndex) search(cwd, query string, limit int, touch bool) ([]Memory
 		return m.finishMemoryRecords(recs, limit, touch), nil
 	}
 
-	if ftsQ := buildFTSQuery(q); ftsQ != "" {
+	parsed := parseMemoryFTSQuery(q)
+	rawTokens := tokenizeForFTSTokens(q)
+	shortQuery := utf8.RuneCountInString(q) <= 2
+	fallbackLike := shortQuery || len(rawTokens) == 0
+	if expr := parsed.expr(); expr != "" {
+		candidateLimit := limit * 8
+		if candidateLimit < 40 {
+			candidateLimit = 40
+		}
 		rows, err := m.db.Query(
 			`SELECT m.id, m.scope, m.project_key, m.content, m.tags, m.created_at,
 			        m.importance, m.last_used_at, m.use_count, m.expires_at,
-			        bm25(memories_fts) AS rank
+			        bm25(memories_fts, 1.0, 0.4) AS rank
 			 FROM memories_fts f
 			 JOIN memories m ON m.id = f.rowid
 			 WHERE memories_fts MATCH ?
 			   AND (m.scope='global' OR (m.scope='project' AND m.project_key=?))
-			 ORDER BY bm25(memories_fts), m.created_at DESC
+			 ORDER BY bm25(memories_fts, 1.0, 0.4), m.created_at DESC
 			 LIMIT ?`,
-			ftsQ, pKey, limit*4,
+			expr, pKey, candidateLimit,
 		)
-		if err == nil {
+		if err != nil {
+			fallbackLike = true
+		} else {
 			recs, serr := scanMemoryRows(rows)
 			_ = rows.Close()
-			if serr == nil && len(recs) > 0 {
+			if serr != nil {
+				return nil, serr
+			}
+			if len(recs) > 0 {
+				parsed.rescore(recs)
+				if emb := activeMemoryEmbedder(); emb != nil && len(recs) > 1 {
+					topN := limit * 2
+					if topN < 16 {
+						topN = 16
+					}
+					candidates := m.finishMemoryRecords(recs, topN, false)
+					reranked := HybridRerankMemories(context.Background(), emb, q, candidates)
+					if len(reranked) > limit {
+						reranked = reranked[:limit]
+					}
+					if touch {
+						m.touch(reranked)
+					}
+					return reranked, nil
+				}
 				return m.finishMemoryRecords(recs, limit, touch), nil
 			}
 		}
 	}
+	if !fallbackLike {
+		return nil, nil
+	}
+	return m.searchRawLike(pKey, q, limit, touch)
+}
 
-	// Fallback: case-insensitive substring match (handles CJK bigrams and symbols).
-	like := "%" + q + "%"
+func escapeMemoryLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// searchRawLike is the last-resort substring lookup for queries without FTS
+// tokens (symbols, punctuation, single-character CJK) and FTS errors.
+func (m *MemoryIndex) searchRawLike(pKey, q string, limit int, touch bool) ([]MemoryRecord, error) {
+	like := "%" + escapeMemoryLike(q) + "%"
 	rows, err := m.db.Query(
 		`SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
 		 FROM memories
 		 WHERE (scope='global' OR (scope='project' AND project_key=?))
-		   AND (content LIKE ? OR tags LIKE ?)
+		   AND (content LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\')
 		 ORDER BY created_at DESC LIMIT ?`,
 		pKey, like, like, limit*4,
 	)
@@ -642,8 +953,8 @@ func (m *MemoryIndex) finishMemoryRecords(recs []MemoryRecord, limit int, touch 
 		out = append(out, r)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		si := -out[i].rank * out[i].Importance * MemoryDecayFactor(out[i].CreatedAt, out[i].LastUsedAt, now)
-		sj := -out[j].rank * out[j].Importance * MemoryDecayFactor(out[j].CreatedAt, out[j].LastUsedAt, now)
+		si := memoryRankScore(out[i], now)
+		sj := memoryRankScore(out[j], now)
 		if si != sj {
 			return si > sj
 		}
@@ -709,66 +1020,24 @@ func scanMemoryRows(rows *sql.Rows) ([]MemoryRecord, error) {
 	return out, rows.Err()
 }
 
-// SearchPersistentMemory is a convenience wrapper opening the FTS5 index for a
-// one-shot query and closing it cleanly.
-// memoryQueryTerms splits a natural-language request into searchable pieces:
-// latin words work with FTS5, while CJK runs are expanded to bigrams because
-// unicode61 treats a whole Han phrase as one token.
-func memoryQueryTerms(q string) (latin []string, cjk []string) {
-	var word []rune
-	flushWord := func() {
-		if len(word) >= 2 {
-			latin = append(latin, strings.ToLower(string(word)))
-		}
-		word = word[:0]
+// memoryRankScore combines the lexical match score with a bounded importance
+// boost and the recency decay factor. Importance stays meaningful without
+// letting a weak distractor override a much stronger token match.
+func memoryRankScore(r MemoryRecord, now int64) float64 {
+	base := -r.rank
+	if base <= 0 {
+		return 0
 	}
-	var han []rune
-	flushHan := func() {
-		if len(han) == 1 {
-			cjk = append(cjk, string(han))
-		} else {
-			for i := 0; i+1 < len(han); i++ {
-				cjk = append(cjk, string(han[i:i+2]))
-			}
-		}
-		han = han[:0]
+	imp := r.Importance
+	if imp <= 0 {
+		imp = 1
 	}
-	for _, r := range q {
-		switch {
-		case unicode.Is(unicode.Han, r):
-			flushWord()
-			han = append(han, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
-			flushHan()
-			word = append(word, r)
-		default:
-			flushWord()
-			flushHan()
-		}
-	}
-	flushWord()
-	flushHan()
-	seen := map[string]bool{}
-	dedup := func(in []string) []string {
-		out := in[:0]
-		for _, t := range in {
-			if t == "" || seen[t] {
-				continue
-			}
-			seen[t] = true
-			out = append(out, t)
-		}
-		return out
-	}
-	latin = dedup(latin)
-	cjk = dedup(cjk)
-	if len(cjk) > 12 {
-		cjk = cjk[:12]
-	}
-	return latin, cjk
+	return base * (1 + 0.5*(imp-1)) * MemoryDecayFactor(r.CreatedAt, r.LastUsedAt, now)
 }
 
-// SearchLike matches any of the given substrings (used for CJK bigrams).
+// SearchLike matches any of the given substrings. Search now indexes CJK
+// bigrams directly, so this remains as a compatibility helper for callers that
+// already hold substring needles.
 func (m *MemoryIndex) SearchLike(cwd string, needles []string, limit int) ([]MemoryRecord, error) {
 	return m.searchLike(cwd, needles, limit, true)
 }
@@ -788,8 +1057,7 @@ func (m *MemoryIndex) searchLike(cwd string, needles []string, limit int, touch 
 	args := []any{pKey}
 	for _, n := range needles {
 		conds = append(conds, "content LIKE ? ESCAPE '\\'")
-		esc := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(n)
-		args = append(args, "%"+esc+"%")
+		args = append(args, "%"+escapeMemoryLike(n)+"%")
 	}
 	query := `SELECT id, scope, project_key, content, tags, created_at, importance, last_used_at, use_count, expires_at, 0.0 AS rank
 		FROM memories
@@ -810,56 +1078,20 @@ func (m *MemoryIndex) searchLike(cwd string, needles []string, limit int, touch 
 }
 
 // SearchPersistentMemoryRelated is the recall used by the engine and the
-// memory_search tool: latin terms go through FTS, CJK runs through bigram
-// substring matching, and results are merged by match count, importance and
-// recency so a Chinese request can find a Chinese memory.
+// memory_search tool: both English tokens and CJK bigrams go through the same
+// hybrid FTS5 index and are ranked by combined coverage, BM25, importance and
+// recency so a Chinese or mixed request can recall its memory.
 func SearchPersistentMemoryRelated(dataDir, cwd, query string, limit int) ([]MemoryRecord, error) {
 	idx, err := OpenMemoryIndex(dataDir)
 	if err != nil {
 		return nil, err
 	}
 	defer idx.Close()
-	latin, cjk := memoryQueryTerms(query)
-	byID := map[int64]int{}
-	var recs []MemoryRecord
-	add := func(list []MemoryRecord) {
-		for _, r := range list {
-			if _, ok := byID[r.ID]; ok {
-				byID[r.ID]++
-				continue
-			}
-			byID[r.ID] = 1
-			recs = append(recs, r)
-		}
-	}
-	if len(latin) > 0 {
-		if got, err := idx.search(cwd, strings.Join(latin, " "), limit*3, false); err == nil {
-			add(got)
-		}
-	}
-	if len(cjk) > 0 {
-		if got, err := idx.searchLike(cwd, cjk, limit*3, false); err == nil {
-			add(got)
-		}
-	}
-	if len(recs) == 0 {
-		if got, err := idx.search(cwd, query, limit, false); err == nil {
-			add(got)
-		}
-	}
-	now := time.Now().UnixMilli()
-	sort.SliceStable(recs, func(i, j int) bool {
-		si := float64(byID[recs[i].ID])*2 + recs[i].Importance + MemoryDecayFactor(recs[i].CreatedAt, recs[i].LastUsedAt, now)
-		sj := float64(byID[recs[j].ID])*2 + recs[j].Importance + MemoryDecayFactor(recs[j].CreatedAt, recs[j].LastUsedAt, now)
-		return si > sj
-	})
-	if len(recs) > limit {
-		recs = recs[:limit]
-	}
-	idx.touch(recs)
-	return recs, nil
+	return idx.search(cwd, query, limit, true)
 }
 
+// SearchPersistentMemory is a convenience wrapper opening the FTS5 index for a
+// one-shot query and closing it cleanly.
 func SearchPersistentMemory(dataDir, cwd, query string, limit int) ([]MemoryRecord, error) {
 	idx, err := OpenMemoryIndex(dataDir)
 	if err != nil {

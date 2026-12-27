@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -68,20 +69,20 @@ func TestRunEvalCompareReportsRegression(t *testing.T) {
 	writeReport(t, basePath, base)
 	writeReport(t, curPath, current)
 
-	if code := runEvalCompare(basePath, curPath); code == 0 {
+	if code := runEvalCompare(context.Background(), basePath, curPath, cliOptions{}); code == 0 {
 		t.Fatalf("expected non-zero exit for a regression")
 	}
 
 	cleanPath := filepath.Join(dir, "clean.json")
 	writeReport(t, cleanPath, base)
-	if code := runEvalCompare(basePath, cleanPath); code != 0 {
+	if code := runEvalCompare(context.Background(), basePath, cleanPath, cliOptions{}); code != 0 {
 		t.Fatalf("identical reports must compare cleanly, got code %d", code)
 	}
 }
 
 func TestRunEvalCompareMissingFile(t *testing.T) {
 	dir := t.TempDir()
-	if code := runEvalCompare(filepath.Join(dir, "missing.json"), filepath.Join(dir, "also-missing.json")); code != 1 {
+	if code := runEvalCompare(context.Background(), filepath.Join(dir, "missing.json"), filepath.Join(dir, "also-missing.json"), cliOptions{}); code != 1 {
 		t.Fatalf("missing baseline must exit 1, got %d", code)
 	}
 }

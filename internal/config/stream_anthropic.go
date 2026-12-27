@@ -42,6 +42,7 @@ type anthropicStreamPayload struct {
 	Delta struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
@@ -63,27 +64,80 @@ func (p *toolStreamProvider) streamAnthropicTools(ctx context.Context, req *synt
 	}), nil
 }
 
+const anthropicInterleavedThinkingBeta = "interleaved-thinking-2025-05-14"
+
+// anthropicThinkingBudget computes the extended thinking budget_tokens for an
+// Anthropic Messages request. Returns 0 when thinking is disabled or when
+// maxTokens is too small to satisfy Anthropic's 1024 <= budget < max_tokens rule.
+func anthropicThinkingBudget(cfg Config, tsReq *TurnStreamRequest, maxTokens int) int {
+	enabled := false
+	if tsReq != nil {
+		enabled = tsReq.ThinkingEnabled
+	} else {
+		enabled = cfg.ThinkingEffort != "" && cfg.ThinkingEffort != ThinkingOff
+	}
+	if !enabled || maxTokens < 2048 {
+		return 0
+	}
+	budget := 8192
+	switch cfg.ThinkingEffort {
+	case ThinkingLow:
+		budget = 2048
+	case ThinkingHigh:
+		budget = 16384
+	case ThinkingMedium, "":
+		budget = 8192
+	}
+	if budget >= maxTokens {
+		budget = maxTokens - 1024
+	}
+	if budget < 1024 {
+		return 0
+	}
+	return budget
+}
+
 func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
 	msgs, sys := convertAnthropicMessages(req.Messages)
 	applyHistoryCacheBreakpoint(msgs)
-	maxTokens := p.cfg.MaxTokens
+	maxTokens := p.requestMaxTokens(req)
 	if maxTokens <= 0 {
 		maxTokens = defaultAnthropicMaxTokens
 	}
+	tsReq := turnStreamRequestFromContext(ctx)
+	thinkingBudget := anthropicThinkingBudget(p.cfg, tsReq, maxTokens)
 	payload := map[string]any{
-		"model":      p.cfg.Model,
+		"model":      p.requestModel(req),
 		"messages":   msgs,
 		"max_tokens": maxTokens,
 		"stream":     true,
 	}
+	var deferred map[string]bool
+	if tsReq != nil {
+		deferred = tsReq.DeferredTools
+	}
+	hasDeferred := false
 	if len(tools) > 0 {
-		payload["tools"] = convertAnthropicTools(tools)
+		payload["tools"], hasDeferred = convertAnthropicToolsWithDefer(tools, deferred)
 	}
 	if sysBlocks := buildAnthropicSystemBlocks(sys); len(sysBlocks) > 0 {
 		payload["system"] = sysBlocks
 	}
-	if p.cfg.Temperature > 0 {
-		payload["temperature"] = p.cfg.Temperature
+	if thinkingBudget > 0 {
+		payload["thinking"] = map[string]any{
+			"type":          "enabled",
+			"budget_tokens": thinkingBudget,
+		}
+	} else if temp := p.requestTemperature(req); temp > 0 {
+		payload["temperature"] = temp
+	}
+
+	var betas []string
+	if thinkingBudget > 0 && len(tools) > 0 {
+		betas = append(betas, anthropicInterleavedThinkingBeta)
+	}
+	if hasDeferred {
+		betas = append(betas, anthropicAdvancedToolUseBeta)
 	}
 
 	resp, err := doStreamRequest(ctx, func() (*http.Request, error) {
@@ -98,6 +152,9 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("x-api-key", p.cfg.APIKey)
 		httpReq.Header.Set("anthropic-version", anthropicAPIVersionHeader)
+		if len(betas) > 0 {
+			httpReq.Header.Set("anthropic-beta", strings.Join(betas, ","))
+		}
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
 	}, budget)
@@ -165,6 +222,10 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				}
 			case "content_block_delta":
 				delta := toolStreamEvent{}
+				if ev.Delta.Thinking != "" {
+					delta.Reasoning = ev.Delta.Thinking
+					sawData = true
+				}
 				if ev.Delta.Text != "" {
 					delta.Content = ev.Delta.Text
 					sawData = true
@@ -173,7 +234,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 					delta.Calls = []toolCallDelta{{Index: ev.Index, Arguments: ev.Delta.PartialJSON}}
 					sawData = true
 				}
-				if delta.Content != "" || len(delta.Calls) > 0 {
+				if delta.Reasoning != "" || delta.Content != "" || len(delta.Calls) > 0 {
 					if !send(delta) {
 						return
 					}
@@ -191,8 +252,15 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				}
 			case "message_stop":
 				sawStop = true
-				p.addCacheStats(cacheCreate, cacheRead)
-				_ = send(toolStreamEvent{Done: true, Usage: usage()})
+				if sawData {
+					p.addCacheStats(cacheCreate, cacheRead)
+				}
+				_ = send(toolStreamEvent{
+					Done:                true,
+					Usage:               usage(),
+					CacheReadTokens:     cacheRead,
+					CacheCreationTokens: cacheCreate,
+				})
 				return
 			case "error":
 				msg := strings.TrimSpace(ev.Error.Message)
@@ -218,8 +286,15 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			return
 		}
 		if sawStop {
-			p.addCacheStats(cacheCreate, cacheRead)
-			_ = send(toolStreamEvent{Done: true, Usage: usage()})
+			if sawData {
+				p.addCacheStats(cacheCreate, cacheRead)
+			}
+			_ = send(toolStreamEvent{
+				Done:                true,
+				Usage:               usage(),
+				CacheReadTokens:     cacheRead,
+				CacheCreationTokens: cacheCreate,
+			})
 			return
 		}
 		if sawData {

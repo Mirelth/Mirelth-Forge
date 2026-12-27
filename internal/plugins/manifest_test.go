@@ -565,3 +565,72 @@ func TestManifestMCPServersAndTrustNotices(t *testing.T) {
 		t.Fatalf("trust notices = %+v", notices)
 	}
 }
+
+func TestRemoveManifestOnlyRemovesManifestArtifacts(t *testing.T) {
+	m := newTestManifest("acme")
+	src := prepareManifestSource(t, &m, nil)
+	dest := filepath.Join(t.TempDir(), "plugins")
+	if _, err := InstallManifest(ManifestInstallOptions{SourceDir: src, DestDir: dest, Scope: "global"}); err != nil {
+		t.Fatal(err)
+	}
+	// A same-named WASM plugin lives beside the manifest record; RemoveManifest
+	// must not delete its artifacts.
+	wasmFiles := []string{"acme.wasm", "acme.meta.json", "acme.sig"}
+	for _, name := range wasmFiles {
+		if err := os.WriteFile(filepath.Join(dest, name), []byte("wasm"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RemoveManifest(dest, "acme"); err != nil {
+		t.Fatalf("RemoveManifest: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "acme"+ManifestRecordExt)); !os.IsNotExist(err) {
+		t.Fatalf("record should be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "acme")); !os.IsNotExist(err) {
+		t.Fatalf("package directory should be removed, stat err = %v", err)
+	}
+	for _, name := range wasmFiles {
+		if _, err := os.Stat(filepath.Join(dest, name)); err != nil {
+			t.Fatalf("WASM artifact %s must survive manifest removal: %v", name, err)
+		}
+	}
+	if err := RemoveManifest(dest, "acme"); err == nil {
+		t.Fatal("removing a missing manifest package should error")
+	}
+	if err := RemoveManifest(dest, "../evil"); err == nil {
+		t.Fatal("invalid plugin name should be rejected")
+	}
+}
+
+func TestRemoveManifestFromDirsPrefersScopeThenFallsBack(t *testing.T) {
+	root := t.TempDir()
+	global := filepath.Join(root, "plugins")
+	project := filepath.Join(root, "project-plugins")
+	m := newTestManifest("acme")
+	src := prepareManifestSource(t, &m, nil)
+	if _, err := InstallManifest(ManifestInstallOptions{SourceDir: src, DestDir: global, Scope: "global"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallManifest(ManifestInstallOptions{SourceDir: src, DestDir: project, Scope: "project"}); err != nil {
+		t.Fatal(err)
+	}
+	dirs := map[string]string{"global": global, "project": project}
+	removed, err := RemoveManifestFromDirs(dirs, "project", "acme")
+	if err != nil || removed != project {
+		t.Fatalf("RemoveManifestFromDirs(project) = %q, %v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(project, "acme"+ManifestRecordExt)); !os.IsNotExist(err) {
+		t.Fatalf("project record should be removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(global, "acme"+ManifestRecordExt)); err != nil {
+		t.Fatalf("global record must remain: %v", err)
+	}
+	removed, err = RemoveManifestFromDirs(dirs, "project", "acme")
+	if err != nil || removed != global {
+		t.Fatalf("RemoveManifestFromDirs fallback = %q, %v", removed, err)
+	}
+	if _, err := RemoveManifestFromDirs(dirs, "global", "acme"); err == nil {
+		t.Fatal("removing an absent manifest package should error")
+	}
+}

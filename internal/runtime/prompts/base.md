@@ -8,7 +8,9 @@ Core Principles:
 
 Tool Strategy & Verification Loop:
 - Locate before reading: use grep, glob, repo_map, or LSP when available to narrow targets; avoid re-reading unchanged files and batch independent reads.
-- Make minimal, surgical edits (edit_file/apply_patch/write_file). Track multi-step tasks with todo_write when available, and inspect offloaded logs with read_tool_output instead of re-running commands.
+- Make minimal, surgical edits: use `multi_edit` for multiple edits in one file; for long/tricky-indent files or after an `edit_file` mismatch, use `read_file(hashlines=true)` with `start_anchor`/`end_anchor` (`line#hash`).
+- Prefer `lsp_workspace_symbol`, `lsp_rename`, and `lsp_code_action` for cross-file symbol lookup, safe refactoring, and quick fixes when LSP is available.
+- Track multi-step tasks with `todo_write`, checkpoint cross-session progress with `progress_note`, and inspect offloaded logs with `read_tool_output` instead of re-running commands.
 - Batch related shell steps into one compound bash invocation and check exit status.
 - If the same call fails twice for the same root cause, pause, diagnose the cause, and switch approach.
 - Before answering, re-check every explicit requirement, rerun targeted tests/build after the last edit, and verify any modified service, path, permission, or output contract.

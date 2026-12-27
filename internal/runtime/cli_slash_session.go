@@ -229,6 +229,7 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 		}
 		if strings.EqualFold(sc.args[0], "clear") || strings.EqualFold(sc.args[0], "off") {
 			sc.eng.Guard.SetGoal("")
+			sc.eng.SyncWorkspaceProgressGoal("", true)
 			sc.out.WriteString(i18n.T("已清除目标"))
 			return true, false
 		}
@@ -238,7 +239,15 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 			return true, false
 		}
 		sc.eng.Guard.SetGoal(goals)
+		sc.eng.SyncWorkspaceProgressGoal(goals, false)
 		fmt.Fprintf(&sc.out, i18n.T("✓ 已设置目标：%s"), goals)
+	case "progress":
+		out, err := sc.eng.HandleProgressSlash(sc.ctx, sc.argStr)
+		if err != nil {
+			fmt.Fprintf(&sc.out, i18n.T("进度账本操作失败：%v"), err)
+			return true, false
+		}
+		sc.out.WriteString(out)
 	case "tree":
 		sc.out.WriteString(strings.TrimRight(sc.eng.Tree.RenderTree(), "\n"))
 	case "fork":
@@ -381,6 +390,9 @@ func slashSessionCommands(sc *slashContext) (bool, bool) {
 		}
 		fmt.Fprintf(&sc.out, i18n.T("✓ 已导出当前分支（密钥已脱敏）到 %s"), abs)
 	case "team", "colony", "ants", "swarm":
+		if len(sc.args) > 0 && strings.EqualFold(sc.args[0], "retry") {
+			return handleColonyRetry(sc)
+		}
 		if len(sc.args) == 0 || strings.EqualFold(sc.args[0], "board") || strings.EqualFold(sc.args[0], "status") {
 			sc.out.WriteString(team.RenderBoard(sc.eng.TeamBoard.Snapshot()))
 			return true, false

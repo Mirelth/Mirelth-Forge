@@ -767,3 +767,230 @@ func TestAutoAndAskModesLoadAndHelpers(t *testing.T) {
 		t.Fatal("Mode.IsReadOnly mismatch")
 	}
 }
+
+func TestToolSearchModeResolutionAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FORGE_TOOL_SEARCH_MODE", "")
+	t.Setenv("FORGE_TOOL_PROFILE", "")
+	t.Setenv("FORGE_DEFER_TOOLS", "")
+	base := Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true}
+
+	if got := NormalizeToolSearchMode(" Proxy "); got != ToolSearchModeProxy {
+		t.Fatalf("NormalizeToolSearchMode(Proxy) = %q", got)
+	}
+	if got := NormalizeToolSearchMode("native"); got != ToolSearchModeNative {
+		t.Fatalf("NormalizeToolSearchMode(native) = %q", got)
+	}
+	if got := NormalizeToolSearchMode("bogus"); got != "" {
+		t.Fatalf("NormalizeToolSearchMode(bogus) = %q, want empty", got)
+	}
+
+	if cfg := Load(base); cfg.ToolSearchMode != ToolSearchModeNative {
+		t.Fatalf("default ToolSearchMode = %q, want native", cfg.ToolSearchMode)
+	}
+	t.Setenv("FORGE_TOOL_SEARCH_MODE", "proxy")
+	envCfg := Load(base)
+	if envCfg.ToolSearchMode != ToolSearchModeProxy {
+		t.Fatalf("FORGE_TOOL_SEARCH_MODE=proxy -> %q", envCfg.ToolSearchMode)
+	}
+	if !envCfg.DeferTools {
+		t.Fatal("proxy mode must imply deferred tool loading by default")
+	}
+	flagCfg := Load(Overrides{Provider: "demo", Cwd: dir, DataDir: dir, Yes: true, ToolSearchMode: ToolSearchModeNative})
+	if flagCfg.ToolSearchMode != ToolSearchModeNative {
+		t.Fatalf("explicit flag should beat env, got %q", flagCfg.ToolSearchMode)
+	}
+	if !flagCfg.DeferTools {
+		t.Fatal("interactive default should keep deferred tool loading")
+	}
+
+	t.Setenv("FORGE_TOOL_SEARCH_MODE", "")
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"toolSearchMode":"proxy"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileCfg := Load(base)
+	if fileCfg.ToolSearchMode != ToolSearchModeProxy {
+		t.Fatalf("config.json toolSearchMode = %q, want proxy", fileCfg.ToolSearchMode)
+	}
+	if err := SaveNonSensitive(fileCfg); err != nil {
+		t.Fatalf("SaveNonSensitive(proxy): %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"toolSearchMode": "proxy"`) {
+		t.Fatalf("SaveNonSensitive should persist proxy mode: %s", raw)
+	}
+
+	_ = os.Remove(filepath.Join(dir, "config.json"))
+	nativeCfg := Load(base)
+	if err := SaveNonSensitive(nativeCfg); err != nil {
+		t.Fatalf("SaveNonSensitive(native): %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"toolSearchMode"`) {
+		t.Fatalf("default native mode must not be persisted: %s", raw)
+	}
+}
+
+func TestToolDefinitionWithDeferLoadingReservedField(t *testing.T) {
+	def := synth.ToolDefinition{
+		Type: "function",
+		Function: synth.FunctionDefinition{
+			Name:        "web_search",
+			Description: "search",
+			Parameters:  map[string]any{"type": "object"},
+		},
+	}
+	raw, err := json.Marshal(WithDeferLoading(def, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"defer_loading":true`, `"name":"web_search"`, `"type":"function"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("reserved defer-loading definition missing %s: %s", want, text)
+		}
+	}
+	raw, err = json.Marshal(WithDeferLoading(def, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "defer_loading") {
+		t.Fatalf("defer_loading should be omitted when false: %s", raw)
+	}
+}
+
+func TestWorkspaceProgressMirrorConfigMapping(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FORGE_PROGRESS_MIRROR", "")
+	cfg := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp})
+	if cfg.WorkspaceProgressMirror {
+		t.Fatal("workspaceProgressMirror should default to false")
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "config.json"), []byte(`{"workspaceProgressMirror":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp})
+	if !loaded.WorkspaceProgressMirror {
+		t.Fatal("config.json workspaceProgressMirror was not mapped onto Config")
+	}
+	loaded.ToolSearchMode = ToolSearchModeProxy
+	if err := SaveNonSensitive(loaded); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"workspaceProgressMirror": true`) {
+		t.Fatalf("SaveNonSensitive dropped workspaceProgressMirror: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"toolSearchMode": "proxy"`) {
+		t.Fatalf("SaveNonSensitive dropped toolSearchMode alongside progress mirror: %s", raw)
+	}
+	reloaded := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp})
+	if !reloaded.WorkspaceProgressMirror || reloaded.ToolSearchMode != ToolSearchModeProxy {
+		t.Fatalf("round-trip lost fields: mirror=%v toolSearchMode=%q", reloaded.WorkspaceProgressMirror, reloaded.ToolSearchMode)
+	}
+	t.Setenv("FORGE_PROGRESS_MIRROR", "0")
+	if Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp}).WorkspaceProgressMirror {
+		t.Fatal("FORGE_PROGRESS_MIRROR=0 should disable mirror")
+	}
+	t.Setenv("FORGE_PROGRESS_MIRROR", "1")
+	if !Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp}).WorkspaceProgressMirror {
+		t.Fatal("FORGE_PROGRESS_MIRROR=1 should enable mirror")
+	}
+}
+
+func TestConfigInteractiveModes(t *testing.T) {
+	tmp := t.TempDir()
+	if !Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp}).Interactive {
+		t.Fatal("default interactive run should set Config.Interactive")
+	}
+	if Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp, PrintMode: true}).Interactive {
+		t.Fatal("print mode must not be interactive")
+	}
+	if Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp, NonInteractive: true}).Interactive {
+		t.Fatal("eval/rpc/acp/agui modes must not be interactive")
+	}
+	cfg := Load(Overrides{Provider: "demo", DataDir: tmp, Cwd: tmp})
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(tmp, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "interactive") {
+		t.Fatalf("runtime-only Interactive flag must not persist: %s", raw)
+	}
+}
+
+func TestTurnTimeBudgetConfigResolutionAndActiveValue(t *testing.T) {
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "")
+	base := t.TempDir()
+	ov := Overrides{DataDir: base, Cwd: base}
+
+	if got := Load(ov).TurnTimeBudgetSec; got != 0 {
+		t.Fatalf("default TurnTimeBudgetSec = %d, want 0", got)
+	}
+	if got := ActiveTurnTimeBudgetSec(); got != 0 {
+		t.Fatalf("default ActiveTurnTimeBudgetSec = %d, want 0", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(base, "config.json"), []byte(`{"turnTimeBudgetSec": 300}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	if got := Load(ov).TurnTimeBudgetSec; got != 300 {
+		t.Fatalf("file TurnTimeBudgetSec = %d, want 300", got)
+	}
+	if got := ActiveTurnTimeBudgetSec(); got != 300 {
+		t.Fatalf("ActiveTurnTimeBudgetSec after file load = %d, want 300", got)
+	}
+
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "480")
+	if got := Load(ov).TurnTimeBudgetSec; got != 480 {
+		t.Fatalf("env TurnTimeBudgetSec = %d, want 480", got)
+	}
+	if got := ActiveTurnTimeBudgetSec(); got != 480 {
+		t.Fatalf("ActiveTurnTimeBudgetSec after env load = %d, want 480", got)
+	}
+
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "0")
+	if got := Load(ov).TurnTimeBudgetSec; got != 0 {
+		t.Fatalf("env disabled TurnTimeBudgetSec = %d, want 0", got)
+	}
+
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "bogus")
+	if got := Load(ov).TurnTimeBudgetSec; got != 300 {
+		t.Fatalf("invalid env TurnTimeBudgetSec = %d, want file value 300", got)
+	}
+
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "480")
+	if got := Load(Overrides{DataDir: base, Cwd: base, TurnTimeBudgetSec: 120}).TurnTimeBudgetSec; got != 120 {
+		t.Fatalf("override TurnTimeBudgetSec = %d, want 120", got)
+	}
+	if got := Load(Overrides{DataDir: base, Cwd: base, TurnTimeBudgetSec: 0, TurnTimeBudgetSet: true}).TurnTimeBudgetSec; got != 0 {
+		t.Fatalf("explicit zero TurnTimeBudgetSec = %d, want 0", got)
+	}
+	if got := Load(Overrides{DataDir: base, Cwd: base, TurnTimeBudgetSec: -5, TurnTimeBudgetSet: true}).TurnTimeBudgetSec; got != 0 {
+		t.Fatalf("negative TurnTimeBudgetSec = %d, want 0", got)
+	}
+
+	t.Setenv("FORGE_TURN_TIME_BUDGET_SEC", "")
+	cfg := Load(Overrides{DataDir: base, Cwd: base, TurnTimeBudgetSec: 240})
+	if cfg.TurnTimeBudgetSec != 240 {
+		t.Fatalf("override TurnTimeBudgetSec = %d, want 240", cfg.TurnTimeBudgetSec)
+	}
+	if err := SaveNonSensitive(cfg); err != nil {
+		t.Fatalf("SaveNonSensitive: %v", err)
+	}
+	if got := Load(ov).TurnTimeBudgetSec; got != 240 {
+		t.Fatalf("persisted TurnTimeBudgetSec = %d, want 240", got)
+	}
+}

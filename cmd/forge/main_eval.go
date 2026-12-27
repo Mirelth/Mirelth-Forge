@@ -7,9 +7,12 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/eval"
+	"github.com/Mirelth/Mirelth-Forge/internal/ternui"
 )
 
-func runEvalCompare(baselinePath, currentPath string) int {
+// runEvalCompare implements `forge --eval-compare <A> <B>`: a native Tern
+// regression table when a surface is available, Markdown diff otherwise.
+func runEvalCompare(ctx context.Context, baselinePath, currentPath string, opts cliOptions) int {
 	baseRep, berr := eval.LoadSuiteReport(baselinePath)
 	if berr != nil {
 		fmt.Fprintf(os.Stderr, "读取 Baseline 报告失败：%v\n", berr)
@@ -21,6 +24,19 @@ func runEvalCompare(baselinePath, currentPath string) int {
 		return 1
 	}
 	cmp := eval.CompareReports(baseRep, curRep)
+	if surfaceEnabled(opts) {
+		if st, err := os.Stdout.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) != 0 {
+			if ran, code := ternui.RunEvalCompare(ctx, baseRep, curRep, version); ran {
+				if code != 0 {
+					return code
+				}
+				if len(cmp.Regressions) > 0 {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
 	fmt.Println(cmp.RenderMarkdown())
 	if len(cmp.Regressions) > 0 {
 		return 1
@@ -61,7 +77,16 @@ func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
 			runOpts.Judge = eval.NewLLMJudge(jp, cfg.Model)
 		}
 	}
-	rep := eval.RunSuiteWithOptions(ctx, suiteName, cfg, cases, runOpts)
+	var rep eval.SuiteReport
+	usedSurface := false
+	if surfaceEnabled(opts) {
+		if st, err := os.Stdout.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) != 0 {
+			rep, usedSurface = ternui.RunEval(ctx, suiteName, cfg, cases, runOpts, version)
+		}
+	}
+	if !usedSurface {
+		rep = eval.RunSuiteWithOptions(ctx, suiteName, cfg, cases, runOpts)
+	}
 	fmt.Println(rep.RenderMarkdown())
 	if opts.evalJSON != "" {
 		if raw, jerr := rep.MarshalJSONBytes(); jerr != nil {

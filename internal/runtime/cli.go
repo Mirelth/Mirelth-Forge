@@ -33,6 +33,7 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /allow [规则] [--save]       查看/新增授权规则（支持 allow:/ask:/deny: 与 web_fetch:<域名>）
   /deny <规则> [--block] [--save] 撤销授权规则，或新增拒绝黑名单规则
   /goal <目标> / /goal clear   设置会话目标；goal(check) 用独立评估器判定是否真正完成
+  /progress [show|edit|done|archive] 查看/编辑/完成归档跨会话工作区进度账本（edit 在行模式调用 $VISUAL/$EDITOR）
   /queue <文本>              排队一条追问，本轮结束后自动发送
   /statusline compact|full   切换状态栏密度（compact 隐藏费用/思考强度）
   /theme mono|color          切换单色/彩色主题
@@ -74,6 +75,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		return 1
 	}
 	defer eng.Close()
+	eng.SetProgressEditLauncher(launchProgressEditor)
 
 	fmt.Printf(i18n.T("\x1b[1mForge · Powered by Mirelth-Synth %s\x1b[0m · %s / %s · 模式: \x1b[36m%s\x1b[0m · 会话: %s\n"),
 		synth.Version, eng.Cfg.Provider, eng.Cfg.Model, eng.Cfg.Mode, eng.Tree.ID)

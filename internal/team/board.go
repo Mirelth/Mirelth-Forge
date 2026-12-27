@@ -97,6 +97,7 @@ type Board struct {
 	workerIdx  map[string]int
 	messages   []BoardMessage
 	steering   map[string][]string
+	inbox      map[string][]BoardMessage
 	onUpdate   func(BoardSnapshot)
 }
 
@@ -104,6 +105,7 @@ func NewBoard() *Board {
 	return &Board{
 		workerIdx: map[string]int{},
 		steering:  map[string][]string{},
+		inbox:     map[string][]BoardMessage{},
 	}
 }
 
@@ -125,6 +127,7 @@ func (b *Board) StartRun(teamID, kind, goal string) {
 	b.workerIdx = map[string]int{}
 	b.messages = nil
 	b.steering = map[string][]string{}
+	b.inbox = map[string][]BoardMessage{}
 	cb := b.onUpdate
 	snap := b.snapshotLocked()
 	b.mu.Unlock()
@@ -206,6 +209,7 @@ func (b *Board) Clear() {
 	b.workerIdx = map[string]int{}
 	b.messages = nil
 	b.steering = map[string][]string{}
+	b.inbox = map[string][]BoardMessage{}
 	cb := b.onUpdate
 	snap := b.snapshotLocked()
 	b.mu.Unlock()
@@ -273,6 +277,85 @@ func (b *Board) DrainSteering(id string) []string {
 	}
 	delete(b.steering, id)
 	return append([]string(nil), msgs...)
+}
+
+// SendDirect routes a peer/coordinator message to "coordinator" or any active
+// or registered worker (matched by name or ID), records it on the board stream,
+// and enqueues it in the recipient's inbox.
+func (b *Board) SendDirect(from, to, content string) bool {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return false
+	}
+	from = strings.TrimSpace(from)
+	if from == "" {
+		from = "coordinator"
+	}
+	toTrim := strings.TrimSpace(to)
+	if toTrim == "" {
+		return false
+	}
+	b.mu.Lock()
+	key := ""
+	displayTo := toTrim
+	if strings.EqualFold(toTrim, "coordinator") {
+		key = "coordinator"
+		displayTo = "coordinator"
+	} else if idx, ok := b.lookupLocked(toTrim); ok {
+		key = strings.ToLower(b.workers[idx].ID)
+		displayTo = b.workers[idx].Name
+	} else {
+		b.mu.Unlock()
+		return false
+	}
+	msg := BoardMessage{
+		Timestamp: time.Now(),
+		From:      from,
+		To:        displayTo,
+		Kind:      "direct",
+		Content:   content,
+	}
+	if b.inbox == nil {
+		b.inbox = map[string][]BoardMessage{}
+	}
+	b.inbox[key] = append(b.inbox[key], msg)
+	b.messages = append(b.messages, msg)
+	if len(b.messages) > 200 {
+		b.messages = b.messages[len(b.messages)-200:]
+	}
+	cb := b.onUpdate
+	snap := b.snapshotLocked()
+	b.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	return true
+}
+
+// PollInbox drains and returns pending direct messages addressed to recipient
+// ("coordinator", worker ID, or worker name).
+func (b *Board) PollInbox(recipient string) []BoardMessage {
+	r := strings.TrimSpace(recipient)
+	if r == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inbox == nil {
+		return nil
+	}
+	key := strings.ToLower(r)
+	if key != "coordinator" {
+		if idx, ok := b.lookupLocked(r); ok {
+			key = strings.ToLower(b.workers[idx].ID)
+		}
+	}
+	msgs := b.inbox[key]
+	if len(msgs) == 0 {
+		return nil
+	}
+	delete(b.inbox, key)
+	return append([]BoardMessage(nil), msgs...)
 }
 
 func (b *Board) lookupLocked(query string) (int, bool) {

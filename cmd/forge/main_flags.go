@@ -22,13 +22,14 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   forge -w=名称 "问题"           显式指定 worktree 名称并附带初始问题
   forge --serve-agui :8090       启动标准 AG-UI SSE HTTP 服务
   forge models [关键词]          查询 models.dev 模型目录（--provider 过滤，--limit 控制条数）
+  forge tree [会话ID]            查看会话分支树（Tern 内原生交互视图：enter/c 切换节点、f 从选中节点分叉；其他终端文本输出）
   forge skills [list|init|show]  查看或安装内置技能库（init 支持 --project / --force）
   forge mcp serve                以 MCP stdio server 暴露 Forge 工具（配合 --yes 允许写操作）
   forge mcp auth <服务器>        对 HTTP MCP 服务器执行 OAuth 2.1 + PKCE 授权并保存 token
   forge media image <提示词>     调用 OpenAI 兼容图片接口生成图片（--size / --out）
   forge media transcribe <音频>  调用 Whisper 兼容接口转写音频（--language / --out）
   forge upgrade [--check]        检查并安装最新版本（--check 仅检查；安装需 --yes）
-  forge plugin list|search|install|update|remove  签名 WASM 插件（search/update 需 --index）
+  forge plugin list|search|install|update|remove|install-manifest|remove-manifest  WASM 与 forge.plugin.json 清单插件
   forge telemetry [status|on|off|export]  本地匿名遥测（默认关闭，绝不上传）
   forge language [zh|en|auto]     切换界面语言（立即生效并记住选择）
   forge import-sessions          导入 Claude Code / Codex 历史会话（--source/--since/--limit/--root/--dry-run）
@@ -43,21 +44,23 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   Ctrl+C / Esc     中止当前推理或关闭引导卡片；空闲时双击 Ctrl+C 或 Ctrl+D 退出
 
 参数：
-  --provider <名称>        openai / anthropic / gemini / deepseek / qwen / glm / ollama / mistral / cohere / demo
+  --provider <名称>        openai / anthropic / azure / vertex / bedrock / gemini / deepseek / qwen / glm / openrouter / ollama / mistral / cohere / groq / demo
   --model <名称>           模型名
   --limit <数量>           forge models 显示的条数（默认 50；0 表示全部）
   --base-url <URL>         接口地址
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
+  --turn-time-budget <秒>  单回合墙钟时间预算秒数（默认 0 关闭；75%/90% 时注入 <time-budget-reminder>；亦可 FORGE_TURN_TIME_BUDGET_SEC）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
   --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
   --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
+  --tool-search-mode <模式> native（默认，tool_search 原生 RevealTool 揭示）| proxy（顶层工具静态锁定 12 核心 + invoke_tool，专治 30+ MCP 工具；亦可 FORGE_TOOL_SEARCH_MODE）
   --run-code               启用 run_code 工具（python/node/bash 脚本一次完成多步；FORGE_RUN_CODE=1 亦可）
   --goal-continue <N>      目标未达成时自动续轮上限 0..5（默认 0；配合 /goal 或 goal 工具）
   --verify <模式>          交卷前独立验收：off | auto（默认，仅文件修改且工具调用≥5）| always（亦可 FORGE_AUTO_VERIFY）
   --thinking <强度>        思考强度：off / low / medium（默认）/ high
   --setup                  启动全屏 TUI 并立即打开环境配置向导
-  --cwd <目录>             工作目录（文件沙箱根目录）
+  --cwd <目录>             工作目录（文件沙箱根目录；数据目录可通过 FORGE_HOME 覆盖，默认 ~/.forge）
   -w, --worktree [名称]    在命名 git worktree（分支 forge/<名称>）中启动，自动安全复用
   --worktree-base <目录>   worktree 根目录（默认 <数据目录>/worktrees）
   --mode <模式>        build（默认）| plan（只读规划）| ask（纯问答只读）| auto（全自动免审批）
@@ -74,6 +77,8 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   -c, --continue       恢复当前目录最近一次历史会话
   --resume [会话ID]    恢复指定历史会话（不传 ID 则恢复最近会话）
   --no-tui             禁用全屏 TUI，使用传统行式 REPL
+  --no-surface         禁用 Tern 原生 TSP 表面，强制使用经典 ANSI TUI
+  --surface             显式启用 Tern 原生 TSP 表面（交互模式默认启用；与 --no-surface 同时给出时优先生效；亦可 FORGE_TERN_SURFACE=1）
   -y, --yes            自动批准所有工具调用
   -p, --print          强制非交互输出
   --serve-agui <地址>  启动 AG-UI SSE 服务（例如 127.0.0.1:8090）
@@ -120,13 +125,14 @@ Usage:
   forge -w=name "prompt"         Start in a named worktree with an initial prompt
   forge --serve-agui :8090       Start the AG-UI SSE HTTP server
   forge models [keyword]         Query models.dev catalog (--provider, --limit)
+  forge tree [sessionID]         Inspect session branch tree (native TSP in Tern with checkout/fork keys, text elsewhere)
   forge skills [list|init|show]  Inspect or install built-in skills (--project / --force)
   forge mcp serve                Expose Forge tools as an MCP stdio server (use --yes for writes)
   forge mcp auth <server>        Run OAuth 2.1 + PKCE auth for an HTTP MCP server
   forge media image <prompt>     Generate an image via OpenAI-compatible API (--size / --out)
   forge media transcribe <audio> Transcribe audio via Whisper-compatible API (--language / --out)
   forge upgrade [--check]        Check or install the latest release (--yes required to install)
-  forge plugin list|search|install|update|remove  Manage signed WASM plugins (--index / --key / --trust)
+  forge plugin list|search|install|update|remove|install-manifest|remove-manifest  Manage signed WASM and forge.plugin.json manifest plugins
   forge telemetry [status|on|off|export]  Local anonymous telemetry (off by default, never uploaded)
   forge language [zh|en|auto]    Switch CLI/TUI display language and persist it
   forge import-sessions          Import Claude Code / Codex sessions (--source/--since/--limit/--root/--dry-run)
@@ -141,21 +147,23 @@ TUI Shortcuts:
   Ctrl+C / Esc     Abort current turn or dismiss banner; double Ctrl+C or Ctrl+D exits when idle
 
 Flags:
-  --provider <name>        openai / anthropic / gemini / deepseek / qwen / glm / ollama / mistral / cohere / demo
+  --provider <name>        openai / anthropic / azure / vertex / bedrock / gemini / deepseek / qwen / glm / openrouter / ollama / mistral / cohere / groq / demo
   --model <name>           Model ID
   --limit <N>              Max entries shown by forge models (default 50; 0 = all)
   --base-url <URL>         Provider base URL
   --context-length <len>   Context window length (e.g. 32k / 64k / 128k / 200k / 1M)
   --max-turns <N>          Max LLM turns per prompt (default 128, 1..500; or FORGE_MAX_TURNS)
+  --turn-time-budget <sec> Wall-clock turn budget in seconds (default 0 = off; injects <time-budget-reminder> at 75%/90%; or FORGE_TURN_TIME_BUDGET_SEC)
   --defer-tools            Advertise core tools only and discover optional ones via tool_search (on by default; or FORGE_DEFER_TOOLS=1)
   --no-defer-tools         Disable deferred loading and advertise all tool schemas upfront (or FORGE_DEFER_TOOLS=0)
   --tool-profile <name>    full (default) | coding | headless | desktop | minimal; minimal keeps 6 core primitives, headless hides non-coding tools with deferred loading (-p/run default headless; or FORGE_TOOL_PROFILE)
+  --tool-search-mode <mode>  native (default, tool_search reveals via RevealTool) | proxy (static 12 core tools + invoke_tool for 30+ MCP tool setups; or FORGE_TOOL_SEARCH_MODE)
   --run-code               Enable run_code tool for multi-step scripts (or FORGE_RUN_CODE=1)
   --goal-continue <N>      Auto-continue rounds for unmet /goal checks, 0..5 (default 0)
   --verify <mode>          Pre-finish independent verifier: off | auto (default) | always (or FORGE_AUTO_VERIFY)
   --thinking <effort>      Thinking effort: off / low / medium (default) / high
   --setup                  Launch TUI and open the setup wizard immediately
-  --cwd <dir>              Working directory (file sandbox root)
+  --cwd <dir>              Working directory (file sandbox root; override data dir via FORGE_HOME, default ~/.forge)
   -w, --worktree [name]    Start in a named git worktree (branch forge/<name>)
   --worktree-base <dir>    Root directory for worktrees (default <dataDir>/worktrees)
   --mode <mode>            build (default) | plan (read-only) | ask (Q&A read-only) | auto (auto-approve)
@@ -172,6 +180,8 @@ Flags:
   -c, --continue           Resume most recent session for current directory
   --resume [sessionID]     Resume a specific session (latest when omitted)
   --no-tui                 Disable full-screen TUI and use line REPL
+  --no-surface             Disable Tern native TSP surface and force classic ANSI TUI
+  --surface                 Explicitly enable the Tern native TSP surface (on by default for interactive runs; wins over --no-surface; also FORGE_TERN_SURFACE=1)
   -y, --yes                Auto-approve all tool calls
   -p, --print              Force non-interactive output
   --serve-agui <addr>      Start AG-UI SSE server (e.g. 127.0.0.1:8090)
@@ -216,46 +226,49 @@ func renderHelpText(dataDir string) string {
 // cliOptions carries the parsed command line so dispatch stays separate from
 // flag plumbing.
 type cliOptions struct {
-	ov            config.Overrides
-	printMode     bool
-	noTUI         bool
-	openSetup     bool
-	selftest      bool
-	rpcMode       bool
-	acpMode       bool
-	evalMode      bool
-	evalSuite     string
-	evalWorkers   int
-	evalRuns      int
-	evalScripted  bool
-	evalJudge     bool
-	evalJSON      string
-	evalCase      string
-	evalCompare   [2]string
-	serveAGUI     string
-	aguiToken     string
-	debugLogPath  string
-	images        []string
-	modelsLimit   int
-	upgradeCheck  bool
-	skillsProject bool
-	skillsForce   bool
-	mediaOut      string
-	mediaSize     string
-	mediaLanguage string
-	pluginIndex   string
-	pluginKey     string
-	pluginTrust   bool
-	worktree      bool
-	worktreeName  string
-	worktreeBase  string
-	sandboxEgress string
-	importSource  string
-	importSince   string
-	importRoots   []string
-	importDryRun  bool
-	importJSON    bool
-	positional    []string
+	ov             config.Overrides
+	printMode      bool
+	noTUI          bool
+	noSurface      bool
+	surface        bool
+	openSetup      bool
+	selftest       bool
+	rpcMode        bool
+	acpMode        bool
+	evalMode       bool
+	evalSuite      string
+	evalWorkers    int
+	evalRuns       int
+	evalScripted   bool
+	evalJudge      bool
+	evalJSON       string
+	evalCase       string
+	evalCompare    [2]string
+	serveAGUI      string
+	aguiToken      string
+	debugLogPath   string
+	images         []string
+	modelsLimit    int
+	upgradeCheck   bool
+	skillsProject  bool
+	skillsForce    bool
+	mediaOut       string
+	mediaSize      string
+	mediaLanguage  string
+	pluginIndex    string
+	pluginKey      string
+	pluginTrust    bool
+	worktree       bool
+	worktreeName   string
+	worktreeBase   string
+	worktreeBranch string
+	sandboxEgress  string
+	importSource   string
+	importSince    string
+	importRoots    []string
+	importDryRun   bool
+	importJSON     bool
+	positional     []string
 }
 
 // parseFlags parses args into opts. done reports that run should return code
@@ -431,6 +444,10 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			i += 2
 		case "--no-tui":
 			opts.noTUI = true
+		case "--no-surface":
+			opts.noSurface = true
+		case "--surface":
+			opts.surface = true
 		case "-c", "--continue":
 			opts.ov.ResumeSession = "latest"
 		case "--resume":
@@ -510,6 +527,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.ToolProfile, i = profile, ni
+		case "--tool-search-mode":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			mode := config.NormalizeToolSearchMode(v)
+			if mode == "" {
+				fmt.Fprintf(os.Stderr, "无效的 --tool-search-mode: %s（支持 native / proxy）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.ToolSearchMode, i = mode, ni
 		case "--run-code":
 			opts.ov.RunCode = true
 		case "--goal-continue":
@@ -548,6 +577,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.MaxTurns, i = n, ni
+		case "--turn-time-budget":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --turn-time-budget: %s（需要 >= 0 的整数秒，0 表示关闭）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.TurnTimeBudgetSec, opts.ov.TurnTimeBudgetSet, i = n, true, ni
 		case "--thinking":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -709,5 +750,19 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 		opts.printMode = true
 		opts.ov.PrintMode = true
 	}
+	if opts.rpcMode || opts.acpMode || opts.evalMode || opts.serveAGUI != "" {
+		opts.ov.NonInteractive = true
+	}
 	return opts, 0, false
+}
+
+// surfaceEnabled reports whether a Tern TSP surface attempt is allowed.
+// Interactive runs use TSP by default; --no-surface disables it, and an
+// explicit --surface or FORGE_TERN_SURFACE=1 re-enables it even alongside
+// --no-surface.
+func surfaceEnabled(opts cliOptions) bool {
+	if opts.surface || strings.TrimSpace(os.Getenv("FORGE_TERN_SURFACE")) == "1" {
+		return true
+	}
+	return !opts.noSurface
 }

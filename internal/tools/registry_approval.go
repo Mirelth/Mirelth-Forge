@@ -200,7 +200,7 @@ func auditTarget(name string, args map[string]any) string {
 	switch name {
 	case "bash":
 		raw, _ = strArg(args, "command")
-	case "read_file", "write_file", "edit_file", "list_dir", "apply_patch", "diagnostics", "lsp_definition", "lsp_references", "lsp_hover", "lsp_symbols":
+	case "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "apply_patch", "diagnostics", "lsp_definition", "lsp_references", "lsp_hover", "lsp_symbols", "lsp_workspace_symbol", "lsp_rename", "lsp_code_action":
 		raw, _ = strArg(args, "path")
 	case "glob", "grep":
 		pat, _ := strArg(args, "pattern")
@@ -314,9 +314,16 @@ func BuildDiffPreview(cwd, toolName string, args map[string]any) (detail string,
 		target, _ := strArg(args, "path")
 		oldStr, _ := strArg(args, "old_str")
 		newStr, _ := strArg(args, "new_str")
+		startAnchor, _ := strArg(args, "start_anchor")
+		endAnchor, _ := strArg(args, "end_anchor")
 		if abs, err := security.ResolveWithin(cwd, target); err == nil {
 			if raw, err := os.ReadFile(abs); err == nil {
-				upd, _, errMsg := computeEditResult(string(raw), oldStr, newStr, boolArg(args, "replace_all"))
+				var upd, errMsg string
+				if strings.TrimSpace(startAnchor) != "" {
+					upd, _, errMsg = computeAnchorEditResult(string(raw), startAnchor, endAnchor, newStr)
+				} else {
+					upd, _, errMsg = computeEditResult(string(raw), oldStr, newStr, boolArg(args, "replace_all"))
+				}
 				if errMsg == "" {
 					if u := diff.Unified(target, string(raw), upd, 2); u != "" {
 						return target, diff.Colorize(u)
@@ -324,7 +331,30 @@ func BuildDiffPreview(cwd, toolName string, args map[string]any) (detail string,
 				}
 			}
 		}
+		if strings.TrimSpace(startAnchor) != "" {
+			return target, diff.Colorize(fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ %s..%s @@\n+%s", target, target, startAnchor, endAnchor, newStr))
+		}
 		return target, diff.Colorize(fmt.Sprintf("--- a/%s\n+++ b/%s\n-%s\n+%s", target, target, oldStr, newStr))
+	case "multi_edit":
+		target, _ := strArg(args, "path")
+		edits, parseErr := parseMultiEditItems(args["edits"])
+		if parseErr == "" {
+			if abs, err := security.ResolveWithin(cwd, target); err == nil {
+				if raw, err := os.ReadFile(abs); err == nil {
+					if upd, _, errMsg := computeMultiEditResult(string(raw), edits); errMsg == "" {
+						if u := diff.Unified(target, string(raw), upd, 2); u != "" {
+							return target, diff.Colorize(u)
+						}
+					}
+				}
+			}
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", target, target)
+		for _, item := range edits {
+			fmt.Fprintf(&sb, "-%s\n+%s\n", item.OldStr, item.NewStr)
+		}
+		return target, diff.Colorize(sb.String())
 	case "apply_patch":
 		patch, _ := strArg(args, "patch")
 		return "patch", diff.Colorize(patch)

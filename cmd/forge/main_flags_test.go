@@ -125,3 +125,49 @@ func TestRenderHelpTextBilingual(t *testing.T) {
 		t.Fatalf("expected Chinese help mentioning minimal, got:\n%s", zh)
 	}
 }
+
+func TestParseSurfaceFlag(t *testing.T) {
+	t.Setenv("FORGE_TERN_SURFACE", "")
+	opts, code, done := parseFlags([]string{"--surface"})
+	if done || code != 0 {
+		t.Fatalf("parseFlags(--surface) = done %v code %d, want accepted", done, code)
+	}
+	if !opts.surface {
+		t.Fatal("--surface not recorded in options")
+	}
+	// Unknown flags must still fail with a usage error.
+	if _, code, done := parseFlags([]string{"--nope"}); !done || code != 1 {
+		t.Fatalf("parseFlags(--nope) = done %v code %d, want usage error", done, code)
+	}
+}
+
+func TestSurfaceEnabled(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  string
+		want bool
+	}{
+		{"default interactive uses TSP", nil, "", true},
+		{"no-surface disables", []string{"--no-surface"}, "", false},
+		{"explicit surface with default", []string{"--surface"}, "", true},
+		{"surface wins over no-surface", []string{"--no-surface", "--surface"}, "", true},
+		{"env enables", nil, "1", true},
+		{"env wins over no-surface", []string{"--no-surface"}, "1", true},
+		{"env 0 falls back to default", nil, "0", true},
+		{"env 0 with no-surface", []string{"--no-surface"}, "0", false},
+		{"env padded 1", nil, " 1 ", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FORGE_TERN_SURFACE", tc.env)
+			opts, code, done := parseFlags(tc.args)
+			if done || code != 0 {
+				t.Fatalf("parseFlags(%v) = done %v code %d", tc.args, done, code)
+			}
+			if got := surfaceEnabled(opts); got != tc.want {
+				t.Fatalf("surfaceEnabled(args=%v env=%q) = %v, want %v", tc.args, tc.env, got, tc.want)
+			}
+		})
+	}
+}

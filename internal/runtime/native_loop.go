@@ -30,18 +30,69 @@ func nativeLoopEnabled() bool {
 }
 
 func (e *Engine) shouldUseNativeLoop() bool {
-	if e == nil || !nativeLoopEnabled() {
-		return false
+	syncSteerOwnership := func(enabled bool) bool {
+		if e != nil && e.Guard != nil {
+			e.Guard.SetLoopSteerOwned(enabled)
+		}
+		return enabled
 	}
-	if e.Cfg.Provider == "demo" || e.Cfg.Provider == "mock" {
-		return false
+	if e == nil || !nativeLoopEnabled() {
+		return syncSteerOwnership(false)
 	}
 	e.metaMu.RLock()
 	lp := e.loopProvider
 	built := e.builtAgent
 	cur := e.Agent
+	provider := e.Provider
+	configured := e.Cfg.Provider
 	e.metaMu.RUnlock()
-	return lp != nil && built != nil && built == cur
+	if configured == "demo" || configured == "mock" {
+		// The built-in offline demo/mock provider runs through the native loop
+		// via legacyProviderStreamer. Tests that inject a custom scripted provider
+		// under a demo config keep the Synth ReActAgent fallback (and its
+		// WithMemory session-history readback).
+		if !config.IsDemoProvider(provider) {
+			return syncSteerOwnership(false)
+		}
+	}
+	return syncSteerOwnership(lp != nil && built != nil && built == cur)
+}
+
+// anthropicDeferredToolsForRequest returns non-core, unrevealed tool names
+// when Anthropic native defer_loading is explicitly enabled via
+// FORGE_ANTHROPIC_DEFER_LOADING=1.
+func (e *Engine) anthropicDeferredToolsForRequest() map[string]bool {
+	if e == nil || !e.Cfg.DeferTools {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(e.Cfg.Provider), "anthropic") {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_ANTHROPIC_DEFER_LOADING"))) {
+	case "1", "true", "yes", "on":
+	default:
+		return nil
+	}
+	if e.Registry == nil {
+		return nil
+	}
+	revealed := map[string]bool{}
+	if e.Guard != nil {
+		for _, name := range e.Guard.RevealedTools() {
+			revealed[name] = true
+		}
+	}
+	out := map[string]bool{}
+	for _, name := range e.Registry.List() {
+		if tools.CoreToolName(name) || revealed[name] {
+			continue
+		}
+		out[name] = true
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // buildNativeLoopMessages builds the initial conversation slice matching
@@ -90,9 +141,13 @@ func (e *Engine) buildNativeLoopMessages(sysPrompt, currentUserContent string) [
 	return msgs
 }
 
-// runNativeLoopAttempt drives one coding attempt directly against loopProvider:
-//   - scopes advertised tool definitions per request via context (supporting mid-turn tool_search),
-//   - runs contiguous read-only tool calls from one model round concurrently (bounded, deterministic order),
+// runNativeLoopAttempt drives one coding attempt directly against loopProvider
+// through the single NativeToolStreamer contract:
+//   - one StreamTurn call per model round carries text, reasoning, tool calls,
+//     usage and cache telemetry (no Stream() + CallTools() fingerprint cache),
+//   - ReasoningDelta events are forwarded to the turn's thought stream,
+//   - runs contiguous read-only tool calls from one model round concurrently
+//     (bounded, deterministic order, live call/progress events),
 //   - keeps mutating, exec, interactive, and ApprovalAll calls strictly serial,
 //   - records tool observations directly into handoff without reflection.
 func (e *Engine) runNativeLoopAttempt(
@@ -103,6 +158,7 @@ func (e *Engine) runNativeLoopAttempt(
 	finalBuf *strings.Builder,
 	completeText *string,
 	toolCalls *int,
+	thoughts *thoughtStream,
 	onToken func(string),
 	onTool func(name, detail string),
 ) error {
@@ -114,10 +170,15 @@ func (e *Engine) runNativeLoopAttempt(
 	model := e.Cfg.Model
 	temp := e.Cfg.Temperature
 	maxTokens := e.Cfg.MaxTokens
+	thinking := e.Cfg.ThinkingEffort
 	e.metaMu.RUnlock()
 
 	if maxTurns <= 0 {
 		maxTurns = config.DefaultMaxTurns
+	}
+	streamer := config.AsNativeToolStreamer(provider)
+	if streamer == nil {
+		return fmt.Errorf("native loop: provider does not support streaming")
 	}
 	messages := e.buildNativeLoopMessages(sysPrompt, msg.Content)
 	sessionID := e.MemorySessionID()
@@ -126,85 +187,107 @@ func (e *Engine) runNativeLoopAttempt(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		toolDefs := e.currentToolDefinitions()
-		reqCtx := config.WithRequestTools(ctx, toolDefs)
-
-		compReq := &synth.CompletionRequest{
-			Model:       model,
-			Messages:    messages,
-			Temperature: &temp,
-			MaxTokens:   maxTokens,
+		if round > 0 {
+			if frame := e.takeSteeringFrame(); frame != "" {
+				messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+			}
 		}
-		streamCh, err := provider.Stream(reqCtx, compReq)
+		toolDefs := e.currentToolDefinitions()
+		streamCtx, streamCancel := e.beginSteerableStream(ctx)
+		streamCh, err := streamer.StreamTurn(config.WithToolCallDeltas(config.WithRequestTools(streamCtx, toolDefs), true), &config.TurnStreamRequest{
+			Model:           model,
+			Messages:        messages,
+			Tools:           toolDefs,
+			Temperature:     &temp,
+			MaxTokens:       maxTokens,
+			ThinkingEnabled: thinking != "" && thinking != config.ThinkingOff,
+			DeferredTools:   e.anthropicDeferredToolsForRequest(),
+		})
 		if err != nil {
+			streamCanceled := streamCtx.Err() != nil
+			e.endSteerableStream()
+			streamCancel()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if e.consumeSteerInterrupt() || streamCanceled {
+				messages = append(messages, synth.ChatMessage{
+					Role:    "assistant",
+					Content: interruptedAssistantContent(""),
+				})
+				finalBuf.Reset()
+				if frame := e.takeSteeringFrame(); frame != "" {
+					messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+				}
+				continue
+			}
 			return err
 		}
 		var roundContent strings.Builder
-		var streamUsage *synth.Usage
+		var roundUsage *synth.Usage
+		var calls []synth.FunctionCall
 		var roundErr error
-		for c := range streamCh {
-			if c.Error != "" {
-				roundErr = fmt.Errorf("%s", c.Error)
-				break
+		for ev := range streamCh {
+			if ev.ReasoningDelta != "" {
+				e.emitNativeReasoning(thoughts, ev.ReasoningDelta)
 			}
-			if c.Content != "" {
-				roundContent.WriteString(c.Content)
-				answerBuf.WriteString(c.Content)
-				finalBuf.WriteString(c.Content)
+			if ev.ToolCallDelta != nil {
+				e.emitToolEvent(ToolEvent{
+					Phase:      "delta",
+					ToolCallID: ev.ToolCallDelta.ID,
+					Name:       ev.ToolCallDelta.Name,
+					Detail:     ev.ToolCallDelta.ArgumentsDelta,
+				})
+			}
+			if ev.TextDelta != "" {
+				roundContent.WriteString(ev.TextDelta)
+				answerBuf.WriteString(ev.TextDelta)
+				finalBuf.WriteString(ev.TextDelta)
 				if onToken != nil {
-					onToken(c.Content)
+					onToken(ev.TextDelta)
 				}
 			}
-			if c.Usage != nil && (c.Usage.PromptTokens > 0 || c.Usage.CompletionTokens > 0 || c.Usage.TotalTokens > 0) {
-				u := *c.Usage
-				streamUsage = &u
+			if ev.Usage != nil && (ev.Usage.PromptTokens > 0 || ev.Usage.CompletionTokens > 0 || ev.Usage.TotalTokens > 0) {
+				u := *ev.Usage
+				roundUsage = &u
 			}
+			if ev.Done {
+				calls = ev.ToolCalls
+			}
+			if ev.Error != "" && roundErr == nil {
+				roundErr = fmt.Errorf("%s", ev.Error)
+			}
+		}
+		streamCanceled := streamCtx.Err() != nil
+		e.endSteerableStream()
+		streamCancel()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.consumeSteerInterrupt() || streamCanceled {
+			if e.Cost != nil && roundUsage != nil {
+				_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
+			}
+			messages = append(messages, synth.ChatMessage{
+				Role:    "assistant",
+				Content: interruptedAssistantContent(roundContent.String()),
+			})
+			finalBuf.Reset()
+			if frame := e.takeSteeringFrame(); frame != "" {
+				messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+			}
+			continue
 		}
 		if roundErr != nil {
 			return roundErr
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if e.Cost != nil && roundUsage != nil {
+			_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
 		}
 
-		var calls []synth.FunctionCall
-		var callUsage *synth.Usage
 		roundText := roundContent.String()
-		if len(toolDefs) > 0 {
-			resp, cerr := provider.CallTools(reqCtx, &synth.ToolCallRequest{
-				Model:    model,
-				Messages: messages,
-				Tools:    toolDefs,
-			})
-			if cerr != nil {
-				return cerr
-			}
-			if resp != nil {
-				calls = resp.ToolCalls
-				if roundContent.Len() == 0 && resp.Content != "" {
-					roundText = resp.Content
-					answerBuf.WriteString(resp.Content)
-					finalBuf.WriteString(resp.Content)
-					if onToken != nil {
-						onToken(resp.Content)
-					}
-				}
-				if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 {
-					u := resp.Usage
-					callUsage = &u
-				}
-			}
-		}
-
-		if e.Cost != nil {
-			if streamUsage != nil {
-				_ = e.Cost.Record(model, sessionID, "forge", *streamUsage)
-			} else if callUsage != nil {
-				_ = e.Cost.Record(model, sessionID, "forge", *callUsage)
-			}
-		}
-
 		if len(calls) == 0 {
+			e.checkpointProgressFromTurnHandoff(handoff)
 			*completeText = strings.TrimSpace(roundText)
 			return nil
 		}
@@ -236,13 +319,19 @@ func (e *Engine) runNativeLoopAttempt(
 				IsToolError: res.IsError,
 			})
 		}
+		// Drain only after the whole tool batch finishes so concurrent read-only
+		// tools never race to consume the same steering instruction, and deliver
+		// it as an independent user frame after every tool result.
+		if frame := e.takeSteeringFrame(); frame != "" {
+			messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+		}
 	}
 	return fmt.Errorf("max turns exceeded (%d)", maxTurns)
 }
 
 func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall, onTool func(name, detail string)) []*synth.ToolResult {
 	results := make([]*synth.ToolResult, len(calls))
-	execOne := func(tc synth.FunctionCall) *synth.ToolResult {
+	execOneWithCtx := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
 		if reg == nil {
 			return synth.NewToolErrorResult("unknown tool: " + tc.Name)
 		}
@@ -254,7 +343,7 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 		if len(strings.TrimSpace(tc.Arguments)) == 0 {
 			raw = json.RawMessage(`{}`)
 		}
-		res, err := tool.Execute(ctx, raw)
+		res, err := tool.Execute(execCtx, raw)
 		if err != nil {
 			return synth.NewToolErrorResult(err.Error())
 		}
@@ -262,6 +351,9 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 			return synth.NewToolResult("")
 		}
 		return res
+	}
+	execOne := func(tc synth.FunctionCall) *synth.ToolResult {
+		return execOneWithCtx(ctx, tc)
 	}
 
 	isParallel := func(tc synth.FunctionCall) bool {
@@ -281,16 +373,25 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 
 	for i := 0; i < len(calls); {
 		if !isParallel(calls[i]) {
-			if onTool != nil {
-				onTool("call", calls[i].Name)
+			e.emitNativeCallStart(calls[i], onTool)
+			if strings.EqualFold(calls[i].Name, "bash") {
+				toolCtx, cancel := e.beginCancellableTool(ctx)
+				res := execOneWithCtx(toolCtx, calls[i])
+				interrupted := e.consumeToolSteerInterrupt()
+				e.endCancellableTool()
+				cancel()
+				if interrupted {
+					prefix := steeringInterruptedLabel + "\n"
+					if !strings.HasPrefix(res.Content, steeringInterruptedLabel) {
+						res.Content = prefix + res.Content
+					}
+					res.IsError = true
+				}
+				results[i] = res
+			} else {
+				results[i] = execOne(calls[i])
 			}
-			if d := extractToolDetail(calls[i]); d != "" {
-				e.emitToolDetail(calls[i].Name, d)
-			}
-			results[i] = execOne(calls[i])
-			if onTool != nil {
-				onTool("result", results[i].Content)
-			}
+			e.emitNativeToolResult(calls[i], results[i], onTool)
 			i++
 			continue
 		}
@@ -299,21 +400,20 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 			j++
 		}
 		if j-i == 1 {
-			if onTool != nil {
-				onTool("call", calls[i].Name)
-			}
-			if d := extractToolDetail(calls[i]); d != "" {
-				e.emitToolDetail(calls[i].Name, d)
-			}
+			e.emitNativeCallStart(calls[i], onTool)
 			results[i] = execOne(calls[i])
-			if onTool != nil {
-				onTool("result", results[i].Content)
-			}
+			e.emitNativeToolResult(calls[i], results[i], onTool)
 			i = j
 			continue
 		}
+		// Emit every call event before any goroutine starts so the UI shows
+		// the whole parallel batch immediately instead of after wg.Wait().
+		for idx := i; idx < j; idx++ {
+			e.emitNativeCallStart(calls[idx], onTool)
+		}
 		sem := make(chan struct{}, maxNativeParallelTools)
 		var wg sync.WaitGroup
+		var progressMu sync.Mutex
 		for idx := i; idx < j; idx++ {
 			idx := idx
 			wg.Add(1)
@@ -322,25 +422,130 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				results[idx] = execOne(calls[idx])
+				e.emitNativeProgress(calls[idx], results[idx], onTool, &progressMu)
 			}()
 		}
 		wg.Wait()
-		if onTool != nil {
-			for idx := i; idx < j; idx++ {
-				onTool("call", calls[idx].Name)
-				if d := extractToolDetail(calls[idx]); d != "" {
-					e.emitToolDetail(calls[idx].Name, d)
-				}
-				onTool("result", results[idx].Content)
-			}
+		for idx := i; idx < j; idx++ {
+			e.emitNativeToolResult(calls[idx], results[idx], onTool)
 		}
 		i = j
 	}
 	return results
 }
 
+// emitNativeCallStart publishes the "call" phase for one tool invocation:
+// concise onTool callback, human-readable detail, then structured call event.
+func (e *Engine) emitNativeCallStart(tc synth.FunctionCall, onTool func(name, detail string)) {
+	if onTool != nil {
+		onTool("call", tc.Name)
+	}
+	d := extractToolDetail(tc)
+	if d != "" {
+		e.emitToolDetail(tc.Name, d)
+	}
+	e.emitNativeCallEvent(tc, d)
+}
+
+// emitNativeToolResult publishes the "result" phase for one finished tool call.
+func (e *Engine) emitNativeToolResult(tc synth.FunctionCall, res *synth.ToolResult, onTool func(name, detail string)) {
+	if res == nil {
+		res = synth.NewToolResult("")
+	}
+	if onTool != nil {
+		onTool("result", res.Content)
+	}
+	e.emitNativeResultEvent(tc, res)
+}
+
+// emitNativeProgress notifies the UI as soon as one goroutine in a concurrent
+// read-only batch finishes, serialized by mu so callbacks stay thread-safe.
+func (e *Engine) emitNativeProgress(tc synth.FunctionCall, res *synth.ToolResult, onTool func(name, detail string), mu *sync.Mutex) {
+	if res == nil {
+		res = synth.NewToolResult("")
+	}
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if onTool != nil {
+		onTool("progress", tc.Name)
+	}
+	e.emitToolEvent(ToolEvent{
+		Phase:      "progress",
+		ToolCallID: tc.ID,
+		Name:       tc.Name,
+		RawOutput:  res.Content,
+		IsError:    res.IsError,
+	})
+}
+
+// emitNativeReasoning forwards a first-class ReasoningDelta event to the turn's
+// thought stream and mirrors it into the provider reasoning buffer for callers
+// that still read ProviderReasoning(). Main-path native turns never install the
+// engine-wide swapThoughtHandler hook.
+func (e *Engine) emitNativeReasoning(thoughts *thoughtStream, delta string) {
+	if delta == "" {
+		return
+	}
+	if e != nil {
+		e.thoughtMu.Lock()
+		e.providerReasoning.WriteString(delta)
+		e.thoughtMu.Unlock()
+	}
+	if thoughts != nil && thoughts.onThought != nil {
+		thoughts.emit(delta)
+		return
+	}
+	if thoughts != nil {
+		thoughts.record(delta)
+	}
+	if e == nil {
+		return
+	}
+	e.thoughtMu.Lock()
+	handler := e.thoughtHandler
+	e.thoughtMu.Unlock()
+	if handler != nil {
+		handler(delta)
+	}
+}
+
+// emitNativeCallEvent emits the structured tool-call event for a native-loop
+// call (parsed raw arguments, concise detail).
+func (e *Engine) emitNativeCallEvent(tc synth.FunctionCall, detail string) {
+	e.emitToolEvent(ToolEvent{
+		Phase:      "call",
+		ToolCallID: tc.ID,
+		Name:       tc.Name,
+		RawInput:   parseToolArgs(tc.Arguments),
+		Detail:     detail,
+	})
+}
+
+// emitNativeResultEvent emits the structured tool-result event for a
+// native-loop call (raw result text, error flag).
+func (e *Engine) emitNativeResultEvent(tc synth.FunctionCall, res *synth.ToolResult) {
+	if res == nil {
+		return
+	}
+	e.emitToolEvent(ToolEvent{
+		Phase:      "result",
+		ToolCallID: tc.ID,
+		Name:       tc.Name,
+		RawOutput:  res.Content,
+		IsError:    res.IsError,
+	})
+}
+
 func extractToolDetail(tc synth.FunctionCall) string {
-	raw := strings.TrimSpace(tc.Arguments)
+	return toolDetailFromArgs(tc.Name, tc.Arguments)
+}
+
+// toolDetailFromArgs builds a concise one-line summary of a tool call
+// (bash command or file path) from its raw JSON arguments.
+func toolDetailFromArgs(name, arguments string) string {
+	raw := strings.TrimSpace(arguments)
 	if raw == "" {
 		return ""
 	}
@@ -367,7 +572,7 @@ func extractToolDetail(tc synth.FunctionCall) string {
 		}
 		return string(rs[:maxLen-1]) + "…"
 	}
-	switch strings.ToLower(strings.TrimSpace(tc.Name)) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "bash", "shell", "run_command":
 		cmd := getStr("command", "cmd")
 		if cmd == "" {
@@ -388,4 +593,17 @@ func extractToolDetail(tc synth.FunctionCall) string {
 	default:
 		return ""
 	}
+}
+
+// parseToolArgs decodes a tool call's raw JSON arguments into a map.
+func parseToolArgs(raw string) map[string]any {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+		return nil
+	}
+	return args
 }
