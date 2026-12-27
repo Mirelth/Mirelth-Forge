@@ -1177,11 +1177,25 @@ func TestACPOnShellOutputIncludesToolCallID(t *testing.T) {
 		b, _ := json.Marshal(v)
 		_, _ = inW.Write(append(b, '\n'))
 	}
-	// Idle shell output must not emit a tool_call_update without toolCallId.
-	time.Sleep(30 * time.Millisecond)
-	eng.Guard.OnShellOutput("orphan line")
+	// Wait for ServeACPStream to finish installing hooks before invoking
+	// OnShellOutput so the test has a deterministic happens-before barrier.
 	write(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case m := <-frames:
+			if rid, _ := m["id"].(float64); rid == 1 {
+				goto ready
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for initial initialize")
+		}
+	}
+ready:
+	// Idle shell output must not emit a tool_call_update without toolCallId.
+	eng.Guard.OnShellOutput("orphan line")
+	write(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": map[string]any{}})
+	deadline = time.After(5 * time.Second)
 	for {
 		select {
 		case m := <-frames:
@@ -1192,11 +1206,11 @@ func TestACPOnShellOutputIncludesToolCallID(t *testing.T) {
 				}
 				continue
 			}
-			if rid, _ := m["id"].(float64); rid == 1 {
+			if rid, _ := m["id"].(float64); rid == 2 {
 				goto done
 			}
 		case <-deadline:
-			t.Fatal("timeout waiting for initialize")
+			t.Fatal("timeout waiting for second initialize")
 		}
 	}
 done:
