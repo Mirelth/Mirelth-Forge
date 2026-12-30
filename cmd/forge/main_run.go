@@ -28,7 +28,7 @@ func markHeadlessMode(opts cliOptions) {
 // regardless of stdin: print/run one-shots, eval, MCP stdio, and RPC/ACP/AGUI
 // servers.
 func cliHeadlessMode(opts cliOptions) bool {
-	if opts.printMode || opts.rpcMode || opts.acpMode || opts.serveAGUI != "" || opts.evalMode {
+	if opts.printMode || opts.rpcMode || opts.acpMode || opts.serveAGUI != "" || opts.evalMode || opts.bestOfN > 1 {
 		return true
 	}
 	if len(opts.positional) > 0 {
@@ -54,14 +54,17 @@ func runPrompt(ctx context.Context, cfg config.Config, opts cliOptions) int {
 	stat, _ := os.Stdin.Stat()
 	isTTY := stat != nil && (stat.Mode()&os.ModeCharDevice) != 0
 
-	if printMode || !isTTY {
-		if prompt == "" && !isTTY {
+	if printMode || !isTTY || opts.bestOfN > 1 {
+		if prompt == "" && (!isTTY || opts.bestOfN > 1) {
 			raw, _ := io.ReadAll(os.Stdin)
 			prompt = strings.TrimSpace(string(raw))
 		}
 		if prompt == "" {
 			fmt.Fprintln(os.Stderr, "非交互模式需要问题文本。用法见 forge --help")
 			return 1
+		}
+		if opts.bestOfN > 1 {
+			return runtime.RunBestOfN(ctx, cfg, prompt, opts.images, opts.bestOfN)
 		}
 		return runtime.RunOnce(ctx, cfg, prompt, opts.images)
 	}

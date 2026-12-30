@@ -52,6 +52,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --turn-time-budget <秒>  单回合墙钟时间预算秒数（默认 0 关闭；75%/90% 时注入 <time-budget-reminder>；亦可 FORGE_TURN_TIME_BUDGET_SEC）
   --max-cost-usd <美元>    单进程美元预算硬熔断（默认 0 关闭；亦可 FORGE_MAX_COST_USD / config.json maxCostUSD）
+  --best-of-n <N>          headless 多候选隔离 worktree 并行（2..8；确定性测试筛选 + 最小变更重排后合入，默认 1 关闭）
 
 子命令：
   forge replay-diff <runA> <runB> [--json]  离线对比两条轨迹的首个工具调用分叉与成本变化（无副作用）
@@ -162,6 +163,7 @@ Flags:
   --max-turns <N>          Max LLM turns per prompt (default 128, 1..500; or FORGE_MAX_TURNS)
   --turn-time-budget <sec> Wall-clock turn budget in seconds (default 0 = off; injects <time-budget-reminder> at 75%/90%; or FORGE_TURN_TIME_BUDGET_SEC)
   --max-cost-usd <USD>     Hard USD budget fuse per process (default 0 = off; or FORGE_MAX_COST_USD / config.json maxCostUSD)
+  --best-of-n <N>          Headless best-of-N over isolated worktrees (2..8; verify filter + minimal-change rerank, default 1 = off)
   --defer-tools            Advertise core tools only and discover optional ones via tool_search (on by default; or FORGE_DEFER_TOOLS=1)
   --no-defer-tools         Disable deferred loading and advertise all tool schemas upfront (or FORGE_DEFER_TOOLS=0)
   --tool-profile <name>    full (default) | coding | headless | desktop | minimal; minimal keeps 6 core primitives, headless hides non-coding tools with deferred loading (-p/run default headless; or FORGE_TOOL_PROFILE)
@@ -260,6 +262,7 @@ type cliOptions struct {
 	evalCompare       [2]string
 	serveAGUI         string
 	aguiToken         string
+	bestOfN           int
 	debugLogPath      string
 	images            []string
 	modelsLimit       int
@@ -291,6 +294,7 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 	opts.evalWorkers = 4
 	opts.evalRuns = 1
 	opts.modelsLimit = 50
+	opts.bestOfN = 1
 
 	take := func(i int, flag string) (string, int, error) {
 		if idx := strings.IndexByte(flag, '='); idx >= 0 {
@@ -624,6 +628,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.TurnTimeBudgetSec, opts.ov.TurnTimeBudgetSet, i = n, true, ni
+		case "--best-of-n":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, perr := strconv.Atoi(strings.TrimSpace(v))
+			if perr != nil || n < 1 || n > 8 {
+				fmt.Fprintf(os.Stderr, "无效的 --best-of-n: %s（支持 1..8）\n", v)
+				return opts, 1, true
+			}
+			opts.bestOfN, i = n, ni
 		case "--max-cost-usd":
 			v, ni, err := take(i, arg)
 			if err != nil {
