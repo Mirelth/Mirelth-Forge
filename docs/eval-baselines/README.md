@@ -26,6 +26,7 @@
 | [terminal-bench-2.0-v1.0.0.json](terminal-bench-2.0-v1.0.0.json) | 实测数据 | 上述基线的结构化逐题数据 |
 | [terminal-bench-2.0-v1.0.0.png](terminal-bench-2.0-v1.0.0.png) / [.svg](terminal-bench-2.0-v1.0.0.svg) | 图表 | 报告配图；原始长图位于 `promo-images/` |
 | [terminal-bench-2.0-v1.0.0-roadmap.md](terminal-bench-2.0-v1.0.0-roadmap.md) | 路线图 + 状态 | 基于 27 道非 PASS 题的优化路线；第六节记录截至 `a9753cb` 的 P0/P1/P2 状态，6.4 记录 v1.1 演进与仍未执行的 live 项 |
+| [terminal-bench-2.0-v1.3.0.md](terminal-bench-2.0-v1.3.0.md) / [.json](terminal-bench-2.0-v1.3.0.json) | 模板（待实测，M1-1） | L2-89 官方合规基线模板（Pass@1 ≥ 75%、AgentTimeoutError < 5%、费用 ≤ $10 且降 ≥ 50%、100% 真 ATIF）；由 `scripts/eval_l2_release.py --dry-run --emit-template` 生成，**不含分数**；真实 `--model … --tag v1.3.0` 运行会覆盖为 `status: measured` |
 | `promo-images/` | 图表 | v1.0.0 报告配图（overview、summary、逐题、长图） |
 
 ## Harbor 横向对比与上游 PR

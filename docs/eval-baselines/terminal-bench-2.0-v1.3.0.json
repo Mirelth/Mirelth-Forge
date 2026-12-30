@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "status": "template",
+  "dataset": "terminal-bench@2.0",
+  "forge_version": "v1.3.0",
+  "forge_commit": "",
+  "model": "openai/MODEL",
+  "measured_at": "2026-12-30",
+  "agent": "eval.harbor.forge_agent:ForgeAgent",
+  "agent_kwargs": {
+    "max_turns": 128,
+    "thinking": "medium",
+    "tool_profile": "headless",
+    "verify": null,
+    "sandbox": false,
+    "run_code": false,
+    "defer_tools": false
+  },
+  "command": [
+    "harbor",
+    "run",
+    "--dataset",
+    "terminal-bench@2.0",
+    "--agent",
+    "eval.harbor.forge_agent:ForgeAgent",
+    "--model",
+    "openai/MODEL",
+    "--jobs-dir",
+    "jobs",
+    "--n-concurrent",
+    "4",
+    "--n-samples",
+    "1",
+    "--job-name",
+    "release-v1.3.0",
+    "--timeout-multiplier",
+    "1",
+    "--agent-timeout-multiplier",
+    "1",
+    "--ak",
+    "max_turns=128",
+    "--ak",
+    "thinking=medium",
+    "--ak",
+    "sandbox=false",
+    "--ak",
+    "sandbox_network=true",
+    "--ak",
+    "tool_profile=headless"
+  ],
+  "summary": {
+    "tasks": 0,
+    "passed": 0,
+    "failed": 0,
+    "scored": 0,
+    "overall_pass_rate": 0.0,
+    "scored_pass_rate": 0.0,
+    "agent_timeout_errors": 0,
+    "agent_timeout_rate": 0.0,
+    "verifier_timeout_errors": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_tokens": 0,
+    "cost_usd": 0,
+    "mean_cost_per_task_usd": 0.0,
+    "median_cost_per_task_usd": 0.0,
+    "atif_total": 0,
+    "atif_valid": 0,
+    "atif_valid_rate": 0.0,
+    "atif_tool_calls": 0,
+    "incomplete_trials": 0,
+    "categories": {}
+  },
+  "compliance": {
+    "compliant": false,
+    "pending": true,
+    "checks": [
+      {
+        "id": "pass_at_1",
+        "label": "Pass@1 ≥ 75.0%",
+        "passed": false,
+        "actual": null,
+        "threshold": 75.0,
+        "detail": "待真实 L2-89 运行",
+        "pending": true
+      },
+      {
+        "id": "agent_timeout_rate",
+        "label": "AgentTimeoutError < 5.0%",
+        "passed": false,
+        "actual": null,
+        "threshold": 5.0,
+        "detail": "待真实 L2-89 运行",
+        "pending": true
+      },
+      {
+        "id": "cost_budget",
+        "label": "总费用 ≤ $10 且较 v1.0.0 降 ≥ 50%",
+        "passed": false,
+        "actual": null,
+        "threshold": 10.0,
+        "detail": "待真实 L2-89 运行",
+        "pending": true
+      },
+      {
+        "id": "true_atif",
+        "label": "100% 完整 trial 为真 ATIF 轨迹",
+        "passed": false,
+        "actual": null,
+        "threshold": 100.0,
+        "detail": "待真实 L2-89 运行",
+        "pending": true
+      },
+      {
+        "id": "full_tasks",
+        "label": "覆盖全量 89 题",
+        "passed": false,
+        "actual": null,
+        "threshold": 89,
+        "detail": "待真实 L2-89 运行",
+        "pending": true
+      }
+    ],
+    "reference": {
+      "v100_pass_at_1": 69.7,
+      "v100_total_cost_usd": 21.58
+    }
+  },
+  "tasks": []
+}
