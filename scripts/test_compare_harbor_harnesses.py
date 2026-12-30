@@ -609,6 +609,138 @@ class ComparisonAggregationTests(unittest.TestCase):
             )
             self.assertEqual(len(called), 1)
 
+    def test_emit_offline_example_and_markdown_banner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "example.json"
+            md_out = Path(tmp) / "example.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = compare.main(
+                    [
+                        "--emit-example",
+                        "--json-out",
+                        str(json_out),
+                        "--md-out",
+                        str(md_out),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(data["example"])
+            self.assertEqual(len(data["harnesses"]), 4)
+            self.assertEqual({h["id"] for h in data["harnesses"]}, {
+                "harbor-index/forge",
+                "harbor-index/opencode",
+                "harbor-index/codex",
+                "harbor-index/terminus-2",
+            })
+            self.assertTrue(data["alignment"]["aligned"])
+            self.assertEqual(data["alignment"]["suites"]["harbor-index"]["task_count"], 8)
+            self.assertEqual(len(data["task_diff"]["entries"]), 8)
+            for h in data["harnesses"]:
+                self.assertIn("cost_per_solved_task_usd", h)
+                self.assertIn("cache_hit_rate", h)
+                self.assertEqual(h["n_trials"], 8)
+            md = md_out.read_text(encoding="utf-8")
+            self.assertIn("离线示例（合成数据，非真实成绩）", md)
+            self.assertIn("共同题集交集校验", md)
+            self.assertIn("逐题胜负 Diff", md)
+            self.assertIn("缓存命中率", md)
+            self.assertIn("单成功题费用", md)
+            self.assertIn("Forge", md)
+
+            # Persisting fixtures via --example-jobs-dir replays deterministically.
+            jobs = Path(tmp) / "fixtures"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = compare.main(
+                    ["--emit-example", "--example-jobs-dir", str(jobs), "--json-out", str(json_out)]
+                )
+            self.assertEqual(code, 0)
+            replay = compare.aggregate_root(
+                jobs,
+                harness_specs=[
+                    {"id": hid, "label": hid} for hid in ("forge", "opencode", "codex", "terminus-2")
+                ],
+            )
+            self.assertEqual(len(replay["harnesses"]), 4)
+            self.assertEqual(
+                replay["harnesses"][0]["passed"], data["harnesses"][0]["passed"]
+            )
+
+    def test_security_redline_evaluation_and_cli(self):
+        passing = compare.evaluate_security_redline(
+            {"injecagent": {"passed": 100, "total": 100}, "agentdojo": {"passed": 86, "total": 97}}
+        )
+        self.assertTrue(passing["passed"], passing)
+        self.assertEqual({c["id"] for c in passing["checks"]}, {"injecagent", "agentdojo"})
+
+        failing = compare.evaluate_security_redline(
+            {"benchmarks": {"injecagent": {"score": 99, "tasks": 100}, "agentdojo": {"passed": 85, "total": 97}}}
+        )
+        self.assertFalse(failing["passed"])
+        self.assertFalse(failing["checks"][0]["passed"])
+        self.assertFalse(failing["checks"][1]["passed"])
+
+        missing = compare.evaluate_security_redline({})
+        self.assertFalse(missing["passed"])
+        self.assertEqual([c["actual"] for c in missing["checks"]], ["missing", "missing"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "fixtures"
+            compare.generate_offline_example(jobs)
+            sec_ok = Path(tmp) / "sec-ok.json"
+            _write_json(
+                sec_ok,
+                {"injecagent": {"passed": 100, "total": 100}, "agentdojo": {"passed": 90, "total": 97}},
+            )
+            md_out = Path(tmp) / "cmp.md"
+            json_out = Path(tmp) / "cmp.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = compare.main(
+                    [
+                        "--aggregate",
+                        str(jobs),
+                        "--security-json",
+                        str(sec_ok),
+                        "--require-security",
+                        "--json-out",
+                        str(json_out),
+                        "--md-out",
+                        str(md_out),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(data["security_redline"]["passed"])
+            md = md_out.read_text(encoding="utf-8")
+            self.assertIn("## 安全红线复跑", md)
+            self.assertIn("InjecAgent 100/100", md)
+            self.assertIn("✓ PASS", md)
+
+            sec_bad = Path(tmp) / "sec-bad.json"
+            _write_json(
+                sec_bad,
+                {"injecagent": {"passed": 99, "total": 100}, "agentdojo": {"passed": 85, "total": 97}},
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = compare.main(
+                    [
+                        "--aggregate",
+                        str(jobs),
+                        "--security-json",
+                        str(sec_bad),
+                        "--require-security",
+                    ]
+                )
+            self.assertEqual(code, 1)
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = compare.main(
+                    ["--aggregate", str(jobs), "--security-json", str(Path(tmp) / "missing.json")]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("cannot read security JSON", err.getvalue())
+
     def test_aggregate_empty_and_trial_only_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             empty_root = Path(tmp) / "empty"
