@@ -311,7 +311,11 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 	}
 
 	mmProvider, _ := config.BuildMultimodalProvider(cfg)
-	costTracker := synth.NewCostTracker(config.SynthPricingMap(), nil)
+	var budget *synth.BudgetConfig
+	if cfg.MaxCostUSD > 0 {
+		budget = &synth.BudgetConfig{MaxTotalCostUSD: cfg.MaxCostUSD}
+	}
+	costTracker := synth.NewCostTracker(config.SynthPricingMap(), budget)
 
 	eng := &Engine{
 		Cfg:        cfg,

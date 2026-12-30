@@ -51,6 +51,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --context-length <长度>  上下文窗口长度（如 32k / 64k / 128k / 200k / 1M）
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --turn-time-budget <秒>  单回合墙钟时间预算秒数（默认 0 关闭；75%/90% 时注入 <time-budget-reminder>；亦可 FORGE_TURN_TIME_BUDGET_SEC）
+  --max-cost-usd <美元>    单进程美元预算硬熔断（默认 0 关闭；亦可 FORGE_MAX_COST_USD / config.json maxCostUSD）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
   --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
   --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
@@ -154,6 +155,7 @@ Flags:
   --context-length <len>   Context window length (e.g. 32k / 64k / 128k / 200k / 1M)
   --max-turns <N>          Max LLM turns per prompt (default 128, 1..500; or FORGE_MAX_TURNS)
   --turn-time-budget <sec> Wall-clock turn budget in seconds (default 0 = off; injects <time-budget-reminder> at 75%/90%; or FORGE_TURN_TIME_BUDGET_SEC)
+  --max-cost-usd <USD>     Hard USD budget fuse per process (default 0 = off; or FORGE_MAX_COST_USD / config.json maxCostUSD)
   --defer-tools            Advertise core tools only and discover optional ones via tool_search (on by default; or FORGE_DEFER_TOOLS=1)
   --no-defer-tools         Disable deferred loading and advertise all tool schemas upfront (or FORGE_DEFER_TOOLS=0)
   --tool-profile <name>    full (default) | coding | headless | desktop | minimal; minimal keeps 6 core primitives, headless hides non-coding tools with deferred loading (-p/run default headless; or FORGE_TOOL_PROFILE)
@@ -589,6 +591,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.TurnTimeBudgetSec, opts.ov.TurnTimeBudgetSet, i = n, true, ni
+		case "--max-cost-usd":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			budget, perr := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if perr != nil || budget < 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --max-cost-usd: %s（需要 >= 0 的美元金额，0 表示关闭）\n", v)
+				return opts, 1, true
+			}
+			opts.ov.MaxCostUSD, i = budget, ni
 		case "--thinking":
 			v, ni, err := take(i, arg)
 			if err != nil {

@@ -463,16 +463,19 @@ type Config struct {
 	MaxTurns       int               `json:"maxTurns"`
 	// TurnTimeBudgetSec bounds the wall-clock time of a turn in seconds and
 	// drives the 75%/90% <time-budget-reminder> watermarks. 0 disables it.
-	TurnTimeBudgetSec int          `json:"turnTimeBudgetSec,omitempty"`
-	MaxTokens         int          `json:"maxTokens,omitempty"`
-	Temperature       float64      `json:"temperature"`
-	Mode              Mode         `json:"mode"`
-	Approval          ApprovalMode `json:"approval"`
-	Cwd               string       `json:"-"`
-	DataDir           string       `json:"-"`
-	Sandbox           bool         `json:"sandbox"`
-	SandboxNetwork    bool         `json:"sandboxNetwork"`
-	ComputerUse       bool         `json:"computerUse"`
+	TurnTimeBudgetSec int `json:"turnTimeBudgetSec,omitempty"`
+	MaxTokens         int `json:"maxTokens,omitempty"`
+	// MaxCostUSD hard-caps cumulative model spend for a process; 0 disables the
+	// budget fuse. The runtime checks it before every native-loop round.
+	MaxCostUSD     float64      `json:"maxCostUSD,omitempty"`
+	Temperature    float64      `json:"temperature"`
+	Mode           Mode         `json:"mode"`
+	Approval       ApprovalMode `json:"approval"`
+	Cwd            string       `json:"-"`
+	DataDir        string       `json:"-"`
+	Sandbox        bool         `json:"sandbox"`
+	SandboxNetwork bool         `json:"sandboxNetwork"`
+	ComputerUse    bool         `json:"computerUse"`
 	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
 	BrowserUse bool `json:"browserUse"`
 	// BrowserAllowLoopback explicitly authorizes browser navigation to loopback
@@ -580,6 +583,7 @@ type Overrides struct {
 	ThinkingEffort       ThinkingEffort
 	MaxTurns             int
 	MaxTokens            int
+	MaxCostUSD           float64
 	Mode                 Mode
 	Approval             ApprovalMode
 	Cwd                  string
@@ -627,6 +631,7 @@ type fileConfig struct {
 	ThinkingEffort          ThinkingEffort  `json:"thinkingEffort,omitempty"`
 	MaxTurns                int             `json:"maxTurns"`
 	MaxTokens               int             `json:"maxTokens"`
+	MaxCostUSD              float64         `json:"maxCostUSD,omitempty"`
 	Temperature             *float64        `json:"temperature"`
 	Mode                    Mode            `json:"mode"`
 	Approval                ApprovalMode    `json:"approval"`
@@ -1267,6 +1272,18 @@ func Load(ov Overrides) Config {
 		turnTimeBudgetSec = NormalizeTurnTimeBudgetSec(ov.TurnTimeBudgetSec)
 	}
 	setActiveTurnTimeBudgetSec(turnTimeBudgetSec)
+	maxCostUSD := fc.MaxCostUSD
+	if v := strings.TrimSpace(os.Getenv("FORGE_MAX_COST_USD")); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
+			maxCostUSD = n
+		}
+	}
+	if ov.MaxCostUSD > 0 {
+		maxCostUSD = ov.MaxCostUSD
+	}
+	if maxCostUSD < 0 {
+		maxCostUSD = 0
+	}
 	workspaceProgressMirror := fc.WorkspaceProgressMirror
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PROGRESS_MIRROR"))) {
 	case "1", "on", "true", "yes":
@@ -1380,6 +1397,7 @@ func Load(ov Overrides) Config {
 		Compaction:              compaction,
 		ThinkingEffort:          thinking,
 		MaxTurns:                maxTurns,
+		MaxCostUSD:              maxCostUSD,
 		MaxTokens:               maxTokens,
 		Temperature:             temp,
 		Mode:                    mode,
@@ -1537,6 +1555,7 @@ func SaveNonSensitive(cfg Config) error {
 		Compaction:              &compactionFile{TriggerRatio: &triggerRatio, ReservedTokens: compaction.ReservedTokens, KeepRecentTokens: compaction.KeepRecentTokens, Model: compaction.Model},
 		ThinkingEffort:          cfg.ThinkingEffort,
 		MaxTurns:                cfg.MaxTurns,
+		MaxCostUSD:              cfg.MaxCostUSD,
 		MaxTokens:               cfg.MaxTokens,
 		Temperature:             &cfg.Temperature,
 		Mode:                    cfg.Mode,

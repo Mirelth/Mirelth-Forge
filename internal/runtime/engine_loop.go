@@ -482,6 +482,10 @@ func (e *Engine) RunTurn(
 		streamErr = nil
 		handoff.resetAttempt()
 
+		if e.Cost != nil && e.Cost.CheckBudget() {
+			streamErr = e.budgetExceededError(0, totalToolCalls)
+			break
+		}
 		if e.shouldUseNativeLoop() {
 			streamErr = e.runNativeLoopAttempt(ctx, msg, handoff, &answerBuf, &finalBuf, &completeText, &toolCalls, thoughts, onToken, onTool)
 		} else {

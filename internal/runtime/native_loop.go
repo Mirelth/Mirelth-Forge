@@ -187,6 +187,9 @@ func (e *Engine) runNativeLoopAttempt(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if e.Cost != nil && e.Cost.CheckBudget() {
+			return e.budgetExceededError(round, *toolCalls)
+		}
 		if round > 0 {
 			if frame := e.takeSteeringFrame(); frame != "" {
 				messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
@@ -267,6 +270,9 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.consumeSteerInterrupt() || streamCanceled {
 			if e.Cost != nil && roundUsage != nil {
 				_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
+				if e.Cost.CheckBudget() {
+					return e.budgetExceededError(round+1, *toolCalls)
+				}
 			}
 			messages = append(messages, synth.ChatMessage{
 				Role:    "assistant",
@@ -283,6 +289,9 @@ func (e *Engine) runNativeLoopAttempt(
 		}
 		if e.Cost != nil && roundUsage != nil {
 			_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
+			if e.Cost.CheckBudget() {
+				return e.budgetExceededError(round+1, *toolCalls)
+			}
 		}
 
 		roundText := roundContent.String()
@@ -606,4 +615,25 @@ func parseToolArgs(raw string) map[string]any {
 		return nil
 	}
 	return args
+}
+
+// budgetExceededError renders the graceful-stop bill summary surfaced when the
+// configured --max-cost-usd fuse trips.
+func (e *Engine) budgetExceededError(rounds, toolCalls int) error {
+	limit := 0.0
+	if e != nil {
+		limit = e.Cfg.MaxCostUSD
+	}
+	spent := 0.0
+	calls := 0
+	tokens := int64(0)
+	if e != nil && e.Cost != nil {
+		if sum := e.Cost.Summary(); sum != nil {
+			spent = sum.TotalCostUSD
+			calls = sum.CallCount
+			tokens = sum.TotalTokens
+		}
+	}
+	return fmt.Errorf("成本预算已熔断：已花费 $%.4f USD（上限 $%.4f USD），模型调用 %d 次 / %d tokens，已执行 %d 轮 / %d 次工具，已优雅停机",
+		spent, limit, calls, tokens, rounds, toolCalls)
 }

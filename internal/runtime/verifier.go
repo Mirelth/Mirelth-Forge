@@ -329,10 +329,11 @@ func (e *Engine) verifierTools() *synth.ToolRegistry {
 	return reg
 }
 
-// runCleanVerifier creates a fresh Synth agent (no main trial history, no
-// shared memory) restricted to EvaluatorReadOnlyTools, the controlled
-// verify_command tool, and optional screenshots. remainingTurns bounds this
-// invocation and the cumulative verifier budget.
+// runCleanVerifier runs one clean-context verifier pass through the same
+// NativeToolStreamer contract as the main loop (no Synth ReActAgent bypass),
+// restricted to EvaluatorReadOnlyTools, the controlled verify_command tool,
+// and optional screenshots. remainingTurns bounds this invocation and the
+// cumulative verifier budget.
 func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art verifyArtifacts, state *verifyLoopState) (*independentVerifyResult, int, error) {
 	remaining := maxVerifierTurns - state.verifierTurns
 	if remaining <= 0 {
@@ -340,48 +341,91 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 	}
 	reg := e.verifierTools()
 	verifierDefs := config.ToolDefinitionsFromRegistry(reg.Definitions())
-	verifierProvider := config.ScopedToolProvider(e.Provider, verifierDefs)
-	temp := 0.0
-	opts := []synth.AgentOption{
-		synth.WithMaxTurns(remaining),
-		synth.WithTemperature(temp),
-		synth.WithToolkit(reg),
-	}
-	if e.Cost != nil {
-		opts = append(opts, synth.WithCostTracker(e.Cost))
-	}
-	agent, err := synth.NewAgent("forge-verifier", e.verifierSystemPrompt(), verifierProvider, opts...)
-	if err != nil {
-		return nil, 0, err
+	scoped := config.ScopedToolProvider(e.Provider, verifierDefs)
+	streamer := config.AsNativeToolStreamer(scoped)
+	if streamer == nil {
+		return nil, 0, fmt.Errorf("verifier: provider does not support streaming")
 	}
 	goal := ""
 	if e.Guard != nil {
 		goal = e.Guard.Goal()
 	}
-	msg := synth.Message{Role: "user", Content: e.buildVerifierUserPrompt(requirement, art, goal)}
+	messages := []synth.ChatMessage{
+		{Role: "system", Content: e.verifierSystemPrompt()},
+		{Role: "user", Content: e.buildVerifierUserPrompt(requirement, art, goal)},
+	}
 
-	var answerBuf strings.Builder
-	var finalBuf strings.Builder
-	var completeText string
-	toolCalls := 0
 	var observations []string
+	var rawAnswer string
+	turnsUsed := 0
+	hitBudget := false
 	var streamErr error
-	for ev, evErr := range agent.EventsSeq(ctx, msg) {
-		if evErr != nil {
-			streamErr = evErr
+	temp := 0.0
+	for round := 0; round < remaining; round++ {
+		if err := ctx.Err(); err != nil {
+			streamErr = err
 			break
 		}
-		switch ev.Type {
-		case synth.StreamEventToken:
-			if ev.Content != "" {
-				answerBuf.WriteString(ev.Content)
-				finalBuf.WriteString(ev.Content)
+		turnsUsed = round + 1
+		ch, err := streamer.StreamTurn(ctx, &config.TurnStreamRequest{
+			Model:       e.Cfg.Model,
+			Messages:    messages,
+			Tools:       verifierDefs,
+			Temperature: &temp,
+		})
+		if err != nil {
+			streamErr = err
+			break
+		}
+		var content, reasoning strings.Builder
+		var calls []synth.FunctionCall
+		var usage *synth.Usage
+		finished := false
+		for ev := range ch {
+			if ev.Error != "" {
+				streamErr = fmt.Errorf("%s", ev.Error)
+				break
 			}
-		case synth.StreamEventToolCall:
-			toolCalls++
-			finalBuf.Reset()
-		case synth.StreamEventToolResult:
-			if c := strings.TrimSpace(ev.Content); c != "" {
+			if ev.ReasoningDelta != "" {
+				reasoning.WriteString(ev.ReasoningDelta)
+			}
+			if ev.TextDelta != "" {
+				content.WriteString(ev.TextDelta)
+			}
+			if ev.Done {
+				calls = ev.ToolCalls
+				usage = ev.Usage
+				finished = true
+			}
+		}
+		if streamErr != nil {
+			break
+		}
+		if !finished {
+			streamErr = fmt.Errorf("verifier: stream ended without completion")
+			break
+		}
+		if usage != nil && (usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.TotalTokens > 0) {
+			if e.Cost != nil {
+				_ = e.Cost.Record(e.Cfg.Model, e.MemorySessionID(), "forge-verifier", *usage)
+			}
+		}
+		if len(calls) == 0 {
+			rawAnswer = strings.TrimSpace(content.String())
+			if rawAnswer == "" {
+				rawAnswer = strings.TrimSpace(reasoning.String())
+			}
+			break
+		}
+		assistant := synth.ChatMessage{
+			Role:      "assistant",
+			Content:   content.String(),
+			ToolCalls: calls,
+		}
+		messages = append(messages, assistant)
+		for _, call := range calls {
+			obs := e.executeVerifierToolCall(ctx, reg, call)
+			if c := strings.TrimSpace(obs); c != "" {
 				if redacted, _ := security.RedactSecrets(c); redacted != "" {
 					c = redacted
 				}
@@ -393,43 +437,56 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 					observations = observations[len(observations)-verifierToolObservationLimit:]
 				}
 			}
-		case synth.StreamEventComplete:
-			if c := strings.TrimSpace(ev.Content); c != "" {
-				completeText = c
-			}
-		case synth.StreamEventError:
-			streamErr = fmt.Errorf("%s", ev.Content)
+			messages = append(messages, synth.ChatMessage{
+				Role:       "tool",
+				ToolCallID: call.ID,
+				Content:    obs,
+			})
+		}
+		if round == remaining-1 {
+			hitBudget = true
 		}
 	}
-	turns := toolCalls + 1
-	if turns < 1 {
-		turns = 1
+	if turnsUsed > remaining {
+		turnsUsed = remaining
 	}
-	maxTurnsHit := streamErr != nil && strings.Contains(strings.ToLower(streamErr.Error()), "max turns")
-	if maxTurnsHit || turns > remaining {
-		turns = remaining
+	if turnsUsed < 1 {
+		turnsUsed = 1
 	}
-	state.verifierTurns += turns
+	state.verifierTurns += turnsUsed
 	if streamErr != nil {
-		if maxTurnsHit {
-			return nil, turns, errVerifierTurnBudget
-		}
-		return nil, turns, streamErr
+		return nil, turnsUsed, streamErr
 	}
-	rawAnswer := strings.TrimSpace(finalBuf.String())
-	if toolCalls > 0 && completeText != "" {
-		rawAnswer = completeText
-	} else if rawAnswer == "" {
-		if completeText != "" {
-			rawAnswer = completeText
-		} else {
-			rawAnswer = strings.TrimSpace(answerBuf.String())
-		}
+	if hitBudget && rawAnswer == "" {
+		return nil, turnsUsed, errVerifierTurnBudget
 	}
 	res := parseIndependentVerifyResult(rawAnswer)
 	res.Observations = observations
 	res.Raw = rawAnswer
-	return res, turns, nil
+	return res, turnsUsed, nil
+}
+
+// executeVerifierToolCall invokes one verifier tool through the clean registry.
+func (e *Engine) executeVerifierToolCall(ctx context.Context, reg *synth.ToolRegistry, call synth.FunctionCall) string {
+	if reg == nil {
+		return "unknown tool: " + call.Name
+	}
+	tool, ok := reg.Get(call.Name)
+	if !ok || tool == nil {
+		return "unknown tool: " + call.Name
+	}
+	raw := json.RawMessage(call.Arguments)
+	if strings.TrimSpace(call.Arguments) == "" {
+		raw = json.RawMessage(`{}`)
+	}
+	res, err := tool.Execute(ctx, raw)
+	if err != nil {
+		return err.Error()
+	}
+	if res == nil {
+		return ""
+	}
+	return res.Content
 }
 
 // parseIndependentVerifyResult extracts the structured verdict block from the
