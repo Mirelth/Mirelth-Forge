@@ -4,7 +4,7 @@
 
 Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
 
-**核心差异化定位（v1.2）**：零 CGO 单二进制交付 · 三平台 OS 沙箱 + 污点升级防 Prompt Injection · **Workspace Progress Ledger** 跨会话/跨多天统一进度账本 + **SQLite FTS5 v3** 中英混合分词长期记忆 · 中英双语加权 `tool_search` 与 `native`/`proxy` 零击穿缓存双模式 · `NativeToolStreamer` 单流执行内核（并发只读实时事件 + 独立 `user` 帧 Steering + 纯文本软抢占 + 墙钟 `<time-budget-reminder>` 守卫）。
+**核心差异化定位（v1.2 / v1.3 追平）**：零 CGO 单二进制交付 · 三平台 OS 沙箱 + 污点升级防 Prompt Injection · **Workspace Progress Ledger** 跨会话/跨多天统一进度账本（回合末自动登记改动文件）+ **SQLite FTS5 v3** 中英混合分词长期记忆与可选零 CGO Embedding 重排 · 中英双语加权 `tool_search` 与 `native`/`proxy` 零击穿缓存双模式 · `NativeToolStreamer` 单流执行内核（Anthropic Extended/Interleaved Thinking、OpenAI `/v1/responses`、增量 `ToolCallDelta`、并发只读实时事件 + 流式 `bash` 与中途取消纠偏 `InterruptToolAndSteer` + 墙钟 `<time-budget-reminder>` 守卫）· 原子 `multi_edit` 与 **Hashline 行锚点编辑**。
 
 📚 使用文档与 cookbook：[`docs/`](docs/README.md) · 安全披露：[`SECURITY.md`](SECURITY.md)
 
@@ -26,16 +26,16 @@ flowchart TB
 
 ## 为什么选择 Forge × Mirelth-Synth v8.0
 
-| 维度 | Forge v1.2 (Synth v8.0 底座) | Claude Code | OMP (oh-my-pi) | OpenCode | Codex CLI | Pi |
+| 维度 | Forge v1.2 / v1.3 追平 (Synth v8.0 底座) | Claude Code | OMP (oh-my-pi) | OpenCode | Codex CLI | Pi |
 | --- | --- | --- | --- | --- | --- | --- |
-| **交付形态** | **零 CGO 单个静态二进制**（约 52 MB，待上游 Synth 瘦身） | Node/Native 安装 | TypeScript / Bun | Go/TS | Rust 二进制 | 极轻 Node 包 |
-| **执行内核与流式** | **`NativeToolStreamer` 单流 + 并发只读（≤8）实时事件 + 纯文本软抢占 + 墙钟时间预算守卫** | 原生单流 + 后台任务 + 实时中断 | 流式循环 + 细粒度调度 | 原生循环 + LSP 闭环 | 原生单流 | 极简 Agent Loop |
-| **工具发现与缓存** | **12 核心延迟加载 + 中英双语加权 `tool_search` + `native`/`proxy` 双模式（30+ MCP 下 0% 击穿缓存）** | 原生 `defer_loading` + Tool Search | 预设 + 按需扩展 | 全量/配置精简 | 内置精简工具集 | 极简 4–7 工具 |
+| **交付形态** | **零 CGO 单个静态二进制**（Linux 裁剪后约 35–36 MB，内嵌模型目录已 gzip 压缩减重 ~1.4 MB；待上游 Synth 拆分存储依赖） | Node/Native 安装 | TypeScript / Bun | Go/TS | Rust 二进制 | 极轻 Node 包 |
+| **执行内核与流式** | **`NativeToolStreamer` 单流 + Anthropic Extended/Interleaved Thinking + OpenAI `/v1/responses` + 增量 `ToolCallDelta` + 并发只读（≤8）实时事件 + 流式 `bash` 中途取消纠偏（`InterruptToolAndSteer`）+ 墙钟时间预算守卫** | 原生单流 + 后台任务 + 实时中断 | 流式循环 + 细粒度调度 | 原生循环 + LSP 闭环 | 原生单流 | 极简 Agent Loop |
+| **工具发现与缓存** | **12 核心延迟加载 + 中英双语加权 `tool_search` + `native`/`proxy` 双模式 + Anthropic 原生 `defer_loading` + OpenAI/Azure `prompt_cache_key` + TUI/Eval Cache Hit% 告警** | 原生 `defer_loading` + Tool Search | 预设 + 按需扩展 | 全量/配置精简 | 内置精简工具集 | 极简 4–7 工具 |
 | **模型底座与容灾** | **15 个内置适配器（含 Azure / Bedrock / Vertex）+ models.dev 离线目录（203 provider / 7,352 模型）+ 429 快速失败/流式重试** | Anthropic 为主 | 多家兼容 | 多家兼容 | OpenAI 为主 | 多家兼容 |
 | **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/AppContainer) + 污点升级 + Managed Policy + 三态规则 + Ed25519 WASM/清单插件 + Goja JS PTC** | OS 沙箱 + 三态规则 + MCP 生态 | 常规审批 + 扩展 | MCP / LSP | Seatbelt / Landlock | JS Extension |
-| **会话与记忆** | **五段式跨会话进度账本（Goal/Todo/Compact/Handoff 四合一联动）+ SQLite FTS5 v3 中英混合分词 + 分支树 + Git 快照 + 导入 Claude Code/Codex** | `CLAUDE.md` + Auto Memory + 检查点 | 会话树 + 任务状态 | 会话历史 + Undo | 线性会话 | 树状 JSONL 会话 |
-| **代码与理解** | **语法高亮/表格/多行/$EDITOR/贴图 + 实时纠偏 + `.gitignore`/`rg` + `batch_read`/`repo_map` + 4 项只读常驻 LSP** | TUI + LSP + `rg` | **Hashline 锚点编辑** + 深度 LSP/AST | TUI + LSP + `rg` | TUI | 极简 TUI |
-| **多智能体与协议** | **Colony Worktree + DAG + Reviewer 门禁 + `/colony retry` + 默认单流 `NativeToolStreamer`；ACP / RPC / AG-UI / `forge mcp serve`** | 原生 Subagents / Teams | 多代理协同 | 多 Agent 委派 + ACP | 封闭 CLI | RPC / 扩展实现 |
+| **会话与记忆** | **五段式跨会话进度账本（Goal/Todo/Compact/Handoff 四合一联动 + 回合末改动文件自动登记）+ SQLite FTS5 v3 中英混合分词 + 跨会话 transcript FTS + 可选 Embedding 语义重排 + 分支树 + Git 快照 + 导入 Claude Code/Codex** | `CLAUDE.md` + Auto Memory + 检查点 | 会话树 + 任务状态 | 会话历史 + Undo | 线性会话 | 树状 JSONL 会话 |
+| **代码与理解** | **语法高亮/表格/多行/$EDITOR/贴图 + 实时纠偏 + `.gitignore`/`rg` + `batch_read`/`repo_map` + 原子 `multi_edit` + Hashline 行锚点编辑 + 7 项常驻 LSP（只读 + `workspace_symbol`/`rename`/`code_action`）** | TUI + LSP + `rg` | **Hashline 锚点编辑** + 深度 LSP/AST | TUI + LSP + `rg` | TUI | 极简 TUI |
+| **多智能体与协议** | **Colony Worktree + DAG + Reviewer 门禁 + 双向消息队列（`SendDirect`/`PollInbox`）+ 结构化 `HandoffBundle` + TUI 实时抽屉 + `/colony retry` + 默认单流 `NativeToolStreamer`；ACP / RPC / AG-UI / `forge mcp serve`** | 原生 Subagents / Teams | 多代理协同 | 多 Agent 委派 + ACP | 封闭 CLI | RPC / 扩展实现 |
 
 ---
 
@@ -238,7 +238,8 @@ hits;
 
 - 非豁免工具输出默认受 50,000 字符与 2,000 字符单行上限约束，超限内容落到 `Outputs`，上下文只保留头尾预览与 `read_tool_output` 指引。
 - `read_file` 支持 `max_chars`（默认/上限 100,000）、超大文件流式分页与 `Next Read` 参数；同一区间重复读取会按 3/5/8/12 阶梯警示，第 12 次直接拦截。
-- `write_file` 覆盖已有文件前必须先 `read_file`；`apply_patch` 会做写前陈旧校验。`edit_file`/`write_file` 保留 UTF-16/GBK 编码与 CRLF/LF。
+- `write_file` 覆盖已有文件前必须先 `read_file`；`apply_patch` 会做写前陈旧校验。`edit_file`/`write_file`/`multi_edit` 保留 UTF-16/GBK 编码与 CRLF/LF。
+- 原子 `multi_edit` 支持一次提交多处修改（全部校验通过才落盘，任一 hunk 失败零写入）；可选 **Hashline 行锚点编辑**（`read_file(hashlines=true)` 或 `FORGE_HASHLINE=1` 输出 `行号#3位哈希`，`edit_file`/`multi_edit` 支持 `start_anchor`/`end_anchor` 锚点校验，消除长文件 `old_string` 失配）。
 - `grep` 默认 `output_mode=files_with_matches`，需要行内容时显式传 `content`；支持 `case_sensitive`、`context`、`multiline`、`offset`、`head_limit`。
 - 前台 `bash` 超时但仍在运行时会自动移交后台并返回 `task_id`，不再直接杀掉；`cron_create`/`cron_list`/`cron_delete` 支持 5 段本地时间、一次性任务与默认 7 天过期。
 
@@ -327,7 +328,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 ## 插件、浏览器与遥测
 
 - **签名插件索引**：`forge plugin search|install|update <名称>[@版本] --index <https|文件> --key <公钥>`。索引 `schema+plugins` 与 WASM 产物均需 Ed25519 验签，产物还要匹配索引 SHA-256；未钉扎公钥的全局插件不会加载。`--project` 安装到 `.forge/wasm` 后执行 `/wasm-trust`，`--trust` 则把索引公钥钉扎到全局。
-- **统一插件清单**：`forge.plugin.json` 可打包 Skills、Slash Commands、MCP Server 与受限 Prompt 片段，按 `official`（内置公钥）/ `custom`（市场公钥）/ `local`（未签名，显式警告）分级；安装校验路径与 symlink/junction 逃逸。安装入口是 TUI `/plugins install <目录> [--project] [--key <公钥>]`，`cmd/forge` 没有 manifest 子命令。Prompt 片段作为按需 `plugin-<name>-context` 技能暴露，不会自动注入。详见 [docs/plugins.md](docs/plugins.md)。
+- **统一插件清单**：`forge.plugin.json` 可打包 Skills、Slash Commands、MCP Server 与受限 Prompt 片段，按 `official`（内置公钥）/ `custom`（市场公钥）/ `local`（未签名，显式警告）分级；安装校验路径与 symlink/junction 逃逸。支持 CLI `forge plugin install-manifest|remove-manifest` 与 TUI `/plugins install <目录> [--project] [--key <公钥>]` 两种入口；Prompt 片段作为按需 `plugin-<name>-context` 技能暴露，不会自动注入。详见 [docs/plugins.md](docs/plugins.md)。
 - **无头浏览器**：`--browser` / `FORGE_BROWSER=1` 启用 `browser_open|observe|extract|click|type|screenshot|program`。`observe` 生成稳定的 `@e1…` ref，`program` 在 goja 沙箱中一次完成多步 `page.*` 操作；基于 CDP 的 `Fetch.enable` 拦截每个请求，只允许公网 http/https；回环、私有网段、链路本地、NAT64 与云元数据地址全部拦截，密码字段始终脱敏。详见 [docs/browser.md](docs/browser.md)。
 - **MCP OAuth 2.1**：HTTP MCP 服务器配置 `oauth` 后执行 `forge mcp auth <名称>`，使用 S256 PKCE + state + 回环回调，token 以 `0600` 保存并自动 refresh。详见 [docs/mcp.md](docs/mcp.md#http-服务器的-oauth-21pkce)。
 - **本地匿名遥测**：默认关闭，只写本机 `~/.forge/telemetry/events.jsonl`，不含提示词/路径/密钥，且没有任何上传逻辑。详见 [docs/telemetry.md](docs/telemetry.md)。
@@ -408,7 +409,7 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 | `/audit [条数]` / `/feedback <good\|bad>` | 查看安全审计日志（`audit.jsonl`），或脱敏导出人工评估反馈（`feedback.jsonl`） |
 | `/skills` | 查看 `~/.agents/skills`、git 根 `.agents/skills`、`extra_skill_dirs`、插件与 `.forge/skills` 中已发现的 Agent Skills（按需 `use_skill` 加载） |
 | `/plugins [install <目录>]` | 安装/查看统一清单插件（`forge.plugin.json`），显示 `official`/`custom`/`local` 信任等级与 local 警告 |
-| `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols` + 编辑后自动增量诊断） |
+| `/lsp` | 查看常驻多语言 LSP 支持（诊断 + `lsp_definition`/`lsp_references`/`lsp_hover`/`lsp_symbols`/`lsp_workspace_symbol`/`lsp_rename`/`lsp_code_action` + 编辑后自动增量诊断） |
 | `/wasm` / `/wasm-trust` | 查看或验签钉扎 `.forge/wasm/` 与 `~/.forge/wasm/` 下的 Ed25519 签名 `wazero` 插件工具 |
 | `/telemetry [on\|off]` | 本地匿名计数遥测开关（默认关闭，绝不上传） |
 | `/language [zh\|en\|auto]` | 切换界面语言（立即生效并记住；模型面向的提示词不翻译） |
@@ -430,5 +431,5 @@ GitHub Actions 的 `.github/workflows/computeruse.yml` 在 Ubuntu 上用 Xvfb + 
 
 ## 历史版本与开源许可
 
-- 早期 Node.js / TypeScript 版（`v0.2.0`）已归档至 [`legacy-ts/`](legacy-ts/README.md)。
+- 早期 Node.js / TypeScript 版（`legacy-ts/`）已于 `v1.0.0` 从仓库移除，历史代码可通过 Git 历史追溯。
 - Forge 主体采用 [MIT License](LICENSE)；底层运行时引擎 **Mirelth-Synth v8.0** 采用 Apache License 2.0，第三方归属与声明见 [NOTICE](NOTICE)。

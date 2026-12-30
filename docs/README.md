@@ -15,6 +15,8 @@
 | 跑评测与回归门禁 | [eval.md](eval.md) |
 | 真实模型评测基线 | [eval-baselines/realworld-2026-12-12.md](eval-baselines/realworld-2026-12-12.md) |
 | v0.9 离线管线基线（非模型分数） | [eval-baselines/realworld-v0.9-pre.md](eval-baselines/realworld-v0.9-pre.md) |
+| v1.3–v1.4 全量加固、实测发版与闭环演进计划 | [roadmap-v1.4-hardening-and-closure-plan.md](roadmap-v1.4-hardening-and-closure-plan.md) |
+| v1.3 全面追平旗舰实施计划 | [roadmap-v1.3-parity-plan.md](roadmap-v1.3-parity-plan.md) |
 | v1.2 S+ 旗舰演进实施方案 | [roadmap-v1.2-splus-plan.md](roadmap-v1.2-splus-plan.md) |
 | v1.1 路线图与验收附录 | [roadmap-v1.1-plan.md](roadmap-v1.1-plan.md) |
 | 评测基线总索引 | [eval-baselines/README.md](eval-baselines/README.md) |

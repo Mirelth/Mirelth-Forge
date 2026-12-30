@@ -8,7 +8,7 @@ package version
 import "strings"
 
 // Default is used when no link-time override is provided.
-const Default = "0.7.0"
+const Default = "1.1.1"
 
 var current = Default
 

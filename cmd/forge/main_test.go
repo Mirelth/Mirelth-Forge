@@ -9,6 +9,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
+	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 )
 
 func TestRunFlagsAndValidation(t *testing.T) {
@@ -222,5 +223,14 @@ func TestRunDemoPrintAndSelftest(t *testing.T) {
 	}
 	if code := run([]string{"--debug-log"}); code != 1 {
 		t.Fatalf("expected exit 1 for missing --debug-log arg, got %d", code)
+	}
+}
+
+func TestVersionMatchesInternalDefault(t *testing.T) {
+	if version != forgeversion.Default {
+		t.Fatalf("cmd/forge version = %q, internal/version.Default = %q", version, forgeversion.Default)
+	}
+	if got := forgeversion.Get(); got != version {
+		t.Fatalf("internal/version.Get() = %q, want %q", got, version)
 	}
 }

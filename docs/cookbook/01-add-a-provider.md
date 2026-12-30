@@ -37,7 +37,7 @@ forge --provider openai \
 
 ## 3. 补模型目录（可选）
 
-`models_catalog.json` 是 models.dev 的离线快照，由 `scripts/gen_models_catalog.mjs` 生成。内网模型不会出现在上游目录里，因此：
+`models_catalog.json.gz` 是由 `scripts/gen_models_catalog.mjs` 生成的 gzip 压缩版 models.dev 离线快照（运行时在内存中解压）。内网模型不会出现在上游目录里，因此：
 
 - 目录用于查询，不参与请求构造，缺省不会阻塞使用；
 - 需要 `/model` 补全时，手工在快照里追加条目，或接受 `--model` 直接指定。
