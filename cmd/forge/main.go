@@ -129,6 +129,10 @@ func run(args []string) int {
 		return runImportSessions(opts.positional[1:], cliDataDir(ov), opts)
 	}
 
+	if len(opts.positional) > 0 && opts.positional[0] == "replay-diff" {
+		return runReplayDiff(opts.positional[1:], opts.importJSON)
+	}
+
 	if ov.Cwd != "" {
 		if err := os.Chdir(ov.Cwd); err != nil {
 			fmt.Fprintf(os.Stderr, "无法进入工作目录 %s：%v\n", ov.Cwd, err)

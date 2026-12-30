@@ -52,6 +52,9 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --max-turns <数量>        单回合最大 LLM 轮数（默认 128，1..500；亦可 FORGE_MAX_TURNS / config.json maxTurns）
   --turn-time-budget <秒>  单回合墙钟时间预算秒数（默认 0 关闭；75%/90% 时注入 <time-budget-reminder>；亦可 FORGE_TURN_TIME_BUDGET_SEC）
   --max-cost-usd <美元>    单进程美元预算硬熔断（默认 0 关闭；亦可 FORGE_MAX_COST_USD / config.json maxCostUSD）
+
+子命令：
+  forge replay-diff <runA> <runB> [--json]  离线对比两条轨迹的首个工具调用分叉与成本变化（无副作用）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
   --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
   --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
