@@ -95,6 +95,11 @@ func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
 		TraceDir:    opts.evalTraceDir,
 	}
 	if opts.evalScripted {
+		// Scripted eval is fully offline; never require a real API key.
+		cfg.Provider = "demo"
+		cfg.Model = "synth-demo"
+		cfg.APIKey = ""
+		cfg.BaseURL = ""
 		runOpts.Factory = eval.ScriptedEngineFactory
 	}
 	if opts.evalJudge && !opts.evalScripted {
