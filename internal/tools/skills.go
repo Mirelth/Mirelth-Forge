@@ -161,8 +161,14 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 			addRoot(root, "plugin:"+rec.Name)
 		}
 	}
-	for _, root := range agentSkillRoots(cwd) {
-		addRoot(root, "project-agents")
+	// Project-scoped skill roots are untrusted until the repository instruction
+	// files are pinned via ProjectInstructionsTrusted; an untrusted checkout
+	// must not inject skills into the prompt or use_skill index.
+	projectTrusted := security.ProjectInstructionsTrusted(config.Config{Cwd: cwd, DataDir: dataDir})
+	if projectTrusted {
+		for _, root := range agentSkillRoots(cwd) {
+			addRoot(root, "project-agents")
+		}
 	}
 	for _, rec := range records {
 		if rec.Scope == "global" {
@@ -172,7 +178,7 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 			addRoot(root, "plugin:"+rec.Name)
 		}
 	}
-	if cwd != "" {
+	if cwd != "" && projectTrusted {
 		addRoot(filepath.Join(cwd, ".forge", "skills"), "project")
 	}
 
@@ -471,7 +477,17 @@ func listSkillResources(skillDir string) []string {
 	return out
 }
 
-func newUseSkillTool(cwd, dataDir string) *simpleTool {
+func newUseSkillTool(cwd, dataDir string, guards ...*Guard) *simpleTool {
+	var guard *Guard
+	if len(guards) > 0 {
+		guard = guards[0]
+	}
+	wrapSkill := func(source, content string) *synth.ToolResult {
+		if guard != nil {
+			guard.MarkTainted("use_skill")
+		}
+		return synth.NewToolResult(security.WrapUntrustedData(source, content))
+	}
 	return &simpleTool{
 		name:     "use_skill",
 		desc:     "Load a skill's full SKILL.md instructions or read reference/script files inside that skill directory.",
@@ -518,7 +534,7 @@ func newUseSkillTool(cwd, dataDir string) *simpleTool {
 				if trunc, ok := textutil.TruncateBytes(txt, skillMaxResourceBytes); ok {
 					txt = trunc + "\n…(资源已截断)"
 				}
-				return synth.NewToolResult(fmt.Sprintf("# skill:%s/%s\n\n%s", found.Name, filepath.ToSlash(resRel), txt)), nil
+				return wrapSkill("use_skill:"+found.Name+"/"+filepath.ToSlash(resRel), fmt.Sprintf("# skill:%s/%s\n\n%s", found.Name, filepath.ToSlash(resRel), txt)), nil
 			}
 
 			body := found.Inline
@@ -540,7 +556,7 @@ func newUseSkillTool(cwd, dataDir string) *simpleTool {
 					sb.WriteString("- " + r + "\n")
 				}
 			}
-			return synth.NewToolResult(strings.TrimRight(sb.String(), "\n")), nil
+			return wrapSkill("use_skill:"+found.Name, strings.TrimRight(sb.String(), "\n")), nil
 		},
 	}
 }

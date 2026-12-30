@@ -294,7 +294,7 @@ func RegisterAll(
 		newBatchReadTool(cfg.Cwd, guard),
 		newWebFetchTool(),
 		newWebSearchTool(cfg),
-		newUseSkillTool(cfg.Cwd, cfg.DataDir),
+		newUseSkillTool(cfg.Cwd, cfg.DataDir, guard),
 		newDiagnosticsTool(cfg.Cwd),
 		newLSPDefinitionTool(cfg.Cwd),
 		newLSPReferencesTool(cfg.Cwd),
