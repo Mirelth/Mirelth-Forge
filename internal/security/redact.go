@@ -2,6 +2,7 @@ package security
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 )
@@ -58,6 +59,61 @@ var secretRedactRules = []redactRule{
 		re:   regexp.MustCompile(`(?im)^((?:export\s+)?[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN|CLIENT_SECRET|DB_PASSWORD|PASSWORD)\s*=\s*['"]?)([^\s'"#]{12,})(['"]?)`),
 		repl: "${1}[REDACTED:SECRET]${3}",
 	},
+	{
+		name: "JWT",
+		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+		repl: "[REDACTED:JWT]",
+	},
+	{
+		name: "DATABASE_URI",
+		re:   regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:@/\s]+:)([^@/\s]+)(@)`),
+		repl: "${1}[REDACTED:DB_PASSWORD]${3}",
+	},
+	{
+		name: "GCP_SERVICE_ACCOUNT",
+		re:   regexp.MustCompile(`("private_key_id"\s*:\s*")([0-9a-fA-F]{16,})(")`),
+		repl: "${1}[REDACTED:GCP_SA_KEY_ID]${3}",
+	},
+	{
+		name: "GCP_SERVICE_ACCOUNT_EMAIL",
+		re:   regexp.MustCompile(`(?s)("type"\s*:\s*"service_account"[\s\S]{0,1000}?"client_email"\s*:\s*")([^"]+)(")`),
+		repl: "${1}[REDACTED:GCP_SA_EMAIL]${3}",
+	},
+	{
+		name: "STRIPE_KEY",
+		re:   regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b`),
+		repl: "[REDACTED:STRIPE_KEY]",
+	},
+	{
+		name: "STRIPE_WEBHOOK",
+		re:   regexp.MustCompile(`\bwhsec_[A-Za-z0-9]{20,}\b`),
+		repl: "[REDACTED:STRIPE_WEBHOOK]",
+	},
+	{
+		name: "TWILIO_KEY",
+		re:   regexp.MustCompile(`\bSK[0-9a-fA-F]{32}\b`),
+		repl: "[REDACTED:TWILIO_KEY]",
+	},
+	{
+		name: "SENDGRID_KEY",
+		re:   regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`),
+		repl: "[REDACTED:SENDGRID_KEY]",
+	},
+	{
+		name: "DATADOG_KEY",
+		re:   regexp.MustCompile(`\b(?:dd[oa]p|DD_[A-Z_]+)_[A-Za-z0-9]{20,}\b`),
+		repl: "[REDACTED:DATADOG_KEY]",
+	},
+	{
+		name: "NPM_TOKEN",
+		re:   regexp.MustCompile(`\bnpm_[A-Za-z0-9]{30,}\b`),
+		repl: "[REDACTED:NPM_TOKEN]",
+	},
+	{
+		name: "PYPI_TOKEN",
+		re:   regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{20,}\b`),
+		repl: "[REDACTED:PYPI_TOKEN]",
+	},
 }
 
 // RedactSecrets scans text for high-confidence API keys, tokens, private keys,
@@ -77,7 +133,100 @@ func RedactSecrets(text string) (string, int) {
 		totalHits += len(matches)
 		out = rule.re.ReplaceAllString(out, rule.repl)
 	}
+	out, highHits := redactHighEntropyTokens(out)
+	totalHits += highHits
 	return out, totalHits
+}
+
+var highEntropyTokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{28,}`)
+
+// shannonEntropyBitsPerChar returns the Shannon entropy of s in bits/char.
+func shannonEntropyBitsPerChar(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	counts := map[byte]int{}
+	for i := 0; i < len(s); i++ {
+		counts[s[i]]++
+	}
+	n := float64(len(s))
+	entropy := 0.0
+	for _, c := range counts {
+		p := float64(c) / n
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
+}
+
+// looksLikeHighEntropySecret identifies random key material (mixed case/digits,
+// >=28 chars, entropy >= 4.3 bits/char) while excluding plain hex hashes,
+// paths, placeholders and already-redacted markers.
+func looksLikeHighEntropySecret(tok string) bool {
+	if len(tok) < 28 || shannonEntropyBitsPerChar(tok) < 4.3 {
+		return false
+	}
+	var upper, lower, digit, other bool
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		default:
+			other = true
+		}
+	}
+	if !digit || !lower || (!upper && !other) {
+		return false
+	}
+	// Pure hex (entropy <= 4.0) is already excluded by the entropy threshold;
+	// keep explicit guard for highly uniform hex-looking values.
+	isHex := true
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			isHex = false
+			break
+		}
+	}
+	if isHex {
+		return false
+	}
+	low := strings.ToLower(tok)
+	for _, marker := range []string{"redacted", "example", "placeholder", "changeme", "localhost", "github.com", "internal/", "node_modules"} {
+		if strings.Contains(low, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+func redactHighEntropyTokens(text string) (string, int) {
+	locs := highEntropyTokenRe.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return text, 0
+	}
+	var sb strings.Builder
+	last := 0
+	hits := 0
+	for _, loc := range locs {
+		tok := text[loc[0]:loc[1]]
+		if !looksLikeHighEntropySecret(tok) {
+			continue
+		}
+		sb.WriteString(text[last:loc[0]])
+		sb.WriteString("[REDACTED:HIGH_ENTROPY]")
+		last = loc[1]
+		hits++
+	}
+	if hits == 0 {
+		return text, 0
+	}
+	sb.WriteString(text[last:])
+	return sb.String(), hits
 }
 
 // WrapUntrustedData frames external or untrusted content (web pages, remote MCP
