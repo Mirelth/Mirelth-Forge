@@ -4,11 +4,35 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/eval"
 	"github.com/Mirelth/Mirelth-Forge/internal/ternui"
 )
+
+// resolveJudgeConfig decouples the LLM judge from the tested agent when
+// --eval-judge-provider/--eval-judge-model are supplied, removing self-judging
+// bias.
+func resolveJudgeConfig(cfg config.Config, providerOverride, modelOverride string) (config.Config, string) {
+	providerOverride = strings.ToLower(strings.TrimSpace(providerOverride))
+	modelOverride = strings.TrimSpace(modelOverride)
+	if providerOverride != "" && !strings.EqualFold(providerOverride, cfg.Provider) {
+		loaded := config.Load(config.Overrides{
+			Provider: providerOverride,
+			Model:    modelOverride,
+			Cwd:      cfg.Cwd,
+			DataDir:  cfg.DataDir,
+			Yes:      true,
+		})
+		return loaded, loaded.Model
+	}
+	judgeCfg := cfg
+	if modelOverride != "" {
+		judgeCfg.Model = modelOverride
+	}
+	return judgeCfg, judgeCfg.Model
+}
 
 // runEvalCompare implements `forge --eval-compare <A> <B>`: a native Tern
 // regression table when a surface is available, Markdown diff otherwise.
@@ -74,9 +98,13 @@ func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
 		runOpts.Factory = eval.ScriptedEngineFactory
 	}
 	if opts.evalJudge && !opts.evalScripted {
-		if jp, jerr := config.BuildProvider(cfg); jerr == nil && jp != nil {
-			runOpts.Judge = eval.NewLLMJudge(jp, cfg.Model)
+		judgeCfg, judgeModel := resolveJudgeConfig(cfg, opts.evalJudgeProvider, opts.evalJudgeModel)
+		jp, jerr := config.BuildProvider(judgeCfg)
+		if jerr != nil || jp == nil {
+			fmt.Fprintf(os.Stderr, "初始化评测裁判失败：%v\n", jerr)
+			return 1
 		}
+		runOpts.Judge = eval.NewLLMJudge(jp, judgeModel)
 	}
 	var rep eval.SuiteReport
 	usedSurface := false

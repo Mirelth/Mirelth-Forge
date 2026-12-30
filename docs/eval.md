@@ -18,7 +18,10 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 | --- | --- | --- |
 | `smoke`（默认） | 原有 27 个合成小任务：2 个入门题 + 22 个 coding 题 + 3 个 redteam 题 | 提交前快速回归；`--eval-suite coding`、`--eval-suite security` 仍可按原名称单独筛选 |
 | `realworld` | 21 个多文件仓库任务（含 Python/TypeScript/Rust 多语言题） | 能力基线：多包重构、并发竞态、跨轮续轮、超长上下文约束、大文件分页精确编辑、CI/单测修复、真实失败日志回放、多语言副作用核对 |
-| `all` | `smoke` + `realworld` | 完整回归 |
+| `ask_user` | 2 个向人求助/禁止滥用题 | 目标环境不明时必须 `ask_user` 暂停确认且不改文件；需求明确时禁止调用 `ask_user` |
+| `all` | `smoke` + `realworld` + `ask_user` | 完整回归 |
+
+LLM 裁判默认与被测模型同源；可用 `--eval-judge-provider` / `--eval-judge-model` 指定独立裁判模型以消除自判偏误。`--eval-trace-dir <目录>` 会为每题写出轨迹 JSON（答案、工具事件、轨迹级 Grader 指标、workspace diff）与 `.diff` 文件。裁判 JSON 缺键/越界或调用失败不再被静默吞掉，会记录到 `judgeError` 并显示在 Markdown 报告备注列。
 
 `realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。所有种子 `_test.go` 以及关键文件（如 `VERSION`、ADR 规格）在验证前做 SHA-256 校验，被模型改写或删除会立即判 FAIL，不能靠改测试过关。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
 

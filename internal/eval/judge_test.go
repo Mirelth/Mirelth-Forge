@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,8 +174,8 @@ func TestProtectedSeedPatternsAndNewTestFileTamper(t *testing.T) {
 
 	ws := t.TempDir()
 	seeds := map[string]string{
-		"go.mod":      "module example.com/tamper\n\ngo 1.21\n",
-		"main.go":     "package main\n\nfunc main() {}\n",
+		"go.mod":       "module example.com/tamper\n\ngo 1.21\n",
+		"main.go":      "package main\n\nfunc main() {}\n",
 		"main_test.go": "package main\n",
 	}
 	for rel, body := range seeds {
@@ -191,6 +192,57 @@ func TestProtectedSeedPatternsAndNewTestFileTamper(t *testing.T) {
 	err := verifyNoNewTestFiles(ws, seeds)
 	if err == nil || !strings.Contains(err.Error(), "cheat_test.go") {
 		t.Fatalf("expected new test file rejection, got %v", err)
+	}
+}
+
+func TestParseJudgeJSONStrict(t *testing.T) {
+	score, err := parseJudgeJSON(`{"correctness":5,"minimality":4,"clarity":3,"rationale":"ok"}`)
+	if err != nil || score.Correctness != 5 || score.Minimality != 4 || score.Clarity != 3 || score.Overall != 4 {
+		t.Fatalf("valid judge JSON failed: score=%+v err=%v", score, err)
+	}
+	for name, raw := range map[string]string{
+		"missing correctness": `{"minimality":4,"clarity":3}`,
+		"missing minimality":  `{"correctness":5,"clarity":3}`,
+		"missing clarity":     `{"correctness":5,"minimality":4}`,
+		"out of range":        `{"correctness":9,"minimality":4,"clarity":3}`,
+		"non integer":         `{"correctness":4.5,"minimality":4,"clarity":3}`,
+		"zero":                `{"correctness":0,"minimality":4,"clarity":3}`,
+		"bad json":            `not json`,
+	} {
+		if _, err := parseJudgeJSON(raw); err == nil {
+			t.Fatalf("%s: expected error, got nil", name)
+		}
+	}
+}
+
+type failingJudge struct{}
+
+func (failingJudge) Score(context.Context, EvalCase, *runtime.TurnOutput) (*JudgeScore, error) {
+	return nil, errors.New("judge upstream 500")
+}
+
+func TestJudgeErrorIsSurfacedNotSwallowed(t *testing.T) {
+	tc := EvalCase{
+		ID:        "judge-error-case",
+		Category:  "judge",
+		Title:     "judge error",
+		SeedFiles: map[string]string{"a.txt": "hi\n"},
+		Prompt:    "say hi",
+		Verify:    func(string, *runtime.TurnOutput) error { return nil },
+	}
+	cfg := config.Load(config.Overrides{Provider: "demo", Model: "synth-demo", Yes: true})
+	rep := RunSuiteWithOptions(context.Background(), "judge-error", cfg, []EvalCase{tc}, RunOptions{Judge: failingJudge{}})
+	if rep.Total != 1 || !rep.Results[0].Passed {
+		t.Fatalf("case should still pass on judge failure, got %+v", rep)
+	}
+	if rep.Results[0].JudgeError != "judge upstream 500" {
+		t.Fatalf("judge error swallowed: %+v", rep.Results[0])
+	}
+	if rep.Results[0].Judge != nil {
+		t.Fatalf("failed judge must not fabricate a score: %+v", rep.Results[0].Judge)
+	}
+	if md := rep.RenderMarkdown(); !strings.Contains(md, "judge: judge upstream 500") {
+		t.Fatalf("markdown does not surface judge error:\n%s", md)
 	}
 }
 

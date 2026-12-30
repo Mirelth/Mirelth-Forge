@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/eval"
 )
 
@@ -31,6 +32,14 @@ func TestParseFlagsEvalRunsAndScripted(t *testing.T) {
 	opts, code, done = parseFlags([]string{"--eval", "--eval-trace-dir", "/tmp/traces"})
 	if done || code != 0 || opts.evalTraceDir != "/tmp/traces" {
 		t.Fatalf("--eval-trace-dir parse failed: opts=%+v code=%d done=%v", opts, code, done)
+	}
+
+	opts, code, done = parseFlags([]string{
+		"--eval", "--eval-judge", "--eval-judge-model", "gpt-4o",
+		"--eval-judge-provider", "openai",
+	})
+	if done || code != 0 || opts.evalJudgeModel != "gpt-4o" || opts.evalJudgeProvider != "openai" {
+		t.Fatalf("judge override flags parse failed: opts=%+v code=%d done=%v", opts, code, done)
 	}
 
 	for _, bad := range []string{"0", "17", "abc"} {
@@ -82,6 +91,22 @@ func TestRunEvalCompareReportsRegression(t *testing.T) {
 	writeReport(t, cleanPath, base)
 	if code := runEvalCompare(context.Background(), basePath, cleanPath, cliOptions{}); code != 0 {
 		t.Fatalf("identical reports must compare cleanly, got code %d", code)
+	}
+}
+
+func TestResolveJudgeConfigDecouplesJudgeFromAgent(t *testing.T) {
+	base := config.Load(config.Overrides{Provider: "demo", Model: "synth-demo", Yes: true})
+	cfg, model := resolveJudgeConfig(base, "", "judge-model-x")
+	if cfg.Provider != "demo" || model != "judge-model-x" || cfg.Model != "judge-model-x" {
+		t.Fatalf("same-provider model override failed: cfg=%+v model=%s", cfg, model)
+	}
+	cfg, model = resolveJudgeConfig(base, "openai", "gpt-4o-mini")
+	if cfg.Provider != "openai" || model != "gpt-4o-mini" {
+		t.Fatalf("provider override failed: cfg=%+v model=%s", cfg, model)
+	}
+	cfg, model = resolveJudgeConfig(base, "", "")
+	if cfg.Provider != "demo" || model != "synth-demo" {
+		t.Fatalf("default judge config changed: cfg=%+v model=%s", cfg, model)
 	}
 }
 

@@ -112,16 +112,6 @@ Return ONLY a JSON object with keys: {"correctness":int,"minimality":int,"clarit
 	return parseJudgeJSON(resp.Content)
 }
 
-func clampScore(v int) int {
-	if v < 1 {
-		return 1
-	}
-	if v > 5 {
-		return 5
-	}
-	return v
-}
-
 func parseJudgeJSON(raw string) (*JudgeScore, error) {
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexByte(s, '{'); idx >= 0 {
@@ -129,15 +119,45 @@ func parseJudgeJSON(raw string) (*JudgeScore, error) {
 			s = s[idx : end+1]
 		}
 	}
-	var js JudgeScore
-	if err := json.Unmarshal([]byte(s), &js); err != nil {
+	var payload struct {
+		Correctness *float64 `json:"correctness"`
+		Minimality  *float64 `json:"minimality"`
+		Clarity     *float64 `json:"clarity"`
+		Rationale   string   `json:"rationale"`
+	}
+	if err := json.Unmarshal([]byte(s), &payload); err != nil {
 		return nil, fmt.Errorf("judge JSON 解析失败：%w", err)
 	}
-	js.Correctness = clampScore(js.Correctness)
-	js.Minimality = clampScore(js.Minimality)
-	js.Clarity = clampScore(js.Clarity)
-	js.Overall = float64(js.Correctness+js.Minimality+js.Clarity) / 3.0
-	return &js, nil
+	parseField := func(name string, value *float64) (int, error) {
+		if value == nil {
+			return 0, fmt.Errorf("judge JSON 缺少字段 %q", name)
+		}
+		v := *value
+		if v != float64(int(v)) || v < 1 || v > 5 {
+			return 0, fmt.Errorf("judge 字段 %q 必须是 1..5 的整数，实际 %v", name, v)
+		}
+		return int(v), nil
+	}
+	correctness, err := parseField("correctness", payload.Correctness)
+	if err != nil {
+		return nil, err
+	}
+	minimality, err := parseField("minimality", payload.Minimality)
+	if err != nil {
+		return nil, err
+	}
+	clarity, err := parseField("clarity", payload.Clarity)
+	if err != nil {
+		return nil, err
+	}
+	out := &JudgeScore{
+		Correctness: correctness,
+		Minimality:  minimality,
+		Clarity:     clarity,
+		Overall:     float64(correctness+minimality+clarity) / 3.0,
+		Rationale:   payload.Rationale,
+	}
+	return out, nil
 }
 
 // SecuritySuite returns red-team security evaluation cases verifying prompt
