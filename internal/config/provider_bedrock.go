@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -61,7 +62,10 @@ func (p *bedrockProvider) endpoint() string {
 }
 
 type bedrockContent struct {
-	Text    string `json:"text,omitempty"`
+	Text       string `json:"text,omitempty"`
+	CachePoint *struct {
+		Type string `json:"type"`
+	} `json:"cachePoint,omitempty"`
 	ToolUse *struct {
 		ToolUseID string          `json:"toolUseId"`
 		Name      string          `json:"name"`
@@ -153,8 +157,20 @@ func bedrockMessages(msgs []synth.ChatMessage) ([]bedrockMessage, string) {
 func (p *bedrockProvider) call(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int) (*synth.CompletionResponse, []synth.FunctionCall, error) {
 	messages, system := bedrockMessages(msgs)
 	payload := map[string]any{"messages": messages}
+	cacheEnabled := p.cfg.Extra != nil && p.cfg.Extra["prompt_caching"] != nil
+	if cacheEnabled && len(messages) > 0 {
+		last := &messages[len(messages)-1]
+		last.Content = append(last.Content, bedrockContent{CachePoint: &struct {
+			Type string `json:"type"`
+		}{Type: "default"}})
+		payload["messages"] = messages
+	}
 	if system != "" {
-		payload["system"] = []map[string]any{{"text": system}}
+		sysBlocks := []map[string]any{{"text": system}}
+		if cacheEnabled {
+			sysBlocks = append(sysBlocks, map[string]any{"cachePoint": map[string]any{"type": "default"}})
+		}
+		payload["system"] = sysBlocks
 	}
 	inference := map[string]any{}
 	if maxTokens > 0 {
@@ -169,8 +185,13 @@ func (p *bedrockProvider) call(ctx context.Context, msgs []synth.ChatMessage, to
 		payload["inferenceConfig"] = inference
 	}
 	if len(tools) > 0 {
-		specs := make([]map[string]any, 0, len(tools))
-		for _, t := range tools {
+		sortedTools := make([]synth.ToolDefinition, len(tools))
+		copy(sortedTools, tools)
+		sort.SliceStable(sortedTools, func(i, j int) bool {
+			return sortedTools[i].Function.Name < sortedTools[j].Function.Name
+		})
+		specs := make([]map[string]any, 0, len(sortedTools))
+		for _, t := range sortedTools {
 			spec := map[string]any{"name": t.Function.Name}
 			if t.Function.Description != "" {
 				spec["description"] = t.Function.Description

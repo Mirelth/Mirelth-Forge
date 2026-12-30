@@ -76,11 +76,26 @@ func (b *darwinBackend) detectScale(ctx context.Context) float64 {
 }
 
 func (b *darwinBackend) Displays(ctx context.Context) ([]Display, error) {
+	scale := b.detectScale(ctx)
+	// Enumerate every NSScreen (multi-monitor) via JXA; fall back to the
+	// logical primary screen when osascript/AppKit is unavailable.
+	script := `ObjC.import('AppKit');
+var s = $.NSScreen.screens;
+var out = [];
+for (var i = 0; i < s.count; i++) {
+  var f = s.objectAtIndex(i).frame;
+  out.push({x: f.origin.x, y: f.origin.y, w: f.size.width, h: f.size.height, primary: i === 0});
+}
+JSON.stringify(out);`
+	if out, err := runDarwinCmd(ctx, nil, "osascript", "-l", "JavaScript", "-e", script); err == nil {
+		if displays, perr := parseDarwinDisplaysJSON([]byte(strings.TrimSpace(out)), scale); perr == nil && len(displays) > 0 {
+			return displays, nil
+		}
+	}
 	lw, lh, err := darwinLogicalScreen(ctx)
 	if err != nil {
 		return nil, err
 	}
-	scale := b.detectScale(ctx)
 	return []Display{{
 		Index: 0, Name: "primary", Primary: true, X: 0, Y: 0,
 		Width: int(math.Round(float64(lw) * scale)), Height: int(math.Round(float64(lh) * scale)),

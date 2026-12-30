@@ -32,6 +32,9 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 	}
 	contents, system := vertexContents(req.Messages)
 	payload := map[string]any{"contents": contents}
+	if cached := vertexCachedContentName("FORGE_VERTEX_CACHED_CONTENT"); cached != "" {
+		payload["cachedContent"] = cached
+	}
 	if system != "" {
 		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
 	}

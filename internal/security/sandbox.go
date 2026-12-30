@@ -956,6 +956,10 @@ type seccompFilterSpec struct {
 	// what makes an enforced egress proxy cover UDP (Landlock cannot).
 	BlockDatagramSockets bool
 	SocketSyscall        uint32
+	// DeniedIoctlRequests rejects specific ioctl request codes (for example
+	// TIOCSTI terminal injection) while allowing other ioctl calls.
+	DeniedIoctlRequests []uint32
+	IoctlSyscall        uint32
 }
 
 type seccompJump struct {
@@ -972,6 +976,9 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 	}
 	if spec.BlockDatagramSockets && spec.SocketSyscall == 0 {
 		return nil, fmt.Errorf("拒绝数据报套接字需要 socket 系统调用号")
+	}
+	if len(spec.DeniedIoctlRequests) > 0 && spec.IoctlSyscall == 0 {
+		return nil, fmt.Errorf("拒绝 ioctl 请求码需要 ioctl 系统调用号")
 	}
 	program := make([]seccompInstruction, 0, 16+2*len(spec.DeniedSyscalls))
 	var denied []seccompJump
@@ -991,6 +998,17 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 	for _, nr := range spec.DeniedSyscalls {
 		denied = append(denied, seccompJump{index: len(program), onTrue: true})
 		program = append(program, seccompInstruction{Code: bpfJEQ, K: nr})
+	}
+	if len(spec.DeniedIoctlRequests) > 0 {
+		ioctlCheck := len(program)
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: spec.IoctlSyscall})
+		program = append(program, seccompInstruction{Code: bpfLDWAbs, K: seccompDataArg1Offset})
+		for _, req := range spec.DeniedIoctlRequests {
+			denied = append(denied, seccompJump{index: len(program), onTrue: true})
+			program = append(program, seccompInstruction{Code: bpfJEQ, K: req})
+		}
+		after := len(program)
+		program[ioctlCheck].Jf = uint8(after - (ioctlCheck + 1))
 	}
 	if spec.BlockDatagramSockets {
 		socketCheck := len(program)
