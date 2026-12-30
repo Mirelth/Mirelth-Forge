@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '已发布版本号（例如 0.7.0）'
+        description: '已发布版本号（例如 1.1.1）'
         required: true
   release:
     types: [published]

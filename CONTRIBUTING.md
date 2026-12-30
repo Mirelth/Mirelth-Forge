@@ -20,11 +20,11 @@ go work init . ../Mirelth-Synth
 ```bash
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
-CGO_ENABLED=0 go build -o bin/forge ./cmd/forge
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/forge ./cmd/forge
 ./bin/forge --selftest
 ./bin/forge --provider demo
 ```
 
 ## 归档 TS 版本
 
-历史 Node.js / TypeScript 代码位于 `legacy-ts/`，仅在 CI 中保留回归检查，新特性统一在根目录 Go + Synth v8.0 主线上开发。
+早期 Node.js / TypeScript 版（`legacy-ts/`）已于 `v1.0.0` 从仓库移除，历史代码可通过 Git 历史追溯；新特性统一在根目录 Go + Synth v8.0 主线上开发。

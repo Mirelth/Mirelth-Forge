@@ -2,6 +2,23 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### v1.2 S+ 与 v1.3 追平核心演进（`01c600b`、`dcdc964`、`ffd392a`、`d862f08`）
+
+- **执行内核与协议前沿**：落地单流 `NativeToolStreamer`（并发只读实时事件 + 独立 `user` 帧 Steering + 纯文本软抢占 + 墙钟 `<time-budget-reminder>` 守卫）；新增 Anthropic Extended/Interleaved Thinking 与可选原生 `defer_loading`（`FORGE_ANTHROPIC_DEFER_LOADING=1`）、OpenAI Responses API（`/v1/responses`，`FORGE_OPENAI_WIRE_API=responses`）与 OpenAI/Azure `prompt_cache_key`（`FORGE_PROMPT_CACHE_KEY`）。
+- **流式交互与缓存可观测**：新增 `ToolCallDelta` 增量参数预览、流式 `bash` 输出与中途取消纠偏（`InterruptToolAndSteer`），并补齐 TUI notices 国际化翻译（`dcdc964`）与 TUI/Eval Cache Hit% 告警。
+- **代码编辑与 LSP**：新增原子 `multi_edit` 与 Hashline 行锚点编辑（`read_file(hashlines=true)` / `FORGE_HASHLINE=1` + `start_anchor`/`end_anchor`）；常驻 LSP 扩展支持 `lsp_workspace_symbol`、`lsp_rename` 与 `lsp_code_action`（写操作走完整审批、越界 fail-closed 与快照接线）。
+- **进度账本、记忆与工具发现**：上线五段式 Workspace Progress Ledger（Goal/Todo/Compact/Handoff 联动 + 回合末改动文件自动登记）、SQLite FTS5 v3 中英混合分词长期记忆、跨会话 transcript FTS 检索、可选零 CGO Embedding 语义重排，以及中英双语加权 `tool_search`（`native`/`proxy` 双模式）。
+- **Colony 协作与插件 CLI**：`Board` 支持双向收件箱（`SendDirect`/`PollInbox`），交接升级为结构化 `HandoffBundle`，新增 TUI Colony 实时抽屉；`forge plugin` 补齐 `install-manifest` / `remove-manifest` 子命令。
+- **Harbor 裁剪与测试稳定性**：`eval/harbor/build_linux_binary.{sh,ps1}` 补齐 `-ldflags "-s -w"`（Linux 静态二进制由 51.27 MB 降至 36.28 MB）；修复 `ServeACPStream` 竞态（`ffd392a`）与 macOS 零 CGO `concurrency-map-race` 评测稳定性（`d862f08`）。
+
+### 维护修复
+
+- **统一默认版本号（`1.1.1`）**：同步 `internal/version.Default`、`.github/workflows/{release,publish-packages}.yml` 及 `.github/ISSUE_TEMPLATE/bug_report.yml` 至 `1.1.1`，并新增 `TestVersionMatchesInternalDefault` 防止与 `cmd/forge` 漂移。
+- **内嵌模型目录 gzip 压缩**：将 `internal/config/models_catalog.json`（1,566,928 字节）压缩为 `models_catalog.json.gz`（144,931 字节，节省约 1.42 MB / -90.8%），运行时在内存中按需解压；同步更新 `scripts/gen_models_catalog.mjs` 与 `docs/cookbook/01-add-a-provider.md`。
+- **文档同步**：更新 `README.md` 与 `CONTRIBUTING.md` 以对齐 v1.2 S+ / v1.3 追平特性、`forge plugin install-manifest` 与 `legacy-ts/` 已移除的现状。
+
 ## [1.1.1] — 2026-12-21
 
 补丁版本：收录 `v1.1.0` 发布后的跨平台 OS 沙箱、路径规范化、依赖安全漏洞与 CI/文档站修复（提交 `b6bd9cc`、`32390f0`、`98af373`、`8929075`）；GitHub Actions 全量流水线（`ci` 6/6、`computer-use` 3/3、`docs-site`）全绿。

@@ -20,6 +20,9 @@ title: Forge 文档
 | 评测与回归门禁 | [eval](eval.md) |
 | 真实模型评测基线 | [realworld-2026-12-12](eval-baselines/realworld-2026-12-12.md) |
 | v0.9 离线管线基线（非模型分数） | [realworld-v0.9-pre](eval-baselines/realworld-v0.9-pre.md) |
+| v1.3–v1.4 全量加固、实测发版与闭环演进计划 | [roadmap-v1.4-hardening-and-closure-plan](roadmap-v1.4-hardening-and-closure-plan.md) |
+| v1.3 全面追平旗舰实施计划 | [roadmap-v1.3-parity-plan](roadmap-v1.3-parity-plan.md) |
+| v1.2 S+ 旗舰演进实施方案 | [roadmap-v1.2-splus-plan](roadmap-v1.2-splus-plan.md) |
 | v1.1 路线图与验收附录 | [roadmap-v1.1-plan](roadmap-v1.1-plan.md) |
 | 评测基线总索引 | [eval-baselines/README](eval-baselines/README.md) |
 | v0.9 实施计划与收尾风险 | [roadmap-v0.9-plan](roadmap-v0.9-plan.md) |

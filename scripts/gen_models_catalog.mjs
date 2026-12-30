@@ -2,7 +2,7 @@
 // Generates a compact offline model catalog from a models.dev snapshot.
 //
 // Usage:
-//   node scripts/gen_models_catalog.mjs <catalog.json|.json.gz> <output.json>
+//   node scripts/gen_models_catalog.mjs <catalog.json|.json.gz> <output.json[.gz]>
 //
 // The input may be models.dev's api.json or the gzipped snapshot bundled in a
 // MiniMax Code distribution. Only public catalog metadata is copied.
@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 
 const [input, output] = process.argv.slice(2);
 if (!input || !output) {
-  console.error("usage: node scripts/gen_models_catalog.mjs <catalog.json[.gz]> <output.json>");
+  console.error("usage: node scripts/gen_models_catalog.mjs <catalog.json[.gz]> <output.json[.gz]>");
   process.exit(2);
 }
 
@@ -62,5 +62,7 @@ const out = {
   models,
 };
 
-fs.writeFileSync(output, JSON.stringify(out));
-console.log(`wrote ${providers.length} providers / ${models.length} models to ${output} (${fs.statSync(output).size} bytes)`);
+const jsonBytes = Buffer.from(JSON.stringify(out), "utf8");
+const written = output.endsWith(".gz") ? zlib.gzipSync(jsonBytes, { level: 9 }) : jsonBytes;
+fs.writeFileSync(output, written);
+console.log(`wrote ${providers.length} providers / ${models.length} models to ${output} (${written.length} bytes)`);

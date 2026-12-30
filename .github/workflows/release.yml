@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '发版版本号（例如 0.7.0，不带 v）'
+        description: '发版版本号（例如 1.1.1，不带 v）'
         required: true
-        default: '0.7.0'
+        default: '1.1.1'
 
 permissions:
   contents: read
