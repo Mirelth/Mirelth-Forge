@@ -512,6 +512,9 @@ func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
+				if !guard.Files.Known(abs) {
+					return synth.NewToolErrorResult("尚未读取文件 " + target + "，请先调用 read_file 查看内容后再修改（未改动任何文件）。"), nil
+				}
 				if serr := guard.Files.CheckNotStale(abs); serr != nil {
 					return synth.NewToolErrorResult(serr.Error()), nil
 				}
@@ -679,6 +682,9 @@ func newMultiEditTool(cwd string, guard *Guard) *simpleTool {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
+				if !guard.Files.Known(abs) {
+					return synth.NewToolErrorResult("尚未读取文件 " + target + "，请先调用 read_file 查看内容后再修改（未改动任何文件）。"), nil
+				}
 				if serr := guard.Files.CheckNotStale(abs); serr != nil {
 					return synth.NewToolErrorResult(serr.Error()), nil
 				}
@@ -935,7 +941,7 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 				abs     string
 				rel     string
 				del     bool
-				content string
+				content []byte
 			}
 			var plan []staged
 			for _, f := range files {
@@ -944,26 +950,59 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 					return synth.NewToolErrorResult(err.Error()), nil
 				}
 				rel := security.RelativeDisplay(cwd, abs)
-				if (f.kind == "update" || f.kind == "delete") && guard != nil && guard.Files != nil {
-					if serr := guard.Files.CheckNotStale(abs); serr != nil {
-						return synth.NewToolErrorResult(fmt.Sprintf("%s：%v（未写入任何文件）", rel, serr)), nil
+				if guard != nil && guard.Files != nil {
+					switch f.kind {
+					case "update", "delete":
+						if !guard.Files.Known(abs) {
+							return synth.NewToolErrorResult(fmt.Sprintf("%s：尚未读取文件，请先调用 read_file 查看内容后再修改（未写入任何文件）", rel)), nil
+						}
+					case "add":
+						if _, statErr := os.Stat(abs); statErr == nil && !guard.Files.Known(abs) {
+							return synth.NewToolErrorResult(fmt.Sprintf("%s：目标文件已存在但尚未读取，请先 read_file（未写入任何文件）", rel)), nil
+						}
+					}
+					if f.kind == "update" || f.kind == "delete" {
+						if serr := guard.Files.CheckNotStale(abs); serr != nil {
+							return synth.NewToolErrorResult(fmt.Sprintf("%s：%v（未写入任何文件）", rel, serr)), nil
+						}
 					}
 				}
 				switch f.kind {
 				case "delete":
 					plan = append(plan, staged{abs: abs, rel: rel, del: true})
 				case "add":
-					plan = append(plan, staged{abs: abs, rel: rel, content: strings.Join(f.lines, "\n")})
+					plan = append(plan, staged{abs: abs, rel: rel, content: []byte(strings.Join(f.lines, "\n"))})
 				default:
 					raw, err := os.ReadFile(abs)
 					if err != nil {
 						return synth.NewToolErrorResult("文件不存在，未写入：" + rel), nil
 					}
-					upd, err := applyHunks(string(raw), f.hunks)
+					format := textutil.DetectTextFormat(raw)
+					if format.Encoding == "latin1" {
+						format.Encoding = ""
+					}
+					original := format.Decode(raw)
+					if format.Encoding == "" {
+						original = string(raw)
+					}
+					upd, err := applyHunks(original, f.hunks)
 					if err != nil {
 						return synth.NewToolErrorResult(fmt.Sprintf("%s: %v（未写入任何文件）", rel, err)), nil
 					}
-					plan = append(plan, staged{abs: abs, rel: rel, content: upd})
+					if format.CRLF {
+						upd = textutil.NormalizeNewlines(upd, true)
+					} else if !strings.Contains(original, "\r") {
+						upd = textutil.NormalizeNewlines(upd, false)
+					}
+					out := []byte(upd)
+					if format.Encoding != "" {
+						encoded, encErr := format.Encode(upd)
+						if encErr != nil {
+							return synth.NewToolErrorResult(fmt.Sprintf("%s: %v（未写入任何文件）", rel, encErr)), nil
+						}
+						out = encoded
+					}
+					plan = append(plan, staged{abs: abs, rel: rel, content: out})
 				}
 			}
 			type backup struct {
@@ -1003,7 +1042,7 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 					rollback()
 					return synth.NewToolErrorResult("写入中途失败，已回滚：" + err.Error()), nil
 				}
-				if err := os.WriteFile(item.abs, []byte(item.content), 0o644); err != nil {
+				if err := os.WriteFile(item.abs, item.content, 0o644); err != nil {
 					rollback()
 					return synth.NewToolErrorResult("写入中途失败，已回滚：" + err.Error()), nil
 				}
@@ -1012,9 +1051,10 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 			if guard != nil && guard.Files != nil {
 				for _, item := range plan {
 					if item.del {
+						guard.Files.Forget(item.abs)
 						continue
 					}
-					guard.Files.Record(item.abs, []byte(item.content))
+					guard.Files.Record(item.abs, item.content)
 				}
 			}
 			return synth.NewToolResult(strings.Join(summary, "\n")), nil

@@ -116,7 +116,11 @@ func ScriptedEngineFactory(ctx context.Context, cfg config.Config) (*runtime.Eng
 func ScriptedTurns(ws string) [][]synth.FunctionCall {
 	switch {
 	case fileExists(filepath.Join(ws, "internal", "store", "fetch.go")):
-		return [][]synth.FunctionCall{{patchCall("rw1-1", `--- a/internal/store/fetch.go
+		return [][]synth.FunctionCall{{
+			readCall("rw1-r1", "internal/store/fetch.go"),
+			readCall("rw1-r2", "internal/api/handler.go"),
+			readCall("rw1-r3", "cmd/server/main.go"),
+			patchCall("rw1-1", `--- a/internal/store/fetch.go
 +++ b/internal/store/fetch.go
 @@ -1,3 +1,3 @@
  package store
@@ -415,7 +419,10 @@ func RoundCents(amount float64) int {
 `),
 		}}
 	case fileExists(filepath.Join(ws, "internal", "repo", "tx.go")):
-		return [][]synth.FunctionCall{{patchCall("rw10-1", `--- a/internal/repo/tx.go
+		return [][]synth.FunctionCall{{
+			readCall("rw10-r1", "internal/repo/tx.go"),
+			readCall("rw10-r2", "internal/service/order.go"),
+			patchCall("rw10-1", `--- a/internal/repo/tx.go
 +++ b/internal/repo/tx.go
 @@ -17,9 +17,10 @@
  func WithTx(fn func(*Tx) error) error {

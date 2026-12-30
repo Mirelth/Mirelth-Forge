@@ -3,6 +3,8 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,6 +139,7 @@ type logJournal struct {
 	snapshotAt    int64
 	initialized   bool
 	nodes         map[string]bool
+	traceFP       map[string]string
 	orderLen      int
 	nodeCount     int
 	branches      map[string]string
@@ -161,6 +164,30 @@ func sessionEventsPath(dataDir, id string) string {
 
 func sessionSnapshotPath(dataDir, id string) string {
 	return filepath.Join(sessionDir(dataDir, id), "snapshot.json")
+}
+
+// nodeTraceFingerprint returns a stable fingerprint of the structured trace
+// fields of a node, or "" when the node carries none.
+func nodeTraceFingerprint(n *Node) string {
+	if n == nil {
+		return ""
+	}
+	if len(n.ToolCalls) == 0 && len(n.ToolResults) == 0 && n.Usage == nil &&
+		n.Model == "" && len(n.ModelParams) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(struct {
+		Calls   []ToolCall     `json:"c"`
+		Results []ToolResult   `json:"r"`
+		Usage   *NodeUsage     `json:"u"`
+		Model   string         `json:"m"`
+		Params  map[string]any `json:"p"`
+	}{n.ToolCalls, n.ToolResults, n.Usage, n.Model, n.ModelParams})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
 }
 
 func canonicalStateJSON(st *SessionState) string {
@@ -213,7 +240,7 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 	}
 
 	j := t.journal
-	truncateTo := int64(0)
+	truncateTo := int64(-1)
 	if j == nil || j.dir != dir {
 		if tail.hasCommit {
 			// This handle is not backed by the session's committed log (e.g. it was
@@ -230,6 +257,7 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 			seq:        base,
 			snapshotAt: -1,
 			nodes:      map[string]bool{},
+			traceFP:    map[string]string{},
 			branches:   map[string]string{},
 		}
 		t.journal = j
@@ -277,6 +305,7 @@ type logPlan struct {
 	orderLen      int
 	nodeCount     int
 	newNodes      []string
+	traceUpdates  map[string]string
 	branchUpdates []branchEvent
 	head          string
 	currentBranch string
@@ -297,6 +326,16 @@ func (p *logPlan) commit(j *logJournal) {
 	j.nodeCount = p.nodeCount
 	for _, id := range p.newNodes {
 		j.nodes[id] = true
+	}
+	if j.traceFP == nil {
+		j.traceFP = map[string]string{}
+	}
+	for id, fp := range p.traceUpdates {
+		if fp == "" {
+			delete(j.traceFP, id)
+		} else {
+			j.traceFP[id] = fp
+		}
 	}
 	for _, b := range p.branchUpdates {
 		j.branches[b.Name] = b.Head
@@ -415,6 +454,33 @@ func (t *Tree) planLogEvents(j *logJournal, now int64) ([]sessionEvent, *logPlan
 		plan.branchUpdates = append(plan.branchUpdates, branchEvent{Name: name, Head: head})
 	}
 
+	// Re-emit nodes whose structured tool trace / usage was attached after the
+	// node was first persisted (events.jsonl carries node snapshots by id).
+	plan.traceUpdates = map[string]string{}
+	for _, id := range t.Order {
+		n := t.Nodes[id]
+		if n == nil {
+			continue
+		}
+		fp := nodeTraceFingerprint(n)
+		prev := j.traceFP[id]
+		if nodeSeen[id] {
+			// Newly emitted in this batch: record its fingerprint for later saves.
+			if fp != "" {
+				plan.traceUpdates[id] = fp
+			}
+			continue
+		}
+		if fp == prev {
+			continue
+		}
+		if fp == "" {
+			// Nothing structured to persist for a plain node.
+			continue
+		}
+		add(eventNode, n)
+		plan.traceUpdates[id] = fp
+	}
 	if t.HeadID != j.head || t.CurrentBranch != j.currentBranch {
 		add(eventHead, headEvent{Head: t.HeadID, CurrentBranch: t.CurrentBranch})
 		plan.head = t.HeadID
@@ -456,7 +522,7 @@ func appendLogBatch(path string, events []sessionEvent, truncateTo int64, now in
 	if len(events) == 0 {
 		return 0, nil
 	}
-	if truncateTo > 0 {
+	if truncateTo >= 0 {
 		if err := truncateLog(path, truncateTo); err != nil {
 			return 0, err
 		}
@@ -803,12 +869,19 @@ func loadLogTree(dataDir, id string) (tree *Tree, ok bool, err error) {
 	} else if maxEventSeq > lastSeq {
 		lastSeq = maxEventSeq
 	}
+	traceFP := make(map[string]string, len(tree.Nodes))
+	for id, n := range tree.Nodes {
+		if fp := nodeTraceFingerprint(n); fp != "" {
+			traceFP[id] = fp
+		}
+	}
 	j := &logJournal{
 		dir:           dir,
 		seq:           lastSeq,
 		snapshotAt:    snapSeq,
 		initialized:   true,
 		nodes:         make(map[string]bool, len(tree.Nodes)),
+		traceFP:       traceFP,
 		orderLen:      len(tree.Order),
 		nodeCount:     len(tree.Nodes),
 		branches:      make(map[string]string, len(tree.Branches)),

@@ -18,6 +18,10 @@ type GateOptions struct {
 	VerifyCommands []string
 	// Timeout bounds each verification command (default 5 minutes).
 	Timeout time.Duration
+	// AllowTestEdits permits the branch to modify existing test files or add
+	// skip markers (used for explicitly authorized tester runs). By default the
+	// merge gate blocks test tampering to prevent "make the tests green".
+	AllowTestEdits bool
 }
 
 const gateOutputLimit = 6000
@@ -39,7 +43,7 @@ func ResolveVerifyCommands(repoRoot string, override []string) []string {
 // checkout root:
 //  1. FORGE_MERGE_VERIFY (newline or ";;" separated), else
 //  2. <repoRoot>/.forge/merge-verify (one command per line, # comments), else
-//  3. `go build ./...` when go.mod exists, else `git diff --check`.
+//  3. `go test ./...` when go.mod exists, else `git diff --check`.
 //
 // The default stays cheap and safe so an unconfigured repo still gets a
 // non-empty gate rather than silently merging everything.
@@ -53,7 +57,7 @@ func DefaultVerifyCommands(repoRoot string) []string {
 		}
 	}
 	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err == nil {
-		return []string{"go build ./..."}
+		return []string{"go test ./..."}
 	}
 	return []string{"git diff --check"}
 }
@@ -80,6 +84,7 @@ func runShellCommand(ctx context.Context, dir, command string) (string, error) {
 		cmd = exec.CommandContext(ctx, "sh", "-c", command)
 	}
 	cmd.Dir = dir
+	configureShellCmd(cmd)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
 	if len(text) > gateOutputLimit {
@@ -172,6 +177,80 @@ func protectedGateConfigPath(name string) bool {
 	return caseInsensitiveFS() && strings.EqualFold(name, ProtectedGateConfig)
 }
 
+// isProtectedTestPath reports whether a repository-relative path is a test file
+// whose weakening would let a worker fake a green gate.
+func isProtectedTestPath(name string) bool {
+	name = filepath.ToSlash(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	base := pathBase(name)
+	low := strings.ToLower(base)
+	if strings.HasSuffix(low, "_test.go") {
+		return true
+	}
+	if strings.HasPrefix(low, "test_") && strings.HasSuffix(low, ".py") {
+		return true
+	}
+	if strings.HasSuffix(low, "_test.py") {
+		return true
+	}
+	for _, suf := range []string{".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs", ".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx"} {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathBase(name string) string {
+	if idx := strings.LastIndex(name, "/"); idx >= 0 {
+		return name[idx+1:]
+	}
+	return name
+}
+
+// branchTamperedTests returns a human-readable list of test tampering detected
+// on the branch: modified/deleted test files, newly added skip markers, or
+// focused-only markers.
+func branchTamperedTests(h *WorktreeHandle, target string) []string {
+	out, err := runGit(h.Path, "diff", "--name-status", target+"...HEAD")
+	if err != nil {
+		return nil
+	}
+	var issues []string
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		status, name := fields[0], fields[len(fields)-1]
+		if !isProtectedTestPath(name) {
+			continue
+		}
+		if strings.HasPrefix(status, "M") || strings.HasPrefix(status, "D") || strings.HasPrefix(status, "R") {
+			issues = append(issues, fmt.Sprintf("%s %s", status, name))
+		}
+	}
+	diff, derr := runGit(h.Path, "diff", "-U0", target+"...HEAD", "--", "*_test.go", "test_*.py", "*_test.py", "*.test.*", "*.spec.*")
+	if derr == nil {
+		weakenRe := []string{"t.skip(", "pytest.mark.skip", "it.skip(", "test.skip(", "describe.skip(", "xit(", "xdescribe(", ".only("}
+		for _, line := range strings.Split(diff, "\n") {
+			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+				continue
+			}
+			low := strings.ToLower(strings.TrimSpace(line[1:]))
+			for _, marker := range weakenRe {
+				if strings.Contains(low, marker) {
+					issues = append(issues, "weakened test: "+strings.TrimSpace(line[1:]))
+					break
+				}
+			}
+		}
+	}
+	return issues
+}
+
 func currentBranch(repoRoot string) (string, error) {
 	out, err := runGit(repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
@@ -207,6 +286,11 @@ func MergeGate(ctx context.Context, h *WorktreeHandle, opts GateOptions) error {
 	}
 	if branchTouchesProtectedConfig(h, target) {
 		return fmt.Errorf("分支 %s 修改了受保护的 %s；门禁验证配置只能来自主仓库根，已拒绝合并", h.Branch, ProtectedGateConfig)
+	}
+	if !opts.AllowTestEdits {
+		if tampered := branchTamperedTests(h, target); len(tampered) > 0 {
+			return fmt.Errorf("分支 %s 改动了受保护的测试（疑似改绿测试）：%s；如为授权 tester 任务请显式设置 AllowTestEdits", h.Branch, summarizeFileList(tampered, 6))
+		}
 	}
 
 	verify := opts

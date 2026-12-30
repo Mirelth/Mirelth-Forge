@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // MemoryCandidate is a durable fact extracted from a completed turn before it
@@ -259,6 +260,32 @@ func MemorySimilarity(a, b string) float64 {
 	return float64(inter) / float64(union)
 }
 
+// memoryHasNegation reports whether a statement carries negation/polarity that
+// flips its meaning (e.g. "不要使用中文" vs "使用中文").
+func memoryHasNegation(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	for _, phrase := range []string{
+		"不要", "不能", "不得", "禁止", "勿", "别用", "别使用", "别写", "不要用",
+		"不是", "无需", "不用", "不准", "不允许", "避免", "禁止使用",
+		"never", "do not", "don't", "dont", "must not", "mustn't", "avoid",
+		"forbidden", "prohibit", "no longer",
+	} {
+		if strings.Contains(low, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// memoryPolarityCompatible returns false when one statement is negated and the
+// other is affirmative, so opposite instructions are never merged.
+func memoryPolarityCompatible(a, b string) bool {
+	return memoryHasNegation(a) == memoryHasNegation(b)
+}
+
 // shouldMergeMemory decides whether an extracted candidate restates an
 // existing memory rather than adding a new one.
 func shouldMergeMemory(existing, candidate string) bool {
@@ -266,7 +293,13 @@ func shouldMergeMemory(existing, candidate string) bool {
 	if ea == ca {
 		return true
 	}
-	if len(ea) >= 8 && len(ca) >= 8 && (strings.Contains(ea, ca) || strings.Contains(ca, ea)) {
+	if !memoryPolarityCompatible(ea, ca) {
+		return false
+	}
+	// Compare rune counts, not bytes: short Chinese phrases are multi-byte and
+	// must not swallow longer opposite instructions via substring matching.
+	if utf8.RuneCountInString(ea) >= 8 && utf8.RuneCountInString(ca) >= 8 &&
+		(strings.Contains(ea, ca) || strings.Contains(ca, ea)) {
 		return true
 	}
 	return MemorySimilarity(ea, ca) >= 0.65

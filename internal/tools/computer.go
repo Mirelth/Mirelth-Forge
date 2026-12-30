@@ -526,8 +526,8 @@ func parseComputerRegion(args map[string]any) (*computeruse.Rect, error) {
 		Width:  intArg(obj, "width", 0),
 		Height: intArg(obj, "height", 0),
 	}
-	if r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 {
-		return nil, fmt.Errorf("无效截图区域：x/y 必须非负，width/height 必须为正（收到 x=%d y=%d w=%d h=%d）", r.X, r.Y, r.Width, r.Height)
+	if r.Width <= 0 || r.Height <= 0 {
+		return nil, fmt.Errorf("无效截图区域：width/height 必须为正（x/y 允许副屏负坐标，收到 x=%d y=%d w=%d h=%d）", r.X, r.Y, r.Width, r.Height)
 	}
 	return r, nil
 }

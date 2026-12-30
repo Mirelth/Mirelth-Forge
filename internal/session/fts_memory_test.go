@@ -622,3 +622,67 @@ func TestMemoryShortSymbolLikeFallback(t *testing.T) {
 		t.Fatalf("long token query should not substring-match foobarbaz: %+v (err=%v)", recs, err)
 	}
 }
+
+func TestH13AddWithOptionsUniqueConflictAndMarkdownSync(t *testing.T) {
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// Seed older exact row A, then newer near-duplicate row B directly so the
+	// merge chooses A's normalized content while updating B.
+	a := "部署脚本统一使用 pnpm 管理依赖"
+	if _, _, err := idx.AddWithOptions(cwd, MemoryCandidate{Scope: "project", Content: a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.db.Exec(
+		`INSERT INTO memories(scope, project_key, content, norm_content, tags, created_at, importance, fts_content, fts_tags) VALUES ('project', ?, ?, ?, '', ?, 1, ?, '')`,
+		projectMemoryKey(cwd), "部署脚本统一使用 pnpm", normalizeMemoryContent("部署脚本统一使用 pnpm"), time.Now().UnixMilli()+1000, tokenizeForFTS("部署脚本统一使用 pnpm"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, merged, err := idx.AddWithOptions(cwd, MemoryCandidate{Scope: "project", Content: a}); err != nil || !merged {
+		t.Fatalf("conflict merge failed: merged=%v err=%v", merged, err)
+	}
+	var count int
+	if err := idx.db.QueryRow(`SELECT COUNT(*) FROM memories WHERE scope='project' AND project_key=?`, projectMemoryKey(cwd)).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected one deduped row, count=%d err=%v", count, err)
+	}
+
+	// ApplySupersedes removes the Markdown mirror line as well.
+	if _, err := AppendPersistentMemory(dataDir, cwd, "project", "使用空格缩进代码"); err != nil {
+		t.Fatal(err)
+	}
+	gPath, pPath := MemoryPaths(dataDir, cwd)
+	if raw, _ := os.ReadFile(pPath); !strings.Contains(string(raw), "使用空格缩进代码") {
+		t.Fatalf("fixture missing markdown line: %s", raw)
+	}
+	n, err := idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "project", Content: "本项目统一使用 tabs 缩进"}, []string{"使用空格缩进代码"})
+	if err != nil || n != 1 {
+		t.Fatalf("ApplySupersedes n=%d err=%v", n, err)
+	}
+	if raw, _ := os.ReadFile(pPath); strings.Contains(string(raw), "使用空格缩进代码") {
+		t.Fatalf("superseded memory still present in project markdown: %s", raw)
+	}
+
+	// Consolidate drops a project duplicate of a global row from its markdown.
+	if _, err := AppendPersistentMemory(dataDir, cwd, "global", "统一使用 tabs 缩进"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AppendPersistentMemory(dataDir, cwd, "project", "统一使用 tabs 缩进"); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := idx.Consolidate(cwd)
+	if err != nil || rep.Duplicates < 1 {
+		t.Fatalf("Consolidate rep=%+v err=%v", rep, err)
+	}
+	if raw, _ := os.ReadFile(pPath); strings.Contains(string(raw), "统一使用 tabs 缩进") {
+		t.Fatalf("duplicate project memory still in project markdown: %s", raw)
+	}
+	if raw, _ := os.ReadFile(gPath); !strings.Contains(string(raw), "统一使用 tabs 缩进") {
+		t.Fatalf("global memory unexpectedly removed from markdown: %s", raw)
+	}
+}

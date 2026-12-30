@@ -488,7 +488,26 @@ func NewWASMHost(pubKeys ...[]byte) *WASMHost {
 	}
 }
 
-func (h *WASMHost) LoadSignedTool(ctx context.Context, meta synth.WASMToolMetadata, wasmBytes []byte) (synth.Tool, error) {
+// wasmToolWithCapability carries the plugin-declared read-only capability so
+// the tool registry can require approval for plugins that declare write access.
+type wasmToolWithCapability struct {
+	synth.Tool
+	readOnly bool
+}
+
+func (w wasmToolWithCapability) IsReadOnly() bool { return w.readOnly }
+
+// wasmMetaExtensions captures optional capability declarations stored alongside
+// the signed WASM tool metadata.
+type wasmMetaExtensions struct {
+	ReadOnly bool `json:"read_only"`
+	// Capabilities accepts {"capabilities":{"read_only":true}} as an alias.
+	Capabilities struct {
+		ReadOnly bool `json:"read_only"`
+	} `json:"capabilities"`
+}
+
+func (h *WASMHost) loadSignedTool(ctx context.Context, meta synth.WASMToolMetadata, readOnly bool, wasmBytes []byte) (synth.Tool, error) {
 	if err := h.Gate.Verify(wasmBytes, meta.Signature, meta.PublicKey); err != nil {
 		return nil, err
 	}
@@ -499,8 +518,14 @@ func (h *WASMHost) LoadSignedTool(ctx context.Context, meta synth.WASMToolMetada
 	if err != nil {
 		return nil, fmt.Errorf("WASM 工具适配失败：%w", err)
 	}
-	h.Tools = append(h.Tools, tool)
-	return tool, nil
+	wrapped := wasmToolWithCapability{Tool: tool, readOnly: readOnly}
+	h.Tools = append(h.Tools, wrapped)
+	return wrapped, nil
+}
+
+func (h *WASMHost) LoadSignedTool(ctx context.Context, meta synth.WASMToolMetadata, wasmBytes []byte) (synth.Tool, error) {
+	// Legacy callers cannot declare capabilities; fail safe as a mutating tool.
+	return h.loadSignedTool(ctx, meta, false, wasmBytes)
 }
 
 // LoadFromDir scans <cwd>/.forge/wasm/*.wasm accompanied by <name>.meta.json and <name>.sig.
@@ -531,12 +556,15 @@ func (h *WASMHost) LoadFromDir(ctx context.Context, dir string) ([]string, []err
 			errs = append(errs, fmt.Errorf("%s 元数据损坏：%w", entry.Name(), err))
 			continue
 		}
+		var ext wasmMetaExtensions
+		_ = json.Unmarshal(metaBytes, &ext)
+		readOnly := ext.ReadOnly || ext.Capabilities.ReadOnly
 		if len(meta.Signature) == 0 {
 			if sigRaw, err := os.ReadFile(filepath.Join(dir, base+".sig")); err == nil {
 				meta.Signature = sigRaw
 			}
 		}
-		tool, err := h.LoadSignedTool(ctx, meta, wasmBytes)
+		tool, err := h.loadSignedTool(ctx, meta, readOnly, wasmBytes)
 		if err != nil {
 			errs = append(errs, err)
 			continue

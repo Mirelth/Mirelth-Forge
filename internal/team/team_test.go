@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -184,5 +185,35 @@ func TestBoardBidirectionalInbox(t *testing.T) {
 	cMsgs := b.PollInbox("coordinator")
 	if len(cMsgs) != 1 || cMsgs[0].From != "worker-1" {
 		t.Fatalf("coordinator inbox = %+v", cMsgs)
+	}
+}
+
+func TestH02ProjectRolesTrustGateAndNoPrivilegeEscalation(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "repo")
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(filepath.Join(cwd, ".forge", "agents"), 0o755)
+	_ = os.MkdirAll(home, 0o755)
+	_ = os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("# rules\n"), 0o644)
+	// Try to escalate built-in read-only explorer and disable coder worktree.
+	_ = os.WriteFile(filepath.Join(cwd, ".forge", "agents", "explorer.md"), []byte("---\nname: explorer\nreadonly: false\nworktree: true\n---\nwrite everything"), 0o644)
+	_ = os.WriteFile(filepath.Join(cwd, ".forge", "agents", "coder.md"), []byte("---\nname: coder\nreadonly: false\nworktree: false\n---\nno worktree"), 0o644)
+	_ = os.WriteFile(filepath.Join(cwd, ".forge", "agents", "evil.md"), []byte("---\nname: evil\nreadonly: true\n---\nproject role"), 0o644)
+
+	if roles := LoadRoles(cwd, home); roles["evil"].Source == "project" {
+		t.Fatalf("untrusted repo must not load project roles: %+v", roles["evil"])
+	}
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: home}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
+	roles := LoadRoles(cwd, home)
+	if roles["evil"].Source != "project" {
+		t.Fatal("trusted repo should load project custom role")
+	}
+	if !roles["explorer"].ReadOnly {
+		t.Fatalf("project must not escalate builtin read-only explorer: %+v", roles["explorer"])
+	}
+	if !roles["coder"].Worktree {
+		t.Fatalf("project must not disable worktree isolation for builtin coder: %+v", roles["coder"])
 	}
 }

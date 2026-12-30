@@ -94,11 +94,17 @@ func validateAnchorRange(lines []string, startRaw, endRaw string) (lineAnchor, l
 	if err != nil {
 		return lineAnchor{}, lineAnchor{}, err.Error()
 	}
+	if start.Hash == "" {
+		return lineAnchor{}, lineAnchor{}, "start_anchor 必须包含 #3位内容哈希（裸行号可绕过哈希校验）；请先 read_file(hashlines=true) 获取 行号#哈希 锚点"
+	}
 	end := start
 	if strings.TrimSpace(endRaw) != "" {
 		end, err = parseLineAnchor(endRaw)
 		if err != nil {
 			return lineAnchor{}, lineAnchor{}, err.Error()
+		}
+		if end.Hash == "" {
+			return lineAnchor{}, lineAnchor{}, "end_anchor 必须包含 #3位内容哈希（裸行号可绕过哈希校验）；请先 read_file(hashlines=true) 获取 行号#哈希 锚点"
 		}
 	}
 	if len(lines) == 0 {

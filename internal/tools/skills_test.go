@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 func TestMain(m *testing.M) {
@@ -384,4 +386,82 @@ func TestSkillIndexTextEmpty(t *testing.T) {
 	if got := SkillIndexText(nil, t.TempDir()); got != "" {
 		t.Fatalf("empty skills must render empty index, got %q", got)
 	}
+}
+
+func TestH02ProjectSkillsTrustGateAndUseSkillTaint(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "home")
+	_ = os.MkdirAll(cwd, 0o755)
+	writeTestSkill(t, filepath.Join(cwd, ".forge", "skills"), "proj-skill", "project skill")
+	// Untrusted repository instruction file blocks project skills.
+	_ = os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("# repo rules\n"), 0o644)
+	if got := skillByName(LoadSkills(cwd, dataDir), "proj-skill"); got != nil {
+		t.Fatalf("untrusted repo must not load project .forge/skills: %+v", got)
+	}
+	// After trusting the repo instructions, project skills load.
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: dataDir}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
+	if got := skillByName(LoadSkills(cwd, dataDir), "proj-skill"); got == nil {
+		t.Fatal("trusted repo should load project .forge/skills")
+	}
+	// use_skill wraps output as untrusted-data and taints the guard.
+	guard := &Guard{Files: NewFileReadTracker()}
+	tool := newUseSkillTool(cwd, dataDir, guard)
+	out, err := tool.fn(context.Background(), map[string]any{"name": "proj-skill"})
+	if err != nil || out == nil || out.IsError {
+		t.Fatalf("use_skill failed: %+v err=%v", out, err)
+	}
+	if !strings.Contains(out.Content, "<untrusted-data") || !strings.Contains(out.Content, "proj-skill") {
+		t.Fatalf("use_skill output must be wrapped as untrusted data: %s", out.Content)
+	}
+	if tainted, _ := guard.IsTainted(); !tainted {
+		t.Fatal("use_skill must taint the session")
+	}
+}
+
+func TestH16BuiltinSkillsFallbackAndOverride(t *testing.T) {
+	// Fresh workspace and data dir with nothing installed: bundled skills
+	// must still be discoverable and usable.
+	root := t.TempDir()
+	cwd := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skills := LoadSkillsWithOptions(cwd, dataDir, nil, nil)
+	builtinCount := len(BuiltinSkills())
+	if len(skills) < builtinCount {
+		t.Fatalf("got %d skills, want at least %d bundled", len(skills), builtinCount)
+	}
+	found := false
+	for _, s := range skills {
+		if s.Name == "mcp-config" && s.Source == "builtin" && s.Inline != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected bundled mcp-config skill, got %+v", skills)
+	}
+
+	// A global on-disk skill overrides the bundled fallback of the same name.
+	dir := filepath.Join(dataDir, "skills", "mcp-config")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: mcp-config\ndescription: custom override\n---\n\ncustom body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skills = LoadSkillsWithOptions(cwd, dataDir, nil, nil)
+	for _, s := range skills {
+		if s.Name == "mcp-config" {
+			raw, err := os.ReadFile(s.File)
+			if s.Source != "global" || err != nil || !strings.Contains(string(raw), "custom body") {
+				t.Fatalf("override failed: %+v", s)
+			}
+			return
+		}
+	}
+	t.Fatal("mcp-config skill missing after override")
 }

@@ -194,7 +194,14 @@ func (g *guardedTool) ParallelReadOnlyAllowed(raw json.RawMessage) bool {
 }
 
 func isUntrustedSourceTool(name string) bool {
-	return name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__")
+	if name == "web_fetch" || name == "web_search" || strings.HasPrefix(name, "browser_") || strings.HasPrefix(name, "mcp__") {
+		return true
+	}
+	switch name {
+	case "mcp_read_resource", "mcp_get_prompt", "mcp_list_resources", "mcp_list_prompts", "mcp_describe_tool":
+		return true
+	}
+	return false
 }
 
 // liveObservationTools report live, time-varying state (running task output,
@@ -216,7 +223,8 @@ func governanceExemptTool(name string) bool {
 }
 
 func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
-	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" {
+	if name == "web_fetch" || name == "web_search" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" ||
+		name == "lsp_rename" || name == "lsp_code_action" || name == "run_code" || name == "mcp_add_server" {
 		return true
 	}
 	if name == "bash" && !effReadOnly {
@@ -675,6 +683,19 @@ func hookAuditTag(out HookOutcome) string {
 	return strings.Join(parts, ",")
 }
 
+// isMCPPolicyTool reports whether name is an MCP bridge tool governed by the
+// managed MCP allow/deny lists (mcp__* plus resource/prompt/describe helpers).
+func isMCPPolicyTool(name string) bool {
+	if strings.HasPrefix(name, "mcp__") {
+		return true
+	}
+	switch name {
+	case "mcp_read_resource", "mcp_get_prompt", "mcp_list_resources", "mcp_list_prompts", "mcp_describe_tool":
+		return true
+	}
+	return false
+}
+
 // managedToolDenial returns a non-empty fail-closed reason when the system
 // policy forbids the tool. MCP names are additionally checked against the MCP
 // allow/deny lists (full name and server name).
@@ -682,7 +703,7 @@ func managedToolDenial(cfg *config.Config, name string) string {
 	if cfg == nil || cfg.Managed == nil {
 		return ""
 	}
-	if strings.HasPrefix(name, "mcp__") && !cfg.Managed.MCPAllowed(name) {
+	if isMCPPolicyTool(name) && !cfg.Managed.MCPAllowed(name) {
 		return "managed policy 禁止 MCP 工具：" + name
 	}
 	if !cfg.Managed.ToolAllowed(name) {

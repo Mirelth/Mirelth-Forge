@@ -323,3 +323,93 @@ func TestSandboxSensitivePathsAndWASMTrustDir(t *testing.T) {
 		t.Fatalf("expected trusted WASM tool loaded from dir, got loaded=%v errs=%v", loaded, errs)
 	}
 }
+
+func TestH01WriteToolsApprovalCoverage(t *testing.T) {
+	for _, tool := range []string{"multi_edit", "lsp_rename", "lsp_code_action"} {
+		if !writeTools[tool] {
+			t.Fatalf("%s must be governed by write approval rules", tool)
+		}
+	}
+	// deny:write:* must block new write tools on protected paths.
+	p := NewPolicy(config.ApprovalWrites)
+	for _, pat := range []string{".env", "**/*_test.go", "go.mod"} {
+		p.Remember(ApprovalRule{Tool: "write", Pattern: pat, Label: "deny:write:" + pat, Effect: EffectDeny})
+	}
+	cases := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"write_file", map[string]any{"path": ".env"}},
+		{"edit_file", map[string]any{"path": "pkg/foo_test.go"}},
+		{"multi_edit", map[string]any{"path": "pkg/foo_test.go"}},
+		{"lsp_rename", map[string]any{"path": "go.mod"}},
+		{"lsp_code_action", map[string]any{"path": "pkg/foo_test.go"}},
+	}
+	for _, tc := range cases {
+		dec, _ := p.Evaluate(tc.tool, tc.args, false)
+		if dec != DecisionDeny {
+			t.Errorf("%s on %v: got %v, want deny", tc.tool, tc.args["path"], dec)
+		}
+	}
+	// Worktree write:** auto-allow must apply to new write tools too.
+	wt := NewPolicy(config.ApprovalWrites)
+	wt.Remember(ApprovalRule{Tool: "write", Pattern: "**", Label: "write:**", Scope: ScopeSession})
+	for _, tc := range cases {
+		dec, _ := wt.Evaluate(tc.tool, tc.args, false)
+		if dec != DecisionAllow {
+			t.Errorf("worktree %s on %v: got %v, want allow", tc.tool, tc.args["path"], dec)
+		}
+	}
+	// Outside-workspace writes still require approval.
+	dec, _ := wt.Evaluate("multi_edit", map[string]any{"path": "../escape.txt"}, false)
+	if dec != DecisionAsk {
+		t.Errorf("outside-workspace multi_edit: got %v, want ask", dec)
+	}
+}
+
+func TestH06WASMToolCapabilityReadOnly(t *testing.T) {
+	ctx := context.Background()
+	priv, pub, err := synth.WASMGenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasmBytes := BuildSampleAuditWASM()
+	sig, _, err := synth.WASMSignWASM(wasmBytes, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	meta := map[string]any{
+		"name": "ro_audit", "description": "ro", "version": "1.0.0",
+		"execute_func": "tool_execute", "parameters": json.RawMessage(`{"type":"object"}`),
+		"signature": sig, "public_key": pub, "read_only": true,
+	}
+	metaBytes, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, "ro_audit.wasm"), wasmBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ro_audit.meta.json"), metaBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := NewWASMHost(pub)
+	defer host.Close()
+	loaded, errs := host.LoadFromDir(ctx, dir)
+	if len(loaded) != 1 || len(errs) != 0 {
+		t.Fatalf("LoadFromDir: loaded=%v errs=%v", loaded, errs)
+	}
+	ro, ok := host.Tools[0].(interface{ IsReadOnly() bool })
+	if !ok || !ro.IsReadOnly() {
+		t.Fatalf("declared read_only WASM tool must report IsReadOnly()=true")
+	}
+	// Default (no capability declaration) must be treated as mutating.
+	tool, err := host.LoadSignedTool(ctx, synth.WASMToolMetadata{
+		Name: "rw_audit", Version: "1.0.0", ExecuteFunc: "tool_execute",
+		Parameters: json.RawMessage(`{"type":"object"}`), Signature: sig, PublicKey: pub,
+	}, wasmBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rw, ok := tool.(interface{ IsReadOnly() bool }); !ok || rw.IsReadOnly() {
+		t.Fatalf("undeclared WASM tool must default to mutating (readOnly=false)")
+	}
+}

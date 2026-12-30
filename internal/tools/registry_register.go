@@ -294,7 +294,7 @@ func RegisterAll(
 		newBatchReadTool(cfg.Cwd, guard),
 		newWebFetchTool(),
 		newWebSearchTool(cfg),
-		newUseSkillTool(cfg.Cwd, cfg.DataDir),
+		newUseSkillTool(cfg.Cwd, cfg.DataDir, guard),
 		newDiagnosticsTool(cfg.Cwd),
 		newLSPDefinitionTool(cfg.Cwd),
 		newLSPReferencesTool(cfg.Cwd),
@@ -394,7 +394,11 @@ func RegisterAll(
 		if !managedRegistrationAllowed(cfg, wt.Name(), true) {
 			continue
 		}
-		wrapped := &guardedTool{inner: wt, readOnly: true, guard: guard}
+		readOnly := false
+		if ro, ok := wt.(interface{ IsReadOnly() bool }); ok {
+			readOnly = ro.IsReadOnly()
+		}
+		wrapped := &guardedTool{inner: wt, readOnly: readOnly, guard: guard}
 		_ = reg.Register(wrapped)
 	}
 	return reg, nil
@@ -410,7 +414,7 @@ func managedRegistrationAllowed(cfg *config.Config, name string, plugin bool) bo
 	if plugin && !cfg.Managed.PluginAllowed(name) {
 		return false
 	}
-	if strings.HasPrefix(name, "mcp__") && !cfg.Managed.MCPAllowed(name) {
+	if isMCPPolicyTool(name) && !cfg.Managed.MCPAllowed(name) {
 		return false
 	}
 	return cfg.Managed.ToolAllowed(name)

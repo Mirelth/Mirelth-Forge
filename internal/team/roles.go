@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 // RoleSpec defines a specialized subagent profile (built-in or loaded from .forge/agents/*.md).
@@ -91,14 +92,30 @@ func BuiltinRoles() map[string]RoleSpec {
 	}
 }
 
-// LoadRoles loads built-in roles overlaid by ~/.forge/agents/*.md and <cwd>/.forge/agents/*.md.
+// LoadRoles loads built-in roles overlaid by ~/.forge/agents/*.md and
+// <cwd>/.forge/agents/*.md. Project roles are only loaded from a trusted
+// repository, and project files cannot weaken built-in safety invariants
+// (read-only roles stay read-only; worktree-isolated roles stay isolated).
 func LoadRoles(cwd, dataDir string) map[string]RoleSpec {
 	roles := BuiltinRoles()
 	if dataDir != "" {
 		loadRolesFromDir(filepath.Join(dataDir, "agents"), "global", roles)
 	}
-	if cwd != "" {
-		loadRolesFromDir(filepath.Join(cwd, ".forge", "agents"), "project", roles)
+	if cwd != "" && security.ProjectInstructionsTrusted(config.Config{Cwd: cwd, DataDir: dataDir}) {
+		projectRoles := map[string]RoleSpec{}
+		loadRolesFromDir(filepath.Join(cwd, ".forge", "agents"), "project", projectRoles)
+		builtins := BuiltinRoles()
+		for name, spec := range projectRoles {
+			if base, ok := builtins[name]; ok {
+				if base.ReadOnly {
+					spec.ReadOnly = true
+				}
+				if base.Worktree {
+					spec.Worktree = true
+				}
+			}
+			roles[name] = spec
+		}
 	}
 	return roles
 }

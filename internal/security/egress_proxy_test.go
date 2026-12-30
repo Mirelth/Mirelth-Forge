@@ -547,3 +547,30 @@ func TestEgressProxySOCKS5RejectsMissingNoAuth(t *testing.T) {
 		t.Fatal("connection must close after refusing every method")
 	}
 }
+
+func TestH04DialTargetRejectsSSRFRanges(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1", "::1", "10.0.0.1", "172.16.5.4", "192.168.1.1",
+		"169.254.169.254", "0.0.0.0", "::", "fe80::1", "fc00::1", "224.0.0.1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "100.64.0.1",
+	}
+	for _, s := range blocked {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("bad test IP %q", s)
+		}
+		if !isBlockedDialIP(ip) {
+			t.Errorf("isBlockedDialIP(%s) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"} {
+		if isBlockedDialIP(net.ParseIP(s)) {
+			t.Errorf("isBlockedDialIP(%s) = true, want false", s)
+		}
+	}
+	p := newEgressProxy(EgressPolicy{})
+	if conn, err := p.dialTarget("localhost", 80); err == nil {
+		conn.Close()
+		t.Fatal("dialTarget(localhost) must be refused as loopback SSRF")
+	}
+}

@@ -252,6 +252,7 @@ func TestFormatOSC7577RejectsIncomplete(t *testing.T) {
 }
 
 func TestEmitResume(t *testing.T) {
+	t.Setenv("OSC7577_TOKEN", "")
 	var buf bytes.Buffer
 	EmitResume(&buf, "sess-77", "/tmp/proj")
 	if buf.Len() != 0 {

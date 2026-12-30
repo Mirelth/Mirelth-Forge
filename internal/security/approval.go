@@ -60,6 +60,7 @@ var subcommandTools = map[string]bool{
 
 var writeTools = map[string]bool{
 	"write_file": true, "edit_file": true, "apply_patch": true,
+	"multi_edit": true, "lsp_rename": true, "lsp_code_action": true,
 }
 
 func normalizeSpaces(s string) string {

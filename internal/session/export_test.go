@@ -82,3 +82,23 @@ func TestParseExportFormat(t *testing.T) {
 		t.Fatal("unknown export format should be rejected")
 	}
 }
+
+func TestH05ExportRedactsTitleAndCwd(t *testing.T) {
+	secret := "sk-abcdefghijklmnopqrstuvwxyz012345"
+	tree := &Tree{
+		ID: "s1", Title: "Fix key " + secret, Cwd: "/home/user/" + secret, CurrentBranch: "main",
+		Nodes: map[string]*Node{"n1": {ID: "n1", Role: "user", Content: "hello", CreatedAt: 1}},
+		HeadID: "n1",
+	}
+	raw, err := ExportJSON(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("JSON export leaked title/cwd secret: %s", raw)
+	}
+	md := ExportMarkdown(tree)
+	if strings.Contains(md, secret) {
+		t.Fatalf("Markdown export leaked title/cwd secret:\n%s", md)
+	}
+}

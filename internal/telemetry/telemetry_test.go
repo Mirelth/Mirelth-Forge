@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -170,5 +171,64 @@ func TestFirstRunAskSkipsWithoutDataDir(t *testing.T) {
 	t.Setenv("FORGE_TELEMETRY", "")
 	if AskFirstRun(strings.NewReader("y\n"), io.Discard, "") {
 		t.Fatal("no data dir means nowhere to persist a choice")
+	}
+}
+
+func TestH17TokenCountFieldsAndSecretTokenFiltering(t *testing.T) {
+	t.Setenv("FORGE_TELEMETRY", "")
+	dir := t.TempDir()
+	if err := SetEnabled(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Record(dir, "turn", map[string]any{
+		"tokens":             120,
+		"input_tokens":       80,
+		"cache_read_tokens":  40,
+		"tokenCount":         7,
+		"token":              "sk-secretvalue",
+		"access_token":       99,
+		"api_token":          "abc",
+		"secret":             "nope",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadAll(dir)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events=%d err=%v", len(events), err)
+	}
+	f := events[0].Fields
+	for _, k := range []string{"tokens", "input_tokens", "cache_read_tokens", "tokenCount"} {
+		if _, ok := f[k]; !ok {
+			t.Errorf("numeric token count %q should be allowed, fields=%v", k, f)
+		}
+	}
+	for _, k := range []string{"token", "access_token", "api_token", "secret"} {
+		if _, ok := f[k]; ok {
+			t.Errorf("secret-like field %q must be dropped, fields=%v", k, f)
+		}
+	}
+}
+
+func TestH17ConcurrentRecordRace(t *testing.T) {
+	t.Setenv("FORGE_TELEMETRY", "1")
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = Record(dir, "concurrent", map[string]any{"toolCalls": i*20 + j, "tokens": 10})
+				_ = Enabled(dir)
+			}
+		}(i)
+	}
+	wg.Wait()
+	events, err := ReadAll(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 16*20 {
+		t.Fatalf("recorded %d events, want %d", len(events), 16*20)
 	}
 }

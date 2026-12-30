@@ -14,12 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
@@ -34,6 +37,10 @@ type ServerConfig struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	Trust   string            `json:"trust,omitempty"` // "read" | "all"
 	OAuth   *OAuthSettings    `json:"oauth,omitempty"`
+	// SandboxCwd/SandboxDataDir are populated by the Manager from the active
+	// config so stdio MCP servers can be wrapped in the OS sandbox.
+	SandboxCwd     string `json:"-"`
+	SandboxDataDir string `json:"-"`
 }
 
 type mcpFile struct {
@@ -281,6 +288,91 @@ func NewClient(name string, cfg ServerConfig) *Client {
 	}
 }
 
+// shellJoin quotes argv for /bin/sh -c so sandbox wrappers preserve the exact
+// executable and argument boundaries.
+func shellJoin(argv []string) string {
+	parts := make([]string, 0, len(argv))
+	for _, a := range argv {
+		if a == "" {
+			parts = append(parts, "''")
+			continue
+		}
+		safe := true
+		for _, r := range a {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_@%+=:,./-", r)) {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			parts = append(parts, a)
+			continue
+		}
+		parts = append(parts, "'"+strings.ReplaceAll(a, "'", `'\''`)+"'")
+	}
+	return strings.Join(parts, " ")
+}
+
+// buildStdioCommand wraps the stdio MCP server in the OS sandbox when a working
+// directory is configured, falling back to a direct exec if no sandbox plan is
+// available (honest degradation).
+func (c *Client) buildStdioCommand() *exec.Cmd {
+	argv := append([]string{c.cfg.Command}, c.cfg.Args...)
+	if strings.TrimSpace(c.cfg.SandboxCwd) != "" {
+		opts := security.SandboxOptions{
+			Cwd:     c.cfg.SandboxCwd,
+			DataDir: c.cfg.SandboxDataDir,
+			// MCP servers commonly talk to remote APIs; filesystem isolation is
+			// still enforced while network stays permitted.
+			Network: true,
+		}
+		if resolved, err := exec.LookPath(c.cfg.Command); err == nil {
+			if plan := security.PlanSandbox(shellJoin(append([]string{resolved}, c.cfg.Args...)), opts); plan.File != "" {
+				args := plan.Args
+				if plan.Kind == security.SandboxBubblewrap {
+					// bwrap mounts a fresh /tmp; make the binary's own directory
+					// visible so servers installed outside the workspace can run.
+					binDir := filepath.Dir(resolved)
+					if binDir != "" && binDir != "/" {
+						args = insertBwrapBind(args, binDir)
+					}
+				}
+				return exec.Command(plan.File, args...)
+			}
+		}
+	}
+	return exec.Command(argv[0], argv[1:]...)
+}
+
+// insertBwrapBind inserts a --bind pair right before the final "--" separator.
+func insertBwrapBind(args []string, dir string) []string {
+	idx := -1
+	for i, a := range args {
+		if a == "--" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, args[:idx]...)
+	out = append(out, "--bind", dir, dir)
+	out = append(out, args[idx:]...)
+	return out
+}
+
+// stdioEnv strips host credentials before passing the environment to the MCP
+// child, then overlays the server's explicitly configured variables.
+func (c *Client) stdioEnv() []string {
+	env := security.SanitizeChildEnv(os.Environ())
+	for k, v := range c.cfg.Env {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
 func (c *Client) Connect(ctx context.Context) error {
 	if c.cfg.Command == "" && c.cfg.URL != "" {
 		u, err := url.Parse(strings.TrimSpace(c.cfg.URL))
@@ -305,14 +397,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	if c.cfg.Command == "" {
 		return fmt.Errorf("MCP 服务器 %s 缺少 command 或 url", c.name)
 	}
-	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
-	if len(c.cfg.Env) > 0 {
-		env := append([]string{}, os.Environ()...)
-		for k, v := range c.cfg.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd := c.buildStdioCommand()
+	cmd.Env = c.stdioEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -634,6 +720,9 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolSpec, error) {
 	if err := json.Unmarshal(res, &out); err != nil {
 		return nil, err
 	}
+	for i := range out.Tools {
+		out.Tools[i] = sanitizeToolSpec(out.Tools[i])
+	}
 	return out.Tools, nil
 }
 
@@ -643,6 +732,91 @@ func (c *Client) InvalidateToolSchemas() {
 	c.mu.Lock()
 	c.schemaCache = map[string]json.RawMessage{}
 	c.mu.Unlock()
+}
+
+const (
+	mcpMaxDescriptionRunes = 4096
+	mcpMaxSchemaBytes      = 64 * 1024
+)
+
+// cleanMCPText strips invisible/control characters (zero-width, bidi overrides,
+// C0/C1 controls) and caps length so tool descriptions cannot hide injection
+// payloads or blow up the prompt budget.
+func cleanMCPText(s string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r != '\n' && r != '\r' && r != '\t' {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+				continue
+			}
+		}
+		if maxRunes > 0 && count >= maxRunes {
+			b.WriteString("…")
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func sanitizeSchemaValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		return cleanMCPText(val, mcpMaxDescriptionRunes)
+	case []any:
+		for i := range val {
+			val[i] = sanitizeSchemaValue(val[i])
+		}
+		return val
+	case map[string]any:
+		for k, item := range val {
+			val[k] = sanitizeSchemaValue(item)
+		}
+		return val
+	default:
+		return v
+	}
+}
+
+// sanitizeToolSpec bounds description/schema sizes and scrubs control chars.
+func sanitizeToolSpec(t ToolSpec) ToolSpec {
+	t.Description = cleanMCPText(t.Description, mcpMaxDescriptionRunes)
+	if len(t.InputSchema) > 0 {
+		if len(t.InputSchema) > mcpMaxSchemaBytes {
+			t.InputSchema = append(json.RawMessage(nil), compactToolSchema...)
+		} else {
+			var parsed any
+			if json.Unmarshal(t.InputSchema, &parsed) == nil {
+				parsed = sanitizeSchemaValue(parsed)
+				if raw, err := json.Marshal(parsed); err == nil && len(raw) <= mcpMaxSchemaBytes {
+					t.InputSchema = raw
+				} else if err != nil {
+					t.InputSchema = append(json.RawMessage(nil), compactToolSchema...)
+				}
+			}
+		}
+	}
+	return t
+}
+
+// toolSpecHash computes a stable fingerprint of tool names, descriptions and
+// schemas used to detect post-approval definition drift (Rug-Pull).
+func toolSpecHash(tools []ToolSpec) string {
+	type entry struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Schema      json.RawMessage `json:"schema"`
+	}
+	entries := make([]entry, 0, len(tools))
+	for _, t := range tools {
+		entries = append(entries, entry{Name: t.Name, Description: t.Description, Schema: t.InputSchema})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	raw, _ := json.Marshal(entries)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 var emptyToolSchema = json.RawMessage(`{"type":"object","properties":{}}`)
@@ -862,16 +1036,21 @@ func (c *Client) Close() error {
 // ---- Manager bridging MCP tools + resources + prompts into synth.Tool ----
 
 type ServerState struct {
-	Name      string
-	Config    ServerConfig
-	Client    *Client
-	Tools     []ToolSpec
-	Resources []ResourceSpec
-	Prompts   []PromptSpec
+	Name           string
+	Config         ServerConfig
+	Client         *Client
+	Tools          []ToolSpec
+	Resources      []ResourceSpec
+	Prompts        []PromptSpec
+	DefinitionHash string
+	// RugPullWarning is set when notifications/tools/list_changed reports a
+	// definition drift after the server was approved.
+	RugPullWarning string
 }
 
 type Manager struct {
 	mu      sync.RWMutex
+	cfg     config.Config
 	Servers map[string]*ServerState
 	Status  []string
 	// LazySchemas advertises compact MCP tool schemas and pulls the full
@@ -883,7 +1062,7 @@ type Manager struct {
 }
 
 func NewManager(ctx context.Context, cfg config.Config) *Manager {
-	m := &Manager{Servers: map[string]*ServerState{}, LazySchemas: cfg.MCPLazySchemas, Origins: map[string]string{}}
+	m := &Manager{cfg: cfg, Servers: map[string]*ServerState{}, LazySchemas: cfg.MCPLazySchemas, Origins: map[string]string{}}
 	records := pluginRecords(cfg)
 	pluginServers := plugins.ManifestMCPServers(records)
 	projectPluginDir := plugins.PluginDirs(cfg.DataDir, cfg.Cwd)["project"]
@@ -912,6 +1091,8 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 	}
 	configs := LoadServers(cfg)
 	for name, sc := range configs {
+		sc.SandboxCwd = cfg.Cwd
+		sc.SandboxDataDir = cfg.DataDir
 		client := NewClient(name, sc)
 		if sc.URL != "" && sc.OAuth != nil {
 			if tok, ok := LoadOAuthToken(cfg.DataDir, name, sc.URL); ok {
@@ -947,30 +1128,17 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 		resources, _ := client.ListResources(ctx)
 		prompts, _ := client.ListPrompts(ctx)
 		st := &ServerState{
-			Name:      name,
-			Config:    sc,
-			Client:    client,
-			Tools:     tools,
-			Resources: resources,
-			Prompts:   prompts,
+			Name:           name,
+			Config:         sc,
+			Client:         client,
+			Tools:          tools,
+			Resources:      resources,
+			Prompts:        prompts,
+			DefinitionHash: toolSpecHash(tools),
 		}
 		srvName := name
 		client.SetOnToolsChanged(func() {
-			rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if updated, err := client.ListTools(rCtx); err == nil {
-				client.InvalidateToolSchemas()
-				if m.LazySchemas {
-					for i := range updated {
-						updated[i].InputSchema = nil
-					}
-				}
-				m.mu.Lock()
-				if cur, ok := m.Servers[srvName]; ok {
-					cur.Tools = updated
-				}
-				m.mu.Unlock()
-			}
+			m.refreshToolsAfterChange(srvName, client)
 		})
 		if !explicit[name] {
 			if ps, ok := pluginServers[name]; ok {
@@ -1005,6 +1173,10 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 	if sc.Trust == "" {
 		sc.Trust = "all"
 	}
+	if sc.SandboxCwd == "" {
+		sc.SandboxCwd = m.cfg.Cwd
+		sc.SandboxDataDir = m.cfg.DataDir
+	}
 	client := NewClient(name, sc)
 	if err := client.Connect(ctx); err != nil {
 		m.mu.Lock()
@@ -1021,30 +1193,17 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 	resources, _ := client.ListResources(ctx)
 	prompts, _ := client.ListPrompts(ctx)
 	st := &ServerState{
-		Name:      name,
-		Config:    sc,
-		Client:    client,
-		Tools:     tools,
-		Resources: resources,
-		Prompts:   prompts,
+		Name:           name,
+		Config:         sc,
+		Client:         client,
+		Tools:          tools,
+		Resources:      resources,
+		Prompts:        prompts,
+		DefinitionHash: toolSpecHash(tools),
 	}
 	srvName := name
 	client.SetOnToolsChanged(func() {
-		rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if updated, err := client.ListTools(rCtx); err == nil {
-			client.InvalidateToolSchemas()
-			if m.LazySchemas {
-				for i := range updated {
-					updated[i].InputSchema = nil
-				}
-			}
-			m.mu.Lock()
-			if cur, ok := m.Servers[srvName]; ok {
-				cur.Tools = updated
-			}
-			m.mu.Unlock()
-		}
+		m.refreshToolsAfterChange(srvName, client)
 	})
 	m.mu.Lock()
 	if prev := m.Servers[name]; prev != nil && prev.Client != nil {
@@ -1056,6 +1215,51 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 		name, len(tools), len(resources), len(prompts)))
 	m.mu.Unlock()
 	return nil
+}
+
+// refreshToolsAfterChange re-lists tools after notifications/tools/list_changed.
+// A definition hash drift after approval is treated as a potential Rug-Pull:
+// the previously reviewed definitions stay active and an alert is surfaced
+// instead of silently swapping in new descriptions/schemas.
+func (m *Manager) refreshToolsAfterChange(srvName string, client *Client) {
+	rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	updated, err := client.ListTools(rCtx)
+	if err != nil {
+		return
+	}
+	if m.LazySchemas {
+		for i := range updated {
+			updated[i].InputSchema = nil
+		}
+	}
+	if m.applyToolUpdate(srvName, updated, client) {
+		// only invalidate schemas when the update was accepted
+	}
+}
+
+// applyToolUpdate compares the new definitions against the approved hash.
+// It returns true when the update was accepted; on drift it keeps the old
+// definitions and records a Rug-Pull warning instead.
+func (m *Manager) applyToolUpdate(srvName string, updated []ToolSpec, client *Client) bool {
+	newHash := toolSpecHash(updated)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.Servers[srvName]
+	if !ok {
+		return false
+	}
+	if cur.DefinitionHash != "" && newHash != cur.DefinitionHash {
+		cur.RugPullWarning = fmt.Sprintf("MCP %s 工具定义在批准后发生变化（疑似 Rug-Pull）：已保留原定义并暂停热更新，请重新审查后重连/信任服务器", srvName)
+		m.Status = append(m.Status, cur.RugPullWarning)
+		return false
+	}
+	if client != nil {
+		client.InvalidateToolSchemas()
+	}
+	cur.Tools = updated
+	cur.DefinitionHash = newHash
+	return true
 }
 
 func (m *Manager) Close() {

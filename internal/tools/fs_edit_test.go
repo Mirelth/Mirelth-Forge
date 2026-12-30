@@ -242,6 +242,7 @@ func TestMultiEditAtomicSuccessAndRollbackOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard := &Guard{Files: NewFileReadTracker()}
+	guard.Files.Record(path, []byte(orig))
 	tool := newMultiEditTool(dir, guard)
 
 	// Failure on the 2nd hunk must leave the file completely untouched.

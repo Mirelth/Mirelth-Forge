@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"os"
@@ -42,10 +43,25 @@ type Event struct {
 func configPath(dataDir string) string { return filepath.Join(dataDir, configName) }
 func eventPath(dataDir string) string  { return filepath.Join(dataDir, "telemetry", "events.jsonl") }
 
+type enabledCacheEntry struct {
+	enabled bool
+	modTime time.Time
+	size    int64
+	env     string
+}
+
+var (
+	enabledMu    sync.RWMutex
+	enabledCache = map[string]enabledCacheEntry{}
+	recordMu     sync.Mutex
+)
+
 // Enabled reports whether local telemetry is on. The environment variable
-// FORGE_TELEMETRY=1/0 overrides the persisted setting.
+// FORGE_TELEMETRY=1/0 overrides the persisted setting. Persisted state is
+// cached by config file mtime/size so hot Record paths avoid re-reading JSON.
 func Enabled(dataDir string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_TELEMETRY"))) {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_TELEMETRY")))
+	switch env {
 	case "1", "on", "true", "yes":
 		return true
 	case "0", "off", "false", "no":
@@ -54,12 +70,29 @@ func Enabled(dataDir string) bool {
 	if strings.TrimSpace(dataDir) == "" {
 		return false
 	}
+	info, err := os.Stat(configPath(dataDir))
+	if err != nil {
+		enabledMu.Lock()
+		delete(enabledCache, dataDir)
+		enabledMu.Unlock()
+		return false
+	}
+	enabledMu.RLock()
+	entry, ok := enabledCache[dataDir]
+	enabledMu.RUnlock()
+	if ok && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() && entry.env == env {
+		return entry.enabled
+	}
 	raw, err := os.ReadFile(configPath(dataDir))
 	if err != nil {
 		return false
 	}
 	var cfg localConfig
-	return json.Unmarshal(raw, &cfg) == nil && cfg.Enabled
+	enabled := json.Unmarshal(raw, &cfg) == nil && cfg.Enabled
+	enabledMu.Lock()
+	enabledCache[dataDir] = enabledCacheEntry{enabled: enabled, modTime: info.ModTime(), size: info.Size(), env: env}
+	enabledMu.Unlock()
+	return enabled
 }
 
 // Decided reports whether the user has already made an explicit choice: the
@@ -142,7 +175,13 @@ func SetEnabled(dataDir string, on bool) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath(dataDir), append(raw, '\n'), 0o600)
+	if err := os.WriteFile(configPath(dataDir), append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	enabledMu.Lock()
+	delete(enabledCache, dataDir)
+	enabledMu.Unlock()
+	return nil
 }
 
 func sanitizeFields(in map[string]any) map[string]any {
@@ -154,8 +193,11 @@ func sanitizeFields(in map[string]any) map[string]any {
 		lk := strings.ToLower(k)
 		if strings.Contains(lk, "prompt") || strings.Contains(lk, "content") ||
 			strings.Contains(lk, "message") || strings.Contains(lk, "path") ||
-			strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
-			strings.Contains(lk, "key") || strings.Contains(lk, "query") {
+			strings.Contains(lk, "secret") || strings.Contains(lk, "key") ||
+			strings.Contains(lk, "query") {
+			continue
+		}
+		if strings.Contains(lk, "token") && !isTokenCountField(lk, v) {
 			continue
 		}
 		switch val := v.(type) {
@@ -171,6 +213,31 @@ func sanitizeFields(in map[string]any) map[string]any {
 		}
 	}
 	return out
+}
+
+// isTokenCountField permits numeric token accounting fields (e.g. tokens=120,
+// input_tokens=80, tokenCount=12) while continuing to drop credential-like
+// token fields (access_token, authToken, string-valued token, ...).
+func isTokenCountField(lk string, v any) bool {
+	switch v.(type) {
+	case int, int64, float64, float32:
+	default:
+		return false
+	}
+	if lk == "token" || lk == "tokens" || lk == "tokencount" || lk == "token_count" {
+		return true
+	}
+	for _, suffix := range []string{"_tokens", "_token_count", "_tokencount", "tokens"} {
+		if strings.HasSuffix(lk, suffix) {
+			if strings.Contains(lk, "access") || strings.Contains(lk, "auth") || strings.Contains(lk, "refresh") ||
+				strings.Contains(lk, "session") || strings.Contains(lk, "api") || strings.Contains(lk, "bearer") ||
+				strings.Contains(lk, "secret") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func rotateIfNeeded(dataDir string) {
@@ -189,6 +256,8 @@ func Record(dataDir, event string, fields map[string]any) error {
 	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(event) == "" || !Enabled(dataDir) {
 		return nil
 	}
+	recordMu.Lock()
+	defer recordMu.Unlock()
 	dir := filepath.Dir(eventPath(dataDir))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

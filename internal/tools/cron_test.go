@@ -295,3 +295,25 @@ func TestParseCronNStepExpandsToFieldMax(t *testing.T) {
 		}
 	}
 }
+
+func TestH06CronWriteToolsBlockedInReadOnlyModes(t *testing.T) {
+	for _, tool := range []*simpleTool{newCronCreateTool(nil), newCronDeleteTool(nil)} {
+		if tool.readOnly {
+			t.Fatalf("%s must not be declared read-only", tool.name)
+		}
+	}
+	for _, mode := range []config.Mode{config.ModePlan, config.ModeAsk} {
+		cfg := &config.Config{Cwd: t.TempDir(), Mode: mode}
+		guard := &Guard{Cfg: cfg, Policy: security.NewPolicy(config.ApprovalNever)}
+		create := &guardedTool{inner: newCronCreateTool(guard), readOnly: false, guard: guard}
+		res, err := create.Execute(context.Background(), json.RawMessage(`{"schedule":"0 9 * * *","prompt":"hi"}`))
+		if err != nil || res == nil || !res.IsError {
+			t.Fatalf("mode %s: cron_create should be blocked, res=%+v err=%v", mode, res, err)
+		}
+		del := &guardedTool{inner: newCronDeleteTool(guard), readOnly: false, guard: guard}
+		res, err = del.Execute(context.Background(), json.RawMessage(`{"id":"cron-1"}`))
+		if err != nil || res == nil || !res.IsError {
+			t.Fatalf("mode %s: cron_delete should be blocked, res=%+v err=%v", mode, res, err)
+		}
+	}
+}
