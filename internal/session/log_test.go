@@ -902,3 +902,49 @@ func TestH17FirstSaveTruncatesDirtyHead(t *testing.T) {
 		t.Fatalf("loaded %d nodes, want 1", len(loaded.Nodes))
 	}
 }
+
+func TestH18NodeToolTracePersistedAndUpdated(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Append("user", "run tests", "", 0)
+	n := tree.Append("assistant", "checking", "think", 0)
+	n.ToolCalls = []ToolCall{{ID: "call-1", Name: "bash", Arguments: `{"command":"go test ./..."}`, StartedAt: 100}}
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("first Save: %v", err)
+	}
+	// Attach the result after the node was already persisted: Save must emit an
+	// updated node event rather than dropping the trace.
+	n.ToolResults = []ToolResult{{
+		CallID: "call-1", Name: "bash", Content: "ok", OutputRef: "out-123",
+		Truncated: true, DurationMs: 42,
+	}}
+	n.Usage = &NodeUsage{InputTokens: 120, OutputTokens: 30, CacheReadTokens: 80, CostUSD: 0.001}
+	n.Model = "claude-sonnet-4-5"
+	n.ModelParams = map[string]any{"temperature": 0.2}
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("second Save: %v", err)
+	}
+	raw, err := os.ReadFile(sessionEventsPath(dir, tree.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"toolCalls"`, `"toolResults"`, `"outputRef":"out-123"`, `"truncated":true`, `"durationMs":42`, `"inputTokens":120`, `"modelParams"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("events.jsonl missing %s:\n%s", want, raw)
+		}
+	}
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Nodes[n.ID]
+	if got == nil || len(got.ToolCalls) != 1 || len(got.ToolResults) != 1 {
+		t.Fatalf("reloaded trace missing: %+v", got)
+	}
+	if got.ToolResults[0].OutputRef != "out-123" || !got.ToolResults[0].Truncated || got.ToolResults[0].DurationMs != 42 {
+		t.Fatalf("reloaded tool result mismatch: %+v", got.ToolResults[0])
+	}
+	if got.Usage == nil || got.Usage.CacheReadTokens != 80 || got.Model != "claude-sonnet-4-5" {
+		t.Fatalf("reloaded usage/model mismatch: %+v", got)
+	}
+}

@@ -14,16 +14,54 @@ import (
 	"time"
 )
 
+// ToolCall records one structured model tool invocation attached to an
+// assistant turn. Arguments is the raw JSON argument object as a string so it
+// round-trips through events.jsonl without losing malformed input.
+type ToolCall struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+	StartedAt int64  `json:"startedAt,omitempty"`
+}
+
+// ToolResult records the outcome of one ToolCall. Large outputs may be stored
+// in OutputStore; OutputRef keeps the reference while Content carries a bounded
+// summary/preview, and Truncated flags that the preview was shortened.
+type ToolResult struct {
+	CallID     string `json:"call_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Content    string `json:"content,omitempty"`
+	OutputRef  string `json:"outputRef,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	IsError    bool   `json:"isError,omitempty"`
+	ErrorCode  string `json:"errorCode,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+}
+
+// NodeUsage captures per-turn token accounting and cost.
+type NodeUsage struct {
+	InputTokens         int     `json:"inputTokens,omitempty"`
+	OutputTokens        int     `json:"outputTokens,omitempty"`
+	CacheReadTokens     int     `json:"cacheReadTokens,omitempty"`
+	CacheCreationTokens int     `json:"cacheCreationTokens,omitempty"`
+	CostUSD             float64 `json:"costUsd,omitempty"`
+}
+
 type Node struct {
-	ID         string   `json:"id"`
-	ParentID   string   `json:"parentId,omitempty"`
-	Branch     string   `json:"branch"`
-	Role       string   `json:"role"` // user | assistant | tool | info
-	Content    string   `json:"content"`
-	Reasoning  string   `json:"reasoning,omitempty"`
-	SnapshotID int      `json:"snapshotId,omitempty"`
-	Images     []string `json:"images,omitempty"`
-	CreatedAt  int64    `json:"createdAt"`
+	ID          string         `json:"id"`
+	ParentID    string         `json:"parentId,omitempty"`
+	Branch      string         `json:"branch"`
+	Role        string         `json:"role"` // user | assistant | tool | info
+	Content     string         `json:"content"`
+	Reasoning   string         `json:"reasoning,omitempty"`
+	SnapshotID  int            `json:"snapshotId,omitempty"`
+	Images      []string       `json:"images,omitempty"`
+	CreatedAt   int64          `json:"createdAt"`
+	ToolCalls   []ToolCall     `json:"toolCalls,omitempty"`
+	ToolResults []ToolResult   `json:"toolResults,omitempty"`
+	Usage       *NodeUsage     `json:"usage,omitempty"`
+	Model       string         `json:"model,omitempty"`
+	ModelParams map[string]any `json:"modelParams,omitempty"`
 }
 
 // SavedTodo persists a session todo checklist item across /resume.
