@@ -13,9 +13,12 @@ import (
 
 // DAGOptions configures lightweight in-process DAG execution for subagent teams.
 type DAGOptions struct {
-	MaxConcurrency int  // bounded parallel workers (default 4)
-	MaxTotalTokens int  // optional global token budget across all DAG nodes (0 = unlimited)
-	ReuseBoard     bool // reuse an already started TeamBoard run
+	MaxConcurrency int    // bounded parallel workers (default 4)
+	MaxTotalTokens int    // optional global token budget across all DAG nodes (0 = unlimited)
+	ReuseBoard     bool   // reuse an already started TeamBoard run
+	DAGID          string // persistent DAG id; passing the same id resumes from disk
+	MissionID      string // owning mission id persisted with the DAG state
+	DataDir        string // overrides Cfg.DataDir for persistence
 }
 
 // ValidateDAG verifies that task names are unique, every depends_on references
@@ -121,11 +124,76 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 		nameToIdx[t.Name] = i
 	}
 
+	// Durable DAG state: load a previous run with the same DAGID and resume
+	// completed nodes; persist node status/edges/MissionID on every transition.
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = strings.TrimSpace(c.Cfg.DataDir)
+	}
+	dagID := strings.TrimSpace(opts.DAGID)
+	if dagID == "" {
+		dagID = strings.TrimSpace(opts.MissionID)
+	}
+	if dagID == "" {
+		dagID = fmt.Sprintf("dag-%d", time.Now().UnixNano())
+	}
+	state := &DAGState{ID: dagID, MissionID: opts.MissionID, Goal: goal}
+	for _, t := range normalized {
+		state.Nodes = append(state.Nodes, DAGNodeState{
+			Name: t.Name, Role: t.Role, Task: t.Task,
+			DependsOn: append([]string(nil), t.DependsOn...),
+			Status:    DAGNodePending,
+		})
+	}
+	for _, t := range normalized {
+		for _, dep := range t.DependsOn {
+			dep = strings.TrimSpace(dep)
+			if dep != "" {
+				state.Edges = append(state.Edges, DAGEdge{From: dep, To: t.Name})
+			}
+		}
+	}
+	var store *DAGStore
+	preDone := make([]bool, n)
+	results := make([]SubagentResult, n)
+	if dataDir != "" {
+		store = NewDAGStore(dataDir)
+		if prev, lerr := store.Load(dagID); lerr == nil && prev != nil {
+			prevByName := map[string]DAGNodeState{}
+			for _, pn := range prev.Nodes {
+				prevByName[pn.Name] = pn
+			}
+			state.CreatedAt = prev.CreatedAt
+			for i := range state.Nodes {
+				pn, ok := prevByName[state.Nodes[i].Name]
+				if !ok || pn.Status != DAGNodeDone || pn.ErrMsg != "" {
+					continue
+				}
+				state.Nodes[i].Status = DAGNodeDone
+				state.Nodes[i].Output = pn.Output
+				state.Nodes[i].ChangedFiles = append([]string(nil), pn.ChangedFiles...)
+				state.Nodes[i].Branch = pn.Branch
+				state.Nodes[i].WorktreePath = pn.WorktreePath
+				state.Nodes[i].MissionID = pn.MissionID
+				state.Nodes[i].Attempts = pn.Attempts
+				state.Nodes[i].Tokens = pn.Tokens
+				results[i] = SubagentResult{
+					ID: fmt.Sprintf("dag-%d-%s", i+1, state.Nodes[i].Name), Name: state.Nodes[i].Name,
+					Role: state.Nodes[i].Role, Model: c.Cfg.Model,
+					Output: pn.Output, ChangedFiles: append([]string(nil), pn.ChangedFiles...),
+					Branch: pn.Branch, WorktreePath: pn.WorktreePath, MissionID: pn.MissionID,
+				}
+				preDone[i] = true
+			}
+		}
+		_ = store.Save(state)
+	}
+	tracker := newDAGTracker(store, state)
+
 	doneCh := make([]chan struct{}, n)
 	for i := range doneCh {
 		doneCh[i] = make(chan struct{})
 	}
-	results := make([]SubagentResult, n)
 
 	var (
 		mu          sync.Mutex
@@ -140,6 +208,30 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 		go func(idx int) {
 			defer wg.Done()
 			defer close(doneCh[idx])
+			if preDone[idx] {
+				return
+			}
+			defer func() {
+				res := results[idx]
+				tracker.update(normalized[idx].Name, func(node *DAGNodeState) {
+					if res.Err != nil {
+						node.ErrMsg = res.Err.Error()
+						if strings.Contains(res.Err.Error(), "跳过") {
+							node.Status = DAGNodeSkipped
+						} else {
+							node.Status = DAGNodeFailed
+						}
+					} else {
+						node.Status = DAGNodeDone
+						node.ErrMsg = ""
+					}
+					node.Output = res.Output
+					node.ChangedFiles = append([]string(nil), res.ChangedFiles...)
+					node.Branch = res.Branch
+					node.WorktreePath = res.WorktreePath
+					node.MissionID = res.MissionID
+				})
+			}()
 
 			task := normalized[idx]
 			// 1. Wait for all upstream dependencies to complete.
@@ -178,6 +270,8 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 				}
 				upstreamBuf.WriteString("\n</upstream-result>\n\n")
 			}
+
+			tracker.update(task.Name, func(node *DAGNodeState) { node.Status = DAGNodeRunning })
 
 			// 2. Check global token budget before acquiring worker slot.
 			if opts.MaxTotalTokens > 0 {
@@ -249,7 +343,9 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 
 			results[idx] = lastRes
 			mu.Lock()
-			usedTokens += session.EstimateTokens(task.Task) + session.EstimateTokens(lastRes.Output)
+			nodeTokens := session.EstimateTokens(task.Task) + session.EstimateTokens(lastRes.Output)
+			usedTokens += nodeTokens
+			tracker.update(task.Name, func(node *DAGNodeState) { node.Tokens = nodeTokens; node.Attempts = attempts })
 			if lastRes.Err == nil && isCacheable && strings.TrimSpace(lastRes.Output) != "" {
 				sharedCache[cacheKey] = lastRes.Output
 			}
