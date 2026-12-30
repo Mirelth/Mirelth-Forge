@@ -899,10 +899,35 @@ def _normalize_observation_result(raw: Any, default_call_id: str) -> dict[str, A
             if raw.get(key) is not None:
                 content = _as_text(raw[key])
                 break
-        return {
+        if content is None:
+            content = ""
+        extra: dict[str, Any] = {}
+        output_ref = raw.get("outputRef") or raw.get("output_ref")
+        if output_ref:
+            extra["output_ref"] = str(output_ref)
+            if not content:
+                content = f"[output stored: {output_ref}]"
+        if raw.get("isError") is True or raw.get("is_error") is True:
+            extra["is_error"] = True
+        error_code = raw.get("errorCode") or raw.get("error_code")
+        if error_code:
+            extra["error_code"] = str(error_code)
+        if raw.get("truncated") is True:
+            extra["truncated"] = True
+        duration_ms = raw.get("durationMs", raw.get("duration_ms"))
+        if (
+            isinstance(duration_ms, (int, float))
+            and not isinstance(duration_ms, bool)
+            and duration_ms > 0
+        ):
+            extra["duration_ms"] = int(duration_ms)
+        result: dict[str, Any] = {
             "source_call_id": str(call_id) if call_id else default_call_id,
-            "content": content if content is not None else "",
+            "content": content,
         }
+        if extra:
+            result["extra"] = extra
+        return result
     return {"source_call_id": default_call_id, "content": _as_text(raw)}
 
 
@@ -925,7 +950,7 @@ def _extract_tool_results(node: dict[str, Any], call_ids: list[str]) -> list[dic
 
 def _node_metrics(node: dict[str, Any]) -> dict[str, Any] | None:
     candidates = [node.get("metrics"), node.get("usage"), node]
-    prompt = completion = cached = cost = None
+    prompt = completion = cached = cost = cache_create = None
     for source in candidates:
         if not isinstance(source, dict):
             continue
@@ -944,6 +969,11 @@ def _node_metrics(node: dict[str, Any]) -> dict[str, Any] | None:
                 if source.get(key) is not None:
                     cached = source[key]
                     break
+        if cache_create is None:
+            for key in ("cache_creation_tokens", "cacheCreationTokens"):
+                if source.get(key) is not None:
+                    cache_create = source[key]
+                    break
         if cost is None:
             for key in ("cost_usd", "costUsd", "cost"):
                 if source.get(key) is not None:
@@ -958,21 +988,9 @@ def _node_metrics(node: dict[str, Any]) -> dict[str, Any] | None:
         metrics["cached_tokens"] = int(cached)
     if isinstance(cost, (int, float)):
         metrics["cost_usd"] = float(cost)
+    if isinstance(cache_create, (int, float)):
+        metrics["extra"] = {"cache_creation_tokens": int(cache_create)}
     return metrics or None
-
-
-def parse_forge_log_tool_names(log_text: str | None) -> list[str]:
-    """Extract tool names from Forge's one-line `[tool] <name>` log records."""
-    if not log_text:
-        return []
-    names: list[str] = []
-    for line in log_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[tool]"):
-            name = stripped[len("[tool]") :].strip()
-            if name:
-                names.append(name)
-    return names
 
 
 def _normalize_usage(usage: dict[str, Any] | None) -> dict[str, Any]:
@@ -1010,11 +1028,13 @@ def forge_session_to_atif(
     agent_name: str = "forge",
     agent_version: str | None = None,
     session_id: str | None = None,
-    tool_log: str | None = None,
 ) -> dict[str, Any] | None:
     """Convert a Forge session tree into an ATIF trajectory dictionary.
 
-    Returns None when the session carries no messages to export.
+    Tool calls, results, per-turn usage and model metadata are read directly
+    from the structured ``toolCalls``/``toolResults``/``usage``/``model`` node
+    fields persisted in the session. Returns None when the session carries no
+    messages to export.
     """
     if not isinstance(session, dict):
         return None
@@ -1025,7 +1045,6 @@ def forge_session_to_atif(
     steps: list[dict[str, Any]] = []
     step_by_node: dict[str, dict[str, Any]] = {}
     last_agent_step: dict[str, Any] | None = None
-    found_tool_calls = False
 
     def ensure_agent_step() -> dict[str, Any]:
         nonlocal last_agent_step
@@ -1109,7 +1128,19 @@ def forge_session_to_atif(
                     calls.append(normalized)
         if calls:
             step["tool_calls"] = calls
-            found_tool_calls = True
+
+        node_model = node.get("model") or node.get("model_name")
+        if node_model:
+            step["model_name"] = str(node_model)
+        model_params = node.get("modelParams")
+        if model_params is None:
+            model_params = node.get("model_params")
+        if isinstance(model_params, dict) and model_params:
+            step_extra = step.get("extra")
+            if not isinstance(step_extra, dict):
+                step_extra = {}
+            step_extra["model_params"] = model_params
+            step["extra"] = step_extra
 
         metrics = _node_metrics(node)
         if metrics:
@@ -1122,22 +1153,6 @@ def forge_session_to_atif(
         last_agent_step = step
         if node_id:
             step_by_node[node_id] = step
-
-    synthesized_tool_calls = False
-    tool_names = parse_forge_log_tool_names(tool_log)
-    if tool_names and not found_tool_calls:
-        target = last_agent_step or ensure_agent_step()
-        existing = target.get("tool_calls") or []
-        for idx, name in enumerate(tool_names, start=1):
-            existing.append(
-                {
-                    "tool_call_id": f"forge-log-{idx}",
-                    "function_name": name,
-                    "arguments": {},
-                }
-            )
-        target["tool_calls"] = existing
-        synthesized_tool_calls = True
 
     if not steps:
         return None
@@ -1154,6 +1169,32 @@ def forge_session_to_atif(
                 "cost_usd": session.get("costUsd"),
             }
         )
+    if not normalized_usage:
+        summed = {"prompt": 0, "completion": 0, "cached": 0, "cache_create": 0, "cost": 0.0}
+        saw_usage = False
+        for node in chain:
+            raw_usage = node.get("usage")
+            if not isinstance(raw_usage, dict):
+                continue
+            norm = _normalize_usage(
+                {
+                    "input_tokens": raw_usage.get("inputTokens", raw_usage.get("input_tokens")),
+                    "output_tokens": raw_usage.get("outputTokens", raw_usage.get("output_tokens")),
+                    "cache_read_tokens": raw_usage.get("cacheReadTokens", raw_usage.get("cache_read_tokens")),
+                    "cache_creation_tokens": raw_usage.get(
+                        "cacheCreationTokens", raw_usage.get("cache_creation_tokens")
+                    ),
+                    "cost_usd": raw_usage.get("costUsd", raw_usage.get("cost_usd")),
+                }
+            )
+            if not norm:
+                continue
+            saw_usage = True
+            for key in ("prompt", "completion", "cached", "cache_create"):
+                summed[key] += int(norm.get(key, 0))
+            summed["cost"] += float(norm.get("cost", 0.0))
+        if saw_usage:
+            normalized_usage = {k: v for k, v in summed.items() if v}
 
     final_metrics: dict[str, Any] = {"total_steps": len(steps)}
     if "prompt" in normalized_usage:
@@ -1209,11 +1250,6 @@ def forge_session_to_atif(
         extra["forge_cwd"] = session.get("cwd")
     if extra:
         trajectory["extra"] = extra
-    if synthesized_tool_calls:
-        trajectory["notes"] = (
-            "Tool calls reconstructed from Forge's [tool] log lines; Forge sessions "
-            "persist messages only, so call arguments and outputs are unavailable."
-        )
     return trajectory
 
 
@@ -1457,19 +1493,11 @@ class ForgeAgent(BaseInstalledAgent):
                 session = load_forge_session(session_path)
                 if not session:
                     return
-                tool_log = None
-                log_file = self.logs_dir / "forge.log"
-                if log_file.is_file():
-                    try:
-                        tool_log = log_file.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        tool_log = None
                 trajectory = forge_session_to_atif(
                     session,
                     self._load_usage(),
                     model_name=self.model_name,
                     agent_version=self._forge_version,
-                    tool_log=tool_log,
                 )
                 if trajectory is None:
                     return

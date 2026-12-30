@@ -107,7 +107,7 @@ harbor run `
 4. `forge_session_to_atif` 按 `ATIF-v1.5` 转换为 `agent/steps`：user / agent 步骤、`reasoning_content`、`tool_calls` 与 `observation.results`，`step_id` 连续重排；usage 写入根 `final_metrics`（tokens / cost / steps，缓存创建 token 放 `extra.cache_creation_tokens`）并同步到最后一个 agent step 的 `metrics`；
 5. 原子写入宿主机 trial 目录的 `logs/agent/trajectory.json`。
 
-轨迹中的 tool call 优先取自会话里的 `toolCalls`/`tool_calls` 字段；旧会话没有结构化工具调用时，若 `forge.log` 中存在 `[tool] name` 行，会合成 `forge-log-N`（`arguments: {}`）挂到最后一个 agent step 并在轨迹 `notes` 中标注。导出过程整体包在 `except Exception` 中，失败只记录 warning，不影响 trial 的 reward 与 `forge-usage.json`。导出逻辑有离线单测：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（无 Harbor 时用内置 stub 运行）。
+轨迹中的 tool call / 观测结果 / 单轮用量与模型参数直接取自会话节点持久化的结构化字段 `toolCalls`（`id`/`name`/`arguments`/`startedAt`）、`toolResults`（`call_id`/`content`/`outputRef`/`truncated`/`isError`/`errorCode`/`durationMs`）、`usage`（`inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheCreationTokens`/`costUsd`）、`model` 与 `modelParams`；`events.jsonl` 回放后同样保留这些字段。旧会话缺少结构化工具调用时不再从 `forge.log` 拼 `arguments: {}` 假步骤（轨迹中如实缺失）。导出过程整体包在 `except Exception` 中，失败只记录 warning，不影响 trial 的 reward 与 `forge-usage.json`。导出逻辑有离线单测：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（无 Harbor 时用内置 stub 运行）。
 
 ## 失败聚类与三级回归
 

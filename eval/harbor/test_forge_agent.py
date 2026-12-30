@@ -14,7 +14,6 @@ from eval.harbor.forge_agent import (
     forge_session_to_atif,
     load_forge_session,
     normalize_container_arch,
-    parse_forge_log_tool_names,
     parse_go_build_info,
     parse_forge_version,
     parse_task_agent_timeout,
@@ -456,11 +455,6 @@ class ForgeAgentUnitTests(unittest.TestCase):
                     build_info_reader=lambda _path: dirty,
                 )
 
-    def test_parse_forge_log_tool_names(self):
-        log = "[tool] bash\nordinary output\n[tool] read_file\n[tool]\n"
-        self.assertEqual(parse_forge_log_tool_names(log), ["bash", "read_file"])
-        self.assertEqual(parse_forge_log_tool_names(None), [])
-
     def test_resolve_local_binary_honors_forge_linux_bin_and_binary_path(self):
         import os
         from unittest import mock
@@ -671,30 +665,108 @@ class ForgeSessionToATIFTests(unittest.TestCase):
             [{"source_call_id": "call-1", "content": "tool output"}],
         )
 
-    def test_tool_log_synthesizes_calls_only_when_missing(self):
-        trajectory = forge_session_to_atif(
-            _sample_tree(),
-            tool_log="[tool] bash\n[tool] edit_file\n",
-        )
-        # Session already carried tool_calls, so the log must not add duplicates.
+    def test_structured_tool_trace_usage_and_model_metadata(self):
+        tree = {
+            "id": "sess-h0-18",
+            "headId": "a1",
+            "nodes": {
+                "u1": {"id": "u1", "role": "user", "content": "fix it"},
+                "a1": {
+                    "id": "a1",
+                    "parentId": "u1",
+                    "role": "assistant",
+                    "content": "reading",
+                    "model": "openai/gpt-4o-mini",
+                    "modelParams": {"temperature": 0.2, "max_tokens": 4096},
+                    "toolCalls": [
+                        {
+                            "id": "call-1",
+                            "name": "read_file",
+                            "arguments": '{"path":"a.go"}',
+                            "startedAt": 1700000005000,
+                        }
+                    ],
+                    "toolResults": [
+                        {
+                            "call_id": "call-1",
+                            "name": "read_file",
+                            "content": "package a",
+                            "outputRef": "out-42",
+                            "truncated": True,
+                            "isError": False,
+                            "durationMs": 17,
+                        },
+                        {
+                            "call_id": "call-1",
+                            "name": "bash",
+                            "content": "",
+                            "outputRef": "out-43",
+                            "isError": True,
+                            "errorCode": "E_TIMEOUT",
+                            "durationMs": 900,
+                        },
+                    ],
+                    "usage": {
+                        "inputTokens": 120,
+                        "outputTokens": 30,
+                        "cacheReadTokens": 40,
+                        "cacheCreationTokens": 10,
+                        "costUsd": 0.002,
+                    },
+                },
+            },
+        }
+        trajectory = forge_session_to_atif(tree)
+        step = trajectory["steps"][1]
         self.assertEqual(
-            [c["tool_call_id"] for c in trajectory["steps"][1]["tool_calls"]],
-            ["call-1"],
+            step["tool_calls"],
+            [
+                {
+                    "tool_call_id": "call-1",
+                    "function_name": "read_file",
+                    "arguments": {"path": "a.go"},
+                }
+            ],
         )
+        self.assertEqual(step["model_name"], "openai/gpt-4o-mini")
+        self.assertEqual(step["extra"], {"model_params": {"temperature": 0.2, "max_tokens": 4096}})
+        self.assertEqual(step["metrics"]["prompt_tokens"], 120)
+        self.assertEqual(step["metrics"]["completion_tokens"], 30)
+        self.assertEqual(step["metrics"]["cached_tokens"], 40)
+        self.assertEqual(step["metrics"]["cost_usd"], 0.002)
+        self.assertEqual(step["metrics"]["extra"], {"cache_creation_tokens": 10})
+        results = step["observation"]["results"]
+        self.assertEqual(results[0]["source_call_id"], "call-1")
+        self.assertEqual(results[0]["content"], "package a")
+        self.assertEqual(
+            results[0]["extra"],
+            {"output_ref": "out-42", "truncated": True, "duration_ms": 17},
+        )
+        self.assertEqual(results[1]["content"], "[output stored: out-43]")
+        self.assertEqual(
+            results[1]["extra"],
+            {
+                "output_ref": "out-43",
+                "is_error": True,
+                "error_code": "E_TIMEOUT",
+                "duration_ms": 900,
+            },
+        )
+        # Node usage is summed into final_metrics when session totals are absent.
+        final = trajectory["final_metrics"]
+        self.assertEqual(final["total_prompt_tokens"], 120)
+        self.assertEqual(final["total_completion_tokens"], 30)
+        self.assertEqual(final["total_cached_tokens"], 40)
+        self.assertEqual(final["extra"], {"cache_creation_tokens": 10})
+        self.assertAlmostEqual(final["total_cost_usd"], 0.002)
 
+    def test_missing_tool_calls_are_not_fabricated_from_logs(self):
         tree = _sample_tree()
         for key in ("toolCalls", "toolResults"):
             tree["nodes"]["n2"].pop(key, None)
-        trajectory = forge_session_to_atif(tree, tool_log="[tool] bash\n[tool] edit_file\n")
+        trajectory = forge_session_to_atif(tree)
         self.assertIsNone(trajectory["steps"][1].get("tool_calls"))
-        calls = trajectory["steps"][-1]["tool_calls"]
-        self.assertEqual(
-            [c["function_name"] for c in calls],
-            ["bash", "edit_file"],
-        )
-        self.assertEqual(calls[0]["arguments"], {})
-        self.assertEqual(calls[0]["tool_call_id"], "forge-log-1")
-        self.assertIn("notes", trajectory)
+        self.assertNotIn("notes", trajectory)
 
     def test_empty_session_returns_none(self):
         self.assertIsNone(forge_session_to_atif(None))
