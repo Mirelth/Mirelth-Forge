@@ -225,6 +225,7 @@ type toolStreamProvider struct {
 	cacheMiss   int
 
 	p15Reasoning reasoningBridge
+	p15Thinking  anthropicThinkingBridge
 }
 
 func newToolStreamProvider(base synth.Provider, cfg Config) synth.Provider {

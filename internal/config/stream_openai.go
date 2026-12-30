@@ -80,10 +80,14 @@ func openAIPromptCacheKey(cfg Config) string {
 		}
 	}
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
-	if provider != "openai" && provider != "azure" {
+	if provider != "openai" && provider != "azure" && provider != "azure-openai" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(provider + "\x00" + strings.TrimSpace(cfg.Model) + "\x00" + strings.TrimSpace(cfg.Cwd)))
+	// Bind the cache key to provider, model, cwd and the resumed/active session
+	// id so concurrent sessions on the same workspace cannot evict each other's
+	// prompt cache buckets.
+	sum := sha256.Sum256([]byte(provider + "\x00" + strings.TrimSpace(cfg.Model) + "\x00" +
+		strings.TrimSpace(cfg.Cwd) + "\x00" + strings.TrimSpace(cfg.ResumeSession)))
 	return "forge-" + hex.EncodeToString(sum[:])[:16]
 }
 

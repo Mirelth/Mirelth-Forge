@@ -34,15 +34,18 @@ type anthropicStreamPayload struct {
 		} `json:"usage"`
 	} `json:"message"`
 	ContentBlock struct {
-		Type  string          `json:"type"`
-		ID    string          `json:"id"`
-		Name  string          `json:"name"`
-		Input json.RawMessage `json:"input"`
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		Thinking  string          `json:"thinking"`
+		Signature string          `json:"signature"`
 	} `json:"content_block"`
 	Delta struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
@@ -98,14 +101,18 @@ func anthropicThinkingBudget(cfg Config, tsReq *TurnStreamRequest, maxTokens int
 }
 
 func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
-	msgs, sys := convertAnthropicMessages(req.Messages)
-	applyHistoryCacheBreakpoint(msgs)
 	maxTokens := p.requestMaxTokens(req)
 	if maxTokens <= 0 {
 		maxTokens = defaultAnthropicMaxTokens
 	}
 	tsReq := turnStreamRequestFromContext(ctx)
 	thinkingBudget := anthropicThinkingBudget(p.cfg, tsReq, maxTokens)
+	var thinkingLookup func(string) (anthropicThinking, bool)
+	if thinkingBudget > 0 {
+		thinkingLookup = p.anthropicThinkingLookup()
+	}
+	msgs, sys := convertAnthropicMessagesWithThinking(req.Messages, thinkingLookup)
+	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.requestModel(req),
 		"messages":   msgs,
@@ -175,8 +182,11 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				return false
 			}
 		}
-		var inputTokens, outputTokens int
+		var baseInput, inputTokens, outputTokens int
 		var cacheCreate, cacheRead int
+		var streamText, streamThinking strings.Builder
+		var streamSignature string
+		acc := newToolCallAccumulator()
 		sawData, sawStop := false, false
 		usage := func() *synth.Usage {
 			if inputTokens == 0 && outputTokens == 0 {
@@ -205,10 +215,19 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			}
 			switch ev.Type {
 			case "message_start":
+				baseInput = ev.Message.Usage.InputTokens
 				cacheCreate = ev.Message.Usage.CacheCreationInputTokens
 				cacheRead = ev.Message.Usage.CacheReadInputTokens
-				inputTokens = ev.Message.Usage.InputTokens + cacheCreate + cacheRead
+				inputTokens = baseInput + cacheCreate + cacheRead
 			case "content_block_start":
+				if ev.ContentBlock.Type == "thinking" {
+					if ev.ContentBlock.Thinking != "" {
+						streamThinking.WriteString(ev.ContentBlock.Thinking)
+					}
+					if ev.ContentBlock.Signature != "" {
+						streamSignature = ev.ContentBlock.Signature
+					}
+				}
 				if ev.ContentBlock.Type == "tool_use" {
 					sawData = true
 					d := toolCallDelta{Index: ev.Index, ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
@@ -216,6 +235,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 					if len(ev.ContentBlock.Input) > 0 && string(ev.ContentBlock.Input) != "{}" {
 						d.Arguments = string(ev.ContentBlock.Input)
 					}
+					acc.add(d)
 					if !send(toolStreamEvent{Calls: []toolCallDelta{d}}) {
 						return
 					}
@@ -223,15 +243,22 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			case "content_block_delta":
 				delta := toolStreamEvent{}
 				if ev.Delta.Thinking != "" {
+					streamThinking.WriteString(ev.Delta.Thinking)
 					delta.Reasoning = ev.Delta.Thinking
 					sawData = true
 				}
+				if ev.Delta.Signature != "" {
+					streamSignature = ev.Delta.Signature
+				}
 				if ev.Delta.Text != "" {
+					streamText.WriteString(ev.Delta.Text)
 					delta.Content = ev.Delta.Text
 					sawData = true
 				}
 				if ev.Delta.PartialJSON != "" {
-					delta.Calls = []toolCallDelta{{Index: ev.Index, Arguments: ev.Delta.PartialJSON}}
+					d := toolCallDelta{Index: ev.Index, Arguments: ev.Delta.PartialJSON}
+					acc.add(d)
+					delta.Calls = []toolCallDelta{d}
 					sawData = true
 				}
 				if delta.Reasoning != "" || delta.Content != "" || len(delta.Calls) > 0 {
@@ -247,6 +274,15 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				if ev.Usage.CacheReadInputTokens > 0 {
 					cacheRead = ev.Usage.CacheReadInputTokens
 				}
+				if ev.Usage.CacheCreationInputTokens > 0 {
+					cacheCreate = ev.Usage.CacheCreationInputTokens
+				}
+				if ev.Usage.CacheReadInputTokens > 0 {
+					cacheRead = ev.Usage.CacheReadInputTokens
+				}
+				// Recompute the prompt total from the message_start base so the
+				// updated cache buckets are reflected in reported usage.
+				inputTokens = baseInput + cacheCreate + cacheRead
 				if ev.Delta.StopReason != "" {
 					sawStop = true
 				}
@@ -255,6 +291,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				if sawData {
 					p.addCacheStats(cacheCreate, cacheRead)
 				}
+				p.storeAnthropicThinking(streamText.String(), acc.result(), anthropicThinking{Thinking: streamThinking.String(), Signature: streamSignature})
 				_ = send(toolStreamEvent{
 					Done:                true,
 					Usage:               usage(),
@@ -289,6 +326,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			if sawData {
 				p.addCacheStats(cacheCreate, cacheRead)
 			}
+			p.storeAnthropicThinking(streamText.String(), acc.result(), anthropicThinking{Thinking: streamThinking.String(), Signature: streamSignature})
 			_ = send(toolStreamEvent{
 				Done:                true,
 				Usage:               usage(),

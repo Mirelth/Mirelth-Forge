@@ -44,6 +44,7 @@ type nativeAnthropicProvider struct {
 	cacheMu     sync.Mutex
 	cacheRead   int
 	cacheCreate int
+	thinking    anthropicThinkingBridge
 }
 
 func (p *nativeAnthropicProvider) recordCacheUsage(creation, read int) {
@@ -158,11 +159,13 @@ type anthropicMessageResp struct {
 	Model   string `json:"model"`
 	Role    string `json:"role"`
 	Content []struct {
-		Type  string          `json:"type"`
-		Text  string          `json:"text,omitempty"`
-		ID    string          `json:"id,omitempty"`
-		Name  string          `json:"name,omitempty"`
-		Input json.RawMessage `json:"input,omitempty"`
+		Type      string          `json:"type"`
+		Text      string          `json:"text,omitempty"`
+		ID        string          `json:"id,omitempty"`
+		Name      string          `json:"name,omitempty"`
+		Input     json.RawMessage `json:"input,omitempty"`
+		Thinking  string          `json:"thinking,omitempty"`
+		Signature string          `json:"signature,omitempty"`
 	} `json:"content"`
 	Usage struct {
 		InputTokens              int `json:"input_tokens"`
@@ -191,6 +194,14 @@ func parseAnthropicToolInput(raw json.RawMessage) string {
 }
 
 func convertAnthropicMessages(msgs []synth.ChatMessage) ([]map[string]any, string) {
+	return convertAnthropicMessagesWithThinking(msgs, nil)
+}
+
+// convertAnthropicMessagesWithThinking converts Synth messages for the
+// Anthropic Messages API. When lookup is non-nil it re-injects stored
+// thinking+signature blocks ahead of the text/tool_use blocks of assistant
+// tool-call messages so interleaved thinking survives multi-round tool loops.
+func convertAnthropicMessagesWithThinking(msgs []synth.ChatMessage, lookup func(string) (anthropicThinking, bool)) ([]map[string]any, string) {
 	msgs = ProjectToolImageWindow(msgs)
 	var sysParts []string
 	type msgEntry struct {
@@ -217,6 +228,15 @@ func convertAnthropicMessages(msgs []synth.ChatMessage) ([]map[string]any, strin
 			}
 		case "assistant":
 			var blocks []map[string]any
+			if lookup != nil && len(m.ToolCalls) > 0 {
+				if th, ok := lookup(assistantReasoningFingerprint(m.Content, m.ToolCalls)); ok && strings.TrimSpace(th.Signature) != "" {
+					blocks = append(blocks, map[string]any{
+						"type":      "thinking",
+						"thinking":  th.Thinking,
+						"signature": th.Signature,
+					})
+				}
+			}
 			if m.Content != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 			}
@@ -394,7 +414,11 @@ func (p *nativeAnthropicProvider) resolveTemperature(override *float64) *float64
 }
 
 func (p *nativeAnthropicProvider) Complete(ctx context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
-	msgs, sys := convertAnthropicMessages(req.Messages)
+	var lookup func(string) (anthropicThinking, bool)
+	if p.anthropicThinkingReplayEnabled() {
+		lookup = p.thinking.lookup
+	}
+	msgs, sys := convertAnthropicMessagesWithThinking(req.Messages, lookup)
 	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
@@ -438,7 +462,11 @@ func (p *nativeAnthropicProvider) Complete(ctx context.Context, req *synth.Compl
 }
 
 func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
-	msgs, sys := convertAnthropicMessages(req.Messages)
+	var lookup func(string) (anthropicThinking, bool)
+	if p.anthropicThinkingReplayEnabled() {
+		lookup = p.thinking.lookup
+	}
+	msgs, sys := convertAnthropicMessagesWithThinking(req.Messages, lookup)
 	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
@@ -465,7 +493,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 	httpReq.Header.Set("x-api-key", p.cfg.APIKey)
 	httpReq.Header.Set("anthropic-version", anthropicAPIVersionHeader)
 	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("User-Agent", "forge-go/0.3.1")
+	httpReq.Header.Set("User-Agent", "forge-go/"+forgeversion.Get())
 
 	resp, err := p.streamHTTP.Do(httpReq)
 	if err != nil {
@@ -492,7 +520,9 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		var inputTokens, cacheCreate, cacheRead int
+		var baseInput, inputTokens, cacheCreate, cacheRead int
+		var streamText, streamThinking strings.Builder
+		var streamSignature string
 		sawData, sawStop := false, false
 		for sc.Scan() {
 			line := sc.Text()
@@ -505,6 +535,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			}
 			var evt struct {
 				Type    string `json:"type"`
+				Index   int    `json:"index"`
 				Message struct {
 					Usage struct {
 						InputTokens              int `json:"input_tokens"`
@@ -512,9 +543,16 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 						CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 					} `json:"usage"`
 				} `json:"message"`
+				ContentBlock struct {
+					Type      string `json:"type"`
+					Thinking  string `json:"thinking"`
+					Signature string `json:"signature"`
+				} `json:"content_block"`
 				Delta struct {
 					Type       string `json:"type"`
 					Text       string `json:"text"`
+					Thinking   string `json:"thinking"`
+					Signature  string `json:"signature"`
 					StopReason string `json:"stop_reason"`
 				} `json:"delta"`
 				Usage struct {
@@ -533,11 +571,28 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			switch evt.Type {
 			case "message_start":
 				u := evt.Message.Usage
+				baseInput = u.InputTokens
 				cacheCreate = u.CacheCreationInputTokens
 				cacheRead = u.CacheReadInputTokens
-				inputTokens = u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				inputTokens = baseInput + u.CacheCreationInputTokens + u.CacheReadInputTokens
+			case "content_block_start":
+				if evt.ContentBlock.Type == "thinking" {
+					if evt.ContentBlock.Thinking != "" {
+						streamThinking.WriteString(evt.ContentBlock.Thinking)
+					}
+					if evt.ContentBlock.Signature != "" {
+						streamSignature = evt.ContentBlock.Signature
+					}
+				}
 			case "content_block_delta":
+				if evt.Delta.Thinking != "" {
+					streamThinking.WriteString(evt.Delta.Thinking)
+				}
+				if evt.Delta.Signature != "" {
+					streamSignature = evt.Delta.Signature
+				}
 				if evt.Delta.Type == "text_delta" && evt.Delta.Text != "" {
+					streamText.WriteString(evt.Delta.Text)
 					sawData = true
 					if !send(synth.Chunk{Content: evt.Delta.Text}) {
 						return
@@ -553,6 +608,10 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 				if evt.Usage.CacheReadInputTokens > 0 {
 					cacheRead = evt.Usage.CacheReadInputTokens
 				}
+				// message_delta can carry the final cache token counts; recompute
+				// the prompt total from the message_start base so inputTokens
+				// reflects the updated cache buckets instead of the stale start.
+				inputTokens = baseInput + cacheCreate + cacheRead
 				if evt.Usage.OutputTokens > 0 || inputTokens > 0 {
 					if !send(synth.Chunk{Usage: &synth.Usage{
 						PromptTokens:     inputTokens,
@@ -565,6 +624,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			case "message_stop":
 				sawStop = true
 				p.recordCacheUsage(cacheCreate, cacheRead)
+				p.storeAnthropicThinking(streamText.String(), nil, anthropicThinking{Thinking: streamThinking.String(), Signature: streamSignature})
 				_ = send(synth.Chunk{Done: true})
 				return
 			case "error":
@@ -593,6 +653,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 		}
 		if sawStop {
 			p.recordCacheUsage(cacheCreate, cacheRead)
+			p.storeAnthropicThinking(streamText.String(), nil, anthropicThinking{Thinking: streamThinking.String(), Signature: streamSignature})
 			_ = send(synth.Chunk{Done: true})
 			return
 		}
@@ -605,7 +666,11 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 }
 
 func (p *nativeAnthropicProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
-	msgs, sys := convertAnthropicMessages(req.Messages)
+	var lookup func(string) (anthropicThinking, bool)
+	if p.anthropicThinkingReplayEnabled() {
+		lookup = p.thinking.lookup
+	}
+	msgs, sys := convertAnthropicMessagesWithThinking(req.Messages, lookup)
 	applyHistoryCacheBreakpoint(msgs)
 	payload := map[string]any{
 		"model":      p.resolveModel(req.Model),
@@ -641,10 +706,17 @@ func (p *nativeAnthropicProvider) CallTools(ctx context.Context, req *synth.Tool
 		},
 	}
 	var text strings.Builder
+	var thinking strings.Builder
+	var signature string
 	for _, b := range resp.Content {
 		switch b.Type {
 		case "text":
 			text.WriteString(b.Text)
+		case "thinking":
+			thinking.WriteString(b.Thinking)
+			if b.Signature != "" {
+				signature = b.Signature
+			}
 		case "tool_use":
 			out.ToolCalls = append(out.ToolCalls, synth.FunctionCall{
 				ID:        b.ID,
@@ -654,5 +726,6 @@ func (p *nativeAnthropicProvider) CallTools(ctx context.Context, req *synth.Tool
 		}
 	}
 	out.Content = text.String()
+	p.storeAnthropicThinking(out.Content, out.ToolCalls, anthropicThinking{Thinking: thinking.String(), Signature: signature})
 	return out, nil
 }

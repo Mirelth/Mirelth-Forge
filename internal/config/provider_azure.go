@@ -33,23 +33,41 @@ func newAzureProvider(c synth.Config) (synth.Provider, error) {
 	return &azureOpenAIProvider{cfg: c, http: &http.Client{Timeout: 180 * time.Second}}, nil
 }
 
+// azureAPIVersion resolves the Azure OpenAI REST API version.
+func azureAPIVersion() string {
+	version := strings.TrimSpace(os.Getenv("FORGE_AZURE_API_VERSION"))
+	if version == "" {
+		version = "2024-10-21"
+	}
+	return version
+}
+
+// appendAzureAPIVersion appends the api-version query parameter without
+// clobbering an existing query string or duplicating an explicit version.
+func appendAzureAPIVersion(base string) string {
+	version := azureAPIVersion()
+	if strings.Contains(base, "api-version=") {
+		return base
+	}
+	if strings.Contains(base, "?") {
+		return base + "&api-version=" + version
+	}
+	return base + "?api-version=" + version
+}
+
 // azureChatEndpoint builds the deployment-scoped chat completions URL.
 func azureChatEndpoint(cfg Config) string {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if !strings.Contains(base, "/chat/completions") {
 		base += "/chat/completions"
 	}
-	version := strings.TrimSpace(os.Getenv("FORGE_AZURE_API_VERSION"))
-	if version == "" {
-		version = "2024-10-21"
-	}
-	if strings.Contains(base, "?") {
-		if !strings.Contains(base, "api-version=") {
-			base += "&api-version=" + version
-		}
-		return base
-	}
-	return base + "?api-version=" + version
+	return appendAzureAPIVersion(base)
+}
+
+// azureResponsesEndpoint builds the Responses API URL with the Azure
+// api-version query parameter attached.
+func azureResponsesEndpoint(cfg Config) string {
+	return appendAzureAPIVersion(openAIResponsesEndpoint(cfg))
 }
 
 func (p *azureOpenAIProvider) url() string {

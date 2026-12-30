@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -63,9 +64,11 @@ func openAIResponsesTools(tools []synth.ToolDefinition) []map[string]any {
 }
 
 func openAIResponsesInput(msgs []synth.ChatMessage) (instructions string, input []map[string]any) {
+	msgs = ProjectToolImageWindow(msgs)
 	var sysParts []string
 	input = make([]map[string]any, 0, len(msgs))
-	for _, m := range msgs {
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
 		case "system":
@@ -92,11 +95,28 @@ func openAIResponsesInput(msgs []synth.ChatMessage) (instructions string, input 
 				})
 			}
 		case "tool":
-			input = append(input, map[string]any{
-				"type":    "function_call_output",
-				"call_id": m.ToolCallID,
-				"output":  m.Content,
-			})
+			var frames []map[string]any
+			for i < len(msgs) && strings.EqualFold(strings.TrimSpace(msgs[i].Role), "tool") {
+				tm := msgs[i]
+				clean, payloads, _ := ToolMessageWireContent(tm.Content)
+				input = append(input, map[string]any{
+					"type":    "function_call_output",
+					"call_id": tm.ToolCallID,
+					"output":  clean,
+				})
+				for _, payload := range payloads {
+					frames = append(frames, map[string]any{
+						"role": "user",
+						"content": []map[string]any{
+							{"type": "input_text", "text": ToolImageFrameLabel(payload)},
+							{"type": "input_image", "image_url": ToolImageDataURL(payload)},
+						},
+					})
+				}
+				i++
+			}
+			i--
+			input = append(input, frames...)
 		default:
 			input = append(input, map[string]any{
 				"role":    "user",
@@ -126,10 +146,35 @@ func (p *toolStreamProvider) openAIResponsesPayload(ctx context.Context, req *sy
 	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {
 		payload["max_output_tokens"] = maxTokens
 	}
+	if temp := p.requestTemperature(req); temp > 0 {
+		payload["temperature"] = temp
+	}
 	if effort := p.effectiveReasoningEffort(ctx); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}
 	}
 	return payload
+}
+
+type openAIResponsesUsage struct {
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	TotalTokens        int `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+type openAIResponsesError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type openAIResponsesInner struct {
+	Usage             *openAIResponsesUsage `json:"usage"`
+	IncompleteDetails *struct {
+		Reason string `json:"reason"`
+	} `json:"incomplete_details"`
+	Error *openAIResponsesError `json:"error"`
 }
 
 type responsesSSEPayload struct {
@@ -137,6 +182,7 @@ type responsesSSEPayload struct {
 	OutputIndex int    `json:"output_index"`
 	ItemID      string `json:"item_id"`
 	Delta       string `json:"delta"`
+	Arguments   string `json:"arguments"`
 	Item        *struct {
 		Type      string `json:"type"`
 		ID        string `json:"id"`
@@ -144,24 +190,8 @@ type responsesSSEPayload struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"item"`
-	Response *struct {
-		Usage *struct {
-			InputTokens        int `json:"input_tokens"`
-			OutputTokens       int `json:"output_tokens"`
-			TotalTokens        int `json:"total_tokens"`
-			InputTokensDetails *struct {
-				CachedTokens int `json:"cached_tokens"`
-			} `json:"input_tokens_details"`
-		} `json:"usage"`
-		Error *struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	} `json:"response"`
-	Error *struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+	Response *openAIResponsesInner `json:"response"`
+	Error    *openAIResponsesError `json:"error"`
 }
 
 func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth.CompletionRequest, tools []synth.ToolDefinition, budget *streamBudget) (<-chan toolStreamEvent, error) {
@@ -172,6 +202,9 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 			return nil, err
 		}
 		endpoint := openAIResponsesEndpoint(p.cfg)
+		if isAzureProvider(p.cfg.Provider) {
+			endpoint = azureResponsesEndpoint(p.cfg)
+		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -192,6 +225,9 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 	if err != nil {
 		return nil, err
 	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		return p.openAIResponsesJSONEvents(resp)
+	}
 	events := make(chan toolStreamEvent, 64)
 	go func() {
 		defer close(events)
@@ -206,6 +242,8 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 			}
 		}
 		indexByItem := map[string]int{}
+		argsStreamed := map[int]bool{}
+		itemSeen := map[int]bool{}
 		sawData := false
 		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -241,6 +279,7 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 				if ev.Item != nil && ev.Item.Type == "function_call" {
 					sawData = true
 					idx := ev.OutputIndex
+					itemSeen[idx] = true
 					if ev.Item.ID != "" {
 						indexByItem[ev.Item.ID] = idx
 					}
@@ -250,9 +289,37 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 					}
 					if ev.Item.Arguments != "" {
 						d.Arguments = ev.Item.Arguments
+						argsStreamed[idx] = true
 					}
 					if !send(toolStreamEvent{Calls: []toolCallDelta{d}}) {
 						return
+					}
+				}
+			case "response.output_item.done":
+				if ev.Item != nil && ev.Item.Type == "function_call" {
+					sawData = true
+					idx := ev.OutputIndex
+					if ev.Item.ID != "" {
+						indexByItem[ev.Item.ID] = idx
+					}
+					if !itemSeen[idx] {
+						itemSeen[idx] = true
+						d := toolCallDelta{Index: idx, ID: ev.Item.CallID, Name: ev.Item.Name}
+						if d.ID == "" {
+							d.ID = ev.Item.ID
+						}
+						if ev.Item.Arguments != "" && !argsStreamed[idx] {
+							d.Arguments = ev.Item.Arguments
+							argsStreamed[idx] = true
+						}
+						if !send(toolStreamEvent{Calls: []toolCallDelta{d}}) {
+							return
+						}
+					} else if ev.Item.Arguments != "" && !argsStreamed[idx] {
+						argsStreamed[idx] = true
+						if !send(toolStreamEvent{Calls: []toolCallDelta{{Index: idx, Arguments: ev.Item.Arguments}}}) {
+							return
+						}
 					}
 				}
 			case "response.function_call_arguments.delta":
@@ -262,36 +329,45 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 					if mapped, ok := indexByItem[ev.ItemID]; ok {
 						idx = mapped
 					}
+					argsStreamed[idx] = true
 					if !send(toolStreamEvent{Calls: []toolCallDelta{{Index: idx, Arguments: ev.Delta}}}) {
 						return
 					}
 				}
-			case "response.completed":
-				var u *synth.Usage
-				cacheRead := 0
-				if ev.Response != nil && ev.Response.Usage != nil {
-					ru := ev.Response.Usage
-					total := ru.TotalTokens
-					if total == 0 {
-						total = ru.InputTokens + ru.OutputTokens
+			case "response.function_call_arguments.done":
+				if ev.Arguments != "" {
+					idx := ev.OutputIndex
+					if mapped, ok := indexByItem[ev.ItemID]; ok {
+						idx = mapped
 					}
-					u = &synth.Usage{
-						PromptTokens:     ru.InputTokens,
-						CompletionTokens: ru.OutputTokens,
-						TotalTokens:      total,
-					}
-					if ru.InputTokensDetails != nil && ru.InputTokensDetails.CachedTokens > 0 {
-						cacheRead = ru.InputTokensDetails.CachedTokens
-					}
-					if sawData && cacheRead > 0 {
-						p.addCacheStats(0, cacheRead)
+					if !argsStreamed[idx] {
+						sawData = true
+						argsStreamed[idx] = true
+						if !send(toolStreamEvent{Calls: []toolCallDelta{{Index: idx, Arguments: ev.Arguments}}}) {
+							return
+						}
 					}
 				}
+			case "response.completed":
+				u, cacheRead := p.responsesUsage(ev.Response, sawData)
 				_ = send(toolStreamEvent{
 					Done:            true,
 					Usage:           u,
 					CacheReadTokens: cacheRead,
 				})
+				return
+			case "response.incomplete":
+				reason := "incomplete"
+				if ev.Response != nil && ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
+					reason = ev.Response.IncompleteDetails.Reason
+				}
+				u, cacheRead := p.responsesUsage(ev.Response, sawData)
+				if u != nil || cacheRead > 0 {
+					if !send(toolStreamEvent{Usage: u, CacheReadTokens: cacheRead}) {
+						return
+					}
+				}
+				_ = send(streamAbortError("response incomplete: " + reason))
 				return
 			case "response.failed":
 				msg := "responses stream failed"
@@ -317,5 +393,114 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 			_ = send(streamAbortError("missing response.completed"))
 		}
 	}()
+	return events, nil
+}
+
+func isAzureProvider(provider string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	return p == "azure" || p == "azure-openai"
+}
+
+// responsesUsage extracts usage and cached-token telemetry from a Responses
+// API response block, booking cache stats once per successful response.
+func (p *toolStreamProvider) responsesUsage(resp *openAIResponsesInner, sawData bool) (*synth.Usage, int) {
+	if resp == nil || resp.Usage == nil {
+		return nil, 0
+	}
+	ru := resp.Usage
+	total := ru.TotalTokens
+	if total == 0 {
+		total = ru.InputTokens + ru.OutputTokens
+	}
+	u := &synth.Usage{
+		PromptTokens:     ru.InputTokens,
+		CompletionTokens: ru.OutputTokens,
+		TotalTokens:      total,
+	}
+	cacheRead := 0
+	if ru.InputTokensDetails != nil && ru.InputTokensDetails.CachedTokens > 0 {
+		cacheRead = ru.InputTokensDetails.CachedTokens
+	}
+	if sawData && cacheRead > 0 {
+		p.addCacheStats(0, cacheRead)
+	}
+	return u, cacheRead
+}
+
+type openAIResponsesNonStreamResponse struct {
+	Output []struct {
+		Type      string `json:"type"`
+		ID        string `json:"id"`
+		CallID    string `json:"call_id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+		Content   []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"output"`
+	Usage *openAIResponsesUsage `json:"usage"`
+	Error *openAIResponsesError `json:"error"`
+}
+
+func (p *toolStreamProvider) openAIResponsesJSONEvents(resp *http.Response) (<-chan toolStreamEvent, error) {
+	defer resp.Body.Close()
+	var parsed openAIResponsesNonStreamResponse
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 32<<20))
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("openai responses json parse: %w", err)
+	}
+	events := make(chan toolStreamEvent, 2)
+	if parsed.Error != nil && (parsed.Error.Message != "" || parsed.Error.Code != "") {
+		msg := strings.TrimSpace(parsed.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(parsed.Error.Code)
+		}
+		if msg == "" {
+			msg = "responses error"
+		}
+		events <- toolStreamEvent{Error: "openai responses: " + msg, Permanent: permanentStreamErrorText(msg)}
+		close(events)
+		return events, nil
+	}
+	ev := toolStreamEvent{Done: true}
+	callIdx := 0
+	for _, item := range parsed.Output {
+		switch item.Type {
+		case "message":
+			for _, c := range item.Content {
+				if (c.Type == "output_text" || c.Type == "text") && c.Text != "" {
+					ev.Content += c.Text
+				}
+			}
+		case "function_call":
+			args := item.Arguments
+			if strings.TrimSpace(args) == "" {
+				args = "{}"
+			}
+			id := item.CallID
+			if id == "" {
+				id = item.ID
+			}
+			ev.Calls = append(ev.Calls, toolCallDelta{Index: callIdx, ID: id, Name: item.Name, Arguments: args})
+			callIdx++
+		}
+	}
+	if parsed.Usage != nil {
+		ev.Usage = &synth.Usage{
+			PromptTokens:     parsed.Usage.InputTokens,
+			CompletionTokens: parsed.Usage.OutputTokens,
+			TotalTokens:      parsed.Usage.TotalTokens,
+		}
+		if parsed.Usage.TotalTokens == 0 {
+			ev.Usage.TotalTokens = parsed.Usage.InputTokens + parsed.Usage.OutputTokens
+		}
+		if parsed.Usage.InputTokensDetails != nil && parsed.Usage.InputTokensDetails.CachedTokens > 0 {
+			ev.CacheReadTokens = parsed.Usage.InputTokensDetails.CachedTokens
+			p.addCacheStats(0, ev.CacheReadTokens)
+		}
+	}
+	events <- ev
+	close(events)
 	return events, nil
 }
