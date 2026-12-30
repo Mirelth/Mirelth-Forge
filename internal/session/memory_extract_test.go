@@ -148,3 +148,18 @@ func TestRememberAsyncNothingToExtract(t *testing.T) {
 		t.Fatal("RememberAsync should close immediately when nothing matches")
 	}
 }
+
+func TestH13ShouldMergeMemoryPolarityAndRuneLength(t *testing.T) {
+	if shouldMergeMemory("使用中文", "日志不要使用中文，统一用英文") {
+		t.Fatal("affirmative short Chinese phrase must not swallow negated instruction")
+	}
+	if shouldMergeMemory("日志不要使用中文，统一用英文", "使用中文") {
+		t.Fatal("negated instruction must not merge with affirmative phrase")
+	}
+	if shouldMergeMemory("不要使用 tabs 缩进", "必须使用 tabs 缩进") {
+		t.Fatal("opposite polarity instructions must not merge")
+	}
+	if !shouldMergeMemory("本项目统一使用 pnpm 作为包管理器", "本项目使用 pnpm 作为包管理器") {
+		t.Fatal("positive near-duplicates should still merge")
+	}
+}

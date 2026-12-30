@@ -34,7 +34,8 @@ type MemoryRecord struct {
 // MemoryIndex provides zero-CGO SQLite FTS5 full-text search over long-term
 // memories (backed by <dataDir>/memory/index.db).
 type MemoryIndex struct {
-	db *sql.DB
+	db      *sql.DB
+	dataDir string
 }
 
 // memorySchemaMu serializes in-process schema creation; see OpenMemoryIndex.
@@ -64,7 +65,7 @@ func OpenMemoryIndex(dataDir string) (*MemoryIndex, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &MemoryIndex{db: db}, nil
+	return &MemoryIndex{db: db, dataDir: dataDir}, nil
 }
 
 // memorySchemaVersion is stamped into PRAGMA user_version once the v3 schema is
@@ -358,6 +359,9 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 			}
 			continue
 		}
+		if !memoryPolarityCompatible(existing[i].Content, content) {
+			continue
+		}
 		if sim := MemorySimilarity(existing[i].Content, content); sim > bestSim {
 			bestSim, bestIdx = sim, i
 		}
@@ -384,11 +388,41 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 			expires = c.ExpiresAt
 		}
 		tags := mergeMemoryTags(old.Tags, c.Tags)
+		mergedNorm := normalizeMemoryContent(merged)
+		// The merged content can normalize to another existing row's key
+		// (e.g. a shorter near-duplicate already present). Merge into that row
+		// instead of tripping the UNIQUE(scope, project_key, norm_content) index.
+		var conflictID int64
+		if err := m.db.QueryRow(
+			`SELECT id FROM memories WHERE scope=? AND project_key=? AND norm_content=? AND id<>? LIMIT 1`,
+			sc, pKey, mergedNorm, old.ID,
+		).Scan(&conflictID); err == nil && conflictID > 0 {
+			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, old.ID); err != nil {
+				return rec, false, err
+			}
+			if _, err := m.db.Exec(
+				`UPDATE memories SET content=?, tags=?, fts_content=?, fts_tags=?, importance=MAX(importance, ?), expires_at=MAX(expires_at, ?), created_at=? WHERE id=?`,
+				merged, tags, tokenizeForFTS(merged), tokenizeForFTS(tags), imp, expires, createdAt, conflictID,
+			); err != nil {
+				return rec, false, err
+			}
+			old.ID = conflictID
+			old.Content = merged
+			old.Tags = tags
+			old.Importance = imp
+			old.ExpiresAt = expires
+			old.CreatedAt = createdAt
+			m.replaceMarkdownMemory(cwd, sc, old.Content, merged)
+			return old, true, nil
+		}
 		if _, err := m.db.Exec(
 			`UPDATE memories SET content=?, norm_content=?, tags=?, fts_content=?, fts_tags=?, importance=?, expires_at=?, created_at=? WHERE id=?`,
-			merged, normalizeMemoryContent(merged), tags, tokenizeForFTS(merged), tokenizeForFTS(tags), imp, expires, createdAt, old.ID,
+			merged, mergedNorm, tags, tokenizeForFTS(merged), tokenizeForFTS(tags), imp, expires, createdAt, old.ID,
 		); err != nil {
 			return rec, false, err
+		}
+		if normalizeMemoryContent(old.Content) != mergedNorm {
+			m.replaceMarkdownMemory(cwd, sc, old.Content, merged)
 		}
 		old.Content = merged
 		old.Tags = tags
@@ -424,6 +458,127 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 		Importance: importance,
 		ExpiresAt:  c.ExpiresAt,
 	}, false, nil
+}
+
+// memoryMarkdownFile resolves the Markdown mirror file for a scope.
+func (m *MemoryIndex) memoryMarkdownFile(cwd, scope string) string {
+	if m == nil || strings.TrimSpace(m.dataDir) == "" {
+		return ""
+	}
+	gPath, pPath := MemoryPaths(m.dataDir, cwd)
+	if scope == "global" {
+		return gPath
+	}
+	return pPath
+}
+
+// memoryMarkdownEntry extracts the bullet text from "- [timestamp] entry".
+func memoryMarkdownEntry(line string) (string, bool) {
+	trim := strings.TrimSpace(line)
+	if !strings.HasPrefix(trim, "- [") {
+		return "", false
+	}
+	idx := strings.Index(trim, "] ")
+	if idx < 0 {
+		return "", false
+	}
+	return strings.TrimSpace(trim[idx+2:]), true
+}
+
+// removeMarkdownMemories deletes matching bullet lines from the Markdown mirror
+// so ApplySupersedes and Consolidate keep SQLite and *.md in sync.
+func (m *MemoryIndex) removeMarkdownMemories(cwd, scope string, targets []string) {
+	path := m.memoryMarkdownFile(cwd, scope)
+	if path == "" || len(targets) == 0 {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	norms := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if n := normalizeMemoryContent(t); n != "" {
+			norms = append(norms, n)
+		}
+	}
+	lines := strings.Split(string(raw), "\n")
+	kept := make([]string, 0, len(lines))
+	changed := false
+	for _, line := range lines {
+		entry, ok := memoryMarkdownEntry(line)
+		if !ok {
+			kept = append(kept, line)
+			continue
+		}
+		en := normalizeMemoryContent(entry)
+		drop := false
+		for _, n := range norms {
+			if en == n || (utf8.RuneCountInString(n) >= 10 && strings.Contains(en, n)) {
+				drop = true
+				break
+			}
+		}
+		if drop {
+			changed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !changed {
+		return
+	}
+	out := strings.Join(kept, "\n")
+	if out != "" && !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	_ = writeFileAtomic(path, []byte(out), 0o600)
+}
+
+// replaceMarkdownMemory updates the mirror line for a merged memory, dropping
+// the old line when the new wording is already present (dedup).
+func (m *MemoryIndex) replaceMarkdownMemory(cwd, scope, oldContent, newContent string) {
+	path := m.memoryMarkdownFile(cwd, scope)
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	oldNorm := normalizeMemoryContent(oldContent)
+	newNorm := normalizeMemoryContent(newContent)
+	if oldNorm == newNorm {
+		return
+	}
+	lines := strings.Split(string(raw), "\n")
+	hasNew := false
+	for _, line := range lines {
+		if entry, ok := memoryMarkdownEntry(line); ok && normalizeMemoryContent(entry) == newNorm {
+			hasNew = true
+			break
+		}
+	}
+	changed := false
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		entry, ok := memoryMarkdownEntry(line)
+		if !ok || normalizeMemoryContent(entry) != oldNorm {
+			out = append(out, line)
+			continue
+		}
+		changed = true
+		if hasNew {
+			continue
+		}
+		prefix := line[:strings.Index(line, "] ")+2]
+		out = append(out, prefix+newContent)
+	}
+	if !changed {
+		return
+	}
+	text := strings.Join(out, "\n")
+	_ = writeFileAtomic(path, []byte(text), 0o600)
 }
 
 // memoryMaxSupersedesPerCandidate caps how many rows one extracted item may
@@ -463,6 +618,7 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 			return deleted, err
 		}
 		var ids []int64
+		var contents []string
 		for rows.Next() {
 			var id int64
 			var content, tags string
@@ -482,18 +638,24 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 				}
 			}
 			ids = append(ids, id)
+			contents = append(contents, content)
 		}
 		if err := rows.Close(); err != nil {
 			return deleted, err
 		}
-		for _, id := range ids {
+		var removed []string
+		for i, id := range ids {
 			if deleted >= memoryMaxSupersedesPerCandidate {
 				break
 			}
 			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
 				return deleted, err
 			}
+			removed = append(removed, contents[i])
 			deleted++
+		}
+		if len(removed) > 0 {
+			m.removeMarkdownMemories(cwd, sc, removed)
 		}
 	}
 	return deleted, nil
@@ -550,6 +712,8 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 		}
 	}
 	staleCutoff := now - int64((180*24*time.Hour)/time.Millisecond)
+	removedGlobal := []string{}
+	removedProject := []string{}
 	for _, r := range recs {
 		norm := normalizeMemoryContent(r.Content)
 		global, hasGlobal := globalRows[norm]
@@ -561,6 +725,11 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 					rep.Duplicates++
 				} else {
 					rep.Decayed++
+				}
+				if r.Scope == "global" {
+					removedGlobal = append(removedGlobal, r.Content)
+				} else {
+					removedProject = append(removedProject, r.Content)
 				}
 			}
 		}
@@ -575,6 +744,12 @@ func (m *MemoryIndex) Consolidate(cwd string) (ConsolidateReport, error) {
 			r.Importance <= 1.0 && !memoryIsPreference("", r.Tags):
 			del()
 		}
+	}
+	if len(removedGlobal) > 0 {
+		m.removeMarkdownMemories(cwd, "global", removedGlobal)
+	}
+	if len(removedProject) > 0 {
+		m.removeMarkdownMemories(cwd, "project", removedProject)
 	}
 	return rep, nil
 }
