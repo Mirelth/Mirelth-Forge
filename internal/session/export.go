@@ -99,10 +99,13 @@ func redactNode(n *Node) (exportNode, int) {
 
 // ExportJSON serializes the current branch as a redacted JSON document.
 func ExportJSON(t *Tree) ([]byte, error) {
+	title, c1 := security.RedactSecrets(t.Title)
+	cwd, c2 := security.RedactSecrets(t.Cwd)
 	doc := exportDocument{
-		ID: t.ID, Title: t.Title, Cwd: t.Cwd, Branch: t.CurrentBranch,
+		ID: t.ID, Title: title, Cwd: cwd, Branch: t.CurrentBranch,
 		CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		UsageInput: t.UsageInput, UsageOutput: t.UsageOutput, CostUSD: t.CostUSD,
+		RedactedCount: c1 + c2,
 	}
 	if t.Source != nil {
 		src := *t.Source
@@ -120,12 +123,17 @@ func ExportJSON(t *Tree) ([]byte, error) {
 // are redacted before writing.
 func ExportMarkdown(t *Tree) string {
 	var sb strings.Builder
-	title := strings.TrimSpace(t.Title)
+	redacted := 0
+	rawTitle, tc := security.RedactSecrets(strings.TrimSpace(t.Title))
+	redacted += tc
+	title := strings.TrimSpace(rawTitle)
 	if title == "" {
 		title = "Forge session"
 	}
+	cwd, cc := security.RedactSecrets(t.Cwd)
+	redacted += cc
 	fmt.Fprintf(&sb, "# %s\n\n", title)
-	fmt.Fprintf(&sb, "- Session: `%s`\n- Workspace: `%s`\n- Branch: `%s`\n", t.ID, t.Cwd, t.CurrentBranch)
+	fmt.Fprintf(&sb, "- Session: `%s`\n- Workspace: `%s`\n- Branch: `%s`\n", t.ID, cwd, t.CurrentBranch)
 	fmt.Fprintf(&sb, "- Created: %s\n- Updated: %s\n", formatMillis(t.CreatedAt), formatMillis(t.UpdatedAt))
 	if t.Source != nil && t.Source.Kind != "" {
 		origin := t.Source.Kind
@@ -138,7 +146,6 @@ func ExportMarkdown(t *Tree) string {
 		fmt.Fprintf(&sb, "- Tokens: in %d / out %d · Cost: $%.4f\n", t.UsageInput, t.UsageOutput, t.CostUSD)
 	}
 	sb.WriteString("\n---\n")
-	redacted := 0
 	for _, n := range branchPath(t) {
 		en, count := redactNode(n)
 		redacted += count
