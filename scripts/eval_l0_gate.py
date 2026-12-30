@@ -180,6 +180,7 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
     for label, filename in (
         ("python: harness comparison tests", "test_compare_harbor_harnesses.py"),
         ("python: M1-2 multi-swe/toolcall tests", "test_m1_2_eval_scripts.py"),
+        ("python: M1-4/M5-5 eval scripts tests", "test_m1_eval_scripts.py"),
         ("python: osworld lite tests", "test_p3_5_osworld_lite.py"),
         ("python: p3.2 offline verify tests", "p3_2_offline_verify_test.py"),
         ("python: p3.3 offline verify tests", "p3_3_offline_verify_test.py"),
