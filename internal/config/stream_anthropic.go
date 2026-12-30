@@ -27,6 +27,7 @@ type anthropicStreamPayload struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index"`
 	Message struct {
+		Model string `json:"model"`
 		Usage struct {
 			InputTokens              int `json:"input_tokens"`
 			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
@@ -198,6 +199,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				TotalTokens:      inputTokens + outputTokens,
 			}
 		}
+		tel := StreamTelemetryFromContext(ctx)
 		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for sc.Scan() {
@@ -215,6 +217,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			}
 			switch ev.Type {
 			case "message_start":
+				tel.recordResponseModel(ev.Message.Model)
 				baseInput = ev.Message.Usage.InputTokens
 				cacheCreate = ev.Message.Usage.CacheCreationInputTokens
 				cacheRead = ev.Message.Usage.CacheReadInputTokens
@@ -285,8 +288,10 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				inputTokens = baseInput + cacheCreate + cacheRead
 				if ev.Delta.StopReason != "" {
 					sawStop = true
+					tel.recordFinishReason(ev.Delta.StopReason)
 				}
 			case "message_stop":
+				tel.recordUsage(inputTokens, outputTokens, cacheRead, cacheCreate, 0)
 				sawStop = true
 				if sawData {
 					p.addCacheStats(cacheCreate, cacheRead)
@@ -323,6 +328,7 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 			return
 		}
 		if sawStop {
+			tel.recordUsage(inputTokens, outputTokens, cacheRead, cacheCreate, 0)
 			if sawData {
 				p.addCacheStats(cacheCreate, cacheRead)
 			}

@@ -313,6 +313,11 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	ctx, turnSpan := e.startTraceSpan(ctx, "turn.run", map[string]any{
+		"provider":      e.Cfg.Provider,
+		"model":         e.Cfg.Model,
+		"promptVersion": PromptVersion,
+	})
 	// Attachment context belongs to the outer turn that created it; nested
 	// RunTurn calls inherit ctx but must not re-inject stale sidecar images.
 	ctx = withoutUserImageAttachments(ctx)
@@ -578,20 +583,10 @@ func (e *Engine) RunTurn(
 		if serr := e.saveSession(); serr != nil {
 			warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
 		}
-		if e.Trace != nil {
-			sid, br, _ := e.Tree.SnapshotMeta()
-			_ = e.Trace.Record(TraceSpan{
-				TraceID:    sid,
-				Name:       "turn.run",
-				SessionID:  sid,
-				Branch:     br,
-				StartTime:  turnStart.UTC().Format(time.RFC3339Nano),
-				DurationMs: time.Since(turnStart).Milliseconds(),
-				Status:     "error",
-				Error:      textutil.SanitizeFmtArtifacts(streamErr.Error()),
-				Attributes: map[string]any{"provider": e.Cfg.Provider, "model": e.Cfg.Model, "toolCalls": toolCalls, "promptVersion": PromptVersion},
-			})
-		}
+		turnSpan.Finish("error", streamErr, map[string]any{
+			"toolCalls": toolCalls,
+			"truncated": true,
+		})
 		_ = telemetry.Record(e.Cfg.DataDir, "turn", map[string]any{
 			"status":        "error",
 			"durationMs":    time.Since(turnStart).Milliseconds(),
@@ -630,35 +625,20 @@ func (e *Engine) RunTurn(
 	if serr := e.saveSession(); serr != nil {
 		warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
 	}
-	if e.Trace != nil {
-		sid, br, _ := e.Tree.SnapshotMeta()
-		var cacheRead, cacheCreate int
-		if csp, ok := e.Provider.(config.CacheStatsProvider); ok {
-			cs := csp.CacheStats()
-			cacheRead, cacheCreate = cs.CacheReadTokens, cs.CacheCreationTokens
-		}
-		_ = e.Trace.Record(TraceSpan{
-			TraceID:    sid,
-			Name:       "turn.run",
-			SessionID:  sid,
-			Branch:     br,
-			StartTime:  turnStart.UTC().Format(time.RFC3339Nano),
-			DurationMs: time.Since(turnStart).Milliseconds(),
-			Status:     "ok",
-			Attributes: map[string]any{
-				"provider":            e.Cfg.Provider,
-				"model":               e.Cfg.Model,
-				"promptVersion":       PromptVersion,
-				"toolCalls":           toolCalls,
-				"toolErrors":          traj.ToolErrors,
-				"duplicateReads":      traj.DuplicateReads,
-				"taintedEscalations":  traj.TaintedEscalations,
-				"redactedSecrets":     traj.RedactedSecrets,
-				"cacheReadTokens":     cacheRead,
-				"cacheCreationTokens": cacheCreate,
-			},
-		})
+	var cacheRead, cacheCreate int
+	if csp, ok := e.Provider.(config.CacheStatsProvider); ok {
+		cs := csp.CacheStats()
+		cacheRead, cacheCreate = cs.CacheReadTokens, cs.CacheCreationTokens
 	}
+	turnSpan.Finish("ok", nil, map[string]any{
+		"toolCalls":           toolCalls,
+		"toolErrors":          traj.ToolErrors,
+		"duplicateReads":      traj.DuplicateReads,
+		"taintedEscalations":  traj.TaintedEscalations,
+		"redactedSecrets":     traj.RedactedSecrets,
+		"cacheReadTokens":     cacheRead,
+		"cacheCreationTokens": cacheCreate,
+	})
 	_ = tools.RunLifecycleHooks(ctx, e.Cfg, tools.HookStop, map[string]any{
 		"sessionId":  e.Tree.ID,
 		"branch":     e.Tree.CurrentBranch,

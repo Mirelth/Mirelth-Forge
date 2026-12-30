@@ -334,11 +334,36 @@ func (e *Engine) verifierTools() *synth.ToolRegistry {
 // restricted to EvaluatorReadOnlyTools, the controlled verify_command tool,
 // and optional screenshots. remainingTurns bounds this invocation and the
 // cumulative verifier budget.
-func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art verifyArtifacts, state *verifyLoopState) (*independentVerifyResult, int, error) {
+func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art verifyArtifacts, state *verifyLoopState) (res *independentVerifyResult, turns int, err error) {
 	remaining := maxVerifierTurns - state.verifierTurns
 	if remaining <= 0 {
 		return nil, 0, errVerifierTurnBudget
 	}
+	var observations []string
+	ctx, verifySpan := e.startTraceSpan(ctx, "verifier.pass", map[string]any{
+		"modified":    art.Modified,
+		"fileCount":   len(art.Files),
+		"diffBytes":   len(art.Diff),
+		"requirement": abbreviateTraceString(requirement, 200),
+	})
+	defer func() {
+		status := "ok"
+		if err != nil {
+			status = "error"
+		} else if res != nil && !res.Passed {
+			status = "error"
+		}
+		passAttr := false
+		if res != nil {
+			passAttr = res.Passed
+		}
+		verifySpan.Finish(status, err, map[string]any{
+			"passed":       passAttr,
+			"turns":        turns,
+			"deltas":       traceTurnsUsed(state, turns),
+			"observations": len(observations),
+		})
+	}()
 	reg := e.verifierTools()
 	verifierDefs := config.ToolDefinitionsFromRegistry(reg.Definitions())
 	scoped := config.ScopedToolProvider(e.Provider, verifierDefs)
@@ -355,7 +380,6 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 		{Role: "user", Content: e.buildVerifierUserPrompt(requirement, art, goal)},
 	}
 
-	var observations []string
 	var rawAnswer string
 	turnsUsed := 0
 	hitBudget := false
@@ -460,7 +484,7 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 	if hitBudget && rawAnswer == "" {
 		return nil, turnsUsed, errVerifierTurnBudget
 	}
-	res := parseIndependentVerifyResult(rawAnswer)
+	res = parseIndependentVerifyResult(rawAnswer)
 	res.Observations = observations
 	res.Raw = rawAnswer
 	return res, turnsUsed, nil
@@ -1161,4 +1185,19 @@ func (t *verifyScreenshotTool) Execute(ctx context.Context, raw json.RawMessage)
 		}
 	}
 	return synth.NewToolResult(redactUntrustedVerifierOutput("verify_screenshot", b.String())), nil
+}
+
+func abbreviateTraceString(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max > 0 && len(s) > max {
+		return s[:max] + "…"
+	}
+	return s
+}
+
+func traceTurnsUsed(state *verifyLoopState, fallback int) int {
+	if state != nil && state.verifierTurns > 0 {
+		return state.verifierTurns
+	}
+	return fallback
 }

@@ -2,11 +2,14 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
@@ -196,7 +199,19 @@ func (e *Engine) runNativeLoopAttempt(
 			}
 		}
 		toolDefs := e.currentToolDefinitions()
-		streamCtx, streamCancel := e.beginSteerableStream(ctx)
+		roundStart := time.Now()
+		promptHash := sha256.Sum256([]byte(sysPrompt))
+		roundBaseCtx, llmSpan := e.startTraceSpan(ctx, "llm.round", map[string]any{
+			"model":              model,
+			"temperature":        temp,
+			"maxTokens":          maxTokens,
+			"thinking":           string(thinking),
+			"promptTemplateHash": hex.EncodeToString(promptHash[:16]),
+			"toolCount":          len(toolDefs),
+		})
+		roundCtx, roundTel := config.WithStreamTelemetry(roundBaseCtx)
+		toolRoundCtx := roundBaseCtx
+		streamCtx, streamCancel := e.beginSteerableStream(roundCtx)
 		streamCh, err := streamer.StreamTurn(config.WithToolCallDeltas(config.WithRequestTools(streamCtx, toolDefs), true), &config.TurnStreamRequest{
 			Model:           model,
 			Messages:        messages,
@@ -207,6 +222,7 @@ func (e *Engine) runNativeLoopAttempt(
 			DeferredTools:   e.anthropicDeferredToolsForRequest(),
 		})
 		if err != nil {
+			llmSpan.Finish("error", err, map[string]any{"retries": roundTel.Snapshot().Retries})
 			streamCanceled := streamCtx.Err() != nil
 			e.endSteerableStream()
 			streamCancel()
@@ -230,7 +246,11 @@ func (e *Engine) runNativeLoopAttempt(
 		var roundUsage *synth.Usage
 		var calls []synth.FunctionCall
 		var roundErr error
+		ttftMs := int64(-1)
 		for ev := range streamCh {
+			if ttftMs < 0 && (ev.ReasoningDelta != "" || ev.TextDelta != "" || ev.ToolCallDelta != nil) {
+				ttftMs = time.Since(roundStart).Milliseconds()
+			}
 			if ev.ReasoningDelta != "" {
 				e.emitNativeReasoning(thoughts, ev.ReasoningDelta)
 			}
@@ -264,6 +284,32 @@ func (e *Engine) runNativeLoopAttempt(
 		streamCanceled := streamCtx.Err() != nil
 		e.endSteerableStream()
 		streamCancel()
+		{
+			snap := roundTel.Snapshot()
+			spanErr := roundErr
+			if spanErr == nil && streamCanceled {
+				spanErr = context.Canceled
+			}
+			attrs := map[string]any{
+				"ttftMs":              ttftMs,
+				"attempts":            snap.Attempts,
+				"retries":             snap.Retries,
+				"retry429":            snap.Retry429,
+				"retry5xx":            snap.Retry5xx,
+				"backoffMs":           snap.BackoffMs,
+				"requestId":           snap.RequestID,
+				"responseModel":       snap.ResponseModel,
+				"finishReason":        snap.FinishReason,
+				"cacheReadTokens":     snap.CacheRead,
+				"cacheCreationTokens": snap.CacheCreate,
+				"cacheMissTokens":     snap.CacheMiss,
+			}
+			if roundUsage != nil {
+				attrs["promptTokens"] = roundUsage.PromptTokens
+				attrs["completionTokens"] = roundUsage.CompletionTokens
+			}
+			llmSpan.Finish("", spanErr, attrs)
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -316,7 +362,7 @@ func (e *Engine) runNativeLoopAttempt(
 		})
 		finalBuf.Reset()
 
-		results := e.executeNativeToolRound(ctx, reg, normalizedCalls, onTool)
+		results := e.executeNativeToolRound(toolRoundCtx, reg, normalizedCalls, onTool)
 		for i, tc := range normalizedCalls {
 			res := results[i]
 			*toolCalls++
@@ -340,7 +386,7 @@ func (e *Engine) runNativeLoopAttempt(
 
 func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall, onTool func(name, detail string)) []*synth.ToolResult {
 	results := make([]*synth.ToolResult, len(calls))
-	execOneWithCtx := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
+	execInner := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
 		if reg == nil {
 			return synth.NewToolErrorResult("unknown tool: " + tc.Name)
 		}
@@ -359,6 +405,34 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 		if res == nil {
 			return synth.NewToolResult("")
 		}
+		return res
+	}
+	execOneWithCtx := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
+		argsValid := json.Valid([]byte(strings.TrimSpace(tc.Arguments))) && strings.TrimSpace(tc.Arguments) != ""
+		spanCtx, span := e.startTraceSpan(execCtx, "tool.exec", map[string]any{
+			"tool":         tc.Name,
+			"toolCallId":   tc.ID,
+			"argsValid":    argsValid,
+			"approvalMode": string(e.Cfg.Approval),
+		})
+		res := execInner(spanCtx, tc)
+		status := ""
+		var spanErr error
+		if res != nil && res.IsError {
+			status = "error"
+			spanErr = fmt.Errorf("%s", res.Content)
+		}
+		if toolTimeoutIsUnknown(execCtx, tc.Name, res) {
+			status = "unknown"
+			if execCtx.Err() != nil {
+				spanErr = execCtx.Err()
+			} else if spanErr == nil {
+				spanErr = fmt.Errorf("tool timed out; write outcome unknown")
+			}
+		}
+		span.Finish(status, spanErr, map[string]any{
+			"isError": res != nil && res.IsError,
+		})
 		return res
 	}
 	execOne := func(tc synth.FunctionCall) *synth.ToolResult {
@@ -636,4 +710,25 @@ func (e *Engine) budgetExceededError(rounds, toolCalls int) error {
 	}
 	return fmt.Errorf("成本预算已熔断：已花费 $%.4f USD（上限 $%.4f USD），模型调用 %d 次 / %d tokens，已执行 %d 轮 / %d 次工具，已优雅停机",
 		spent, limit, calls, tokens, rounds, toolCalls)
+}
+
+// toolTimeoutIsUnknown reports a mutating tool call whose deadline/cancel fired
+// or whose error text says timeout: its side effect may or may not have landed,
+// so the tool.exec span must be marked status "unknown" rather than ok/error.
+func toolTimeoutIsUnknown(ctx context.Context, name string, res *synth.ToolResult) bool {
+	switch name {
+	case "write_file", "edit_file", "multi_edit", "apply_patch", "bash", "run_code", "lsp_rename", "lsp_code_action":
+	default:
+		return false
+	}
+	if ctx != nil && (ctx.Err() == context.DeadlineExceeded || ctx.Err() == context.Canceled) {
+		return true
+	}
+	if res != nil {
+		text := strings.ToLower(res.Content)
+		if strings.Contains(text, "timed out") || strings.Contains(text, "timeout") || strings.Contains(text, "deadline exceeded") {
+			return true
+		}
+	}
+	return false
 }

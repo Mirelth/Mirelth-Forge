@@ -170,6 +170,8 @@ type openAIResponsesError struct {
 }
 
 type openAIResponsesInner struct {
+	Model             string                `json:"model"`
+	Status            string                `json:"status"`
 	Usage             *openAIResponsesUsage `json:"usage"`
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
@@ -349,7 +351,15 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 					}
 				}
 			case "response.completed":
+				tel := StreamTelemetryFromContext(ctx)
+				if ev.Response != nil {
+					tel.recordResponseModel(ev.Response.Model)
+					tel.recordFinishReason(ev.Response.Status)
+				}
 				u, cacheRead := p.responsesUsage(ev.Response, sawData)
+				if u != nil {
+					tel.recordUsage(u.PromptTokens, u.CompletionTokens, cacheRead, 0, 0)
+				}
 				_ = send(toolStreamEvent{
 					Done:            true,
 					Usage:           u,
@@ -357,10 +367,15 @@ func (p *toolStreamProvider) openOpenAIResponses(ctx context.Context, req *synth
 				})
 				return
 			case "response.incomplete":
+				tel := StreamTelemetryFromContext(ctx)
+				if ev.Response != nil {
+					tel.recordResponseModel(ev.Response.Model)
+				}
 				reason := "incomplete"
 				if ev.Response != nil && ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
 					reason = ev.Response.IncompleteDetails.Reason
 				}
+				tel.recordFinishReason(reason)
 				u, cacheRead := p.responsesUsage(ev.Response, sawData)
 				if u != nil || cacheRead > 0 {
 					if !send(toolStreamEvent{Usage: u, CacheReadTokens: cacheRead}) {

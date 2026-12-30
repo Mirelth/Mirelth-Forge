@@ -239,7 +239,9 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error), b
 	}
 	var lastErr error
 	backoff := 0
+	tel := StreamTelemetryFromContext(ctx)
 	for budget.take() {
+		tel.addAttempt()
 		attemptCtx, cancel := context.WithCancel(ctx)
 		req, err := build()
 		if err != nil {
@@ -254,13 +256,25 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error), b
 				return nil, err
 			}
 			lastErr = err
-			if !budget.remaining() || !sleepCtx(ctx, streamBackoff(backoff)) {
+			if !budget.remaining() {
+				return nil, err
+			}
+			wait := streamBackoff(backoff)
+			tel.recordRetry(0, wait)
+			if !sleepCtx(ctx, wait) {
 				return nil, err
 			}
 			backoff++
 			continue
 		}
+		tel.recordHTTPStatus(resp.StatusCode)
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			for _, h := range []string{"x-request-id", "request-id", "x-amzn-requestid", "anthropic-request-id", "openai-request-id"} {
+				if id := strings.TrimSpace(resp.Header.Get(h)); id != "" {
+					tel.recordRequestID(id)
+					break
+				}
+			}
 			resp.Body = &cancelBody{ReadCloser: resp.Body, cancel: cancel}
 			return resp, nil
 		}
@@ -280,6 +294,7 @@ func doStreamRequest(ctx context.Context, build func() (*http.Request, error), b
 		if wait <= 0 {
 			wait = streamBackoff(backoff)
 		}
+		tel.recordRetry(resp.StatusCode, wait)
 		if !sleepCtx(ctx, wait) {
 			return nil, lastErr
 		}
@@ -686,7 +701,9 @@ func streamWithRetry(ctx context.Context, open func(*streamBudget) (<-chan toolS
 		if !budget.remaining() {
 			break
 		}
-		if !sleepCtx(ctx, streamBackoff(backoff)) {
+		wait := streamBackoff(backoff)
+		StreamTelemetryFromContext(ctx).recordRetry(0, wait)
+		if !sleepCtx(ctx, wait) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

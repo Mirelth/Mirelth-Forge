@@ -48,6 +48,7 @@ type openAIStreamDelta struct {
 }
 
 type openAIStreamChunk struct {
+	Model   string `json:"model"`
 	Choices []struct {
 		Delta        openAIStreamDelta `json:"delta"`
 		FinishReason string            `json:"finish_reason"`
@@ -202,6 +203,7 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			if data == "" {
 				continue
 			}
+			tel := StreamTelemetryFromContext(ctx)
 			if data == "[DONE]" {
 				sawDone = true
 				if sawData {
@@ -218,6 +220,13 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			var chunk openAIStreamChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
+			}
+			tel.recordResponseModel(chunk.Model)
+			if chunk.Usage != nil {
+				u := chunk.Usage.toSynthUsage()
+				if u != nil {
+					tel.recordUsage(u.PromptTokens, u.CompletionTokens, chunk.Usage.cacheReadTokens(), chunk.Usage.cacheMissTokens(), 0)
+				}
 			}
 			if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Type != "" || chunk.Error.Code != "") {
 				msg := strings.TrimSpace(chunk.Error.Message)
@@ -243,6 +252,9 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 				ev.CacheMissTokens = cacheMiss
 			}
 			for _, choice := range chunk.Choices {
+				if choice.FinishReason != "" {
+					tel.recordFinishReason(choice.FinishReason)
+				}
 				if choice.Delta.Content != "" {
 					ev.Content += choice.Delta.Content
 				}

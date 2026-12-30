@@ -108,7 +108,8 @@ type vertexContent struct {
 	Parts []vertexPart `json:"parts"`
 }
 type vertexResponse struct {
-	Candidates []struct {
+	ModelVersion string `json:"modelVersion"`
+	Candidates   []struct {
 		Content      vertexContent `json:"content"`
 		FinishReason string        `json:"finishReason"`
 	} `json:"candidates"`

@@ -100,6 +100,8 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 			if err := json.Unmarshal([]byte(data), &parsed); err != nil {
 				continue
 			}
+			tel := StreamTelemetryFromContext(ctx)
+			tel.recordResponseModel(parsed.ModelVersion)
 			if parsed.Error != nil && parsed.Error.Message != "" {
 				_ = send(toolStreamEvent{Error: "vertex: " + parsed.Error.Message, Permanent: permanentStreamErrorText(parsed.Error.Message)})
 				return
@@ -114,6 +116,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 				}
 				if parsed.Candidates[0].FinishReason != "" {
 					sawFinish = true
+					tel.recordFinishReason(parsed.Candidates[0].FinishReason)
 				}
 				for _, part := range parsed.Candidates[0].Content.Parts {
 					if part.Text != "" {
@@ -135,6 +138,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 					CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount,
 					TotalTokens:      parsed.UsageMetadata.TotalTokenCount,
 				}
+				tel.recordUsage(ev.Usage.PromptTokens, ev.Usage.CompletionTokens, 0, 0, 0)
 			}
 			if ev.Content != "" || len(ev.Calls) > 0 || ev.Usage != nil {
 				if ev.Content != "" || len(ev.Calls) > 0 {
