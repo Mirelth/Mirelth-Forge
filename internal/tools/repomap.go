@@ -1138,15 +1138,15 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 func newRepoMapTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "repo_map",
-		desc:     "Outline repository structure and top-level declarations with line ranges (Go/TS/JS/Rust/Python/Java/C/C++/Pony). Optional filters: path, query, depth (1=current dir, 0=unlimited), max_lines (default 200, max 600), limit (default 600, max 2000).",
+		desc:     "生成仓库结构与顶层符号/方法轮廓（Go/TS/JS/Rust/Python/Java/C/C++/Pony），按引用重要度排序并带行号范围。何时用：新仓库首轮探索、定位高被引核心符号、决定接下来 grep/read 的目标。何时不用：已知精确文件或行时直接 read_file；找所有匹配内容用 grep；只列目录用 list_dir。反例：不要对整个大仓直接逐个 read_file 霰弹探索（应先 repo_map → grep → read_file）。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"path":{"type":"string","description":"要扫描的子目录（相对工作区）"},
 			"query":{"type":"string","description":"按路径或符号名（不区分大小写）过滤"},
 			"max_lines":{"type":"integer","description":"输出最大行数，默认 200，上限 600"},
-			"depth":{"type":"integer","description":"最大目录深度：1 只含当前目录文件，2 含一层子目录，0 为不限"},
+			"depth":{"type":"integer","minimum":0,"description":"最大目录深度：1 只含当前目录文件，2 含一层子目录，0 为不限"},
 			"limit":{"type":"integer","description":"结果最多列出的文件数，默认 600，上限 2000（扫描统计仍覆盖整个目录）"}
-		}}`),
+		},"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			opts := repoMapOptions{
 				path:     ".",
