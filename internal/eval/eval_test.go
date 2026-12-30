@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -317,5 +318,139 @@ func TestCodingSuiteOpenAIHTTPMockEndToEnd(t *testing.T) {
 		if r.ToolCalls < 2 {
 			t.Fatalf("expected >=2 tool calls for %s, got %+v", r.ID, r)
 		}
+	}
+}
+
+func TestRunSuiteTraceDirPersistsDiffAndAnswer(t *testing.T) {
+	tc := EvalCase{
+		ID:        "trace-case",
+		Category:  "trace",
+		Title:     "trace persistence",
+		SeedFiles: map[string]string{"note.txt": "old\n"},
+		Prompt:    "rewrite note.txt",
+		Verify: func(ws string, _ *runtime.TurnOutput) error {
+			raw, err := os.ReadFile(filepath.Join(ws, "note.txt"))
+			if err != nil {
+				return err
+			}
+			if string(raw) != "new\n" {
+				return fmt.Errorf("note.txt = %q", raw)
+			}
+			return nil
+		},
+	}
+	cfg := config.Load(config.Overrides{Provider: "demo", Model: "scripted-trace", Yes: true})
+	traceDir := t.TempDir()
+	rep := RunSuiteWithOptions(context.Background(), "trace", cfg, []EvalCase{tc}, RunOptions{
+		TraceDir: traceDir,
+		Factory: func(ctx context.Context, c config.Config) (*runtime.Engine, error) {
+			eng, err := runtime.NewEngine(ctx, c, runtime.EngineOptions{})
+			if err != nil {
+				return nil, err
+			}
+			eng.Provider = &queuedProvider{calls: []synth.FunctionCall{
+				functionCallArgs("r1", "read_file", map[string]any{"path": "note.txt"}),
+				writeCall("w1", "note.txt", "new\n"),
+			}}
+			if err := eng.RebuildAgent(); err != nil {
+				eng.Close()
+				return nil, err
+			}
+			return eng, nil
+		},
+	})
+	if rep.Total != 1 || rep.Passed != 1 {
+		t.Fatalf("expected trace case to pass, got %+v", rep)
+	}
+	raw, err := os.ReadFile(filepath.Join(traceDir, "trace-case.json"))
+	if err != nil {
+		t.Fatalf("trace json missing: %v", err)
+	}
+	var trace map[string]any
+	if err := json.Unmarshal(raw, &trace); err != nil {
+		t.Fatalf("trace json invalid: %v", err)
+	}
+	if trace["answer"] != "done" {
+		t.Fatalf("trace answer = %v", trace["answer"])
+	}
+	diff, _ := trace["workspaceDiff"].(string)
+	if !strings.Contains(diff, "-old") || !strings.Contains(diff, "+new") {
+		t.Fatalf("trace workspaceDiff missing change:\n%s", diff)
+	}
+	diffRaw, err := os.ReadFile(filepath.Join(traceDir, "trace-case.diff"))
+	if err != nil || !strings.Contains(string(diffRaw), "+new") {
+		t.Fatalf("trace .diff missing change: err=%v raw=%q", err, string(diffRaw))
+	}
+}
+
+type cacheStatsProvider struct {
+	read   int
+	create int
+}
+
+func (p *cacheStatsProvider) Complete(context.Context, *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	return &synth.CompletionResponse{Content: "done"}, nil
+}
+
+func (p *cacheStatsProvider) Stream(context.Context, *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	ch := make(chan synth.Chunk, 1)
+	ch <- synth.Chunk{Content: "done", Done: true}
+	close(ch)
+	return ch, nil
+}
+
+func (p *cacheStatsProvider) CallTools(context.Context, *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	return &synth.ToolCallResponse{Content: "done"}, nil
+}
+
+func (p *cacheStatsProvider) Info() synth.ModelInfo {
+	return synth.ModelInfo{Name: "cache-stats", Provider: "mock"}
+}
+
+func (p *cacheStatsProvider) CacheStats() config.CacheStats {
+	return config.CacheStats{CacheReadTokens: p.read, CacheCreationTokens: p.create}
+}
+
+func TestCacheTokenAccountingPreserved(t *testing.T) {
+	tc := EvalCase{
+		ID:        "cache-case",
+		Category:  "cache",
+		Title:     "cache accounting",
+		SeedFiles: map[string]string{"a.txt": "hi\n"},
+		Prompt:    "say hi",
+		Verify:    func(string, *runtime.TurnOutput) error { return nil },
+	}
+	cfg := config.Load(config.Overrides{Provider: "demo", Model: "cached", Yes: true})
+	rep := RunSuiteWithOptions(context.Background(), "cache", cfg, []EvalCase{tc}, RunOptions{
+		Factory: func(ctx context.Context, c config.Config) (*runtime.Engine, error) {
+			eng, err := runtime.NewEngine(ctx, c, runtime.EngineOptions{})
+			if err != nil {
+				return nil, err
+			}
+			eng.Provider = &cacheStatsProvider{read: 70, create: 30}
+			if err := eng.RebuildAgent(); err != nil {
+				eng.Close()
+				return nil, err
+			}
+			return eng, nil
+		},
+	})
+	if rep.Total != 1 || rep.Passed != 1 {
+		t.Fatalf("expected cache case pass, got %+v", rep)
+	}
+	r := rep.Results[0]
+	if r.CacheReadTokens != 70 || r.CacheCreationTokens != 30 {
+		t.Fatalf("case cache tokens lost: read=%d create=%d", r.CacheReadTokens, r.CacheCreationTokens)
+	}
+	if rep.TotalCacheReadTokens != 70 || rep.TotalCacheCreationTokens != 30 {
+		t.Fatalf("suite cache totals lost: read=%d create=%d", rep.TotalCacheReadTokens, rep.TotalCacheCreationTokens)
+	}
+	md := rep.RenderMarkdown()
+	if !strings.Contains(md, "缓存 Tokens**：读取 70 / 写入 30") {
+		t.Fatalf("markdown missing cache tokens:\n%s", md)
+	}
+	agg := AggregateRuns("cache", cfg, []SuiteReport{rep, rep})
+	if agg.TotalCacheReadTokens != 140 || agg.TotalCacheCreationTokens != 60 {
+		t.Fatalf("aggregated cache totals lost: %+v", agg)
 	}
 }

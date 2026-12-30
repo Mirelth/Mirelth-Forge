@@ -68,6 +68,7 @@ func runEval(ctx context.Context, cfg config.Config, opts cliOptions) int {
 		Concurrency: opts.evalWorkers,
 		Runs:        opts.evalRuns,
 		Progress:    os.Stderr,
+		TraceDir:    opts.evalTraceDir,
 	}
 	if opts.evalScripted {
 		runOpts.Factory = eval.ScriptedEngineFactory

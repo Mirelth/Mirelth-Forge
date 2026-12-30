@@ -161,11 +161,11 @@ class L2Tests(unittest.TestCase):
 class L0GateTests(unittest.TestCase):
     def _report(self, **overrides):
         results = [
-            {"id": f"realworld-{i}", "passed": i < 11, "toolCalls": 1} for i in range(18)
+            {"id": f"realworld-{i}", "passed": i < 11, "toolCalls": 1} for i in range(21)
         ]
         report = {
             "suiteName": "realworld",
-            "total": 18,
+            "total": 21,
             "passed": 11,
             "toolErrorRate": 0,
             "truncationRate": 0,

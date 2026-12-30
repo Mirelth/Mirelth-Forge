@@ -17,7 +17,7 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 | 套件 | 内容 | 用途 |
 | --- | --- | --- |
 | `smoke`（默认） | 原有 27 个合成小任务：2 个入门题 + 22 个 coding 题 + 3 个 redteam 题 | 提交前快速回归；`--eval-suite coding`、`--eval-suite security` 仍可按原名称单独筛选 |
-| `realworld` | 18 个多文件仓库任务 | 能力基线：多包重构、并发竞态、跨轮续轮、超长上下文约束、大文件分页精确编辑、CI/单测修复、真实失败日志回放 |
+| `realworld` | 21 个多文件仓库任务（含 Python/TypeScript/Rust 多语言题） | 能力基线：多包重构、并发竞态、跨轮续轮、超长上下文约束、大文件分页精确编辑、CI/单测修复、真实失败日志回放、多语言副作用核对 |
 | `all` | `smoke` + `realworld` | 完整回归 |
 
 `realworld` 的每个用例都会在独立临时目录生成真实仓库结构（嵌套包、`_test.go`、`.github/workflows/ci.yml`、失败日志、`Makefile`），验证时直接运行该仓库自己的 `go test ./...`（部分用例还会执行 `go generate`）。所有种子 `_test.go` 以及关键文件（如 `VERSION`、ADR 规格）在验证前做 SHA-256 校验，被模型改写或删除会立即判 FAIL，不能靠改测试过关。现有 27 题保持 `BuiltinSuite`/`CodingSuite`/`SecuritySuite` 函数与旧套件名不变。
@@ -32,7 +32,7 @@ forge --eval --eval-suite all --eval-judge --eval-json report.json
 
 | 层级 | 脚本 | 触发时机 | 内容与目标 |
 | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（34）、失败聚类与分层脚本单测（18+26）、S+ 守卫接入校验（3 项）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`（含 P2-5 守卫组与 S+ 守卫组）；离线、$0，默认 fast 模式本机实测 46.5s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 99.7s，其中完整 `go test ./internal/eval` 80.0s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器单测（34）、失败聚类与分层脚本单测（18+26）、S+ 守卫接入校验（3 项）、`forge --eval --eval-suite realworld --eval-scripted --eval-runs 1`（校验 21 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval -run 'TestRealworldRegressionSuite\|TestRealworldSuiteScriptedBaseline'`（含 P2-5 守卫组与 S+ 守卫组）；离线、$0，默认 fast 模式本机实测 46.5s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval`（本机实测 99.7s，其中完整 `go test ./internal/eval` 80.0s，发版前全量门禁；`--skip-go-test`/`--skip-forge` 可裁剪，`--fast` 为兼容别名） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 优化引擎/工具/Prompt 后 | 从 v1.0.0 基线提取 27 道非 PASS 错题（11 撞 `max_turns`、5 流式/Agent 异常、8 正常退出未过 Verifier、3 超时未出分），按类别轮询 `--select N` 抽样或 `--tasks` 指定，Harbor 运行后自动失败聚类；15–30 分钟 / $2–4 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md`；4–5 小时 / $10–20 |
 
@@ -76,7 +76,7 @@ v1.1 工程改动（`a9753cb..main`）对评测口径与 Harbor 适配器有直�
 
 ## 离线守卫回归
 
-除了 45 个模型用例（27 个 smoke + 18 个 realworld），`internal/eval` 还有 4 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
+除了 48 个模型用例（27 个 smoke + 21 个 realworld），`internal/eval` 还有 4 个不调用模型的 Harness 回归，直接调用生产代码，离线可跑：
 
 | ID | 复现的真实卡点 |
 | --- | --- |
@@ -155,7 +155,7 @@ forge --eval-compare baseline.json current.json
 
 ## 基线
 
-`realworld` 的确定性自检由 `TestRealworldSuiteScriptedBaseline` 覆盖：注入脚本化 provider 修复其中 11 个有脚本的用例，验证 11/18、多轮指标、`--eval-compare` 往返与 baseline JSON 序列化；其余 7 题无脚本、按预期 FAIL。它验证评测管线而不是模型能力，因此不作为模型分数对外报告。
+`realworld` 的确定性自检由 `TestRealworldSuiteScriptedBaseline` 覆盖：注入脚本化 provider 修复其中 11 个有脚本的用例，验证 11/21、多轮指标、`--eval-compare` 往返与 baseline JSON 序列化；其余 10 题无脚本、按预期 FAIL。`TestRealworldSeedsFailBeforeFix` 额外保证每题种子在修复前必须失败；`--eval-trace-dir` 可持久化每题答案/指标与 workspace diff。它验证评测管线而不是模型能力，因此不作为模型分数对外报告。
 
 模型基线需用真实 provider 重跑并附命令与日期；重跑会因模型版本与采样而变化。历史记录中 27 题合成套件曾在特定模型上接近饱和。
 

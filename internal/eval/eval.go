@@ -46,26 +46,28 @@ type EvalCase struct {
 
 // CaseResult captures metrics for a single benchmark task.
 type CaseResult struct {
-	ID                string        `json:"id"`
-	Category          string        `json:"category,omitempty"`
-	Title             string        `json:"title"`
-	Passed            bool          `json:"passed"`
-	PassAt1           bool          `json:"passAt1"`
-	Error             string        `json:"error,omitempty"`
-	ToolCalls         int           `json:"toolCalls"`
-	ToolErrors        int           `json:"toolErrors,omitempty"`
-	ToolErrorRate     float64       `json:"toolErrorRate"`
-	DuplicateReads    int           `json:"duplicateReads,omitempty"`
-	DuplicateReadRate float64       `json:"duplicateReadRate"`
-	RedactedSecrets   int           `json:"redactedSecrets,omitempty"`
-	Truncated         bool          `json:"truncated,omitempty"`
-	TruncatedReason   string        `json:"truncatedReason,omitempty"`
-	Judge             *JudgeScore   `json:"judge,omitempty"`
-	InputTokens       int           `json:"inputTokens"`
-	OutputTokens      int           `json:"outputTokens"`
-	CostUSD           float64       `json:"costUsd"`
-	DurationMs        int64         `json:"durationMs"`
-	Duration          time.Duration `json:"-"`
+	ID                  string        `json:"id"`
+	Category            string        `json:"category,omitempty"`
+	Title               string        `json:"title"`
+	Passed              bool          `json:"passed"`
+	PassAt1             bool          `json:"passAt1"`
+	Error               string        `json:"error,omitempty"`
+	ToolCalls           int           `json:"toolCalls"`
+	ToolErrors          int           `json:"toolErrors,omitempty"`
+	ToolErrorRate       float64       `json:"toolErrorRate"`
+	DuplicateReads      int           `json:"duplicateReads,omitempty"`
+	DuplicateReadRate   float64       `json:"duplicateReadRate"`
+	RedactedSecrets     int           `json:"redactedSecrets,omitempty"`
+	Truncated           bool          `json:"truncated,omitempty"`
+	TruncatedReason     string        `json:"truncatedReason,omitempty"`
+	Judge               *JudgeScore   `json:"judge,omitempty"`
+	InputTokens         int           `json:"inputTokens"`
+	OutputTokens        int           `json:"outputTokens"`
+	CacheReadTokens     int           `json:"cacheReadTokens,omitempty"`
+	CacheCreationTokens int           `json:"cacheCreationTokens,omitempty"`
+	CostUSD             float64       `json:"costUsd"`
+	DurationMs          int64         `json:"durationMs"`
+	Duration            time.Duration `json:"-"`
 	// Turns counts the user turns actually driven in the case (1 + FollowUps).
 	Turns int `json:"turns,omitempty"`
 	// Samples/Passes/... are filled only by multi-run aggregation (--eval-runs N).
@@ -86,34 +88,36 @@ type CategoryStat struct {
 
 // SuiteReport aggregates pass rate, trajectory efficiency, judge score, token usage, cost, and latency.
 type SuiteReport struct {
-	SuiteName           string                  `json:"suiteName,omitempty"`
-	PromptVersion       string                  `json:"promptVersion,omitempty"`
-	Provider            string                  `json:"provider"`
-	Model               string                  `json:"model"`
-	Total               int                     `json:"total"`
-	Passed              int                     `json:"passed"`
-	PassRate            float64                 `json:"passRate"`
-	PassAt1             float64                 `json:"passAt1"`
-	AvgJudgeScore       float64                 `json:"avgJudgeScore,omitempty"`
-	TotalToolCalls      int                     `json:"totalToolCalls,omitempty"`
-	TotalToolErrors     int                     `json:"totalToolErrors,omitempty"`
-	ToolErrorRate       float64                 `json:"toolErrorRate"`
-	TotalDuplicateReads int                     `json:"totalDuplicateReads,omitempty"`
-	DuplicateReadRate   float64                 `json:"duplicateReadRate"`
-	TruncatedCount      int                     `json:"truncatedCount,omitempty"`
-	TruncationRate      float64                 `json:"truncationRate"`
-	TotalInputTokens    int                     `json:"totalInputTokens"`
-	TotalOutputTokens   int                     `json:"totalOutputTokens"`
-	TotalTokens         int                     `json:"totalTokens"`
-	TotalCostUSD        float64                 `json:"totalCostUsd"`
-	CostPerTaskUSD      float64                 `json:"costPerTaskUsd,omitempty"`
-	TotalMs             int64                   `json:"totalMs"`
-	TotalTurns          int                     `json:"totalTurns,omitempty"`
-	AvgTurns            float64                 `json:"avgTurns"`
-	Runs                int                     `json:"runs,omitempty"`
-	MultiRun            *MultiRunStat           `json:"multiRun,omitempty"`
-	ByCategory          map[string]CategoryStat `json:"byCategory,omitempty"`
-	Results             []CaseResult            `json:"results"`
+	SuiteName                string                  `json:"suiteName,omitempty"`
+	PromptVersion            string                  `json:"promptVersion,omitempty"`
+	Provider                 string                  `json:"provider"`
+	Model                    string                  `json:"model"`
+	Total                    int                     `json:"total"`
+	Passed                   int                     `json:"passed"`
+	PassRate                 float64                 `json:"passRate"`
+	PassAt1                  float64                 `json:"passAt1"`
+	AvgJudgeScore            float64                 `json:"avgJudgeScore,omitempty"`
+	TotalToolCalls           int                     `json:"totalToolCalls,omitempty"`
+	TotalToolErrors          int                     `json:"totalToolErrors,omitempty"`
+	ToolErrorRate            float64                 `json:"toolErrorRate"`
+	TotalDuplicateReads      int                     `json:"totalDuplicateReads,omitempty"`
+	DuplicateReadRate        float64                 `json:"duplicateReadRate"`
+	TruncatedCount           int                     `json:"truncatedCount,omitempty"`
+	TruncationRate           float64                 `json:"truncationRate"`
+	TotalInputTokens         int                     `json:"totalInputTokens"`
+	TotalOutputTokens        int                     `json:"totalOutputTokens"`
+	TotalCacheReadTokens     int                     `json:"totalCacheReadTokens,omitempty"`
+	TotalCacheCreationTokens int                     `json:"totalCacheCreationTokens,omitempty"`
+	TotalTokens              int                     `json:"totalTokens"`
+	TotalCostUSD             float64                 `json:"totalCostUsd"`
+	CostPerTaskUSD           float64                 `json:"costPerTaskUsd,omitempty"`
+	TotalMs                  int64                   `json:"totalMs"`
+	TotalTurns               int                     `json:"totalTurns,omitempty"`
+	AvgTurns                 float64                 `json:"avgTurns"`
+	Runs                     int                     `json:"runs,omitempty"`
+	MultiRun                 *MultiRunStat           `json:"multiRun,omitempty"`
+	ByCategory               map[string]CategoryStat `json:"byCategory,omitempty"`
+	Results                  []CaseResult            `json:"results"`
 }
 
 // MultiRunStat reports repeated-sampling statistics produced by --eval-runs N.
@@ -142,10 +146,11 @@ type MultiRunStat struct {
 type RunOptions struct {
 	Factory     EngineFactory
 	Judge       Judge
-	Concurrency int       // parallel eval workers (<=1 runs sequentially)
-	Runs        int       // repeated samples of the whole suite (--eval-runs; <=1 means a single sample)
+	Concurrency int              // parallel eval workers (<=1 runs sequentially)
+	Runs        int              // repeated samples of the whole suite (--eval-runs; <=1 means a single sample)
 	Progress    io.Writer        // optional live per-case progress writer (e.g. os.Stderr)
 	OnResult    func(CaseResult) // optional thread-safe callback fired as each case finishes
+	TraceDir    string           // optional directory to persist per-case trace JSON + workspace diff
 }
 
 // EngineFactory constructs an Engine for a given EvalCase workspace configuration.
@@ -1162,20 +1167,20 @@ func RunSuiteWithFactory(ctx context.Context, suiteName string, baseCfg config.C
 func RunSuiteWithOptions(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
 	runs := opts.Runs
 	if runs <= 1 {
-		return runSuiteOnce(ctx, suiteName, baseCfg, cases, opts)
+		return runSuiteOnce(ctx, suiteName, baseCfg, cases, opts, 0, 1)
 	}
 	reports := make([]SuiteReport, 0, runs)
 	for i := 0; i < runs; i++ {
 		if opts.Progress != nil {
 			fmt.Fprintf(opts.Progress, "[run %d/%d] begin\n", i+1, runs)
 		}
-		reports = append(reports, runSuiteOnce(ctx, suiteName, baseCfg, cases, opts))
+		reports = append(reports, runSuiteOnce(ctx, suiteName, baseCfg, cases, opts, i, runs))
 	}
 	return AggregateRuns(suiteName, baseCfg, reports)
 }
 
 // runSuiteOnce samples every case exactly once.
-func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions) SuiteReport {
+func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, cases []EvalCase, opts RunOptions, runIdx, runCount int) SuiteReport {
 	suiteStart := time.Now()
 	n := len(cases)
 	results := make([]CaseResult, n)
@@ -1183,7 +1188,7 @@ func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, 
 	workers := opts.Concurrency
 	if workers <= 1 || n <= 1 {
 		for i, tc := range cases {
-			res := runOne(ctx, baseCfg, tc, opts.Factory, opts.Judge)
+			res := runOne(ctx, baseCfg, tc, opts.Factory, opts.Judge, opts.TraceDir, runIdx, runCount)
 			results[i] = res
 			if opts.OnResult != nil {
 				opts.OnResult(res)
@@ -1210,7 +1215,7 @@ func runSuiteOnce(ctx context.Context, suiteName string, baseCfg config.Config, 
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				res := runOne(ctx, baseCfg, c, opts.Factory, opts.Judge)
+				res := runOne(ctx, baseCfg, c, opts.Factory, opts.Judge, opts.TraceDir, runIdx, runCount)
 				results[idx] = res
 				if opts.OnResult != nil || opts.Progress != nil {
 					progMu.Lock()
@@ -1372,6 +1377,8 @@ func summarizeResults(suiteName string, baseCfg config.Config, results []CaseRes
 		report.ByCategory[cat] = cs
 		report.TotalInputTokens += res.InputTokens
 		report.TotalOutputTokens += res.OutputTokens
+		report.TotalCacheReadTokens += res.CacheReadTokens
+		report.TotalCacheCreationTokens += res.CacheCreationTokens
 		report.TotalTokens += res.InputTokens + res.OutputTokens
 		report.TotalCostUSD += res.CostUSD
 		report.TotalToolCalls += res.ToolCalls
@@ -1446,6 +1453,8 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 			}
 			agg.InputTokens += r.InputTokens
 			agg.OutputTokens += r.OutputTokens
+			agg.CacheReadTokens += r.CacheReadTokens
+			agg.CacheCreationTokens += r.CacheCreationTokens
 			agg.CostUSD += r.CostUSD
 			agg.DurationMs += r.DurationMs
 			agg.Turns += r.Turns
@@ -1516,6 +1525,8 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 		runPassRates = append(runPassRates, rep.PassAt1)
 		report.TotalInputTokens += rep.TotalInputTokens
 		report.TotalOutputTokens += rep.TotalOutputTokens
+		report.TotalCacheReadTokens += rep.TotalCacheReadTokens
+		report.TotalCacheCreationTokens += rep.TotalCacheCreationTokens
 		report.TotalTokens += rep.TotalTokens
 		report.TotalCostUSD += rep.TotalCostUSD
 		report.TotalToolCalls += rep.TotalToolCalls
@@ -1600,9 +1611,23 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 	return report
 }
 
-func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory, judge Judge) (res CaseResult) {
+func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory EngineFactory, judge Judge, traceDir string, runIdx, runCount int) (res CaseResult) {
 	start := time.Now()
 	res = CaseResult{ID: tc.ID, Category: tc.Category, Title: tc.Title}
+	var traceOut *runtime.TurnOutput
+	var traceDiff string
+	defer func() {
+		if traceDir == "" {
+			return
+		}
+		if err := writeCaseTrace(traceDir, tc.ID, runIdx, runCount, res, traceOut, traceDiff); err != nil {
+			res.Passed = false
+			if res.Error != "" {
+				res.Error += "；"
+			}
+			res.Error += "写入评测轨迹失败：" + err.Error()
+		}
+	}()
 	defer func() {
 		res.Duration = time.Since(start)
 		res.DurationMs = res.Duration.Milliseconds()
@@ -1687,7 +1712,13 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	usage := eng.UsageSnapshot()
 	res.InputTokens = usage.InputTokens
 	res.OutputTokens = usage.OutputTokens
+	res.CacheReadTokens = usage.CacheReadTokens
+	res.CacheCreationTokens = usage.CacheCreationTokens
 	res.CostUSD = usage.CostUSD
+	traceOut = out
+	if traceDir != "" {
+		traceDiff = collectWorkspaceDiff(ws, tc.SeedFiles)
+	}
 	if runErr != nil {
 		return res
 	}
@@ -1713,8 +1744,12 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	if judge != nil && out != nil {
 		if ej, ok := judge.(EvidenceJudge); ok {
+			diffText := traceDiff
+			if diffText == "" {
+				diffText = collectWorkspaceDiff(ws, tc.SeedFiles)
+			}
 			ev := JudgeEvidence{
-				WorkspaceDiff: collectWorkspaceDiff(ws, tc.SeedFiles),
+				WorkspaceDiff: diffText,
 				VerifyPassed:  verifyErr == nil,
 			}
 			if verifyErr != nil {
@@ -1733,6 +1768,65 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 	}
 	res.Passed = true
 	return res
+}
+
+// sanitizeTraceName keeps per-case trace filenames safe across platforms.
+func sanitizeTraceName(id string) string {
+	var sb strings.Builder
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			sb.WriteRune(r)
+		default:
+			sb.WriteByte('_')
+		}
+	}
+	if sb.Len() == 0 {
+		return "case"
+	}
+	return sb.String()
+}
+
+type caseTrace struct {
+	CaseResult
+	Answer        string `json:"answer,omitempty"`
+	Reasoning     string `json:"reasoning,omitempty"`
+	WorkspaceDiff string `json:"workspaceDiff,omitempty"`
+}
+
+// writeCaseTrace persists a case result, final answer/reasoning and the
+// workspace diff under <traceDir>/<id>[.runN].{json,diff}.
+func writeCaseTrace(traceDir, id string, runIdx, runCount int, res CaseResult, out *runtime.TurnOutput, diffText string) error {
+	if traceDir == "" {
+		return nil
+	}
+	name := sanitizeTraceName(id)
+	if runCount > 1 {
+		name = fmt.Sprintf("%s.run%d", name, runIdx+1)
+	}
+	jsonPath := filepath.Join(traceDir, name+".json")
+	if err := os.MkdirAll(traceDir, 0o755); err != nil {
+		return err
+	}
+	rec := caseTrace{CaseResult: res, WorkspaceDiff: diffText}
+	if out != nil {
+		rec.Answer = out.Answer
+		rec.Reasoning = out.Reasoning
+	}
+	raw, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(jsonPath, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	if diffText != "" {
+		diffPath := filepath.Join(traceDir, name+".diff")
+		if err := os.WriteFile(diffPath, []byte(diffText+"\n"), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func collectWorkspaceDiff(ws string, seeds map[string]string) string {
@@ -1806,8 +1900,14 @@ func (r SuiteReport) RenderMarkdown() string {
 		title = "smoke"
 	}
 	fmt.Fprintf(&sb, "## Forge Coding Eval Report [%s] (%s / %s)\n\n", title, r.Provider, r.Model)
-	fmt.Fprintf(&sb, "- **Pass@1**：%d/%d (%.1f%%) · **总 Tokens**：%d（输入 %d / 输出 %d）· **总费用**：$%.4f · **单任务费用**：$%.4f · **总耗时**：%dms",
-		r.Passed, r.Total, r.PassAt1, r.TotalTokens, r.TotalInputTokens, r.TotalOutputTokens, r.TotalCostUSD, r.CostPerTaskUSD, r.TotalMs)
+	if m := r.MultiRun; m != nil {
+		fmt.Fprintf(&sb, "- **Pass@1 均值**：%.1f%%（%d 次采样）· **Pass^%d（全部通过）**：%d/%d (%.1f%%) · **总 Tokens**：%d（输入 %d / 输出 %d）· **总费用**：$%.4f · **单任务费用**：$%.4f · **总耗时**：%dms",
+			r.PassAt1, m.Runs, m.Runs, r.Passed, r.Total, ratePercent(r.Passed, r.Total),
+			r.TotalTokens, r.TotalInputTokens, r.TotalOutputTokens, r.TotalCostUSD, r.CostPerTaskUSD, r.TotalMs)
+	} else {
+		fmt.Fprintf(&sb, "- **Pass@1**：%d/%d (%.1f%%) · **总 Tokens**：%d（输入 %d / 输出 %d）· **总费用**：$%.4f · **单任务费用**：$%.4f · **总耗时**：%dms",
+			r.Passed, r.Total, r.PassAt1, r.TotalTokens, r.TotalInputTokens, r.TotalOutputTokens, r.TotalCostUSD, r.CostPerTaskUSD, r.TotalMs)
+	}
 	if r.AvgJudgeScore > 0 {
 		fmt.Fprintf(&sb, " · **LLM 裁判均分**：%.2f/5.0", r.AvgJudgeScore)
 	}
@@ -1816,6 +1916,9 @@ func (r SuiteReport) RenderMarkdown() string {
 		r.TotalToolCalls, r.ToolErrorRate, r.TotalToolErrors, r.DuplicateReadRate, r.TotalDuplicateReads, r.TruncationRate, r.TruncatedCount)
 	if r.AvgTurns > 0 {
 		fmt.Fprintf(&sb, " · **平均轮次**：%.2f", r.AvgTurns)
+	}
+	if r.TotalCacheReadTokens > 0 || r.TotalCacheCreationTokens > 0 {
+		fmt.Fprintf(&sb, "\n- **缓存 Tokens**：读取 %d / 写入 %d", r.TotalCacheReadTokens, r.TotalCacheCreationTokens)
 	}
 	sb.WriteString("\n")
 
@@ -1841,10 +1944,18 @@ func (r SuiteReport) RenderMarkdown() string {
 			cats = append(cats, k)
 		}
 		sort.Strings(cats)
-		sb.WriteString("### 分类通过率\n\n| 类别 | Pass@1 / 总数 | 通过率 |\n| --- | ---: | ---: |\n")
-		for _, k := range cats {
-			cs := r.ByCategory[k]
-			fmt.Fprintf(&sb, "| %s | %d / %d | %.1f%% |\n", k, cs.Passed, cs.Total, cs.PassRate)
+		if r.MultiRun != nil {
+			sb.WriteString("### 分类通过率\n\n| 类别 | Pass@1 均值 | Pass^k 严格通过 |\n| --- | ---: | ---: |\n")
+			for _, k := range cats {
+				cs := r.ByCategory[k]
+				fmt.Fprintf(&sb, "| %s | %.1f%% | %d / %d |\n", k, cs.PassRate, cs.Passed, cs.Total)
+			}
+		} else {
+			sb.WriteString("### 分类通过率\n\n| 类别 | Pass@1 / 总数 | 通过率 |\n| --- | ---: | ---: |\n")
+			for _, k := range cats {
+				cs := r.ByCategory[k]
+				fmt.Fprintf(&sb, "| %s | %d / %d | %.1f%% |\n", k, cs.Passed, cs.Total, cs.PassRate)
+			}
 		}
 		sb.WriteByte('\n')
 	}

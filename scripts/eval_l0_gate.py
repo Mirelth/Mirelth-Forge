@@ -6,7 +6,7 @@
 2. S+ 守卫接入校验（3 项 S+ 守卫须同时存在于 `internal/eval` 测试与
    ``docs/eval.md`` 守卫列表）；
 3. ``forge --eval --eval-suite realworld --eval-scripted`` 管线自检
-   （脚本化 provider 固定 11/18 通过，零工具错误、零截断）；
+   （脚本化 provider 固定 11/21 通过，零工具错误、零截断）；
 4. ``go test ./internal/eval -count=1 -run 'TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline'``
    （离线守卫回归 + P2-5/S+ 守卫组 + 脚本化 realworld 基线）。
 
@@ -39,7 +39,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-EXPECTED_TOTAL = 18
+EXPECTED_TOTAL = 21
 EXPECTED_PASSED = 11
 TARGET_SECONDS = 60.0
 GO_EVAL_TEST_PATTERN = "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline"

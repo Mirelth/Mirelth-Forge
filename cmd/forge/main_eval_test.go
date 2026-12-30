@@ -28,6 +28,11 @@ func TestParseFlagsEvalRunsAndScripted(t *testing.T) {
 		t.Fatalf("--eval-runs=5 parse failed: opts=%+v code=%d done=%v", opts, code, done)
 	}
 
+	opts, code, done = parseFlags([]string{"--eval", "--eval-trace-dir", "/tmp/traces"})
+	if done || code != 0 || opts.evalTraceDir != "/tmp/traces" {
+		t.Fatalf("--eval-trace-dir parse failed: opts=%+v code=%d done=%v", opts, code, done)
+	}
+
 	for _, bad := range []string{"0", "17", "abc"} {
 		if _, code, done := parseFlags([]string{"--eval-runs", bad}); !done || code != 1 {
 			t.Fatalf("--eval-runs %s should be rejected: code=%d done=%v", bad, code, done)

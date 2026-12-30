@@ -92,6 +92,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --eval-runs <数量>       同一套件重复采样 N 次（1..16，建议 N≥3）并输出 Pass@1 均值/方差与 Pass^k
   --eval-scripted          用内置确定性脚本 provider 离线运行（无需 API key，仅验证评测管线与用例结构）
   --eval-judge             启用 LLM-as-a-Judge 裁判对评测输出进行 1-5 分 Rubric 打分
+  --eval-trace-dir <目录>  将每题轨迹（答案/指标/workspace diff）持久化到指定目录
   --eval-json <路径>       将 Eval 评测结果导出为 JSON 文件
   --eval-compare <A> <B>   对比两份 Eval JSON 报告并输出回归 Diff（有回归时退出码非 0）
   --debug-log <路径>       将内部调试日志写入指定文件（默认静默，不输出到 stderr）
@@ -195,6 +196,7 @@ Flags:
   --eval-runs <N>          Repeat suite N times (1..16) for Pass@1/Pass^k stats
   --eval-scripted          Run offline with deterministic scripted provider
   --eval-judge             Enable LLM-as-a-Judge 1-5 rubric scoring
+  --eval-trace-dir <dir>   Persist per-case trace JSON + workspace diff
   --eval-json <path>       Export eval results to JSON
   --eval-compare <A> <B>   Diff two eval JSON reports (non-zero exit on regression)
   --debug-log <path>       Write internal debug log to file
@@ -241,6 +243,7 @@ type cliOptions struct {
 	evalRuns       int
 	evalScripted   bool
 	evalJudge      bool
+	evalTraceDir   string
 	evalJSON       string
 	evalCase       string
 	evalCompare    [2]string
@@ -427,6 +430,13 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.evalCase, i = v, ni
+		case "--eval-trace-dir":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.evalTraceDir, i = v, ni
 		case "--eval-json":
 			v, ni, err := take(i, arg)
 			if err != nil {

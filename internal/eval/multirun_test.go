@@ -248,6 +248,31 @@ func TestLoadLegacyReportKeepsCompareWorking(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownMultiRunSeparatesPassAt1MeanFromPassAllK(t *testing.T) {
+	run1 := SuiteReport{
+		Results: []CaseResult{{ID: "c1", Category: "bugfix", Passed: true, PassAt1: true}},
+		Total:   1, Passed: 1, PassRate: 100, PassAt1: 100,
+	}
+	run2 := SuiteReport{
+		Results: []CaseResult{{ID: "c1", Category: "bugfix", Passed: false}},
+		Total:   1, Passed: 0, PassRate: 0, PassAt1: 0,
+	}
+	agg := AggregateRuns("multi", config.Config{Provider: "demo", Model: "m"}, []SuiteReport{run1, run2})
+	md := agg.RenderMarkdown()
+	if !strings.Contains(md, "Pass@1 均值**：50.0%") {
+		t.Fatalf("multi-run header missing Pass@1 mean:\n%s", md)
+	}
+	if !strings.Contains(md, "Pass^2（全部通过）**：0/1 (0.0%)") {
+		t.Fatalf("multi-run header missing strict Pass^k count:\n%s", md)
+	}
+	if strings.Contains(md, "Pass@1**：0/1") {
+		t.Fatalf("multi-run header still mixes PassAllK count with Pass@1 label:\n%s", md)
+	}
+	if !strings.Contains(md, "Pass^k 严格通过") || !strings.Contains(md, "| bugfix | 50.0% | 0 / 1 |") {
+		t.Fatalf("multi-run category table mixes metrics:\n%s", md)
+	}
+}
+
 func TestAggregateRunsPreservesJudgeScores(t *testing.T) {
 	run1 := SuiteReport{Results: []CaseResult{{ID: "c1", Passed: true, Judge: &JudgeScore{Correctness: 4, Minimality: 4, Clarity: 5, Overall: 4.33, Rationale: "r1"}}}}
 	run2 := SuiteReport{Results: []CaseResult{{ID: "c1", Passed: true, Judge: &JudgeScore{Correctness: 5, Minimality: 4, Clarity: 5, Overall: 4.67, Rationale: "r2"}}}}

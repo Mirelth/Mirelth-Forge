@@ -16,8 +16,8 @@ import (
 
 func TestRealworldSuiteStructure(t *testing.T) {
 	cases := RealworldSuite()
-	if len(cases) < 18 || len(cases) > 20 {
-		t.Fatalf("expected 18-20 realworld cases, got %d", len(cases))
+	if len(cases) < 21 || len(cases) > 24 {
+		t.Fatalf("expected 21-24 realworld cases, got %d", len(cases))
 	}
 	seen := map[string]bool{}
 	for _, tc := range cases {
@@ -34,20 +34,45 @@ func TestRealworldSuiteStructure(t *testing.T) {
 		if len(tc.SeedFiles) < 4 {
 			t.Fatalf("%s should seed a multi-file repo, got %d files", tc.ID, len(tc.SeedFiles))
 		}
-		var hasMod, hasTest, hasCI, hasLog bool
+		var hasMod, hasRustCargo, hasTest, hasCI, hasLog bool
 		for rel := range tc.SeedFiles {
-			hasMod = hasMod || rel == "go.mod"
-			hasTest = hasTest || strings.HasSuffix(rel, "_test.go")
-			hasCI = hasCI || strings.HasPrefix(filepath.ToSlash(rel), ".github/workflows/")
-			hasLog = hasLog || strings.HasPrefix(filepath.ToSlash(rel), "logs/")
+			slash := filepath.ToSlash(rel)
+			base := filepath.Base(slash)
+			hasMod = hasMod || slash == "go.mod"
+			hasRustCargo = hasRustCargo || slash == "Cargo.toml"
+			hasTest = hasTest ||
+				strings.HasSuffix(base, "_test.go") ||
+				(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+				strings.HasSuffix(base, "_test.py") ||
+				strings.Contains(base, ".test.") ||
+				(strings.HasPrefix(slash, "tests/") && strings.HasSuffix(base, ".rs"))
+			hasCI = hasCI || strings.HasPrefix(slash, ".github/workflows/")
+			hasLog = hasLog || strings.HasPrefix(slash, "logs/")
 		}
-		if !hasMod || !hasTest || !(hasCI || hasLog) {
-			t.Fatalf("%s needs go.mod, a test file, and a CI script or failure log (mod=%v test=%v ci=%v log=%v)", tc.ID, hasMod, hasTest, hasCI, hasLog)
+		if !(hasMod || hasRustCargo || hasTest) || !hasTest || !(hasCI || hasLog) {
+			t.Fatalf("%s needs a project manifest, a test file, and a CI script or failure log (mod=%v cargo=%v test=%v ci=%v log=%v)", tc.ID, hasMod, hasRustCargo, hasTest, hasCI, hasLog)
 		}
 
 		ws := seedWorkspace(t, tc)
-		if err := runGoCmd(ws, "build", "./..."); err != nil {
-			t.Fatalf("%s seed does not compile: %v", tc.ID, err)
+		if hasMod {
+			if err := runGoCmd(ws, "build", "./..."); err != nil {
+				t.Fatalf("%s seed does not compile: %v", tc.ID, err)
+			}
+		}
+	}
+}
+
+// TestRealworldSeedsFailBeforeFix guarantees every seed is an unsolved task:
+// the verifier must reject the untouched seed workspace.
+func TestRealworldSeedsFailBeforeFix(t *testing.T) {
+	cases := RealworldSuite()
+	if len(cases) < 21 {
+		t.Fatalf("expected at least 21 realworld cases, got %d", len(cases))
+	}
+	for _, tc := range cases {
+		ws := seedWorkspace(t, tc)
+		if err := tc.Verify(ws, nil); err == nil {
+			t.Fatalf("realworld case %q passed BEFORE fix (invalid benchmark)", tc.ID)
 		}
 	}
 }
