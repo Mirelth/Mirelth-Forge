@@ -413,12 +413,7 @@ func (e *Engine) NewAGUIMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, mode))
 	})
-	mux.HandleFunc("/agui", func(w http.ResponseWriter, r *http.Request) {
-		e.metaMu.RLock()
-		agent := e.Agent
-		e.metaMu.RUnlock()
-		synth.NewAGUIHandler(agent).ServeHTTP(w, r.WithContext(config.WithLiveStream(r.Context(), true)))
-	})
+	mux.HandleFunc("/agui", e.serveAGUI)
 	return mux
 }
 
@@ -438,8 +433,21 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", base)
 	mux.Handle("/agui", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" && !isLoopbackOrigin(origin) {
+		origin := r.Header.Get("Origin")
+		if !aguiOriginAllowed(origin) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if origin != "" {
+			// CORS preflight and allowed cross-origin deployments echo the
+			// validated origin instead of rejecting every non-loopback site.
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if token != "" {
@@ -451,10 +459,7 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 				return
 			}
 		}
-		e.metaMu.RLock()
-		agent := e.Agent
-		e.metaMu.RUnlock()
-		synth.NewAGUIHandler(agent).ServeHTTP(w, r.WithContext(config.WithLiveStream(r.Context(), true)))
+		e.serveAGUI(w, r)
 	}))
 	return mux
 }

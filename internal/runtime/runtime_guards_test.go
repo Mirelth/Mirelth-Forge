@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -359,7 +360,11 @@ func TestServeRPCStreamInitializePromptStatusShutdown(t *testing.T) {
 		}
 		if id, ok := m["id"].(float64); ok {
 			if m["error"] != nil {
-				t.Fatalf("unexpected RPC error on id %v: %v", id, m["error"])
+				// shutdown unconditionally cancels an in-flight turn, so the
+				// prompt response may surface the cancellation.
+				if int(id) != 2 || !strings.Contains(fmt.Sprint(m["error"]), "context canceled") {
+					t.Fatalf("unexpected RPC error on id %v: %v", id, m["error"])
+				}
 			}
 			switch int(id) {
 			case 1:

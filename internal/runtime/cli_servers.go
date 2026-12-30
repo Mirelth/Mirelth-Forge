@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -299,10 +300,19 @@ func ServeAGUI(ctx context.Context, cfg config.Config, addr, token string) int {
 	}
 	defer eng.Close()
 
+	readTimeout := 30 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("FORGE_AGUI_READ_TIMEOUT_SEC")); raw != "" {
+		if n, perr := strconv.Atoi(raw); perr == nil && n > 0 {
+			readTimeout = time.Duration(n) * time.Second
+		}
+	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           eng.NewAGUIMuxWithAuth(token),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	go func() {
 		<-ctx.Done()

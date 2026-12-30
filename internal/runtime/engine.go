@@ -90,6 +90,7 @@ type Engine struct {
 	steerMu               sync.Mutex
 	steerCancel           context.CancelFunc
 	steerPending          atomic.Bool
+	aguiMu                sync.Mutex
 	toolCancelMu          sync.Mutex
 	toolCancel            context.CancelFunc
 	toolSteerInterrupted  atomic.Bool

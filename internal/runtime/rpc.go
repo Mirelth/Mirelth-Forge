@@ -427,10 +427,7 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				Result:  map[string]any{"output": out, "quit": quit},
 			})
 			if quit {
-				stateMu.Lock()
-				bidir := clientSupportsApproval
-				stateMu.Unlock()
-				closePendingClientReqs(bidir)
+				closePendingClientReqs(true)
 				activeTurnWG.Wait()
 				return nil
 			}
@@ -457,10 +454,7 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				Result:  map[string]any{"summary": summary, "compactedNodes": n, "savedTokens": saved},
 			})
 		case "shutdown":
-			stateMu.Lock()
-			bidir := clientSupportsApproval
-			stateMu.Unlock()
-			closePendingClientReqs(bidir)
+			closePendingClientReqs(true)
 			activeTurnWG.Wait()
 			_ = eng.Tree.Save(eng.Cfg.DataDir)
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"ok": true}})
@@ -469,10 +463,7 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32601, Message: "unknown method: " + frame.Method}})
 		}
 	}
-	stateMu.Lock()
-	bidir := clientSupportsApproval
-	stateMu.Unlock()
-	closePendingClientReqs(bidir)
+	closePendingClientReqs(true)
 	activeTurnWG.Wait()
 	return sc.Err()
 }

@@ -81,6 +81,12 @@ func (t *acpToolCallTracker) reset() {
 	t.order = nil
 }
 
+// Session-level timeouts for server-initiated client requests.
+var (
+	acpPermissionTimeout = 5 * time.Minute
+	acpAskTimeout        = 5 * time.Minute
+)
+
 // ServeACP runs a standard Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio
 // compatible with Zed, JetBrains, Neovim, and external ACP orchestrators.
 func ServeACP(ctx context.Context, cfg config.Config) int {
@@ -572,6 +578,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		activeTurnAbort   chan struct{}
 		activeTurnSeq     int
 		activeSessionID   = eng.Tree.ID
+		supportsAsk       bool
 		toolState         acpToolCallTracker
 		seenSubagents     = map[string]team.WorkerStatus{}
 		readerClosed      bool
@@ -781,6 +788,8 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				},
 			})
 
+			timer := time.NewTimer(acpPermissionTimeout)
+			defer timer.Stop()
 			select {
 			case resp, ok := <-ch:
 				if !ok || resp.Error != nil {
@@ -815,12 +824,87 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			case <-ctx.Done():
 				cleanup()
 				return tools.ChoiceNo
+			case <-timer.C:
+				cleanup()
+				return tools.ChoiceNo
+			}
+		}
+		origAskUser := eng.Guard.AskUser
+		eng.Guard.AskUser = func(actx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
+			unavailable := tools.AskUserResponse{SelectedIndex: -1}
+			stateMu.Lock()
+			if readerClosed || !supportsAsk {
+				stateMu.Unlock()
+				return unavailable, tools.ErrAskUserUnavailable
+			}
+			clientReqSeq++
+			reqID := fmt.Sprintf("acp-ask-%d", clientReqSeq)
+			ch := make(chan rpcFrame, 1)
+			pendingClientReqs[reqID] = ch
+			abortCh := activeTurnAbort
+			sid := activeSessionID
+			stateMu.Unlock()
+			cleanup := func() {
+				stateMu.Lock()
+				delete(pendingClientReqs, reqID)
+				stateMu.Unlock()
+			}
+			sendJSON(rpcServerRequest{
+				JSONRPC: "2.0",
+				ID:      reqID,
+				Method:  "session/request_ask_user",
+				Params: map[string]any{
+					"sessionId":     sid,
+					"question":      req.Question,
+					"options":       req.Options,
+					"allowFreeText": req.AllowFreeText,
+				},
+			})
+			timer := time.NewTimer(acpAskTimeout)
+			defer timer.Stop()
+			select {
+			case resp, ok := <-ch:
+				if !ok || resp.Error != nil {
+					return unavailable, fmt.Errorf("ACP ask_user failed")
+				}
+				var out tools.AskUserResponse
+				if err := json.Unmarshal(resp.Result, &out); err != nil {
+					return unavailable, fmt.Errorf("ACP ask_user response invalid: %v", err)
+				}
+				return out, nil
+			case <-abortCh:
+				cleanup()
+				return unavailable, fmt.Errorf("ACP turn cancelled while waiting for ask_user")
+			case <-eofCh:
+				cleanup()
+				return unavailable, fmt.Errorf("ACP client disconnected while waiting for ask_user")
+			case <-actx.Done():
+				cleanup()
+				return unavailable, actx.Err()
+			case <-timer.C:
+				cleanup()
+				return unavailable, fmt.Errorf("timed out after %s waiting for the ACP ask_user response", acpAskTimeout)
 			}
 		}
 		defer func() {
 			eng.Guard.Confirm = origConfirm
 			eng.Guard.OnShellOutput = origShellOut
+			eng.Guard.AskUser = origAskUser
 		}()
+	}
+
+	rejectIfBusy := func(id any, method string) bool {
+		stateMu.Lock()
+		busy := activeTurnCancel != nil
+		stateMu.Unlock()
+		if !busy {
+			return false
+		}
+		sendJSON(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{
+			Code:    -32001,
+			Message: "cannot handle " + method + " while a prompt turn is active",
+		}})
+		return true
 	}
 
 	sc := bufio.NewScanner(r)
@@ -857,6 +941,18 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 
 		switch frame.Method {
 		case "initialize":
+			var initParams struct {
+				ClientCapabilities struct {
+					AskUser  bool `json:"askUser"`
+					AskUser2 bool `json:"ask_user"`
+				} `json:"clientCapabilities"`
+			}
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &initParams)
+			}
+			stateMu.Lock()
+			supportsAsk = initParams.ClientCapabilities.AskUser || initParams.ClientCapabilities.AskUser2
+			stateMu.Unlock()
 			sendJSON(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      frame.ID,
@@ -894,6 +990,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				},
 			})
 		case "session/new":
+			if rejectIfBusy(frame.ID, "session/new") {
+				continue
+			}
 			var p struct {
 				Cwd        string         `json:"cwd"`
 				MCPServers []acpMCPServer `json:"mcpServers"`
@@ -982,6 +1081,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			}
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: res})
 		case "session/fork":
+			if rejectIfBusy(frame.ID, "session/fork") {
+				continue
+			}
 			var p struct {
 				SessionID  string         `json:"sessionId"`
 				Cwd        string         `json:"cwd"`
@@ -1035,6 +1137,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				},
 			})
 		case "session/load":
+			if rejectIfBusy(frame.ID, "session/load") {
+				continue
+			}
 			var p struct {
 				SessionID  string         `json:"sessionId"`
 				Cwd        string         `json:"cwd"`
@@ -1090,6 +1195,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				},
 			})
 		case "session/set_mode":
+			if rejectIfBusy(frame.ID, "session/set_mode") {
+				continue
+			}
 			var p struct {
 				SessionID string `json:"sessionId"`
 				ModeID    string `json:"modeId"`
@@ -1115,6 +1223,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			})
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{}})
 		case "session/set_config_option":
+			if rejectIfBusy(frame.ID, "session/set_config_option") {
+				continue
+			}
 			var p struct {
 				SessionID string `json:"sessionId"`
 				ConfigID  string `json:"configId"`
@@ -1167,6 +1278,9 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			})
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"configOptions": opts}})
 		case "session/set_model":
+			if rejectIfBusy(frame.ID, "session/set_model") {
+				continue
+			}
 			var p struct {
 				SessionID string `json:"sessionId"`
 				ModelID   string `json:"modelId"`
