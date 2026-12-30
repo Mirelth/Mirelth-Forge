@@ -133,9 +133,12 @@ def build_l1_command(
     dataset: str = common.DEFAULT_DATASET,
     max_turns: int = 128,
     thinking: str = "medium",
+    tool_profile: str | None = "headless",
+    verify: str | None = None,
     sandbox: bool = False,
     run_code: bool = False,
     defer_tools: bool = False,
+    agent_timeout_sec: int | float | str | None = None,
     timeout_multiplier: float = 1.0,
     agent_timeout_multiplier: float | None = None,
     verifier_timeout_multiplier: float | None = None,
@@ -156,9 +159,12 @@ def build_l1_command(
         agent_kwargs=common.forge_agent_kwargs(
             max_turns=max_turns,
             thinking=thinking,
+            tool_profile=tool_profile,
+            verify=verify,
             sandbox=sandbox,
             run_code=run_code,
             defer_tools=defer_tools,
+            agent_timeout_sec=agent_timeout_sec,
             binary_path=binary_path,
             expected_version=expected_version,
             expected_commit=expected_commit,
@@ -201,6 +207,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", default=common.DEFAULT_DATASET)
     parser.add_argument("--max-turns", type=int, default=128)
     parser.add_argument("--thinking", default="medium")
+    parser.add_argument(
+        "--tool-profile",
+        default="headless",
+        choices=("full", "coding", "headless", "desktop"),
+        help="Forge 工具档位（默认 headless）",
+    )
+    parser.add_argument(
+        "--verify",
+        default="",
+        choices=("", "off", "auto", "always"),
+        help="独立上下文 Verifier Pass（off/auto/always，留空沿用 Forge 默认 auto）",
+    )
+    parser.add_argument(
+        "--agent-timeout-sec",
+        default=None,
+        help="回退墙钟超时（秒）；优先使用 Harbor 任务自带 timeout_sec",
+    )
     parser.add_argument("--sandbox", action="store_true", help="开启 Forge 内层沙箱（默认关闭）")
     parser.add_argument("--run-code", action="store_true")
     parser.add_argument("--defer-tools", action="store_true")
@@ -313,9 +336,12 @@ def main(argv: list[str] | None = None) -> int:
         dataset=args.dataset,
         max_turns=args.max_turns,
         thinking=args.thinking,
+        tool_profile=args.tool_profile,
+        verify=args.verify or None,
         sandbox=args.sandbox,
         run_code=args.run_code,
         defer_tools=args.defer_tools,
+        agent_timeout_sec=args.agent_timeout_sec,
         timeout_multiplier=args.timeout_multiplier,
         agent_timeout_multiplier=args.agent_timeout_multiplier,
         verifier_timeout_multiplier=args.verifier_timeout_multiplier,
@@ -335,6 +361,9 @@ def main(argv: list[str] | None = None) -> int:
         "model": model,
         "max_turns": args.max_turns,
         "thinking": args.thinking,
+        "tool_profile": args.tool_profile,
+        "verify": args.verify or None,
+        "agent_timeout_sec": args.agent_timeout_sec,
         "timeout_multiplier": args.timeout_multiplier,
         "agent_timeout_multiplier": args.agent_timeout_multiplier,
         "trial_policy": "max_turns=128; ATIF trajectory.json exported by ForgeAgent",

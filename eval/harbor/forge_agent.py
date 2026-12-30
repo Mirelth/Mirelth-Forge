@@ -171,8 +171,10 @@ _TURN_TIME_BUDGET_RATIO = 0.90
 def resolve_turn_time_budget_sec(agent_timeout_sec: Any) -> int | None:
     """Compute FORGE_TURN_TIME_BUDGET_SEC from Harbor's agent_timeout_sec.
 
-    Returns ``max(60, int(timeout * 0.90))`` for a positive timeout, or ``None``
-    when no timeout is configured (leaving the in-CLI budget disabled).
+    Returns the 90% wall-clock watermark for a positive timeout, or ``None``
+    when no timeout is configured (leaving the in-CLI budget disabled). The
+    60s floor is only applied when the timeout is larger than the floor, so a
+    short timeout never produces a budget that exceeds the Harbor deadline.
     """
     if agent_timeout_sec is None:
         return None
@@ -194,7 +196,119 @@ def resolve_turn_time_budget_sec(agent_timeout_sec: Any) -> int | None:
         raise ValueError(f"Invalid agent_timeout_sec: {agent_timeout_sec!r}")
     if timeout <= 0:
         return None
-    return max(_TURN_TIME_BUDGET_FLOOR_SEC, int(timeout * _TURN_TIME_BUDGET_RATIO))
+    budget = int(timeout * _TURN_TIME_BUDGET_RATIO)
+    if budget < _TURN_TIME_BUDGET_FLOOR_SEC and timeout > _TURN_TIME_BUDGET_FLOOR_SEC:
+        budget = _TURN_TIME_BUDGET_FLOOR_SEC
+    if budget >= timeout:
+        budget = int(timeout) - 1
+    return budget if budget > 0 else None
+
+
+def parse_task_agent_timeout(task_dir: Path | str) -> float | None:
+    """Read the per-task agent timeout from Harbor's ``task.toml``/``task.yaml``.
+
+    Returns the configured seconds (e.g. 900/1200/1800 for Terminal-Bench 2.0)
+    or ``None`` when the task does not declare one.
+    """
+    root = Path(task_dir)
+    toml_path = root / "task.toml"
+    if toml_path.is_file():
+        try:
+            raw = toml_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        if raw:
+            try:
+                import tomllib
+
+                data = tomllib.loads(raw)
+                agent = data.get("agent") if isinstance(data, dict) else None
+                if isinstance(agent, dict):
+                    value = agent.get("timeout_sec")
+                    if (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and value > 0
+                    ):
+                        return float(value)
+            except Exception:
+                pass
+            match = re.search(r"(?ms)^\[agent\]\s*(.*?)(?=^\[|\Z)", raw)
+            if match:
+                value_match = re.search(
+                    r"(?m)^\s*timeout_sec\s*=\s*([0-9]+(?:\.[0-9]+)?)", match.group(1)
+                )
+                if value_match:
+                    value = float(value_match.group(1))
+                    if value > 0:
+                        return value
+    yaml_path = root / "task.yaml"
+    if yaml_path.is_file():
+        try:
+            raw = yaml_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        match = re.search(
+            r"(?m)^\s*max_agent_timeout_sec\s*:\s*([0-9]+(?:\.[0-9]+)?)", raw
+        )
+        if match:
+            value = float(match.group(1))
+            if value > 0:
+                return value
+    return None
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def resolve_task_agent_timeout(environment: Any) -> float | None:
+    """Resolve the effective per-task agent timeout from Harbor's environment.
+
+    Harbor keeps the downloaded task at ``<task_dir>/task.toml`` with the
+    environment at ``<task_dir>/environment``. Trial overrides/multipliers from
+    ``config.json`` are applied the same way Harbor's trial computes the
+    effective deadline. Returns ``None`` when no task timeout is available.
+    """
+    if environment is None:
+        return None
+    for attr in ("agent_timeout_sec", "timeout_sec"):
+        direct = _positive_number(getattr(environment, attr, None))
+        if direct is not None:
+            return direct
+    env_dir = getattr(environment, "environment_dir", None)
+    if env_dir is None:
+        return None
+    env_path = Path(env_dir)
+    base = parse_task_agent_timeout(env_path.parent)
+    if base is None:
+        base = parse_task_agent_timeout(env_path)
+    if base is None:
+        return None
+    override = max_sec = multiplier = None
+    trial_paths = getattr(environment, "trial_paths", None)
+    trial_dir = getattr(trial_paths, "trial_dir", None)
+    if trial_dir is not None:
+        cfg = _read_json(Path(trial_dir) / "config.json")
+        if isinstance(cfg, dict):
+            agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+            override = _positive_number(agent_cfg.get("override_timeout_sec"))
+            max_sec = _positive_number(agent_cfg.get("max_timeout_sec"))
+            multiplier = _positive_number(cfg.get("agent_timeout_multiplier"))
+            if multiplier is None:
+                multiplier = _positive_number(cfg.get("timeout_multiplier"))
+    effective = override if override is not None else base
+    if max_sec is not None:
+        effective = min(effective, max_sec)
+    if multiplier is not None:
+        effective = effective * multiplier
+    return effective if effective > 0 else None
 
 
 def normalize_container_arch(uname_m: str) -> str:
@@ -324,16 +438,86 @@ def parse_go_build_info(output: str) -> dict[str, str]:
     return settings
 
 
+def parse_go_build_info_bytes(data: bytes) -> dict[str, str]:
+    """Parse inline Go build info embedded in a compiled binary.
+
+    Go >= 1.18 embeds ``\\xff Go buildinf:`` followed by pointer size, flags,
+    two reserved pointer slots, and varint-length-prefixed version/modinfo
+    strings. This avoids requiring the host ``go`` toolchain during install.
+    """
+    magic = b"\xff Go buildinf:"
+    idx = data.find(magic)
+    if idx < 0 or idx + 16 > len(data):
+        raise ForgeBinaryValidationError("binary has no embedded Go build info")
+    ptr_size = data[idx + 14]
+    flags = data[idx + 15]
+    if ptr_size not in (4, 8):
+        raise ForgeBinaryValidationError(
+            f"invalid Go build info pointer size: {ptr_size}"
+        )
+    if not (flags & 2):
+        raise ForgeBinaryValidationError(
+            "binary uses pointer-based Go build info; cannot parse offline"
+        )
+    pos = idx + 16 + 2 * ptr_size
+
+    def read_uvarint(position: int) -> tuple[int, int]:
+        value = shift = 0
+        while True:
+            if position >= len(data):
+                raise ForgeBinaryValidationError("truncated Go build info")
+            byte = data[position]
+            position += 1
+            if byte < 0x80:
+                return value | (byte << shift), position
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if shift > 63:
+                raise ForgeBinaryValidationError("invalid Go build info varint")
+
+    version_len, pos = read_uvarint(pos)
+    pos += version_len
+    mod_len, pos = read_uvarint(pos)
+    if pos + mod_len > len(data):
+        raise ForgeBinaryValidationError("truncated Go build info modinfo")
+    modinfo = data[pos : pos + mod_len].decode("utf-8", errors="replace")
+    settings: dict[str, str] = {}
+    for line in modinfo.splitlines():
+        if not line.startswith("build\t"):
+            continue
+        entry = line[len("build\t") :]
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        settings[key.strip()] = value.strip()
+    return settings
+
+
 def read_forge_build_info(binary_path: Path | str, *, runner=None) -> dict[str, str]:
-    """Read embedded Go build info from a compiled Forge binary."""
+    """Read embedded Go build info from a compiled Forge binary.
+
+    Prefers parsing the inline build info straight from the binary so install
+    does not depend on a host ``go`` toolchain; falls back to ``go version -m``
+    when the binary uses the legacy pointer format.
+    """
     path = Path(binary_path).expanduser()
     if not path.is_file():
         raise ForgeBinaryValidationError(f"Forge binary not found: {path}")
+    if runner is None:
+        try:
+            settings = parse_go_build_info_bytes(path.read_bytes())
+        except OSError as exc:
+            raise ForgeBinaryValidationError(f"failed to read {path}: {exc}") from exc
+        except ForgeBinaryValidationError:
+            settings = {}
+        if settings.get("vcs.revision"):
+            return settings
     go_bin = shutil.which("go")
     if not go_bin:
         raise ForgeBinaryValidationError(
-            "go toolchain not found on PATH; cannot verify embedded vcs.revision for "
-            f"{path}. Install Go or run the gate on a machine with Go installed."
+            "go toolchain not found on PATH and the binary has no parseable inline "
+            f"vcs.revision build info: {path}. Install Go or rebuild with a modern "
+            "Go toolchain that embeds inline build info."
         )
     run = runner or subprocess.run
     try:
@@ -1180,7 +1364,19 @@ class ForgeAgent(BaseInstalledAgent):
             "sandboxNetwork": self._sandbox_network,
         }
 
-    def build_container_env(self, host_env: dict[str, str] | None = None) -> dict[str, str]:
+    def effective_turn_time_budget_sec(self, environment: Any = None) -> int | None:
+        """Prefer the Harbor task/environment timeout over --agent-timeout-sec/env."""
+        task_timeout = resolve_task_agent_timeout(environment)
+        if task_timeout is not None:
+            return resolve_turn_time_budget_sec(task_timeout)
+        return self._turn_time_budget_sec
+
+    def build_container_env(
+        self,
+        host_env: dict[str, str] | None = None,
+        *,
+        environment: Any = None,
+    ) -> dict[str, str]:
         env_map = host_env if host_env is not None else os.environ
         provider, model = resolve_provider_and_model(
             self.model_name,
@@ -1193,8 +1389,9 @@ class ForgeAgent(BaseInstalledAgent):
             "FORGE_USAGE_JSON": (EnvironmentPaths.agent_dir / "forge-usage.json").as_posix(),
             "FORGE_SANDBOX": "1" if self._sandbox else "0",
         }
-        if self._turn_time_budget_sec is not None:
-            container_env["FORGE_TURN_TIME_BUDGET_SEC"] = str(self._turn_time_budget_sec)
+        budget = self.effective_turn_time_budget_sec(environment)
+        if budget is not None:
+            container_env["FORGE_TURN_TIME_BUDGET_SEC"] = str(budget)
         shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
         if shell_persist:
             container_env["FORGE_SHELL_PERSIST"] = shell_persist
@@ -1309,7 +1506,7 @@ class ForgeAgent(BaseInstalledAgent):
             await self.exec_as_agent(
                 environment,
                 command=full_cmd,
-                env=self.build_container_env(),
+                env=self.build_container_env(environment=environment),
             )
         finally:
             self.populate_context_post_run(context)

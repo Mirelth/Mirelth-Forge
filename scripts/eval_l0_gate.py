@@ -177,6 +177,18 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
             [sys.executable, str(SCRIPTS_DIR / "test_eval_tiers.py")],
             timeout=60.0,
         )
+    for label, filename in (
+        ("python: harness comparison tests", "test_compare_harbor_harnesses.py"),
+        ("python: osworld lite tests", "test_p3_5_osworld_lite.py"),
+        ("python: p3.2 offline verify tests", "p3_2_offline_verify_test.py"),
+        ("python: p3.3 offline verify tests", "p3_3_offline_verify_test.py"),
+    ):
+        if (SCRIPTS_DIR / filename).is_file():
+            add(
+                label,
+                [sys.executable, str(SCRIPTS_DIR / filename)],
+                timeout=60.0,
+            )
     add(
         "python: S+ guard wiring check",
         ["<SPLUS_GUARD_CHECK>"],

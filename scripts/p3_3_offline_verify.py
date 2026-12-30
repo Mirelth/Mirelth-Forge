@@ -342,10 +342,12 @@ def verify_l2_plan(
 
     init_params = inspect.signature(forge_agent.ForgeAgent.__init__).parameters
     default_profile = init_params["tool_profile"].default if "tool_profile" in init_params else None
+    profile_overrides = [str(part) for part in cmd if str(part).startswith("tool_profile=")]
     add(
         "tool_profile_headless",
-        default_profile == "headless" and not any(str(part).startswith("tool_profile=") for part in cmd),
-        f"ForgeAgent 默认 tool_profile={default_profile!r}，命令未覆盖",
+        default_profile == "headless"
+        and (not profile_overrides or profile_overrides == ["tool_profile=headless"]),
+        f"ForgeAgent 默认 tool_profile={default_profile!r}，命令覆盖={profile_overrides or '无（沿用默认）'}",
     )
     atif_version = getattr(forge_agent, "_ATIF_SCHEMA_VERSION", "")
     atif_cap = bool(getattr(forge_agent.ForgeAgent.capabilities, "atif", False))

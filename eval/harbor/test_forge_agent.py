@@ -4,7 +4,9 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+from eval.harbor import forge_agent
 from eval.harbor.forge_agent import (
     ForgeAgent,
     ForgeBinaryValidationError,
@@ -15,8 +17,11 @@ from eval.harbor.forge_agent import (
     parse_forge_log_tool_names,
     parse_go_build_info,
     parse_forge_version,
+    parse_task_agent_timeout,
+    read_forge_build_info,
     resolve_base_url,
     resolve_provider_and_model,
+    resolve_task_agent_timeout,
     resolve_turn_time_budget_sec,
     rewrite_localhost_url,
     validate_forge_binary_identity,
@@ -183,7 +188,9 @@ class ForgeAgentUnitTests(unittest.TestCase):
         self.assertEqual(resolve_turn_time_budget_sec(900), 810)
         self.assertEqual(resolve_turn_time_budget_sec("900"), 810)
         self.assertEqual(resolve_turn_time_budget_sec(1800.0), 1620)
-        self.assertEqual(resolve_turn_time_budget_sec(30), 60)
+        # The watermark must never exceed the Harbor deadline for short timeouts.
+        self.assertEqual(resolve_turn_time_budget_sec(30), 27)
+        self.assertEqual(resolve_turn_time_budget_sec(60), 54)
         self.assertEqual(resolve_turn_time_budget_sec(66), 60)
         self.assertIsNone(resolve_turn_time_budget_sec(None))
         self.assertIsNone(resolve_turn_time_budget_sec(""))
@@ -209,7 +216,7 @@ class ForgeAgentUnitTests(unittest.TestCase):
                     floored.build_container_env(host_env={})[
                         "FORGE_TURN_TIME_BUDGET_SEC"
                     ],
-                    "60",
+                    "27",
                 )
 
             with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "1800"}):
@@ -232,6 +239,103 @@ class ForgeAgentUnitTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "junk"}):
                 with self.assertRaises(ValueError):
                     ForgeAgent(logs_dir=Path(tmp))
+
+    def test_task_timeout_preferred_over_agent_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = root / "task"
+            env_dir = task_dir / "environment"
+            env_dir.mkdir(parents=True)
+            (task_dir / "task.toml").write_text(
+                "[agent]\ntimeout_sec = 900.0\n\n[verifier]\ntimeout_sec = 300.0\n",
+                encoding="utf-8",
+            )
+            trial_dir = root / "trial"
+            trial_dir.mkdir()
+            (trial_dir / "config.json").write_text(
+                json.dumps(
+                    {"agent_timeout_multiplier": 1.5, "timeout_multiplier": 1.0}
+                ),
+                encoding="utf-8",
+            )
+
+            class _Env:
+                environment_dir = env_dir
+                trial_paths = SimpleNamespace(trial_dir=trial_dir)
+
+            self.assertEqual(parse_task_agent_timeout(task_dir), 900.0)
+            self.assertEqual(resolve_task_agent_timeout(_Env()), 1350.0)
+
+            agent = ForgeAgent(logs_dir=root / "logs", agent_timeout_sec=120)
+            env = agent.build_container_env(host_env={}, environment=_Env())
+            self.assertEqual(env["FORGE_TURN_TIME_BUDGET_SEC"], "1215")
+            # Without Harbor task metadata, fall back to --agent-timeout-sec.
+            fallback = agent.build_container_env(host_env={})
+            self.assertEqual(fallback["FORGE_TURN_TIME_BUDGET_SEC"], "108")
+
+            (trial_dir / "config.json").write_text(
+                json.dumps(
+                    {"agent": {"override_timeout_sec": 600}, "timeout_multiplier": 1.0}
+                ),
+                encoding="utf-8",
+            )
+            override = agent.build_container_env(host_env={}, environment=_Env())
+            self.assertEqual(override["FORGE_TURN_TIME_BUDGET_SEC"], "540")
+
+            legacy = root / "legacy-task"
+            legacy.mkdir()
+            (legacy / "task.yaml").write_text(
+                "max_agent_timeout_sec: 1200.0\nmax_test_timeout_sec: 300.0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(parse_task_agent_timeout(legacy), 1200.0)
+
+    def test_read_forge_build_info_offline_without_go(self):
+        def _uvarint(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                byte = value & 0x7F
+                value >>= 7
+                if value:
+                    out.append(byte | 0x80)
+                else:
+                    out.append(byte)
+                    return bytes(out)
+
+        version = b"go1.26.10"
+        modinfo = (
+            "path\tx\nmod\tx\t(devel)\t\n"
+            f"build\tvcs.revision={'a' * 40}\n"
+            "build\tvcs.modified=false\n"
+            "build\tGOOS=linux\n"
+        ).encode("utf-8")
+        blob = (
+            b"PAD" * 64
+            + b"\xff Go buildinf:"
+            + bytes([8, 2])
+            + b"\x00" * 16
+            + _uvarint(len(version))
+            + version
+            + _uvarint(len(modinfo))
+            + modinfo
+            + b"TAIL"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            from unittest import mock
+
+            binary = Path(tmp) / "forge-linux-amd64"
+            binary.write_bytes(blob)
+            with mock.patch.object(forge_agent.shutil, "which", return_value=None):
+                settings = read_forge_build_info(binary)
+            self.assertEqual(settings["vcs.revision"], "a" * 40)
+            self.assertEqual(settings["vcs.modified"], "false")
+            self.assertEqual(settings["GOOS"], "linux")
+
+            empty = Path(tmp) / "no-buildinfo"
+            empty.write_bytes(b"not a go binary")
+            with mock.patch.object(forge_agent.shutil, "which", return_value=None):
+                with self.assertRaises(ForgeBinaryValidationError):
+                    read_forge_build_info(empty)
 
     def test_tool_profile_default_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:
