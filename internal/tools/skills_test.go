@@ -420,3 +420,48 @@ func TestH02ProjectSkillsTrustGateAndUseSkillTaint(t *testing.T) {
 		t.Fatal("use_skill must taint the session")
 	}
 }
+
+func TestH16BuiltinSkillsFallbackAndOverride(t *testing.T) {
+	// Fresh workspace and data dir with nothing installed: bundled skills
+	// must still be discoverable and usable.
+	root := t.TempDir()
+	cwd := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skills := LoadSkillsWithOptions(cwd, dataDir, nil, nil)
+	builtinCount := len(BuiltinSkills())
+	if len(skills) < builtinCount {
+		t.Fatalf("got %d skills, want at least %d bundled", len(skills), builtinCount)
+	}
+	found := false
+	for _, s := range skills {
+		if s.Name == "mcp-config" && s.Source == "builtin" && s.Inline != "" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected bundled mcp-config skill, got %+v", skills)
+	}
+
+	// A global on-disk skill overrides the bundled fallback of the same name.
+	dir := filepath.Join(dataDir, "skills", "mcp-config")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: mcp-config\ndescription: custom override\n---\n\ncustom body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skills = LoadSkillsWithOptions(cwd, dataDir, nil, nil)
+	for _, s := range skills {
+		if s.Name == "mcp-config" {
+			raw, err := os.ReadFile(s.File)
+			if s.Source != "global" || err != nil || !strings.Contains(string(raw), "custom body") {
+				t.Fatalf("override failed: %+v", s)
+			}
+			return
+		}
+	}
+	t.Fatal("mcp-config skill missing after override")
+}

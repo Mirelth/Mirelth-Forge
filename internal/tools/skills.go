@@ -138,6 +138,21 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 		scanSkillRoot(dir, source, byName)
 	}
 
+	// Bundled skills are always available as a lowest-precedence fallback so
+	// a fresh install works without running `forge skills init`; any on-disk
+	// global/user/extra/project/plugin skill with the same name overrides them.
+	for _, builtin := range BuiltinSkills() {
+		if _, exists := byName[builtin.Name]; exists {
+			continue
+		}
+		byName[builtin.Name] = SkillSpec{
+			Name:        builtin.Name,
+			Description: builtin.Description,
+			File:        filepath.Join("builtin", builtin.Name, "SKILL.md"),
+			Source:      "builtin",
+			Inline:      builtin.Body,
+		}
+	}
 	if dataDir != "" {
 		addRoot(filepath.Join(dataDir, "skills"), "global")
 	}
