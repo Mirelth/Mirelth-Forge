@@ -244,6 +244,7 @@ func (e *Engine) runNativeLoopAttempt(
 		}
 		var roundContent strings.Builder
 		var roundUsage *synth.Usage
+		var roundCache config.CacheStats
 		var calls []synth.FunctionCall
 		var roundErr error
 		ttftMs := int64(-1)
@@ -276,6 +277,7 @@ func (e *Engine) runNativeLoopAttempt(
 			}
 			if ev.Done {
 				calls = ev.ToolCalls
+				roundCache = ev.Cache
 			}
 			if ev.Error != "" && roundErr == nil {
 				roundErr = fmt.Errorf("%s", ev.Error)
@@ -316,6 +318,7 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.consumeSteerInterrupt() || streamCanceled {
 			if e.Cost != nil && roundUsage != nil {
 				_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
+				e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 				if e.Cost.CheckBudget() {
 					return e.budgetExceededError(round+1, *toolCalls)
 				}
@@ -335,6 +338,7 @@ func (e *Engine) runNativeLoopAttempt(
 		}
 		if e.Cost != nil && roundUsage != nil {
 			_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
+			e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 			if e.Cost.CheckBudget() {
 				return e.budgetExceededError(round+1, *toolCalls)
 			}

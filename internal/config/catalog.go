@@ -167,6 +167,7 @@ func (m CatalogModel) Spec() ModelSpec {
 		PromptPricePer1M:     m.Input,
 		CompletionPricePer1M: m.OutputCost,
 		CacheReadPer1M:       m.CacheRead,
+		CacheCreationPer1M:   m.Input,
 		ToolCall:             m.ToolCall,
 		Vision:               m.Vision,
 		Reasoning:            m.Reasoning,

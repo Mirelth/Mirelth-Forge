@@ -433,6 +433,7 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 			if e.Cost != nil {
 				_ = e.Cost.Record(e.Cfg.Model, e.MemorySessionID(), "forge-verifier", *usage)
 			}
+			e.recordBilling(ctx, "forge-verifier", "", e.Cfg.Model, "", usage, 0, 0, false)
 		}
 		if len(calls) == 0 {
 			rawAnswer = strings.TrimSpace(content.String())

@@ -44,6 +44,7 @@ type Engine struct {
 	Registry              *synth.ToolRegistry
 	Memory                synth.Memory
 	Cost                  *synth.CostTracker
+	Billing               *BillingLedger
 	Agent                 *synth.CapabilityAgent
 	builtAgent            *synth.CapabilityAgent
 	loopProvider          synth.Provider
@@ -252,10 +253,37 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 				Vision:               probe.Vision || !probe.HasVision,
 				Reasoning:            probe.Reasoning || !probe.HasReasoning,
 			}
+			// Merge probe metadata over the curated/catalog baseline so a
+			// gateway that omits pricing/capability fields cannot erase known
+			// prices (which would make billing and cost tracking read zero).
+			if base, ok := config.BaseModelSpec(cfg.Model); ok {
+				if spec.ContextWindow <= 0 {
+					spec.ContextWindow = base.ContextWindow
+				}
+				if spec.PromptPricePer1M <= 0 && spec.CompletionPricePer1M <= 0 {
+					spec.PromptPricePer1M = base.PromptPricePer1M
+					spec.CompletionPricePer1M = base.CompletionPricePer1M
+					spec.CacheReadPer1M = base.CacheReadPer1M
+					spec.CacheCreationPer1M = base.CacheCreationPer1M
+				}
+				if !probe.HasTools {
+					spec.ToolCall = base.ToolCall
+				}
+				if !probe.HasVision {
+					spec.Vision = base.Vision
+				}
+				if !probe.HasReasoning {
+					spec.Reasoning = base.Reasoning
+				}
+			}
 			if spec.ContextWindow <= 0 {
 				spec.ContextWindow = cfg.ContextLength
 			}
-			config.RegisterRuntimeModel(spec)
+			hasUseful := spec.ContextWindow > 0 || spec.PromptPricePer1M > 0 || spec.CompletionPricePer1M > 0 ||
+				probe.HasTools || probe.HasVision || probe.HasReasoning
+			if hasUseful || cfg.ContextLength > 0 {
+				config.RegisterRuntimeModel(spec)
+			}
 		}
 	}
 	provider, err := config.BuildProvider(cfg)
@@ -329,6 +357,7 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		Locks:      locks,
 		Memory:     mem,
 		Cost:       costTracker,
+		Billing:    NewBillingLedger(cfg.DataDir),
 		TeamBoard:  team.NewBoard(),
 		Tasks:      tools.NewTaskManager(),
 		Todos:      tools.NewTodoStore(),

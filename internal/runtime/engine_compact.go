@@ -343,6 +343,13 @@ func (e *Engine) compactionCompletion(ctx context.Context, model, transcript, fo
 	if resp == nil {
 		return "", errors.New("压缩返回为空")
 	}
+	if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 {
+		u := resp.Usage
+		if e.Cost != nil {
+			_ = e.Cost.Record(model, e.MemorySessionID(), "compaction", u)
+		}
+		e.recordBilling(cCtx, "compaction", "", model, "compaction", &u, 0, 0, false)
+	}
 	return strings.TrimSpace(resp.Content), nil
 }
 
