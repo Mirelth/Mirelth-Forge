@@ -111,10 +111,13 @@ func lookupPTCBridgeTool(name string) func(*config.Config, *Guard) *simpleTool {
 
 // ptcRegistryExecutor adapts a synth.ToolRegistry to the sandbox runtime.
 type ptcRegistryExecutor struct {
-	reg   *synth.ToolRegistry
-	guard *Guard
-	names []string
-	usage *ptcUsage
+	mu     sync.RWMutex
+	reg    *synth.ToolRegistry
+	guard  *Guard
+	names  []string
+	fixed  map[string]bool
+	usage  *ptcUsage
+	synced *synth.ToolRegistry
 }
 
 // newPTCExecutor builds the guarded tool registry for one run_code tool
@@ -148,17 +151,84 @@ func newPTCExecutor(cfg *config.Config, guard *Guard) *ptcRegistryExecutor {
 		builtins = append(builtins, tool)
 	}
 	names := make([]string, 0, len(builtins))
+	fixed := make(map[string]bool, len(builtins))
 	for _, bt := range builtins {
 		wrapped := &guardedTool{inner: bt, readOnly: bt.readOnly, guard: guard}
 		if err := reg.Register(wrapped); err != nil {
 			continue
 		}
 		names = append(names, bt.name)
+		fixed[bt.name] = true
 	}
-	return &ptcRegistryExecutor{reg: reg, guard: guard, names: names, usage: &ptcUsage{}}
+	return &ptcRegistryExecutor{reg: reg, guard: guard, names: names, fixed: fixed, usage: &ptcUsage{}}
 }
 
-func (e *ptcRegistryExecutor) Names() []string { return e.names }
+// syncDynamic mirrors tools from the active Guard registry (MCP mcp__*, LSP,
+// repo_map, multi_edit, web_fetch, ...) into the PTC bridge. The mirrored tools
+// are already guardedTool wrappers from RegisterAll, so path sandboxing,
+// approvals, taint escalation and audit still apply exactly as for direct
+// calls. run_code itself is excluded to prevent recursion.
+func (e *ptcRegistryExecutor) syncDynamic() {
+	if e == nil || e.guard == nil {
+		return
+	}
+	main := e.guard.ToolRegistry()
+	if main == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.synced == main {
+		return
+	}
+	for _, name := range main.List() {
+		if name == "" || name == "run_code" {
+			continue
+		}
+		if _, exists := e.reg.Get(name); exists {
+			continue
+		}
+		tool, ok := main.Get(name)
+		if !ok || tool == nil {
+			continue
+		}
+		if err := e.reg.Register(tool); err != nil {
+			continue
+		}
+		e.names = append(e.names, name)
+	}
+	e.synced = main
+}
+
+func (e *ptcRegistryExecutor) Names() []string {
+	e.syncDynamic()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]string(nil), e.names...)
+}
+
+// ToolSchema exposes a bridged tool's description and parameter schema for
+// tools.describe(name) / tools.signatures() introspection.
+func (e *ptcRegistryExecutor) ToolSchema(name string) map[string]any {
+	e.syncDynamic()
+	e.mu.RLock()
+	reg := e.reg
+	e.mu.RUnlock()
+	tool, ok := reg.Get(name)
+	if !ok || tool == nil {
+		return nil
+	}
+	schema := map[string]any{"name": name, "description": tool.Description()}
+	if raw := tool.Parameters(); len(raw) > 0 {
+		var params any
+		if json.Unmarshal(raw, &params) == nil {
+			schema["parameters"] = params
+		} else {
+			schema["parameters"] = string(raw)
+		}
+	}
+	return schema
+}
 
 // UsageSnapshot reports the session counters for this run_code instance.
 func (e *ptcRegistryExecutor) UsageSnapshot() PTCUsageSnapshot {
@@ -172,18 +242,43 @@ func (e *ptcRegistryExecutor) UsageSnapshot() PTCUsageSnapshot {
 // prompt, and concurrent prompts from worker goroutines would race the
 // interactive UI, so parallel batches are refused there.
 func (e *ptcRegistryExecutor) ReadOnly(name string) bool {
-	if !ptcReadOnlyTools[name] {
-		return false
-	}
 	if e.guard != nil && e.guard.Policy != nil && e.guard.Policy.Mode() == config.ApprovalAll {
 		return false
 	}
+	e.mu.RLock()
+	fixed := e.fixed[name]
+	e.mu.RUnlock()
+	if fixed {
+		// Built-in fixed tools keep the explicit PTC parallel allowlist.
+		if !ptcReadOnlyTools[name] {
+			return false
+		}
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		tool, ok := e.reg.Get(name)
+		return ok && tool != nil
+	}
+	// Dynamic tools (mcp__*, lsp_*, repo_map, ...) declare read-only capability
+	// through guardedTool.IsReadOnly; only those may enter tools.parallel.
+	e.syncDynamic()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	tool, ok := e.reg.Get(name)
-	return ok && tool != nil
+	if !ok || tool == nil {
+		return false
+	}
+	if ro, ok := tool.(interface{ IsReadOnly() bool }); ok {
+		return ro.IsReadOnly()
+	}
+	return false
 }
 
 func (e *ptcRegistryExecutor) Execute(ctx context.Context, name string, args map[string]any) ptc.ToolResult {
-	tool, ok := e.reg.Get(name)
+	e.syncDynamic()
+	e.mu.RLock()
+	reg := e.reg
+	e.mu.RUnlock()
+	tool, ok := reg.Get(name)
 	if !ok {
 		return ptc.ToolResult{Content: "PTC 沙箱未挂载工具：" + name, IsError: true}
 	}

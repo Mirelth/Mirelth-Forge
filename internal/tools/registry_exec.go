@@ -124,6 +124,10 @@ type guardedTool struct {
 }
 
 func (g *guardedTool) Name() string { return g.inner.Name() }
+
+// IsReadOnly exposes the tool's declared read-only capability to bridges such
+// as PTC without executing it.
+func (g *guardedTool) IsReadOnly() bool { return g != nil && g.readOnly }
 func (g *guardedTool) Description() string {
 	desc := g.inner.Description()
 	if g.inner.Name() == "spawn_agent" {

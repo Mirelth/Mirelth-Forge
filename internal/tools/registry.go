@@ -86,6 +86,7 @@ type Guard struct {
 	Computer            *computeruse.Session
 	Browser             *browser.Session
 	computerAuthorized  bool
+	toolRegistry        *synth.ToolRegistry
 	computerDenied      bool
 	goalBlocked         bool
 	goalBlockReason     string
@@ -313,4 +314,26 @@ func (g *Guard) DrainSteer() []string {
 	out := append([]string(nil), g.steerQueue...)
 	g.steerQueue = nil
 	return out
+}
+
+// SetToolRegistry records the active built-in registry so runtime bridges (PTC)
+// can lazily mirror MCP/LSP and other dynamically registered tools through the
+// same Guard wrappers.
+func (g *Guard) SetToolRegistry(reg *synth.ToolRegistry) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.toolRegistry = reg
+	g.mu.Unlock()
+}
+
+// ToolRegistry returns the active tool registry registered by RegisterAll.
+func (g *Guard) ToolRegistry() *synth.ToolRegistry {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.toolRegistry
 }
