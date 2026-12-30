@@ -225,3 +225,24 @@ func TestP18ExfilSensitiveToolCoverage(t *testing.T) {
 		}
 	}
 }
+
+func TestH03MCPResourceToolsUntrustedAndManaged(t *testing.T) {
+	for _, name := range []string{"mcp_read_resource", "mcp_get_prompt", "mcp_list_resources", "mcp_list_prompts", "mcp_describe_tool"} {
+		if !isUntrustedSourceTool(name) {
+			t.Errorf("%s must be treated as untrusted source", name)
+		}
+		if !isMCPPolicyTool(name) {
+			t.Errorf("%s must be governed by managed MCP policy", name)
+		}
+	}
+	cfg := &config.Config{Managed: &config.ManagedPolicy{
+		Present: true,
+		MCP:     config.ManagedToolList{Deny: []string{"mcp_read_resource"}},
+	}}
+	if denial := managedToolDenial(cfg, "mcp_read_resource"); denial == "" {
+		t.Fatal("managed policy deny must block mcp_read_resource")
+	}
+	if denial := managedToolDenial(cfg, "mcp_get_prompt"); denial != "" {
+		t.Fatalf("unrelated MCP helper should not be denied: %s", denial)
+	}
+}

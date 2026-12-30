@@ -414,7 +414,7 @@ func managedRegistrationAllowed(cfg *config.Config, name string, plugin bool) bo
 	if plugin && !cfg.Managed.PluginAllowed(name) {
 		return false
 	}
-	if strings.HasPrefix(name, "mcp__") && !cfg.Managed.MCPAllowed(name) {
+	if isMCPPolicyTool(name) && !cfg.Managed.MCPAllowed(name) {
 		return false
 	}
 	return cfg.Managed.ToolAllowed(name)
