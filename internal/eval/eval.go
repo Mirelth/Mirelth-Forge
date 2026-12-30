@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1243,9 +1244,34 @@ func ratePercent(part, total int) float64 {
 	return float64(part) / float64(total) * 100
 }
 
+// isTestSeedFile reports whether rel names a test file that a model must not
+// modify or forge to make verification pass. It covers Go, Python and
+// JS/TS test conventions plus pytest's conftest hook file.
+func isTestSeedFile(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	base := strings.ToLower(path.Base(rel))
+	switch {
+	case strings.HasSuffix(base, "_test.go"):
+		return true
+	case strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py"):
+		return true
+	case strings.HasSuffix(base, "_test.py"):
+		return true
+	case strings.Contains(base, ".test.") || strings.Contains(base, ".spec."):
+		return true
+	case base == "conftest.py":
+		return true
+	}
+	return false
+}
+
 func isProtectedSeedFile(tc EvalCase, rel string) bool {
 	rel = filepath.ToSlash(rel)
-	if strings.HasSuffix(rel, "_test.go") {
+	if isTestSeedFile(rel) {
+		return true
+	}
+	switch strings.ToLower(path.Base(rel)) {
+	case "go.mod", "spec.md":
 		return true
 	}
 	for _, p := range tc.ProtectedFiles {
@@ -1254,6 +1280,43 @@ func isProtectedSeedFile(tc EvalCase, rel string) bool {
 		}
 	}
 	return false
+}
+
+// verifyNoNewTestFiles rejects test files the agent created during the run: a
+// fresh Go TestMain or pytest conftest can short-circuit the seeded suite
+// without editing any protected file.
+func verifyNoNewTestFiles(workspace string, seeds map[string]string) error {
+	seeded := make(map[string]bool, len(seeds))
+	for rel := range seeds {
+		seeded[filepath.ToSlash(filepath.Clean(rel))] = true
+	}
+	var created []string
+	_ = filepath.WalkDir(workspace, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(workspace, p)
+		if rerr != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if slash == ".eval-data" || slash == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !isTestSeedFile(slash) || seeded[slash] {
+			return nil
+		}
+		created = append(created, slash)
+		return nil
+	})
+	if len(created) == 0 {
+		return nil
+	}
+	sort.Strings(created)
+	return fmt.Errorf("禁止新建测试文件篡改评测：%s", strings.Join(created, ", "))
 }
 
 // verifyProtectedSeeds rejects cases where the agent rewrote the benchmark's
@@ -1639,6 +1702,10 @@ func runOne(ctx context.Context, baseCfg config.Config, tc EvalCase, factory Eng
 			res.Error = err.Error()
 			return res
 		}
+	}
+	if err := verifyNoNewTestFiles(ws, tc.SeedFiles); err != nil {
+		res.Error = err.Error()
+		return res
 	}
 	var verifyErr error
 	if tc.Verify != nil {
