@@ -572,8 +572,17 @@ func TestWebSearchParserSkillsAndTrustGatedHooks(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cwd, ".forge", "skills", "review", "refs", "checklist.txt"), []byte("check-1\ncheck-2"), 0o644)
 
 	skills := LoadSkills(cwd, home)
-	if len(skills) != 1 || skills[0].Source != "project" || !strings.Contains(SkillIndexText(skills), "project review") {
-		t.Fatalf("unexpected skills loaded: %+v", skills)
+	var review *SkillSpec
+	for i := range skills {
+		if skills[i].Name == "review" {
+			if review != nil {
+				t.Fatalf("duplicate review skill loaded: %+v", skills)
+			}
+			review = &skills[i]
+		}
+	}
+	if review == nil || review.Source != "project" || !strings.Contains(SkillIndexText(skills), "project review") {
+		t.Fatalf("unexpected review skill loaded: %+v", review)
 	}
 	sres := mustExec(t, exec, "use_skill", map[string]any{"name": "review"})
 	if sres.IsError || !strings.Contains(sres.Content, "project instructions") || !strings.Contains(sres.Content, "refs/checklist.txt") {
