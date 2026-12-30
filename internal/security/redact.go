@@ -166,6 +166,7 @@ func looksLikeHighEntropySecret(tok string) bool {
 		return false
 	}
 	var upper, lower, digit, other bool
+	separators := 0
 	for i := 0; i < len(tok); i++ {
 		c := tok[i]
 		switch {
@@ -177,9 +178,17 @@ func looksLikeHighEntropySecret(tok string) bool {
 			digit = true
 		default:
 			other = true
+			if c == '-' || c == '_' {
+				separators++
+			}
 		}
 	}
 	if !digit || !lower || (!upper && !other) {
+		return false
+	}
+	// Identifiers, UUIDs and test markers commonly contain several hyphens or
+	// underscores; random credential material may use at most one separator.
+	if separators > 1 {
 		return false
 	}
 	// Pure hex (entropy <= 4.0) is already excluded by the entropy threshold;

@@ -46,6 +46,8 @@ func TestM51HighEntropyDetectionAndNoise(t *testing.T) {
 		"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 		"https://github.com/Mirelth/Mirelth-Forge/internal/tools",
 		"a normal sentence with several words and numbers 1234567890",
+		"MIDDLE_0600_padding-line-0123456789abcdefghijklmnopqrstuvwxyz",
+		"550e8400-e29b-41d4-a716-446655440000",
 	} {
 		if o, h := RedactSecrets(benign); h != 0 || o != benign {
 			t.Errorf("benign text redacted unexpectedly: in=%q out=%q hits=%d", benign, o, h)
