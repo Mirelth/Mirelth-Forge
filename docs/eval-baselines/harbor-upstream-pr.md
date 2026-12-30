@@ -2,11 +2,11 @@
 
 本文档说明 Forge 与 Harbor 内置 Agent 的差异定位、将 `ForgeAgent` 贡献给上游 Harbor 时需要随附的材料与检查项，以及提交与维护步骤。
 
-> 状态（2026-12-18）：定位、上游 PR 清单与 v1.1 适配器能力（`tool_profile`、版本/提交门禁、ATIF、横向对比套件等）已整理；离线打包辅助脚本 `packaging/harbor-pr/stage_bundle.py` 已就绪（仅在本机 staging 文件、清单与操作说明，不联网、不提交 PR）；**上游 PR 尚未提交**，且 **v1.1.0 尚未发版**（未 bump 版本、未打 tag、未切发布包）。真实 Harbor L1-27 / L2-89 与 Multi-SWE / 横向对比批次未运行，尚无 v1.1.0 合规成绩单与真实 ATIF 样例；需在具备 Docker 与模型凭据的机器上完成 [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) 第 7.3 节步骤后再提交上游 PR。
+> 状态（2026-12-30，M5-5）：定位、上游 PR 清单与 v1.3 适配器/评测能力（`tool_profile`、`verify`、版本/提交门禁、结构化真 ATIF、透传 `FORGE_OBS_MASK`/`FORGE_DUP_GUARD`/`FORGE_NATIVE_LOOP`/`FORGE_REASONING_STRATEGY`/`FORGE_PROMPT_PROFILE`、横向对比与安全红线、规则盲测消融、静态体积测量等）已整理；离线打包辅助脚本 `packaging/harbor-pr/stage_bundle.py` 已就绪（仅在本机 staging 文件、清单与操作说明，不联网、不提交 PR）。**上游 PR 尚未提交**，**v1.3.0 尚未发版**（未 bump 版本、未打 tag、未 push）；真实 Harbor L2-89 合规成绩单、多 Harness 横向对比与安全红线批次尚未运行，`docs/eval-baselines/terminal-bench-2.0-v1.3.0.{md,json}` 当前为不含分数的模板，尚无真实 ATIF 样例；静态二进制体积目标 ≤28 MB 仍需上游 `Mirelth-Synth` 依赖瘦身（当前 `-s -w` 静态构建实测 36.77 MB）。需在具备 Docker 与模型凭据的机器上完成 [../roadmap-v1.4-hardening-and-closure-plan.md](../roadmap-v1.4-hardening-and-closure-plan.md) 的 M1-1~M1-3 与 M5-5 步骤后再提交上游 PR。
 
 ## 1. 差异化定位：零 CGO 单二进制 Agent
 
-- **单文件部署**：`forge` 是零 CGO 的静态 Go 二进制（`bin/forge-linux-amd64` / `arm64` 约 50MB），不依赖容器内 Node.js、Python 或包管理器即可在几十秒内启动，适合真实 CI/CD、云端临时沙箱、企业内网与离线环境。
+- **单文件部署**：`forge` 是零 CGO 的静态 Go 二进制（`bin/forge-linux-amd64` / `arm64`；`-trimpath -ldflags "-s -w"` 静态构建 2026-12-30 实测 **36.77 MB**，M5-5 目标 ≤ **28 MB** 需拆上游 `Mirelth-Synth` 间接依赖 `pgvector`/`pgx`/`redis`/`etcd`/`grpc` 后达成；测量脚本 `python scripts/measure_binary_size.py --build --arch amd64 --require-static --enforce`），不依赖容器内 Node.js、Python 或包管理器即可在几十秒内启动，适合真实 CI/CD、云端临时沙箱、企业内网与离线环境。
 - **跨平台与自带运行时**：Harbor 内置 Agent 多为 Node/Python 运行时安装脚本；Forge 只需上传已有二进制，规避容器内网络受限或 registry 不可用时的安装失败。
 - **内置工程护栏**：审批、沙箱降级、输出截断、会话持久化、PTC（`run_code`）、记忆与评测体系均为 Forge 自身能力，便于在 Harbor 中做 Harness 级 A/B（`--run-code`、`--defer-tools`）。
 - **评测友好**：原生输出 `forge-usage.json`（Token/费用）、`forge.log` 与 ATIF `trajectory.json`，支持 `harbor view jobs` 轨迹回放与失败聚类。
@@ -18,10 +18,13 @@
 | 文件 | 说明 |
 | --- | --- |
 | `eval/harbor/forge_agent.py`（上游路径通常为 `harbor/agents/installed/forge.py` 或对应内置 Agent 目录） | 适配器本体；保留条件导入，使无 Harbor 依赖时仍可在本仓库离线测试 |
-| `eval/harbor/test_forge_agent.py` | 33 个离线单测（provider/base_url/CLI 参数/`tool_profile`/版本与提交门禁/`FORGE_SANDBOX`/`FORGE_SHELL_PERSIST`/usage/ATIF 转换/会话重建/`run()` 导出），不依赖 Docker 与网络 |
-| `eval/harbor/README.md`（上游合入时并入 Harbor Agent 文档） | 安装、`--ak` 参数表（当前已含 `expected_version`/`expected_commit`/`allow_dirty_binary`）、token 统计、ATIF 导出与限制说明；`tool_profile`、`FORGE_SHELL_PERSIST` 透传及上游新增参数的说明尚不在当前 README，需在上游合入时补入 |
-| `eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`scripts/test_compare_harbor_harnesses.py`（可选，放 Forge 仓库） | 同模型横向对比配置（harbor-index + Multi-SWE 14 题切片）、命令计划、聚合（Pass@1 / Input·Cache Tokens / 费用 / 中位耗时 / 异常 / 不完整目录排除）与离线单测，供上游复现实验 |
-| `docs/eval-baselines/multi-swe-l1-subset.json`、`docs/eval-baselines/harbor-harness-comparison.md`（可选，放 Forge 仓库） | Multi-SWE L1 固定子集与横向对比方案/结果模板（真实结果待具备 Docker+模型凭据后回填） |
+| `eval/harbor/test_forge_agent.py` | 38 个离线单测（provider/base_url/CLI 参数/`tool_profile`/`verify`/版本与提交门禁/消融环境开关透传/`FORGE_SANDBOX`/`FORGE_SHELL_PERSIST`/usage/结构化 ATIF 转换/会话重建/`run()` 导出），不依赖 Docker 与网络 |
+| `eval/harbor/README.md`（上游合入时并入 Harbor Agent 文档） | 安装、`--ak` 参数表（`tool_profile`/`verify`/`agent_timeout_sec`/`expected_version`/`expected_commit`/`allow_dirty_binary`）、token 统计、结构化 ATIF 导出（直接读取会话节点 `toolCalls`/`toolResults`/`usage`/`modelParams`）与限制说明 |
+| `scripts/eval_l1_errorset.py`、`scripts/eval_l2_release.py`、`scripts/eval_l0_gate.py`（可选，放 Forge 仓库） | 分层 Harbor 评测入口；L2-89 官方合规基线（真 ATIF 校验、`AgentTimeoutError` <5%、费用 ≤$10 且降 ≥50%、Pass@1 ≥75%）、`--analyze-dir` 离线分析、默认输出 `docs/eval-baselines/terminal-bench-2.0-v1.3.0.{md,json}`（当前为空模板） |
+| `eval/harbor/harness_comparison.json`、`scripts/compare_harbor_harnesses.py`、`scripts/test_compare_harbor_harnesses.py`（可选，放 Forge 仓库） | 同模型横向对比配置（harbor-index / tb2-18 / Multi-SWE 14 题切片）、命令计划、聚合（Pass@1 / Cache 读写/命中率 / 单成功题费用 / 共同题集交集 / 逐题胜负 Diff / `--run` 前 entry gate）、`--emit-example` 离线示例与 `--security-json` 安全红线（InjecAgent 100/100、AgentDojo ≥86/97） |
+| `scripts/eval_multi_swe_l1.py`、`scripts/eval_toolcall_sampling.py`、`scripts/eval_prompt_ablation.py`（可选，放 Forge 仓库） | Multi-SWE L1-40 空 patch 率统计、BFCL/ITBench 确定性分层抽样与工具调用错误率分析、规则/提示词盲测消融（全规则/仅核心/极简 + 安全规则保护区 + Verifier/OBS_MASK A/B） |
+| `scripts/measure_binary_size.py`（可选，放 Forge 仓库） | 静态 Linux 二进制体积测量与 ELF 静态链接校验，目标 ≤28 MB，支持 `--build`/`--enforce`/JSON/Markdown 输出 |
+| `docs/eval-baselines/multi-swe-l1-subset.json`、`docs/eval-baselines/harbor-harness-comparison.md`（可选，放 Forge 仓库） | Multi-SWE L1 40 题固定子集（含 14 题横向切片）、横向对比方案/离线示例/安全红线模板（真实结果待具备 Docker+模型凭据后回填） |
 | `packaging/harbor-pr/stage_bundle.py`、`packaging/harbor-pr/test_stage_bundle.py`、`packaging/harbor-pr/PR_BODY.md`（Forge 仓库，离线打包助手） | 把 `eval/harbor/forge_agent.py`、`test_forge_agent.py`、`eval/harbor/README.md` stage 成上游目录结构，自动改写 import/`_REPO_ROOT` 并生成 `manifest.json`/`MANIFEST.txt`/`PATCH_INSTRUCTIONS.md`/`PR_BODY.md`；详见第 2.5 节 |
 
 ### 2.2 适配器能力声明
@@ -29,15 +32,15 @@
 - `capabilities = AgentCapabilities(atif=True)`：支持 ATIF `trajectory.json` 导出；若上游要求内置 Agent 同时声明 `base_url=True`，需先确认 `BaseAgent.__init__` 在 `MODEL_CONNECTION is None` 时对 `base_url` 参数的处理，避免构造报错，再决定是否开启；
 - `install()`：把本地上传的 Linux 二进制先过版本/提交门禁——校验内嵌 `vcs.revision` 匹配 `expected_commit`（默认读 `FORGE_EXPECTED_COMMIT`），默认拒绝 `vcs.modified=true` 的脏构建（仅 `allow_dirty_binary` / `FORGE_ALLOW_DIRTY_BINARY` 显式放行）；容器内解析 `forge --version` 填充 `_forge_version` 并校验格式/`expected_version`（默认读 `FORGE_EXPECTED_VERSION`），供轨迹 `agent.version` 使用；
 - `build_cli_args()`：`forge -p --yes --approval never --max-turns <N> --thinking <tier> --tool-profile <profile>`，可选追加 `--run-code`、`--defer-tools`；默认 `max_turns=128`、`thinking=medium`、`tool_profile=headless`（P1-4 场景化工具面裁剪）、`run_code=false`、`defer_tools=false`（`headless` 档位下 Forge 自身默认延迟加载，亦可 `--ak defer_tools=true` 显式开启）；
-- `build_container_env` 注入 `FORGE_PROVIDER`/`FORGE_BASE_URL`/`FORGE_MODEL`/`FORGE_API_KEY`/`FORGE_HOME=/tmp/forge-home`/`FORGE_USAGE_JSON=/logs/agent/forge-usage.json`/`FORGE_SANDBOX=0|1`，并在宿主设置时透传 `FORGE_SHELL_PERSIST`（P1-3 headless 模式默认启用持久化 Shell cwd，可用 `0` 关闭）；
-- 运行时能力随 Forge 二进制生效：P1-5 OpenAI/DeepSeek 缓存统计与 `reasoning_content` 回传、P1-7 跨协议 Tool Image Sidecar 与滑动窗、P2-3 独立 Verifier Pass（Forge 默认 `auto`；`ForgeAgent` 暂无 `verify`/`auto_verify` 的 `--ak` 字段，`build_container_env` 也未转发 `FORGE_VERIFY`，如需关闭做对照须经 Harbor agent/容器环境（如 `config.env` extra_env）注入 `FORGE_VERIFY=off`，或后续补适配器开关）、P2-6 Computer Use 工具（`desktop` 档位或 `--ak tool_profile=desktop`）；
-- `run()` 在 `finally` 中先 `populate_context_post_run(context)` 再 `await _export_trajectory(environment)`；导出失败只 warning，不影响 trial 结果；
+- `build_container_env` 注入 `FORGE_PROVIDER`/`FORGE_BASE_URL`/`FORGE_MODEL`/`FORGE_API_KEY`/`FORGE_HOME=/tmp/forge-home`/`FORGE_USAGE_JSON=/logs/agent/forge-usage.json`/`FORGE_SANDBOX=0|1`，并在宿主设置时透传 `FORGE_SHELL_PERSIST` 与消融开关 `FORGE_OBS_MASK`/`FORGE_DUP_GUARD`/`FORGE_NATIVE_LOOP`/`FORGE_REASONING_STRATEGY`/`FORGE_PROMPT_PROFILE`；`--ak verify=auto|always|off`（或 `FORGE_VERIFY`）透传为 `FORGE_VERIFY`；
+- 运行时能力随 Forge 二进制生效：P1-5 OpenAI/DeepSeek 缓存统计与 `reasoning_content` 回传、P1-7 跨协议 Tool Image Sidecar 与滑动窗、P2-3 独立 Verifier Pass（`ForgeAgent` 支持 `--ak verify`）、P2-6 Computer Use 工具（`desktop` 档位或 `--ak tool_profile=desktop`）、H0-18 结构化会话节点（真实 tool calls/args/results、usage、model params）；
+- `run()` 在 `finally` 中先 `populate_context_post_run(context)` 再 `await _export_trajectory(environment)`；导出失败只 warning，不影响 trial 结果；ATIF 轨迹直接读取会话节点结构化字段，不再从 `forge.log` 合成 `forge-log-*` 假调用；
 - 默认 `max_turns=128`、`tool_profile=headless`、`thinking=medium`、`sandbox=false`、`sandbox_network=true`。
 
 ### 2.3 测试要求
 
-- 上游 CI 环境下运行：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（需 33 tests 全绿；覆盖 P1-4 `tool_profile` 传递与非法值拒绝、P1-6 版本/提交/脏二进制门禁、P1-3 `FORGE_SHELL_PERSIST` 透传等）；本仓库已在真实 Harbor 0.28.0 安装环境（`C:\Users\23803\AppData\Roaming\uv\tools\harbor\Lib\site-packages`）复跑当时 25 个单测通过（后续新增的 8 个版本门禁/`tool_profile` 用例未在该真实 Harbor 环境复跑）；运行命令：`PYTHONPATH="<repo>;<harbor-site-packages>" <harbor-python> -m unittest eval.harbor.test_forge_agent`，走真实 `BaseInstalledAgent`（`exec_as_agent` → `_exec` → `environment.exec`），测试 fake 环境同时实现 `exec` 与 `exec_as_agent` 以覆盖 stub 与真实 Harbor；
-- 在真实 Harbor 安装依赖的 Python 环境中至少跑通一次条件导入（不落入 stub 分支）与 `harbor run --dataset terminal-bench@2.0 --agent eval.harbor.forge_agent:ForgeAgent --n-tasks 1` 冒烟；ATIF 输出需通过真实 Harbor `TrajectoryValidator`（当前离线样本与合成工具调用会话已验证通过）；
+- 上游 CI 环境下运行：`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`（需 **38 tests** 全绿；覆盖 `tool_profile`/`verify`/消融开关透传、版本/提交/脏二进制门禁、`FORGE_SHELL_PERSIST`、结构化 ATIF 转换与 `run()` 导出等）；运行命令：`PYTHONPATH="<repo>;<harbor-site-packages>" <harbor-python> -m unittest eval.harbor.test_forge_agent`，测试 fake 环境同时实现 `exec` 与 `exec_as_agent`，覆盖 stub 与真实 Harbor；
+- 在真实 Harbor 安装依赖的 Python 环境中至少跑通一次条件导入（不落入 stub 分支）与 `harbor run --dataset terminal-bench@2.0 --agent eval.harbor.forge_agent:ForgeAgent --n-tasks 1` 冒烟；ATIF 输出需通过真实 Harbor `TrajectoryValidator`（当前离线样本与合成工具调用会话已验证通过）及 `scripts/eval_l2_release.py` 的 100% 真 ATIF 校验；
 - 生成的 `trajectory.json` 通过 `harbor view jobs` 或 ATIF schema 校验，确认 `final_metrics` 与 step `metrics` 字段位于允许命名空间内；
 - 附上 `eval/harbor/README.md` 中的 `--dry-run` 或单题冒烟命令输出。
 
@@ -66,7 +69,7 @@ python packaging/harbor-pr/test_stage_bundle.py             # 8 个离线单测
 
 ## 3. 提交与维护步骤
 
-1. **前置验证**（Forge 侧）：`go test ./internal/eval -count=1`、`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`、`python -m unittest scripts/test_classify_harbor_failures.py scripts/test_eval_tiers.py`、`PYTHONPATH=. python -m unittest scripts.test_compare_harbor_harnesses` 全绿；按 [../roadmap-v1.1-plan.md](../roadmap-v1.1-plan.md) 第 7.3 节完成真实 L1/L2、Multi-SWE、安全复跑与横向对比并产出 `v1.1.0` 合规成绩单与真实 ATIF 样例（**当前 pending：上游 PR 与 v1.1.0 发版均未执行**）；
+1. **前置验证**（Forge 侧）：`go test ./internal/eval -count=1`、`PYTHONPATH=. python -m unittest eval.harbor.test_forge_agent`、`python scripts/test_eval_tiers.py`、`python scripts/test_classify_harbor_failures.py`、`python scripts/test_compare_harbor_harnesses.py`、`python scripts/test_m1_2_eval_scripts.py`、`python scripts/test_m1_eval_scripts.py`、`python scripts/eval_l0_gate.py --full` 全绿；按 [../roadmap-v1.4-hardening-and-closure-plan.md](../roadmap-v1.4-hardening-and-closure-plan.md) 完成真实 L2-89（`scripts/eval_l2_release.py --tag v1.3.0`，产出合规 `terminal-bench-2.0-v1.3.0.{md,json}` 与真 ATIF 样例）、Multi-SWE L1-40（空 patch 率 <15%）、BFCL/ITBench 抽样、多 Harness 横向对比（`tb2-18` + Multi-SWE 14 题）与安全红线复跑（InjecAgent 100/100、AgentDojo ≥86/97），并完成静态二进制 ≤28 MB 瘦身（`scripts/measure_binary_size.py --require-static --enforce`）（**当前 pending：真实批次、体积瘦身、上游 PR 与 v1.3.0 发版均未执行**）；
 2. **对齐上游结构**：fork `harbor-framework/harbor`，阅读其 `CONTRIBUTING.md`、内置 Agent 目录与 Agent 注册表，按上游命名放入适配器并补一个最小上游单测（导入真实 `harbor` 依赖）；
 3. **运行上游检查**：在隔离环境安装 Harbor 依赖（`uv pip install -e .` 或等价），执行 `pytest` 相关目录与适配器单测；跑 1 题 `terminal-bench` 冒烟并检查 `jobs/<job>/<trial>/agent/trajectory.json`；
 4. **准备 PR 材料**：先运行 `python packaging/harbor-pr/stage_bundle.py` 生成 `dist-release/harbor-pr/`（`files/`、`manifest.json`、`MANIFEST.txt`、`PATCH_INSTRUCTIONS.md`、`PR_BODY.md`），按 `PATCH_INSTRUCTIONS.md` 把 `files/` 复制进 Harbor fork 并运行改写后的单测；再准备 PR 描述（可在 `PR_BODY.md` 基础上填写）：动机（零 CGO 单二进制的部署场景）、与内置 Agent 的差异、`--ak` 参数、ATIF 支持范围、验证命令与结果摘要、许可证与安全声明、已知限制（如 `base_url` capability 暂未开启、旧会话工具调用从 `forge.log` 合成）；**未实测的 live 项保留 pending 标注，不填写估算分数**；
@@ -83,3 +86,5 @@ python packaging/harbor-pr/test_stage_bundle.py             # 8 个离线单测
 - [Computer Use v1.1.0 基线与屏幕防注入验收报告](computer-use-v1.1.0.md)
 - [v1.1.0 离线验证汇总（并行任务产出，合并时待确认）](v1.1.0-offline-verification.md)
 - [v1.1.0 发版说明草稿（离线准备，未发版）](v1.1.0-release-notes-draft.md)
+- [Terminal-Bench 2.0 v1.3.0 L2-89 合规基线模板](terminal-bench-2.0-v1.3.0.md)（待真实运行回填，不含分数）
+- [v1.4 加固与收口路线图](../roadmap-v1.4-hardening-and-closure-plan.md)

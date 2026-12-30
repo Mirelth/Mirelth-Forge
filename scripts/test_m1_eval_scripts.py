@@ -2,6 +2,7 @@ import contextlib
 import copy
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import eval_prompt_ablation as ablation  # noqa: E402
+import measure_binary_size as binary_size  # noqa: E402
 
 
 def _write_json(path: Path, payload) -> None:
@@ -277,6 +279,146 @@ class PromptAblationTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = ablation.main(["--aggregate", str(root), "--require-safety"])
             self.assertEqual(code, 1)
+
+
+def _make_elf_bytes(*, program_types: list[int], machine: int = 62) -> bytes:
+    """Build a minimal 64-bit little-endian ELF with given program header types."""
+    ident = bytearray(16)
+    ident[:4] = b"\x7fELF"
+    ident[4] = 2  # ELFCLASS64
+    ident[5] = 1  # little endian
+    ident[6] = 1  # EV_CURRENT
+    header = bytes(ident) + struct.pack(
+        "<HHIQQQIHHHHHH",
+        2,  # e_type ET_EXEC
+        machine,
+        1,  # e_version
+        0,  # e_entry
+        64,  # e_phoff
+        0,  # e_shoff
+        0,  # e_flags
+        64,  # e_ehsize
+        56,  # e_phentsize
+        len(program_types),  # e_phnum
+        0,
+        0,
+        0,
+    )
+    phdrs = b""
+    for p_type in program_types:
+        # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align
+        phdrs += struct.pack("<IIQQQQQQ", p_type, 0, 0, 0, 0, 0, 0, 0)
+    return header + phdrs
+
+
+class BinarySizeTests(unittest.TestCase):
+    def test_measure_sparse_binaries_and_enforce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            small = Path(tmp) / "forge-small"
+            with small.open("wb") as fh:
+                fh.truncate(20_000_000)  # 20 MB
+            big = Path(tmp) / "forge-big"
+            with big.open("wb") as fh:
+                fh.truncate(29_500_000)  # 29.5 MB
+
+            report = binary_size.measure_binary(small)
+            self.assertTrue(report["exists"])
+            self.assertEqual(report["size_mb"], 20.0)
+            self.assertTrue(report["size_ok"])
+            self.assertTrue(report["compliant"])
+            self.assertIsNone(report["static"])  # non-ELF in synthetic fixture
+
+            report_big = binary_size.measure_binary(big)
+            self.assertEqual(report_big["size_mb"], 29.5)
+            self.assertFalse(report_big["size_ok"])
+            self.assertFalse(report_big["compliant"])
+
+            json_out = Path(tmp) / "size.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = binary_size.main(
+                    ["--binary", str(small), "--enforce", "--json-out", str(json_out)]
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["size_bytes"], 20_000_000)
+            self.assertLessEqual(data["size_bytes"], 28_000_000)
+            self.assertTrue(data["compliant"])
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = binary_size.main(["--binary", str(big), "--enforce"])
+            self.assertEqual(code, 1)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = binary_size.main(["--binary", str(Path(tmp) / "missing")])
+            self.assertEqual(code, 2)
+
+    def test_elf_static_and_dynamic_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            static_path = Path(tmp) / "static"
+            static_path.write_bytes(_make_elf_bytes(program_types=[1, 1]))
+            info = binary_size.inspect_elf(static_path)
+            self.assertTrue(info["elf"])
+            self.assertTrue(info["static"])
+            self.assertEqual(info["arch"], "amd64")
+            report = binary_size.measure_binary(static_path, require_static=True)
+            self.assertTrue(report["static_ok"])
+
+            dynamic_path = Path(tmp) / "dynamic"
+            dynamic_path.write_bytes(_make_elf_bytes(program_types=[1, 3, 2]))
+            info = binary_size.inspect_elf(dynamic_path)
+            self.assertTrue(info["elf"])
+            self.assertFalse(info["static"])
+            self.assertTrue(info["has_interp"])
+            self.assertTrue(info["has_dynamic"])
+            report = binary_size.measure_binary(dynamic_path, require_static=True)
+            self.assertFalse(report["static_ok"])
+            self.assertFalse(report["compliant"])
+
+            non_elf = Path(tmp) / "not-elf"
+            non_elf.write_bytes(b"just text")
+            info = binary_size.inspect_elf(non_elf)
+            self.assertFalse(info["elf"])
+            self.assertIsNone(info["static"])
+            report = binary_size.measure_binary(non_elf, require_static=True)
+            self.assertFalse(report["static_ok"])
+
+    def test_build_command_and_dry_run_cli(self):
+        cmd = binary_size.build_command(
+            arch="arm64", out_path="/tmp/forge-arm64", repo_root="/repo"
+        )
+        self.assertEqual(cmd[:4], ["go", "build", "-trimpath", "-ldflags"])
+        self.assertIn("-s -w", cmd)
+        self.assertEqual(cmd[cmd.index("-o") + 1], "/tmp/forge-arm64")
+        self.assertEqual(cmd[-1], "./cmd/forge")
+        env = binary_size.build_env("arm64")
+        self.assertEqual(env["CGO_ENABLED"], "0")
+        self.assertEqual(env["GOOS"], "linux")
+        self.assertEqual(env["GOARCH"], "arm64")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = binary_size.main(
+                [
+                    "--dry-run",
+                    "--build",
+                    "--arch",
+                    "arm64",
+                    "--binary",
+                    "/tmp/out-forge",
+                    "--require-static",
+                ]
+            )
+        self.assertEqual(code, 0)
+        text = buf.getvalue()
+        self.assertIn("CGO_ENABLED=0 GOOS=linux GOARCH=arm64", text)
+        self.assertIn("go build -trimpath -ldflags", text)
+        self.assertIn("/tmp/out-forge", text)
+        self.assertIn("max 28 MB", text)
+
+        md = binary_size.render_markdown(
+            binary_size.measure_binary("/tmp/nonexistent-binary")
+        )
+        self.assertIn("≤ **28 MB**", md)
+        self.assertIn("FAIL", md)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 - **M1-2 Multi-SWE L1-40 + BFCL/ITBench 抽样复测**：新增 `scripts/eval_multi_swe_l1.py`（固定 40 题命令、空 patch 率统计与 <15% 门槛、`--analyze-dir` 离线分析）与 `scripts/eval_toolcall_sampling.py`（BFCL/ITBench 确定性分层抽样 seed、工具调用错误率统计与基线显著下降判定）。
 - **M1-3 多 Harness 横向对比增强**：`scripts/compare_harbor_harnesses.py` 新增 `--emit-example` 离线合成示例（明确非真实成绩）、`--security-json/--require-security` 安全红线校验（InjecAgent 100/100、AgentDojo ≥86/97）、`cost_per_solved_task_usd`/缓存读写/命中率与共同题集交集/逐题胜负 Diff；`docs/eval-baselines/harbor-harness-comparison.md` 补充离线示例与安全红线模板。
 - **M1-4 规则盲测消融脚本**：新增 `scripts/eval_prompt_ablation.py`，生成全规则/仅核心/极简三组 prompt profile 与 Verifier `auto` vs `always`、`FORGE_OBS_MASK=1` vs `0` A/B 共 7 个变体；安全规则永久设保护区（授权范围、防改测试、密钥脱敏、沙箱边界、不可逆操作人工审批），默认盲评目录 `variant-a..g` + plan 映射，支持 `--run` 门禁、`--aggregate` 与安全红线强制校验。
+- **M5-5 静态二进制体积测量与上游 PR 文档更新**：新增 `scripts/measure_binary_size.py`（十进制 MB ≤28 MB 目标、ELF 静态链接校验、`--build`/`--enforce`/JSON/Markdown 输出）；当前 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w"` 实测 36.77 MB，**≤28 MB 目标未达成**（需上游 `Mirelth-Synth` 依赖瘦身）；`docs/eval-baselines/harbor-upstream-pr.md` 更新至 v1.3 适配器/评测能力与待提交状态。
 - **待发版前阻塞项（未完成，不得视为 v1.3.0 已发布）**：真实 L2-89 全量运行与真 ATIF 校验、Multi-SWE L1-40 空 patch 率实测、BFCL/ITBench 抽样实测、`tb2-18`+Multi-SWE 14 题多 Harness 横向对比、安全红线线上复跑、`forge_agent.py` 透传开关在真实 Harbor 的验证、版本号 bump/打 tag/push 与 GitHub Release。
 
 ## [Unreleased]
