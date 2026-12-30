@@ -42,12 +42,15 @@ type guardCallClass struct {
 var guardFileEditTools = map[string]bool{
 	"write_file":      true,
 	"edit_file":       true,
+	"multi_edit":      true,
 	"apply_patch":     true,
 	"create_file":     true,
 	"delete_file":     true,
 	"move_file":       true,
 	"patch_file":      true,
 	"replace_in_file": true,
+	"lsp_rename":      true,
+	"lsp_code_action": true,
 }
 
 var guardShellTools = map[string]bool{

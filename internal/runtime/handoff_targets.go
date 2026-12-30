@@ -11,7 +11,8 @@ import (
 
 func handoffCanMutateWorkspace(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "write_file", "edit_file", "apply_patch", "create_file", "delete_file", "move_file", "rename_file",
+	case "write_file", "edit_file", "multi_edit", "apply_patch", "create_file", "delete_file",
+		"move_file", "rename_file", "lsp_rename", "lsp_code_action",
 		"bash", "run_code":
 		return true
 	}

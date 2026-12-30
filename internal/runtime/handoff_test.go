@@ -909,7 +909,7 @@ func TestBuildTurnHandoffBundleAndRenderMarkdown(t *testing.T) {
 		t.Fatalf("unexpected bundle: %+v", bundle)
 	}
 	md := bundle.RenderMarkdown()
-	for _, want := range []string{"## 目标", "pkg/foo.go", "go test ./pkg/...", "补充回归测试"} {
+	for _, want := range []string{"## 原始目标", "pkg/foo.go", "go test ./pkg/...", "补充回归测试"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("rendered bundle missing %q:\n%s", want, md)
 		}
