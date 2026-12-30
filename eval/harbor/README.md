@@ -111,7 +111,7 @@ harbor run `
 
 ## 失败聚类与三级回归
 
-Harbor 跑完后可用离线聚类脚本把 trial 归类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 读取 `verifier/test-stdout.txt`，将上游 apt-get 404 / `Failed to fetch` / verifier `curl`·`uvx` 缺失等基建故障从 `verifier_failed` 中剥离；并可选接入 OpenAI 兼容模型做 LLM Judge：
+Harbor 跑完后可用离线聚类脚本把 trial 归类（`passed` / `max_turns_exceeded` / `stream_interrupted` / `runtime_timeout` / `verifier_timeout` / `infra_verifier_error` / `verifier_failed` / `environment_error` / `other`）。其中 `infra_verifier_error` 读取 `verifier/test-stdout.txt`，将上游 apt-get 404 / `Failed to fetch` / verifier `curl`·`uvx` 缺失等基建故障从 `verifier_failed` 中剥离；`verifier_failed` 再结合 `H0-18` 真 ATIF `agent/trajectory.json` 细分为 `missed_edge` / `wrong_tool` / `wrong_approach` / `empty_change` / `unknown`。多采样批次自动计算 `Pass@k` 与严格 `Pass^k`；`--llm-judge` 会把 `verifier/test-stdout.txt` 尾部与轨迹摘要注入裁判 prompt，并在 Markdown 渲染裁判结论（失败也显式列出）：
 
 ```bash
 python scripts/classify_harbor_failures.py --jobs-dir jobs --json-out eval-reports/failures.json --md-out eval-reports/failures.md
@@ -122,7 +122,7 @@ python scripts/classify_harbor_failures.py --jobs-dir jobs --latest --llm-judge 
 
 | 层级 | 脚本 | 触发时机 | 内容 | 目标 |
 | --- | --- | --- | --- | --- |
-| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（25+34）、`forge --eval --eval-suite realworld --eval-scripted`（校验 18 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；默认 fast 模式本机实测 30.1s（目标 < 1 分钟）；`--full` 跑完整 `go test ./internal/eval` 约 66.5s（发版前使用） |
+| L0 门禁 | `python scripts/eval_l0_gate.py` | 每次提交/PR | Harbor 适配器与脚本单测（含 failure classifier / tier / harness comparison / osworld / p3.2 / p3.3）、`forge --eval --eval-suite realworld --eval-scripted`（校验 21 题 / 11 通过 / 0 截断 / 0 工具错误）、`go test ./internal/eval`（默认只跑离线守卫与 scripted 基线） | 离线、$0；全量 `--full` 本机实测约 38s（目标 < 1 分钟） |
 | L1 错题集 | `python scripts/eval_l1_errorset.py` | 每次优化引擎/工具/Prompt | 从 v1.0.0 基线提取 27 道非 PASS 错题，按类别轮询采样或显式任务运行 Harbor，结束后自动聚类 | 15–30 分钟；`--list` 查看题目，`--select 12 --dry-run --model openai/x` 预览命令 |
 | L2 发版基线 | `python scripts/eval_l2_release.py --tag v1.1.0` | 版本发布前 | 全量 `terminal-bench@2.0`（89 题，`max_turns=128`、`1.0x` 超时、ATIF），运行后输出 `eval-reports/l2-<tag>.json/.md` | 4–5 小时；产出发版 Pass@1 |
 

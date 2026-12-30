@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -441,6 +442,172 @@ class ComparisonAggregationTests(unittest.TestCase):
             md_text = md_out.read_text(encoding="utf-8")
             self.assertIn("Forge (harbor-index)", md_text)
             self.assertIn("中位耗时", md_text)
+
+    def test_cache_read_write_fallback_and_cost_per_solved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "harness-compare"
+            job = root / "forge" / "2026-12-18__01-00-00"
+            # Passed trial: agent_result n_cache_tokens=0 must fall back to
+            # forge-usage.json read/write split; agent_result cost=0 falls back too.
+            _make_trial(
+                job / "task-a__aaa",
+                task="task-a",
+                reward=1.0,
+                seconds=10,
+                input_tokens=100,
+                output_tokens=10,
+                cost=0.0,
+                tool_calls=1,
+                result_override={"agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "n_cache_tokens": 0, "cost_usd": 0.0}},
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "cache_read_tokens": 40,
+                    "cache_creation_tokens": 10,
+                    "cost_usd": 2.0,
+                },
+            )
+            # Failed trial uses agent_result cache tokens only.
+            _make_trial(
+                job / "task-b__bbb",
+                task="task-b",
+                reward=0.0,
+                seconds=20,
+                input_tokens=100,
+                output_tokens=10,
+                cache_tokens=7,
+                cost=1.0,
+            )
+            result = compare.aggregate_root(root, harness_specs=[{"id": "forge", "label": "Forge"}])
+            forge = result["harnesses"][0]
+            self.assertEqual(forge["passed"], 1)
+            self.assertEqual(forge["cache_read_tokens"], 40 + 7)
+            self.assertEqual(forge["cache_write_tokens"], 10)
+            self.assertEqual(forge["cache_tokens"], 57)
+            # cache_hit_rate = cache_read / (input + cache_read) = 47 / 247.
+            self.assertEqual(forge["cache_hit_rate"], round(100.0 * 47 / 247, 1))
+            self.assertAlmostEqual(forge["cost_usd"], 3.0)
+            self.assertAlmostEqual(forge["mean_cost_per_task_usd"], 1.5)
+            self.assertAlmostEqual(forge["cost_per_solved_task_usd"], 3.0)
+            md = compare.render_markdown(result)
+            self.assertIn("缓存命中率", md)
+            self.assertIn("单成功题费用", md)
+            self.assertIn("19.0%", md)
+            self.assertIn("$3.0000", md)
+            self.assertIn("47/10", md)
+
+    def test_alignment_intersection_and_per_task_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "harness-compare"
+            suite_root = root / "harbor-index"
+            forge_job = suite_root / "forge" / "2026-12-18__01-00-00"
+            opencode_job = suite_root / "opencode" / "2026-12-18__01-00-00"
+            _make_trial(forge_job / "t1__a", task="t1", reward=1.0)
+            _make_trial(forge_job / "t2__a", task="t2", reward=0.0)
+            _make_trial(forge_job / "t3__a", task="t3", reward=1.0)
+            _make_trial(opencode_job / "t1__b", task="t1", reward=0.0)
+            _make_trial(opencode_job / "t2__b", task="t2", reward=0.0)
+            _make_trial(opencode_job / "t4__b", task="t4", reward=1.0)
+            result = compare.aggregate_root(
+                root,
+                harness_specs=[
+                    {"id": "forge", "label": "Forge"},
+                    {"id": "opencode", "label": "OpenCode"},
+                ],
+            )
+            alignment = result["alignment"]
+            self.assertFalse(alignment["aligned"])
+            suite_align = alignment["suites"]["harbor-index"]
+            self.assertEqual(suite_align["common_tasks"], ["t1", "t2"])
+            self.assertFalse(suite_align["aligned"])
+            self.assertEqual(suite_align["missing"]["harbor-index/forge"], ["t3"])
+            self.assertEqual(suite_align["missing"]["harbor-index/opencode"], ["t4"])
+
+            diff = result["task_diff"]
+            self.assertEqual(len(diff["entries"]), 2)
+            by_task = {e["task"]: e for e in diff["entries"]}
+            self.assertEqual(by_task["t1"]["winners"], ["harbor-index/forge"])
+            self.assertEqual(by_task["t1"]["losers"], ["harbor-index/opencode"])
+            self.assertEqual(by_task["t1"]["delta"]["harbor-index/opencode"], "loss")
+            self.assertEqual(by_task["t2"]["winners"], [])
+            self.assertEqual(by_task["t2"]["delta"]["harbor-index/opencode"], "tie")
+            summary = diff["summary"]["harbor-index"]
+            self.assertEqual(summary["baseline"], "harbor-index/forge")
+            self.assertEqual(
+                summary["vs_baseline"]["harbor-index/opencode"],
+                {"beats_baseline": 0, "loses_to_baseline": 1, "ties": 1},
+            )
+            md = compare.render_markdown(result)
+            self.assertIn("## 共同题集交集校验", md)
+            self.assertIn("## 逐题胜负 Diff", md)
+            self.assertIn("`harbor-index/forge` 缺 1 题", md)
+            self.assertIn("`t1`", md)
+            self.assertIn("`harbor-index/opencode` 胜 0/负 1/平 1", md)
+
+            # Same task set across harnesses -> aligned true.
+            with tempfile.TemporaryDirectory() as tmp2:
+                root2 = Path(tmp2) / "aligned"
+                for hid in ("forge", "opencode"):
+                    job = root2 / "harbor-index" / hid / "2026-12-18__01-00-00"
+                    _make_trial(job / "t1__x", task="t1", reward=1.0)
+                    _make_trial(job / "t2__x", task="t2", reward=0.0)
+                aligned = compare.aggregate_root(root2)
+                self.assertTrue(aligned["alignment"]["aligned"])
+                self.assertEqual(
+                    aligned["alignment"]["suites"]["harbor-index"]["common_tasks"],
+                    ["t1", "t2"],
+                )
+
+    def test_run_requires_forge_entry_gate_before_commands(self):
+        from harbor_eval_common import ForgeBinaryValidationError
+
+        called = []
+
+        with mock.patch.object(
+            compare.common,
+            "validate_forge_entry_gate",
+            side_effect=ForgeBinaryValidationError("revision mismatch"),
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = compare.main(
+                    ["--run", "--model", "openai/same-model", "--harness", "forge"]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("gate failed", err.getvalue())
+            self.assertEqual(called, [])
+
+        with mock.patch.object(
+            compare.common,
+            "validate_forge_entry_gate",
+            return_value={
+                "path": "/tmp/forge",
+                "revision_short": "abc1234",
+                "version": "1.4.0",
+                "modified": False,
+            },
+        ) as gate, mock.patch.object(
+            compare.common, "run_command", side_effect=lambda *a, **k: (called.append(a), 0)[1]
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = compare.main(
+                    [
+                        "--run",
+                        "--model",
+                        "openai/same-model",
+                        "--harness",
+                        "forge",
+                        "--forge-bin",
+                        "/tmp/forge",
+                        "--expect-version",
+                        "1.4.0",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            gate.assert_called_once_with(
+                "/tmp/forge", expected_version="1.4.0", expected_commit=None, allow_dirty=False
+            )
+            self.assertEqual(len(called), 1)
 
     def test_aggregate_empty_and_trial_only_root(self):
         with tempfile.TemporaryDirectory() as tmp:

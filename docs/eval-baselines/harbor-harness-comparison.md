@@ -100,7 +100,7 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
 - `result.json` 不可读、不是合法 JSON、不是对象或为空对象 `{}`；
 - `result.json` 的 `status` 为 `running` / `pending` / `in_progress` / `queued`。
 
-Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲染 `aggregate_root` 的字段），确保逐 trial JSON 与对比表口径一致；JSON 保留每个 Harness 与逐 trial 明细便于复核。`scripts/test_compare_harbor_harnesses.py` 覆盖：默认配置与校验拒绝路径、两条赛道及 `all` 的命令计划、Pass@1/Input/Cache Token/费用/中位耗时/异常/工具调用统计、job 级汇总忽略、四类不完整目录排除与计数、空目录“无结果”、suite 嵌套布局与 CLI 落盘；`scripts/test_eval_tiers.py` 保留 P2-2 兼容断言。
+Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲染 `aggregate_root` 的字段），确保逐 trial JSON 与对比表口径一致；JSON 保留每个 Harness 与逐 trial 明细便于复核。聚合新增指标：`cost_per_solved_task_usd`（总费用 / 通过题数）、`cache_read_tokens` / `cache_write_tokens` 分列与 `cache_hit_rate = read / (input + read)`（`agent_result.n_cache_tokens` 为 0 时回退 `forge-usage.json`）、`alignment` 共同题集交集校验与 `task_diff` 逐题胜负 Diff（Markdown 渲染「共同题集交集校验」「逐题胜负 Diff」两节）；`--run` 在启动任何 Harness 前强制调用 `common.validate_forge_entry_gate(...)`（可用 `--forge-bin/--expect-version/--expect-commit/--allow-dirty-binary` 配置）。`scripts/test_compare_harbor_harnesses.py` 覆盖：默认配置与校验拒绝路径、各赛道命令计划、Pass@1/Input/Cache/费用/中位耗时/异常/工具调用统计、缓存读写回退与单成功题费用、共同题集交集与逐题 Diff、`--run` 前门禁拒绝/放行、job 级汇总忽略、四类不完整目录排除与计数、空目录“无结果”、suite 嵌套布局与 CLI 落盘；`scripts/test_eval_tiers.py` 保留 P2-2 兼容断言。
 
 ## 5. 结果表模板（待真实运行回填）
 
