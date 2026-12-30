@@ -388,7 +388,7 @@ func newCronCreateTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "cron_create",
 		desc:     "Schedule a cron prompt using a 5-field local expression (min hour day month weekday; recurring=false for one-shot). Capped at 50 tasks/session, 8KB prompt, 7-day default expiry; manage via cron_list and cron_delete.",
-		readOnly: true,
+		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
 			"properties":{
@@ -457,7 +457,7 @@ func newCronDeleteTool(guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "cron_delete",
 		desc:     "Delete a scheduled cron task by ID.",
-		readOnly: true,
+		readOnly: false,
 		params:   json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"定时任务 ID（如 cron-1）"}},"required":["id"]}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			if guard == nil {

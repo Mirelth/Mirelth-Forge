@@ -394,7 +394,11 @@ func RegisterAll(
 		if !managedRegistrationAllowed(cfg, wt.Name(), true) {
 			continue
 		}
-		wrapped := &guardedTool{inner: wt, readOnly: true, guard: guard}
+		readOnly := false
+		if ro, ok := wt.(interface{ IsReadOnly() bool }); ok {
+			readOnly = ro.IsReadOnly()
+		}
+		wrapped := &guardedTool{inner: wt, readOnly: readOnly, guard: guard}
 		_ = reg.Register(wrapped)
 	}
 	return reg, nil

@@ -366,3 +366,50 @@ func TestH01WriteToolsApprovalCoverage(t *testing.T) {
 		t.Errorf("outside-workspace multi_edit: got %v, want ask", dec)
 	}
 }
+
+func TestH06WASMToolCapabilityReadOnly(t *testing.T) {
+	ctx := context.Background()
+	priv, pub, err := synth.WASMGenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wasmBytes := BuildSampleAuditWASM()
+	sig, _, err := synth.WASMSignWASM(wasmBytes, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	meta := map[string]any{
+		"name": "ro_audit", "description": "ro", "version": "1.0.0",
+		"execute_func": "tool_execute", "parameters": json.RawMessage(`{"type":"object"}`),
+		"signature": sig, "public_key": pub, "read_only": true,
+	}
+	metaBytes, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(dir, "ro_audit.wasm"), wasmBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ro_audit.meta.json"), metaBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := NewWASMHost(pub)
+	defer host.Close()
+	loaded, errs := host.LoadFromDir(ctx, dir)
+	if len(loaded) != 1 || len(errs) != 0 {
+		t.Fatalf("LoadFromDir: loaded=%v errs=%v", loaded, errs)
+	}
+	ro, ok := host.Tools[0].(interface{ IsReadOnly() bool })
+	if !ok || !ro.IsReadOnly() {
+		t.Fatalf("declared read_only WASM tool must report IsReadOnly()=true")
+	}
+	// Default (no capability declaration) must be treated as mutating.
+	tool, err := host.LoadSignedTool(ctx, synth.WASMToolMetadata{
+		Name: "rw_audit", Version: "1.0.0", ExecuteFunc: "tool_execute",
+		Parameters: json.RawMessage(`{"type":"object"}`), Signature: sig, PublicKey: pub,
+	}, wasmBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rw, ok := tool.(interface{ IsReadOnly() bool }); !ok || rw.IsReadOnly() {
+		t.Fatalf("undeclared WASM tool must default to mutating (readOnly=false)")
+	}
+}
