@@ -63,6 +63,7 @@ func send(v any) {
 	fmt.Printf("Content-Length: %d\r\n\r\n%s", len(b), string(b))
 }
 func main() {
+	lastActionURI := ""
 	logPath := os.Getenv("FORGE_LSP_LOG")
 	_ = os.WriteFile(logPath, append(readOrEmpty(logPath), []byte("spawn\n")...), 0644)
 	br := bufio.NewReader(os.Stdin)
@@ -111,6 +112,53 @@ func main() {
 		case "textDocument/documentSymbol":
 			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{
 				{"name": "main", "kind": 12, "range": map[string]any{"start": map[string]any{"line": 1, "character": 0}, "end": map[string]any{"line": 1, "character": 15}}, "selectionRange": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}}},
+			}})
+		case "textDocument/implementation":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{
+				{"uri": m.Params.TextDocument.URI, "range": map[string]any{"start": map[string]any{"line": 3, "character": 4}, "end": map[string]any{"line": 3, "character": 10}}},
+			}})
+		case "textDocument/typeDefinition":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{
+				"uri": m.Params.TextDocument.URI,
+				"range": map[string]any{"start": map[string]any{"line": 4, "character": 2}, "end": map[string]any{"line": 4, "character": 8}},
+			}})
+		case "textDocument/prepareRename":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{
+				"range": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}},
+				"placeholder": "main",
+			}})
+		case "textDocument/prepareCallHierarchy":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{{
+				"name": "main", "kind": 12, "uri": m.Params.TextDocument.URI,
+				"range": map[string]any{"start": map[string]any{"line": 1, "character": 0}, "end": map[string]any{"line": 1, "character": 15}},
+				"selectionRange": map[string]any{"start": map[string]any{"line": 1, "character": 5}, "end": map[string]any{"line": 1, "character": 9}},
+			}}})
+		case "callHierarchy/incomingCalls":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{{
+				"from": map[string]any{"name": "caller", "kind": 12, "uri": m.Params.TextDocument.URI,
+					"range": map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 5}},
+					"selectionRange": map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 5}}},
+				"fromRanges": []any{map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 5}}},
+			}}})
+		case "callHierarchy/outgoingCalls":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{{
+				"to": map[string]any{"name": "callee", "kind": 12, "uri": m.Params.TextDocument.URI,
+					"range": map[string]any{"start": map[string]any{"line": 2, "character": 0}, "end": map[string]any{"line": 2, "character": 6}},
+					"selectionRange": map[string]any{"start": map[string]any{"line": 2, "character": 0}, "end": map[string]any{"line": 2, "character": 6}}},
+				"fromRanges": []any{map[string]any{"start": map[string]any{"line": 1, "character": 0}, "end": map[string]any{"line": 1, "character": 4}}},
+			}}})
+		case "textDocument/codeAction":
+			lastActionURI = m.Params.TextDocument.URI
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":[]map[string]any{
+				{"title": "Resolve me", "kind": "quickfix", "data": map[string]any{"fix": true}},
+			}})
+		case "codeAction/resolve":
+			send(map[string]any{"jsonrpc":"2.0","id":*m.ID,"result":map[string]any{
+				"title": "Resolve me", "kind": "quickfix",
+				"edit": map[string]any{"changes": map[string]any{lastActionURI: []map[string]any{{
+					"range": map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+					"newText": "// resolved\n",
+				}}}},
 			}})
 		case "textDocument/didOpen":
 			_ = os.WriteFile(logPath, append(readOrEmpty(logPath), []byte("didOpen\n")...), 0644)
@@ -197,6 +245,48 @@ func readOrEmpty(p string) []byte { b, _ := os.ReadFile(p); return b }
 	autoOut := AutoDiagnoseIfAvailable(context.Background(), cwd, "main.go")
 	if !strings.Contains(autoOut, "v2-warn") {
 		t.Fatalf("AutoDiagnoseIfAvailable expected v2-warn, got %q", autoOut)
+	}
+
+	implOut, err := Implementation(context.Background(), cwd, "main.go", 2, 6)
+	if err != nil || !strings.Contains(implOut, "main.go:4:5") {
+		t.Fatalf("Implementation failed: err=%v out=%s", err, implOut)
+	}
+	tdOut, err := TypeDefinition(context.Background(), cwd, "main.go", 2, 6)
+	if err != nil || !strings.Contains(tdOut, "main.go:5:3") {
+		t.Fatalf("TypeDefinition failed: err=%v out=%s", err, tdOut)
+	}
+	prOut, err := PrepareRename(context.Background(), cwd, "main.go", 2, 6)
+	if err != nil || !strings.Contains(prOut, `placeholder="main"`) {
+		t.Fatalf("PrepareRename failed: err=%v out=%s", err, prOut)
+	}
+	inOut, err := CallHierarchy(context.Background(), cwd, "main.go", 2, 6, "incoming")
+	if err != nil || !strings.Contains(inOut, "caller") {
+		t.Fatalf("CallHierarchy incoming failed: err=%v out=%s", err, inOut)
+	}
+	outOut, err := CallHierarchy(context.Background(), cwd, "main.go", 2, 6, "outgoing")
+	if err != nil || !strings.Contains(outOut, "callee") {
+		t.Fatalf("CallHierarchy outgoing failed: err=%v out=%s", err, outOut)
+	}
+	listOut, err := CodeActions(context.Background(), cwd, "main.go", 1, 1, 1, 1, 0)
+	if err != nil || !strings.Contains(listOut, "Resolve me") || !strings.Contains(listOut, "codeAction/resolve") {
+		t.Fatalf("CodeActions list failed: err=%v out=%s", err, listOut)
+	}
+	applyOut, err := CodeActions(context.Background(), cwd, "main.go", 1, 1, 1, 1, 1)
+	if err != nil || !strings.Contains(applyOut, "已应用 code action") {
+		t.Fatalf("CodeActions resolve+apply failed: err=%v out=%s", err, applyOut)
+	}
+	if body, _ := os.ReadFile(targetGo); !strings.Contains(string(body), "// resolved") {
+		t.Fatalf("resolved code action edit not applied: %q", string(body))
+	}
+
+	// Custom registry: a .foo file routed to the same fake server.
+	RegisterServerSpec([]string{".foo"}, servers["go"])
+	defer ResetCustomServers()
+	customFile := filepath.Join(cwd, "custom.foo")
+	_ = os.WriteFile(customFile, []byte("package main\nfunc main() {}\n"), 0o644)
+	customOut, err := GotoDefinition(context.Background(), cwd, "custom.foo", 2, 6)
+	if err != nil || !strings.Contains(customOut, "custom.foo:2:6") {
+		t.Fatalf("custom LSP server registry failed: err=%v out=%s", err, customOut)
 	}
 }
 

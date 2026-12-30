@@ -39,6 +39,8 @@ type lspCodeAction struct {
 	Kind        string            `json:"kind,omitempty"`
 	Edit        *lspWorkspaceEdit `json:"edit,omitempty"`
 	IsPreferred bool              `json:"isPreferred,omitempty"`
+	Data        json.RawMessage   `json:"data,omitempty"`
+	Command     json.RawMessage   `json:"command,omitempty"`
 }
 
 func uriToLocalPath(rawURI string) (string, error) {
@@ -376,9 +378,17 @@ func CodeActions(ctx context.Context, cwd, target string, startLine, startCol, e
 	if err != nil {
 		return "", err
 	}
-	var actions []lspCodeAction
-	if err := json.Unmarshal(raw, &actions); err != nil {
+	var rawActions []json.RawMessage
+	if err := json.Unmarshal(raw, &rawActions); err != nil {
 		return "", fmt.Errorf("解析 codeAction 响应失败：%w", err)
+	}
+	actions := make([]lspCodeAction, 0, len(rawActions))
+	for _, ra := range rawActions {
+		var a lspCodeAction
+		if err := json.Unmarshal(ra, &a); err != nil {
+			return "", fmt.Errorf("解析 codeAction 响应失败：%w", err)
+		}
+		actions = append(actions, a)
 	}
 	if len(actions) == 0 {
 		return "当前位置没有可用的 LSP code actions", nil
@@ -394,6 +404,8 @@ func CodeActions(ctx context.Context, cwd, target string, startLine, startCol, e
 			editable := "（需客户端命令，暂不可直接应用）"
 			if a.Edit != nil && len(collectWorkspaceChanges(*a.Edit)) > 0 {
 				editable = "（可应用 edit）"
+			} else if len(a.Data) > 0 {
+				editable = "（可通过 codeAction/resolve 解析）"
 			}
 			fmt.Fprintf(&sb, "%d. %s%s %s\n", i+1, a.Title, meta, editable)
 		}
@@ -403,6 +415,22 @@ func CodeActions(ctx context.Context, cwd, target string, startLine, startCol, e
 		return "", fmt.Errorf("apply_index=%d 超出范围（共 %d 项）", applyIndex, len(actions))
 	}
 	selected := actions[applyIndex-1]
+	if selected.Edit == nil {
+		// LSP codeAction/resolve: servers commonly return lightweight actions
+		// with data and only materialize the WorkspaceEdit on resolve.
+		var resolveParams any
+		if len(rawActions[applyIndex-1]) > 0 {
+			_ = json.Unmarshal(rawActions[applyIndex-1], &resolveParams)
+		}
+		resolvedRaw, rerr := client.request(qCtx, "codeAction/resolve", resolveParams)
+		if rerr != nil {
+			return "", fmt.Errorf("codeAction/resolve 失败：%w", rerr)
+		}
+		var resolved lspCodeAction
+		if json.Unmarshal(resolvedRaw, &resolved) == nil && resolved.Edit != nil {
+			selected = resolved
+		}
+	}
 	if selected.Edit == nil {
 		return "", fmt.Errorf("所选 code action %q 不包含可直接应用的 WorkspaceEdit", selected.Title)
 	}
