@@ -212,10 +212,37 @@ func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error
 		totalEdits += len(edits)
 	}
 
-	changed := make([]string, 0, len(prepared))
+	// Snapshot originals so a mid-apply write failure rolls back every file
+	// already written (multi-file edits are all-or-nothing).
+	originals := make(map[string][]byte, len(prepared))
+	modes := make(map[string]os.FileMode, len(prepared))
 	for _, pf := range prepared {
+		if raw, rerr := os.ReadFile(pf.abs); rerr == nil {
+			originals[pf.abs] = raw
+			if st, serr := os.Stat(pf.abs); serr == nil {
+				modes[pf.abs] = st.Mode().Perm()
+			}
+		}
+	}
+	rollback := func(upTo int) {
+		for i := 0; i <= upTo && i < len(prepared); i++ {
+			pf := prepared[i]
+			if orig, ok := originals[pf.abs]; ok {
+				perm := modes[pf.abs]
+				if perm == 0 {
+					perm = 0o644
+				}
+				_ = os.WriteFile(pf.abs, orig, perm)
+			} else {
+				_ = os.Remove(pf.abs)
+			}
+		}
+	}
+	changed := make([]string, 0, len(prepared))
+	for i, pf := range prepared {
 		if err := os.WriteFile(pf.abs, pf.out, 0o644); err != nil {
-			return changed, totalEdits, err
+			rollback(i - 1)
+			return nil, totalEdits, fmt.Errorf("写入 %s 失败，已回滚本次 WorkspaceEdit：%w", pf.disp, err)
 		}
 		changed = append(changed, pf.disp)
 	}

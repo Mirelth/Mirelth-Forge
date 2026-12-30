@@ -115,8 +115,8 @@ func ScopedSubagentTools(cfg *config.Config, guard *Guard, targetCwd string, rea
 			newEditFileTool(targetCwd, subGuard),
 			newMultiEditTool(targetCwd, subGuard),
 			newApplyPatchTool(targetCwd, subGuard),
-			newLSPRenameTool(targetCwd),
-			newLSPCodeActionTool(targetCwd),
+			newLSPRenameTool(targetCwd, guard),
+			newLSPCodeActionTool(targetCwd, guard),
 			newBashTool(&subCfg, subGuard),
 		)
 	}
@@ -301,8 +301,8 @@ func RegisterAll(
 		newLSPHoverTool(cfg.Cwd),
 		newLSPSymbolsTool(cfg.Cwd),
 		newLSPWorkspaceSymbolTool(cfg.Cwd),
-		newLSPRenameTool(cfg.Cwd),
-		newLSPCodeActionTool(cfg.Cwd),
+		newLSPRenameTool(cfg.Cwd, guard),
+		newLSPCodeActionTool(cfg.Cwd, guard),
 		newBashTool(cfg, guard),
 	}
 	if cfg != nil {
