@@ -279,6 +279,7 @@ func TestEditFilePreservesLegacyEncodings(t *testing.T) {
 	if err := os.WriteFile(u16path, u16raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	guard.Files.Record(u16path, u16raw)
 	if res := runSimpleTool(t, edit, map[string]any{"path": "u16.txt", "old_str": "第二行", "new_str": "换过了"}); res.IsError {
 		t.Fatalf("utf-16 edit failed: %s", res.Content)
 	}
@@ -298,6 +299,7 @@ func TestEditFilePreservesLegacyEncodings(t *testing.T) {
 	if err := os.WriteFile(gbkPath, gbkRaw, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	guard.Files.Record(gbkPath, gbkRaw)
 	if res := runSimpleTool(t, edit, map[string]any{"path": "gbk.txt", "old_str": "100", "new_str": "200"}); res.IsError {
 		t.Fatalf("gbk edit failed: %s", res.Content)
 	}

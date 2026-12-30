@@ -107,6 +107,20 @@ func (ft *FileReadTracker) Known(abs string) bool {
 	return tracked || read
 }
 
+// Forget removes all tracking for abs after it is deleted, so later writes to
+// the same path are not misclassified as stale edits of a vanished file.
+func (ft *FileReadTracker) Forget(abs string) {
+	if ft == nil || abs == "" {
+		return
+	}
+	key := filepath.Clean(abs)
+	ft.mu.Lock()
+	delete(ft.hashes, key)
+	delete(ft.reads, key)
+	ft.clearRangesLocked(key)
+	ft.mu.Unlock()
+}
+
 // NotePatternRead counts repeated pattern-location reads for one file; each
 // distinct pattern gets its own bucket so different searches do not collide.
 func (ft *FileReadTracker) NotePatternRead(abs, pattern string) int {
