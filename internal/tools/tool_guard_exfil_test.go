@@ -206,6 +206,7 @@ func TestP18ExfilSensitiveToolCoverage(t *testing.T) {
 		"computer_click", "computer_type", "computer_key", "computer_drag", "computer_focus",
 		"computer_act", "computer_program",
 		"browser_click", "browser_type", "browser_program",
+		"lsp_rename", "lsp_code_action", "run_code", "mcp_add_server", "web_search",
 	}
 	for _, name := range shouldEscalate {
 		if !isExfilSensitiveTool(name, map[string]any{}, false) {

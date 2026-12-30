@@ -216,7 +216,8 @@ func governanceExemptTool(name string) bool {
 }
 
 func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
-	if name == "web_fetch" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" {
+	if name == "web_fetch" || name == "web_search" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" ||
+		name == "lsp_rename" || name == "lsp_code_action" || name == "run_code" || name == "mcp_add_server" {
 		return true
 	}
 	if name == "bash" && !effReadOnly {
