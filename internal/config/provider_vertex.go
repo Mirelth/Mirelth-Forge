@@ -59,7 +59,7 @@ func (p *vertexProvider) endpoint() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return base + ":generateContent?key=" + url.QueryEscape(p.cfg.APIKey), nil
+	return base + ":generateContent", nil
 }
 
 // cfgFromSynthVertex adapts synth.Config for the shared URL builder.
@@ -68,12 +68,21 @@ func cfgFromSynthVertex(c synth.Config) Config {
 }
 
 // vertexStreamEndpoint is the SSE endpoint used by the single-request tool path.
+// The API key travels in the x-goog-api-key header, never in the URL, so it
+// cannot leak through *url.Error messages or HTTP proxy logs.
 func vertexStreamEndpoint(cfg Config) (string, error) {
 	base, err := vertexModelBase(cfg)
 	if err != nil {
 		return "", err
 	}
-	return base + ":streamGenerateContent?alt=sse&key=" + url.QueryEscape(cfg.APIKey), nil
+	return base + ":streamGenerateContent?alt=sse", nil
+}
+
+// setVertexAuth attaches the API key using Vertex's header-based auth.
+func setVertexAuth(req *http.Request, key string) {
+	if strings.TrimSpace(key) != "" {
+		req.Header.Set("x-goog-api-key", key)
+	}
 }
 
 type vertexPart struct {
@@ -194,6 +203,21 @@ func vertexToolDeclarations(tools []synth.ToolDefinition) []map[string]any {
 	return out
 }
 
+// vertexBlockedFinishReason reports finishReason values where Gemini refused
+// to generate content for safety/policy reasons. Retrying these requests
+// cannot succeed and would triple latency while hiding the real cause.
+func vertexBlockedFinishReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY":
+		return true
+	}
+	return false
+}
+
+func vertexBlockedError(reason string) string {
+	return "vertex: response blocked by safety filter (" + strings.ToUpper(strings.TrimSpace(reason)) + ")"
+}
+
 func (p *vertexProvider) call(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int) (*synth.CompletionResponse, []synth.FunctionCall, error) {
 	endpoint, err := p.endpoint()
 	if err != nil {
@@ -228,6 +252,7 @@ func (p *vertexProvider) call(ctx context.Context, msgs []synth.ChatMessage, too
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	setVertexAuth(req, p.cfg.APIKey)
 	resp, err := p.http.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vertex 请求失败：%w", err)
@@ -247,6 +272,9 @@ func (p *vertexProvider) call(ctx context.Context, msgs []synth.ChatMessage, too
 	out := &synth.CompletionResponse{Model: p.cfg.Model}
 	var calls []synth.FunctionCall
 	if len(parsed.Candidates) > 0 {
+		if vertexBlockedFinishReason(parsed.Candidates[0].FinishReason) {
+			return nil, nil, fmt.Errorf("%s", vertexBlockedError(parsed.Candidates[0].FinishReason))
+		}
 		for i, part := range parsed.Candidates[0].Content.Parts {
 			if part.Text != "" {
 				out.Content += part.Text

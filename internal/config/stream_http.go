@@ -330,52 +330,124 @@ type idleBody struct {
 	err       error
 	closed    bool
 	closeOnce sync.Once
+
+	startOnce sync.Once
+	reqCh     chan struct{}
+	resCh     chan idleReadResult
+	ackCh     chan struct{}
+	stopCh    chan struct{}
+	pending   []byte
 }
 
 func newIdleBody(body io.ReadCloser, d time.Duration) io.ReadCloser {
 	if d <= 0 {
 		return body
 	}
-	ib := &idleBody{body: body, d: d}
+	ib := &idleBody{
+		body:   body,
+		d:      d,
+		reqCh:  make(chan struct{}),
+		resCh:  make(chan idleReadResult),
+		ackCh:  make(chan struct{}),
+		stopCh: make(chan struct{}),
+	}
 	if cb, ok := body.(*cancelBody); ok {
 		ib.cancel = cb.cancel
 	}
 	return ib
 }
 
+// idleReadBufferSize is the fixed scratch buffer used by the single reader
+// goroutine that backs every idleBody. It matches io.Copy's default buffer and
+// sits below the scanners' 64 KiB initial buffers, so a Read practically never
+// has to hand back leftover bytes.
+const idleReadBufferSize = 32 * 1024
+
 type idleReadResult struct {
-	n   int
-	err error
+	data []byte
+	n    int
+	err  error
+}
+
+// startReader launches the one reader goroutine owned by this body. It reads
+// into a single fixed buffer and hands the result to Read, waiting for an ack
+// before reusing the buffer. Replacing the old per-Read goroutine + per-Read
+// len(p) buffer allocation removes both the goroutine churn and the large
+// transient allocations on every scanner refill.
+func (b *idleBody) startReader() {
+	b.startOnce.Do(func() {
+		go func() {
+			buf := make([]byte, idleReadBufferSize)
+			for {
+				select {
+				case <-b.reqCh:
+				case <-b.stopCh:
+					return
+				}
+				n, err := b.body.Read(buf)
+				select {
+				case b.resCh <- idleReadResult{data: buf, n: n, err: err}:
+				case <-b.stopCh:
+					return
+				}
+				select {
+				case <-b.ackCh:
+				case <-b.stopCh:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	terminal := b.err
+	pending := b.pending
 	b.mu.Unlock()
 	if terminal != nil {
 		return 0, terminal
+	}
+	if len(pending) > 0 {
+		n := copy(p, pending)
+		b.mu.Lock()
+		b.pending = b.pending[n:]
+		b.mu.Unlock()
+		return n, nil
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
 
-	// The helper reads into a private buffer so an abandoned read can never
-	// write into p after Read has returned the timeout error.
-	buf := make([]byte, len(p))
-	done := make(chan idleReadResult, 1)
-	go func() {
-		n, err := b.body.Read(buf)
-		done <- idleReadResult{n: n, err: err}
-	}()
+	b.startReader()
+	select {
+	case b.reqCh <- struct{}{}:
+	case <-b.stopCh:
+		return 0, errStreamClosed
+	}
 
 	timer := time.NewTimer(b.d)
 	defer timer.Stop()
 	select {
-	case r := <-done:
-		if r.n > 0 {
-			copy(p, buf[:r.n])
+	case r := <-b.resCh:
+		n := copy(p, r.data[:r.n])
+		if n < r.n {
+			leftover := make([]byte, r.n-n)
+			copy(leftover, r.data[n:r.n])
+			b.mu.Lock()
+			b.pending = leftover
+			b.mu.Unlock()
 		}
-		return r.n, r.err
+		// Release the shared buffer before returning; the reader waits for
+		// this ack before it can touch the buffer again.
+		select {
+		case b.ackCh <- struct{}{}:
+		case <-b.stopCh:
+		}
+		return n, r.err
 	case <-timer.C:
 		b.expire()
 		return 0, errStreamIdle
@@ -426,6 +498,12 @@ func (b *idleBody) Close() error {
 
 	if cancel != nil {
 		cancel()
+	}
+	// Wake a reader goroutine waiting on the request/result handshake.
+	select {
+	case <-b.stopCh:
+	default:
+		close(b.stopCh)
 	}
 	return b.closeBody()
 }

@@ -497,7 +497,7 @@ func TestVertexStreamParsesFunctionCalls(t *testing.T) {
 	t.Setenv("FORGE_STREAM_RETRIES", "1")
 	var gotKey, gotQuery, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotKey = r.URL.Query().Get("key")
+		gotKey = r.Header.Get("x-goog-api-key")
 		gotQuery = r.URL.RawQuery
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -531,8 +531,8 @@ func TestVertexStreamParsesFunctionCalls(t *testing.T) {
 	if usage == nil || usage.TotalTokens != 7 {
 		t.Fatalf("usage = %+v", usage)
 	}
-	if gotKey != "gk" || !strings.Contains(gotQuery, "alt=sse") {
-		t.Fatalf("key=%q query=%q", gotKey, gotQuery)
+	if gotKey != "gk" || strings.Contains(gotQuery, "key=") || !strings.Contains(gotQuery, "alt=sse") {
+		t.Fatalf("header key=%q query=%q", gotKey, gotQuery)
 	}
 	if !strings.HasSuffix(gotPath, ":streamGenerateContent") {
 		t.Fatalf("path = %q", gotPath)
@@ -1473,4 +1473,74 @@ func TestLiveStreamRetriesBeforeFirstVisibleTokenAndStopsAfter(t *testing.T) {
 			t.Fatalf("attempts = %d, want 1 (must not retry after emitting visible token)", attempts.Load())
 		}
 	})
+}
+
+func TestIdleBodySmallReadPreservesLeftoverAndEOF(t *testing.T) {
+	pr, pw := io.Pipe()
+	ib := newIdleBody(pr, 2*time.Second)
+	defer ib.Close()
+	go func() {
+		_, _ = pw.Write([]byte("abcdef"))
+		_ = pw.Close()
+	}()
+	var got strings.Builder
+	buf := make([]byte, 2)
+	for {
+		n, err := ib.Read(buf)
+		got.Write(buf[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	}
+	if got.String() != "abcdef" {
+		t.Fatalf("content = %q, want abcdef", got.String())
+	}
+}
+
+func TestVertexSafetyFinishReasonSurfacesWithoutRetry(t *testing.T) {
+	t.Setenv("FORGE_STREAM_TOOLS", "")
+	t.Setenv("FORGE_STREAM_RETRIES", "3")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"SAFETY"}]}` + "\n\n"))
+	}))
+	defer srv.Close()
+	p := newToolStreamProvider(&stubProvider{}, Config{
+		Provider: "vertex", BaseURL: srv.URL + "/models/gemini-test", APIKey: "gk", Model: "gemini-test",
+	}).(*toolStreamProvider)
+	ch, err := p.StreamTurn(context.Background(), &TurnStreamRequest{Messages: testMessages(), Tools: testTools()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errMsg string
+	for ev := range ch {
+		if ev.Error != "" {
+			errMsg = ev.Error
+		}
+	}
+	if !strings.Contains(strings.ToLower(errMsg), "safety") {
+		t.Fatalf("error = %q, want safety refusal", errMsg)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1 (no retries on safety refusal)", requests.Load())
+	}
+}
+
+func TestVertexProviderSafetyFinishReasonReturnsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"RECITATION"}]}`))
+	}))
+	defer srv.Close()
+	p, err := newVertexProvider(synth.Config{APIKey: "gk", BaseURL: srv.URL + "/models/gemini-test", Model: "gemini-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Complete(context.Background(), &synth.CompletionRequest{Messages: testMessages()}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "recitation") {
+		t.Fatalf("Complete error = %v, want recitation refusal", err)
+	}
 }

@@ -59,6 +59,7 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
+		setVertexAuth(httpReq, vcfg.APIKey)
 		return httpReq, nil
 	}, budget)
 	if err != nil {
@@ -105,6 +106,12 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 			}
 			ev := toolStreamEvent{}
 			if len(parsed.Candidates) > 0 {
+				if vertexBlockedFinishReason(parsed.Candidates[0].FinishReason) {
+					// Safety/policy refusal is permanent: surface the reason
+					// instead of retrying it as an empty stream.
+					_ = send(toolStreamEvent{Error: vertexBlockedError(parsed.Candidates[0].FinishReason), Permanent: true})
+					return
+				}
 				if parsed.Candidates[0].FinishReason != "" {
 					sawFinish = true
 				}
@@ -165,6 +172,11 @@ func vertexJSONEvents(resp *http.Response) (<-chan toolStreamEvent, error) {
 	events := make(chan toolStreamEvent, 4)
 	ev := toolStreamEvent{Done: true}
 	if len(parsed.Candidates) > 0 {
+		if vertexBlockedFinishReason(parsed.Candidates[0].FinishReason) {
+			events <- toolStreamEvent{Error: vertexBlockedError(parsed.Candidates[0].FinishReason), Permanent: true}
+			close(events)
+			return events, nil
+		}
 		for i, part := range parsed.Candidates[0].Content.Parts {
 			if part.Text != "" {
 				ev.Content += part.Text

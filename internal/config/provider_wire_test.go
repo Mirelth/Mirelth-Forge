@@ -74,9 +74,10 @@ func TestAzureProviderRequestShapeAndToolCalls(t *testing.T) {
 
 func TestVertexRequestShapeAndFunctionCall(t *testing.T) {
 	var body map[string]any
-	var gotKey string
+	var gotKey, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotKey = r.URL.Query().Get("key")
+		gotKey = r.Header.Get("x-goog-api-key")
+		gotQuery = r.URL.RawQuery
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &body)
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking"},{"functionCall":{"name":"read_file","args":{"path":"b.txt"}}}]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3,"totalTokenCount":12}}`))
@@ -93,7 +94,10 @@ func TestVertexRequestShapeAndFunctionCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotKey != "gk" {
-		t.Fatalf("key query = %q", gotKey)
+		t.Fatalf("x-goog-api-key header = %q, want gk", gotKey)
+	}
+	if strings.Contains(gotQuery, "key=") {
+		t.Fatalf("API key must not appear in query: %q", gotQuery)
 	}
 	if _, ok := body["systemInstruction"]; !ok {
 		t.Fatalf("missing systemInstruction: %v", body)
