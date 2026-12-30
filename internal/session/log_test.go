@@ -869,3 +869,36 @@ func TestConcurrentSessionSavesSerializeWithFileLock(t *testing.T) {
 		t.Fatalf("nodes = %d, want 2", reloaded.NodeCount())
 	}
 }
+
+func TestH17FirstSaveTruncatesDirtyHead(t *testing.T) {
+	dir := t.TempDir()
+	tree := NewTree(dir)
+	tree.Cwd = dir
+	evPath := sessionEventsPath(dir, tree.ID)
+	if err := os.MkdirAll(filepath.Dir(evPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crashed writer leaving an uncommitted garbage prefix before
+	// the very first commit (commitEnd == 0).
+	if err := os.WriteFile(evPath, []byte("{\"seq\":1,\"type\":\"node\",\"data\":{\"id\":\"ghost\"}}\nnot-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tree.Append("user", "hello", "", 0)
+	if err := tree.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	raw, err := os.ReadFile(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "ghost") || strings.Contains(string(raw), "not-json") {
+		t.Fatalf("dirty uncommitted head was not truncated:\n%s", raw)
+	}
+	loaded, err := Load(dir, tree.ID)
+	if err != nil {
+		t.Fatalf("LoadTree: %v", err)
+	}
+	if len(loaded.Nodes) != 1 {
+		t.Fatalf("loaded %d nodes, want 1", len(loaded.Nodes))
+	}
+}

@@ -213,7 +213,7 @@ func (t *Tree) saveLogLocked(dataDir string) error {
 	}
 
 	j := t.journal
-	truncateTo := int64(0)
+	truncateTo := int64(-1)
 	if j == nil || j.dir != dir {
 		if tail.hasCommit {
 			// This handle is not backed by the session's committed log (e.g. it was
@@ -456,7 +456,7 @@ func appendLogBatch(path string, events []sessionEvent, truncateTo int64, now in
 	if len(events) == 0 {
 		return 0, nil
 	}
-	if truncateTo > 0 {
+	if truncateTo >= 0 {
 		if err := truncateLog(path, truncateTo); err != nil {
 			return 0, err
 		}
