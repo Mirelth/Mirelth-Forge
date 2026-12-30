@@ -112,6 +112,17 @@ _FORWARDED_API_KEY_VARS = (
     "AZURE_OPENAI_API_KEY",
 )
 
+# Experiment/ablation switches forwarded from the host environment so Harbor
+# A/B runs can toggle observation masking, duplicate guard, native loop,
+# reasoning replay and prompt profile without rebuilding the binary.
+_FORWARDED_FORGE_ENV_VARS = (
+    "FORGE_OBS_MASK",
+    "FORGE_DUP_GUARD",
+    "FORGE_NATIVE_LOOP",
+    "FORGE_REASONING_STRATEGY",
+    "FORGE_PROMPT_PROFILE",
+)
+
 _DEFAULT_MAX_TURNS = 128
 _DEFAULT_TOOL_PROFILE = "headless"
 _VALID_TOOL_PROFILES = {"full", "coding", "headless", "desktop"}
@@ -1431,6 +1442,10 @@ class ForgeAgent(BaseInstalledAgent):
         shell_persist = str(env_map.get("FORGE_SHELL_PERSIST") or "").strip()
         if shell_persist:
             container_env["FORGE_SHELL_PERSIST"] = shell_persist
+        for key in _FORWARDED_FORGE_ENV_VARS:
+            value = str(env_map.get(key) or "").strip()
+            if value:
+                container_env[key] = value
         verify_mode = self._verify or _coerce_verify_mode(env_map.get("FORGE_VERIFY"))
         if verify_mode:
             container_env["FORGE_VERIFY"] = verify_mode

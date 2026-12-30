@@ -484,6 +484,23 @@ class ForgeAgentUnitTests(unittest.TestCase):
             default_env = agent.build_container_env(host_env={})
             self.assertNotIn("FORGE_SHELL_PERSIST", default_env)
 
+    def test_build_container_env_forwards_ablation_switches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = ForgeAgent(logs_dir=Path(tmp))
+            switches = {
+                "FORGE_OBS_MASK": "0",
+                "FORGE_DUP_GUARD": "all",
+                "FORGE_NATIVE_LOOP": "1",
+                "FORGE_REASONING_STRATEGY": "interleaved",
+                "FORGE_PROMPT_PROFILE": "minimal",
+            }
+            env = agent.build_container_env(host_env=dict(switches))
+            for key, value in switches.items():
+                self.assertEqual(env.get(key), value)
+            default_env = agent.build_container_env(host_env={})
+            for key in switches:
+                self.assertNotIn(key, default_env)
+
     def test_verify_default_env_forwarding_and_validation(self):
         import os
         from unittest import mock
