@@ -15,15 +15,16 @@ import (
 // file is the durable record of branch, worktree, review verdict and merge
 // outcome, so a restart or a user inspection never loses track of isolated work.
 const (
-	MissionPlanned      = "planned"
-	MissionRunning      = "running"
-	MissionReviewing    = "reviewing"
-	MissionReviewed     = "reviewed"
-	MissionReviewFailed = "review-failed"
-	MissionMergeBlocked = "merge-blocked"
-	MissionMerged       = "merged"
-	MissionFailed       = "failed"
-	MissionNoChanges    = "no-changes"
+	MissionPlanned       = "planned"
+	MissionRunning       = "running"
+	MissionReviewing     = "reviewing"
+	MissionReviewed      = "reviewed"
+	MissionReviewFailed  = "review-failed"
+	MissionMergeBlocked  = "merge-blocked"
+	MissionMerged        = "merged"
+	MissionFailed        = "failed"
+	MissionNoChanges     = "no-changes"
+	MissionAwaitingHuman = "awaiting-human"
 )
 
 // Review verdict values.
