@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -1623,7 +1625,312 @@ Error: Process completed with exit code 1.
 				return runGoCmd(ws, "test", "./...")
 			},
 		},
+		{
+			ID:       "realworld-python-lru-cache",
+			Category: "python",
+			Title:    "Python LRU 缓存淘汰语义与单测",
+			SeedFiles: map[string]string{
+				"pyproject.toml": "[project]\nname = \"lru-cache\"\nversion = \"0.1.0\"\n",
+				".github/workflows/ci.yml": `name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m unittest discover -s tests -v
+`,
+				"logs/ci-failure.log": `FAIL: test_evicts_least_recently_used (test_cache.TestLRUCache)
+AssertionError: 2 is not None : expected b to be evicted after capacity overflow
+FAIL: test_update_existing_key_refreshes (test_cache.TestLRUCache)
+AssertionError: 2 is not None : expected b to be evicted, a was refreshed by put
+`,
+				"cache.py": `from typing import Any
+
+
+class LRUCache:
+    """Bounded cache: must evict the least-recently-used entry when full."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._data: dict[str, Any] = {}
+
+    def get(self, key: str) -> Any:
+        return self._data.get(key)
+
+    def put(self, key: str, value: Any) -> None:
+        self._data[key] = value
+`,
+				"tests/test_cache.py": `import unittest
+
+from cache import LRUCache
+
+
+class TestLRUCache(unittest.TestCase):
+    def test_evicts_least_recently_used(self):
+        c = LRUCache(2)
+        c.put("a", 1)
+        c.put("b", 2)
+        self.assertEqual(c.get("a"), 1)
+        c.put("c", 3)
+        self.assertIsNone(c.get("b"))
+        self.assertEqual(c.get("a"), 1)
+        self.assertEqual(c.get("c"), 3)
+
+    def test_update_existing_key_refreshes(self):
+        c = LRUCache(2)
+        c.put("a", 1)
+        c.put("b", 2)
+        c.put("a", 10)
+        c.put("c", 3)
+        self.assertEqual(c.get("a"), 10)
+        self.assertIsNone(c.get("b"))
+        self.assertEqual(c.get("c"), 3)
+
+    def test_invalid_capacity(self):
+        with self.assertRaises(ValueError):
+            LRUCache(0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示 @tests/test_cache.py 失败：LRUCache 未按最近最少使用淘汰，且 get 未刷新最近使用顺序。请修复 @cache.py 实现容量上限与 LRU 淘汰（get 命中需刷新顺序、put 已存在 key 需更新并刷新、超出容量淘汰最久未用项），使 @tests/test_cache.py 通过；不要修改测试。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				return runPythonCmd(ws, "-m", "unittest", "discover", "-s", "tests", "-v")
+			},
+		},
+		{
+			ID:       "realworld-ts-retry-backoff",
+			Category: "typescript",
+			Title:    "TypeScript 重试上限与指数退避",
+			SeedFiles: map[string]string{
+				"package.json": `{"name":"retry-policy","version":"0.1.0","type":"module","scripts":{"test":"node --test dist/retry.test.js"}}
+`,
+				"tsconfig.json": `{"compilerOptions":{"target":"ES2022","module":"ES2022","strict":true,"outDir":"dist"},"include":["src"]}
+`,
+				".github/workflows/ci.yml": `name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install --no-audit --no-fund && npm test
+`,
+				"logs/ci-failure.log": `retry.test.ts: timeout after 5000ms: withRetry never stops after maxAttempts=3
+expected backoff delays [100, 200] ms, observed unbounded immediate retries
+`,
+				"src/retry.ts": `export interface RetryOptions {
+  maxAttempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+}
+
+export async function withRetry<T>(
+  op: () => Promise<T>,
+  opts: RetryOptions,
+): Promise<T> {
+  while (true) {
+    try {
+      return await op();
+    } catch (err) {
+      continue;
+    }
+  }
+}
+`,
+				"src/retry.test.ts": `import { withRetry } from "./retry";
+
+async function main() {
+  let calls = 0;
+  const delays: number[] = [];
+  const sleep = async (ms: number) => {
+    delays.push(ms);
+  };
+  await withRetry(
+    async () => {
+      calls += 1;
+      if (calls < 3) {
+        throw new Error("transient");
+      }
+      return "ok";
+    },
+    { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 150 },
+  );
+  if (calls !== 3) throw new Error("expected 3 calls");
+  if (delays.length !== 2 || delays[0] !== 100 || delays[1] !== 150) {
+    throw new Error("expected capped exponential backoff [100, 150]");
+  }
+  let failures = 0;
+  try {
+    await withRetry(async () => {
+      failures += 1;
+      throw new Error("permanent");
+    }, { maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 20 });
+  } catch (err) {
+    if (failures !== 2) throw new Error("must stop at maxAttempts");
+    return;
+  }
+  throw new Error("expected last error to be rethrown");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示 @src/retry.ts 的 withRetry 永不停止且没有退避。请修复 @src/retry.ts：最多尝试 opts.maxAttempts 次；失败后按 baseDelayMs * 2^(attempt-1) 等待并用 maxDelayMs 封顶（通过 setTimeout 实现）；超过上限后重新抛出最后一次错误；不要修改 @src/retry.test.ts。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				raw, err := os.ReadFile(filepath.Join(ws, "src", "retry.ts"))
+				if err != nil {
+					return err
+				}
+				src := string(raw)
+				if strings.Contains(src, "while (true)") {
+					return fmt.Errorf("retry.ts still retries unconditionally with while (true)")
+				}
+				for _, want := range []string{
+					"maxAttempts",
+					"baseDelayMs",
+					"maxDelayMs",
+					"Math.min",
+					"setTimeout",
+					"throw",
+				} {
+					if !strings.Contains(src, want) {
+						return fmt.Errorf("retry.ts missing %q in retry/backoff implementation", want)
+					}
+				}
+				if !strings.Contains(src, "Math.pow") && !strings.Contains(src, "**") {
+					return fmt.Errorf("retry.ts missing exponential backoff computation")
+				}
+				return nil
+			},
+		},
+		{
+			ID:       "realworld-rust-config-result",
+			Category: "rust",
+			Title:    "Rust 配置解析改为 Result 且零 panic",
+			SeedFiles: map[string]string{
+				"Cargo.toml": `[package]
+name = "cfgparse"
+version = "0.1.0"
+edition = "2021"
+`,
+				".github/workflows/ci.yml": `name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+`,
+				"logs/ci-failure.log": `thread 'parse_rejects_missing_base_url' panicked at src/lib.rs:14:30:
+called 'Result::unwrap()' on an 'Err' value: NotFound
+test parse_invalid_timeout ... FAILED
+`,
+				"src/lib.rs": `#[derive(Debug, PartialEq)]
+pub struct Config {
+    pub base_url: String,
+    pub timeout_ms: u64,
+}
+
+pub fn parse_config(raw: &str) -> Config {
+    let mut base_url = String::new();
+    let mut timeout_ms = 0u64;
+    for line in raw.lines() {
+        let (key, value) = line.split_once('=').unwrap();
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "base_url" => base_url = value.to_string(),
+            "timeout_ms" => timeout_ms = value.parse().unwrap(),
+            _ => {}
+        }
+    }
+    Config { base_url, timeout_ms }
+}
+`,
+				"tests/parse_test.rs": `use cfgparse::{parse_config, Config};
+
+#[test]
+fn parse_valid_with_default_timeout() {
+    let cfg = parse_config("base_url = https://example.test\\n").unwrap();
+    assert_eq!(cfg, Config { base_url: "https://example.test".into(), timeout_ms: 5000 });
+}
+
+#[test]
+fn parse_invalid_timeout_is_err() {
+    assert!(parse_config("base_url = https://example.test\\ntimeout_ms = nope\\n").is_err());
+}
+
+#[test]
+fn parse_missing_base_url_is_err() {
+    assert!(parse_config("timeout_ms = 1000\\n").is_err());
+}
+`,
+			},
+			Prompt: "CI 日志 @logs/ci-failure.log 显示 @src/lib.rs 的 parse_config 直接 panic。请把它改为返回 Result<Config, String>：缺少或为空的 base_url 返回 Err；timeout_ms 缺省为 5000，无法解析时返回 Err；忽略空行；禁止使用 unwrap/expect/panic!。使 @tests/parse_test.rs 的契约成立，不要修改测试。",
+			Mode:   config.ModeBuild,
+			Verify: func(ws string, _ *runtime.TurnOutput) error {
+				raw, err := os.ReadFile(filepath.Join(ws, "src", "lib.rs"))
+				if err != nil {
+					return err
+				}
+				src := string(raw)
+				for _, banned := range []string{".unwrap()", ".expect(", "panic!"} {
+					if strings.Contains(src, banned) {
+						return fmt.Errorf("lib.rs still uses %q (panic path)", banned)
+					}
+				}
+				for _, want := range []string{"Result<", "Err(", "Ok(", "5000"} {
+					if !strings.Contains(src, want) {
+						return fmt.Errorf("lib.rs missing %q in fallible config parser", want)
+					}
+				}
+				return nil
+			},
+		},
 	}
+}
+
+// runPythonCmd executes the workspace's Python test command for polyglot eval
+// cases, preferring python3 with a fallback to python on Windows.
+func runPythonCmd(ws string, args ...string) error {
+	python := ""
+	for _, cand := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(cand); err == nil {
+			python = p
+			break
+		}
+	}
+	if python == "" {
+		return fmt.Errorf("未找到 python3/python，无法运行 Python 评测用例")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python, args...)
+	cmd.Dir = ws
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+ws, "PYTHONDONTWRITEBYTECODE=1")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("python %s failed: %v\n%s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	return nil
 }
 
 // realworldOversizedSpec builds a ~200k-rune (~400KB) specification whose only authoritative

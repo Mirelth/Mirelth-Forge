@@ -107,6 +107,7 @@ class ErrorSetTests(unittest.TestCase):
             text = buf.getvalue()
             self.assertIn("--include-task-name", text)
             self.assertIn("--ak max_turns=128", text)
+            self.assertIn("--ak tool_profile=headless", text)
             self.assertIn("--ak sandbox=false", text)
             self.assertIn("--agent-timeout-multiplier 1.5", text)
             self.assertIn("--timeout-multiplier 2", text)
@@ -160,11 +161,11 @@ class L2Tests(unittest.TestCase):
 class L0GateTests(unittest.TestCase):
     def _report(self, **overrides):
         results = [
-            {"id": f"realworld-{i}", "passed": i < 11, "toolCalls": 1} for i in range(18)
+            {"id": f"realworld-{i}", "passed": i < 11, "toolCalls": 1} for i in range(21)
         ]
         report = {
             "suiteName": "realworld",
-            "total": 18,
+            "total": 21,
             "passed": 11,
             "toolErrorRate": 0,
             "truncationRate": 0,
@@ -213,6 +214,14 @@ class L0GateTests(unittest.TestCase):
             "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline",
             cmd[cmd.index("-run") + 1],
         )
+        names = {s["name"] for s in steps}
+        for expected in (
+            "python: harness comparison tests",
+            "python: osworld lite tests",
+            "python: p3.2 offline verify tests",
+            "python: p3.3 offline verify tests",
+        ):
+            self.assertIn(expected, names)
 
         full_args = parser.parse_args(["--full"])
         self.assertTrue(full_args.full)
@@ -575,6 +584,53 @@ class ForgeBinaryGateTests(unittest.TestCase):
                 )
             self.assertEqual(code, 2)
             self.assertIn("gate failed", err.getvalue())
+
+    def test_l1_l2_pass_tool_profile_verify_and_timeout_fallback(self):
+        entries = l1.load_errorset(common.DEFAULT_BASELINE)[:1]
+        cmd = l1.build_l1_command(
+            model="openai/m",
+            entries=entries,
+            tool_profile="coding",
+            verify="always",
+            agent_timeout_sec=900,
+        )
+        rendered = common.format_command(cmd)
+        self.assertIn("--ak tool_profile=coding", rendered)
+        self.assertIn("--ak verify=always", rendered)
+        self.assertIn("--ak agent_timeout_sec=900", rendered)
+        l2_cmd = l2.build_l2_command(
+            model="openai/m",
+            tool_profile="desktop",
+            verify="off",
+            agent_timeout_sec=1200,
+        )
+        l2_rendered = common.format_command(l2_cmd)
+        self.assertIn("--ak tool_profile=desktop", l2_rendered)
+        self.assertIn("--ak verify=off", l2_rendered)
+        self.assertIn("--ak agent_timeout_sec=1200", l2_rendered)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = l1.main(
+                [
+                    "--dry-run",
+                    "--model",
+                    "openai/m",
+                    "--select",
+                    "1",
+                    "--tool-profile",
+                    "full",
+                    "--verify",
+                    "auto",
+                    "--agent-timeout-sec",
+                    "600",
+                ]
+            )
+        self.assertEqual(code, 0)
+        out = buf.getvalue()
+        self.assertIn("--ak tool_profile=full", out)
+        self.assertIn("--ak verify=auto", out)
+        self.assertIn("--ak agent_timeout_sec=600", out)
 
     def test_l1_and_l2_commands_pass_gate_kwargs_to_forge_agent(self):
         entries = l1.load_errorset(common.DEFAULT_BASELINE)[:1]

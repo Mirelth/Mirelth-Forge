@@ -4,7 +4,9 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+from eval.harbor import forge_agent
 from eval.harbor.forge_agent import (
     ForgeAgent,
     ForgeBinaryValidationError,
@@ -12,11 +14,13 @@ from eval.harbor.forge_agent import (
     forge_session_to_atif,
     load_forge_session,
     normalize_container_arch,
-    parse_forge_log_tool_names,
     parse_go_build_info,
     parse_forge_version,
+    parse_task_agent_timeout,
+    read_forge_build_info,
     resolve_base_url,
     resolve_provider_and_model,
+    resolve_task_agent_timeout,
     resolve_turn_time_budget_sec,
     rewrite_localhost_url,
     validate_forge_binary_identity,
@@ -183,7 +187,9 @@ class ForgeAgentUnitTests(unittest.TestCase):
         self.assertEqual(resolve_turn_time_budget_sec(900), 810)
         self.assertEqual(resolve_turn_time_budget_sec("900"), 810)
         self.assertEqual(resolve_turn_time_budget_sec(1800.0), 1620)
-        self.assertEqual(resolve_turn_time_budget_sec(30), 60)
+        # The watermark must never exceed the Harbor deadline for short timeouts.
+        self.assertEqual(resolve_turn_time_budget_sec(30), 27)
+        self.assertEqual(resolve_turn_time_budget_sec(60), 54)
         self.assertEqual(resolve_turn_time_budget_sec(66), 60)
         self.assertIsNone(resolve_turn_time_budget_sec(None))
         self.assertIsNone(resolve_turn_time_budget_sec(""))
@@ -209,7 +215,7 @@ class ForgeAgentUnitTests(unittest.TestCase):
                     floored.build_container_env(host_env={})[
                         "FORGE_TURN_TIME_BUDGET_SEC"
                     ],
-                    "60",
+                    "27",
                 )
 
             with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "1800"}):
@@ -232,6 +238,103 @@ class ForgeAgentUnitTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FORGE_AGENT_TIMEOUT_SEC": "junk"}):
                 with self.assertRaises(ValueError):
                     ForgeAgent(logs_dir=Path(tmp))
+
+    def test_task_timeout_preferred_over_agent_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_dir = root / "task"
+            env_dir = task_dir / "environment"
+            env_dir.mkdir(parents=True)
+            (task_dir / "task.toml").write_text(
+                "[agent]\ntimeout_sec = 900.0\n\n[verifier]\ntimeout_sec = 300.0\n",
+                encoding="utf-8",
+            )
+            trial_dir = root / "trial"
+            trial_dir.mkdir()
+            (trial_dir / "config.json").write_text(
+                json.dumps(
+                    {"agent_timeout_multiplier": 1.5, "timeout_multiplier": 1.0}
+                ),
+                encoding="utf-8",
+            )
+
+            class _Env:
+                environment_dir = env_dir
+                trial_paths = SimpleNamespace(trial_dir=trial_dir)
+
+            self.assertEqual(parse_task_agent_timeout(task_dir), 900.0)
+            self.assertEqual(resolve_task_agent_timeout(_Env()), 1350.0)
+
+            agent = ForgeAgent(logs_dir=root / "logs", agent_timeout_sec=120)
+            env = agent.build_container_env(host_env={}, environment=_Env())
+            self.assertEqual(env["FORGE_TURN_TIME_BUDGET_SEC"], "1215")
+            # Without Harbor task metadata, fall back to --agent-timeout-sec.
+            fallback = agent.build_container_env(host_env={})
+            self.assertEqual(fallback["FORGE_TURN_TIME_BUDGET_SEC"], "108")
+
+            (trial_dir / "config.json").write_text(
+                json.dumps(
+                    {"agent": {"override_timeout_sec": 600}, "timeout_multiplier": 1.0}
+                ),
+                encoding="utf-8",
+            )
+            override = agent.build_container_env(host_env={}, environment=_Env())
+            self.assertEqual(override["FORGE_TURN_TIME_BUDGET_SEC"], "540")
+
+            legacy = root / "legacy-task"
+            legacy.mkdir()
+            (legacy / "task.yaml").write_text(
+                "max_agent_timeout_sec: 1200.0\nmax_test_timeout_sec: 300.0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(parse_task_agent_timeout(legacy), 1200.0)
+
+    def test_read_forge_build_info_offline_without_go(self):
+        def _uvarint(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                byte = value & 0x7F
+                value >>= 7
+                if value:
+                    out.append(byte | 0x80)
+                else:
+                    out.append(byte)
+                    return bytes(out)
+
+        version = b"go1.26.10"
+        modinfo = (
+            "path\tx\nmod\tx\t(devel)\t\n"
+            f"build\tvcs.revision={'a' * 40}\n"
+            "build\tvcs.modified=false\n"
+            "build\tGOOS=linux\n"
+        ).encode("utf-8")
+        blob = (
+            b"PAD" * 64
+            + b"\xff Go buildinf:"
+            + bytes([8, 2])
+            + b"\x00" * 16
+            + _uvarint(len(version))
+            + version
+            + _uvarint(len(modinfo))
+            + modinfo
+            + b"TAIL"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            from unittest import mock
+
+            binary = Path(tmp) / "forge-linux-amd64"
+            binary.write_bytes(blob)
+            with mock.patch.object(forge_agent.shutil, "which", return_value=None):
+                settings = read_forge_build_info(binary)
+            self.assertEqual(settings["vcs.revision"], "a" * 40)
+            self.assertEqual(settings["vcs.modified"], "false")
+            self.assertEqual(settings["GOOS"], "linux")
+
+            empty = Path(tmp) / "no-buildinfo"
+            empty.write_bytes(b"not a go binary")
+            with mock.patch.object(forge_agent.shutil, "which", return_value=None):
+                with self.assertRaises(ForgeBinaryValidationError):
+                    read_forge_build_info(empty)
 
     def test_tool_profile_default_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,11 +455,6 @@ class ForgeAgentUnitTests(unittest.TestCase):
                     build_info_reader=lambda _path: dirty,
                 )
 
-    def test_parse_forge_log_tool_names(self):
-        log = "[tool] bash\nordinary output\n[tool] read_file\n[tool]\n"
-        self.assertEqual(parse_forge_log_tool_names(log), ["bash", "read_file"])
-        self.assertEqual(parse_forge_log_tool_names(None), [])
-
     def test_resolve_local_binary_honors_forge_linux_bin_and_binary_path(self):
         import os
         from unittest import mock
@@ -385,6 +483,23 @@ class ForgeAgentUnitTests(unittest.TestCase):
             self.assertEqual(env["FORGE_SHELL_PERSIST"], "1")
             default_env = agent.build_container_env(host_env={})
             self.assertNotIn("FORGE_SHELL_PERSIST", default_env)
+
+    def test_build_container_env_forwards_ablation_switches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = ForgeAgent(logs_dir=Path(tmp))
+            switches = {
+                "FORGE_OBS_MASK": "0",
+                "FORGE_DUP_GUARD": "all",
+                "FORGE_NATIVE_LOOP": "1",
+                "FORGE_REASONING_STRATEGY": "interleaved",
+                "FORGE_PROMPT_PROFILE": "minimal",
+            }
+            env = agent.build_container_env(host_env=dict(switches))
+            for key, value in switches.items():
+                self.assertEqual(env.get(key), value)
+            default_env = agent.build_container_env(host_env={})
+            for key in switches:
+                self.assertNotIn(key, default_env)
 
     def test_verify_default_env_forwarding_and_validation(self):
         import os
@@ -567,30 +682,108 @@ class ForgeSessionToATIFTests(unittest.TestCase):
             [{"source_call_id": "call-1", "content": "tool output"}],
         )
 
-    def test_tool_log_synthesizes_calls_only_when_missing(self):
-        trajectory = forge_session_to_atif(
-            _sample_tree(),
-            tool_log="[tool] bash\n[tool] edit_file\n",
-        )
-        # Session already carried tool_calls, so the log must not add duplicates.
+    def test_structured_tool_trace_usage_and_model_metadata(self):
+        tree = {
+            "id": "sess-h0-18",
+            "headId": "a1",
+            "nodes": {
+                "u1": {"id": "u1", "role": "user", "content": "fix it"},
+                "a1": {
+                    "id": "a1",
+                    "parentId": "u1",
+                    "role": "assistant",
+                    "content": "reading",
+                    "model": "openai/gpt-4o-mini",
+                    "modelParams": {"temperature": 0.2, "max_tokens": 4096},
+                    "toolCalls": [
+                        {
+                            "id": "call-1",
+                            "name": "read_file",
+                            "arguments": '{"path":"a.go"}',
+                            "startedAt": 1700000005000,
+                        }
+                    ],
+                    "toolResults": [
+                        {
+                            "call_id": "call-1",
+                            "name": "read_file",
+                            "content": "package a",
+                            "outputRef": "out-42",
+                            "truncated": True,
+                            "isError": False,
+                            "durationMs": 17,
+                        },
+                        {
+                            "call_id": "call-1",
+                            "name": "bash",
+                            "content": "",
+                            "outputRef": "out-43",
+                            "isError": True,
+                            "errorCode": "E_TIMEOUT",
+                            "durationMs": 900,
+                        },
+                    ],
+                    "usage": {
+                        "inputTokens": 120,
+                        "outputTokens": 30,
+                        "cacheReadTokens": 40,
+                        "cacheCreationTokens": 10,
+                        "costUsd": 0.002,
+                    },
+                },
+            },
+        }
+        trajectory = forge_session_to_atif(tree)
+        step = trajectory["steps"][1]
         self.assertEqual(
-            [c["tool_call_id"] for c in trajectory["steps"][1]["tool_calls"]],
-            ["call-1"],
+            step["tool_calls"],
+            [
+                {
+                    "tool_call_id": "call-1",
+                    "function_name": "read_file",
+                    "arguments": {"path": "a.go"},
+                }
+            ],
         )
+        self.assertEqual(step["model_name"], "openai/gpt-4o-mini")
+        self.assertEqual(step["extra"], {"model_params": {"temperature": 0.2, "max_tokens": 4096}})
+        self.assertEqual(step["metrics"]["prompt_tokens"], 120)
+        self.assertEqual(step["metrics"]["completion_tokens"], 30)
+        self.assertEqual(step["metrics"]["cached_tokens"], 40)
+        self.assertEqual(step["metrics"]["cost_usd"], 0.002)
+        self.assertEqual(step["metrics"]["extra"], {"cache_creation_tokens": 10})
+        results = step["observation"]["results"]
+        self.assertEqual(results[0]["source_call_id"], "call-1")
+        self.assertEqual(results[0]["content"], "package a")
+        self.assertEqual(
+            results[0]["extra"],
+            {"output_ref": "out-42", "truncated": True, "duration_ms": 17},
+        )
+        self.assertEqual(results[1]["content"], "[output stored: out-43]")
+        self.assertEqual(
+            results[1]["extra"],
+            {
+                "output_ref": "out-43",
+                "is_error": True,
+                "error_code": "E_TIMEOUT",
+                "duration_ms": 900,
+            },
+        )
+        # Node usage is summed into final_metrics when session totals are absent.
+        final = trajectory["final_metrics"]
+        self.assertEqual(final["total_prompt_tokens"], 120)
+        self.assertEqual(final["total_completion_tokens"], 30)
+        self.assertEqual(final["total_cached_tokens"], 40)
+        self.assertEqual(final["extra"], {"cache_creation_tokens": 10})
+        self.assertAlmostEqual(final["total_cost_usd"], 0.002)
 
+    def test_missing_tool_calls_are_not_fabricated_from_logs(self):
         tree = _sample_tree()
         for key in ("toolCalls", "toolResults"):
             tree["nodes"]["n2"].pop(key, None)
-        trajectory = forge_session_to_atif(tree, tool_log="[tool] bash\n[tool] edit_file\n")
+        trajectory = forge_session_to_atif(tree)
         self.assertIsNone(trajectory["steps"][1].get("tool_calls"))
-        calls = trajectory["steps"][-1]["tool_calls"]
-        self.assertEqual(
-            [c["function_name"] for c in calls],
-            ["bash", "edit_file"],
-        )
-        self.assertEqual(calls[0]["arguments"], {})
-        self.assertEqual(calls[0]["tool_call_id"], "forge-log-1")
-        self.assertIn("notes", trajectory)
+        self.assertNotIn("notes", trajectory)
 
     def test_empty_session_returns_none(self):
         self.assertIsNone(forge_session_to_atif(None))

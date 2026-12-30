@@ -135,10 +135,13 @@ def forge_agent_kwargs(
     *,
     max_turns: int = 128,
     thinking: str = "medium",
+    tool_profile: str | None = "headless",
+    verify: str | None = None,
     sandbox: bool = False,
     sandbox_network: bool = True,
     run_code: bool = False,
     defer_tools: bool = False,
+    agent_timeout_sec: int | float | str | None = None,
     binary_path: str | None = None,
     expected_version: str | None = None,
     expected_commit: str | None = None,
@@ -150,6 +153,12 @@ def forge_agent_kwargs(
         "sandbox": "true" if sandbox else "false",
         "sandbox_network": "true" if sandbox_network else "false",
     }
+    if tool_profile:
+        kwargs["tool_profile"] = str(tool_profile)
+    if verify:
+        kwargs["verify"] = str(verify)
+    if agent_timeout_sec not in (None, ""):
+        kwargs["agent_timeout_sec"] = str(agent_timeout_sec)
     if run_code:
         kwargs["run_code"] = "true"
     if defer_tools:

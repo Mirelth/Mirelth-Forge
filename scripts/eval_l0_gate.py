@@ -6,7 +6,7 @@
 2. S+ 守卫接入校验（3 项 S+ 守卫须同时存在于 `internal/eval` 测试与
    ``docs/eval.md`` 守卫列表）；
 3. ``forge --eval --eval-suite realworld --eval-scripted`` 管线自检
-   （脚本化 provider 固定 11/18 通过，零工具错误、零截断）；
+   （脚本化 provider 固定 11/21 通过，零工具错误、零截断）；
 4. ``go test ./internal/eval -count=1 -run 'TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline'``
    （离线守卫回归 + P2-5/S+ 守卫组 + 脚本化 realworld 基线）。
 
@@ -39,7 +39,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-EXPECTED_TOTAL = 18
+EXPECTED_TOTAL = 21
 EXPECTED_PASSED = 11
 TARGET_SECONDS = 60.0
 GO_EVAL_TEST_PATTERN = "TestRealworldRegressionSuite|TestRealworldSuiteScriptedBaseline"
@@ -177,6 +177,18 @@ def build_steps(args: argparse.Namespace) -> list[dict[str, Any]]:
             [sys.executable, str(SCRIPTS_DIR / "test_eval_tiers.py")],
             timeout=60.0,
         )
+    for label, filename in (
+        ("python: harness comparison tests", "test_compare_harbor_harnesses.py"),
+        ("python: osworld lite tests", "test_p3_5_osworld_lite.py"),
+        ("python: p3.2 offline verify tests", "p3_2_offline_verify_test.py"),
+        ("python: p3.3 offline verify tests", "p3_3_offline_verify_test.py"),
+    ):
+        if (SCRIPTS_DIR / filename).is_file():
+            add(
+                label,
+                [sys.executable, str(SCRIPTS_DIR / filename)],
+                timeout=60.0,
+            )
     add(
         "python: S+ guard wiring check",
         ["<SPLUS_GUARD_CHECK>"],
