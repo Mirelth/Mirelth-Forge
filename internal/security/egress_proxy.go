@@ -506,8 +506,33 @@ func (p *egressProxy) handleSOCKS5(conn net.Conn, reader *bufio.Reader) {
 	relayTunnel(conn, reader, upstream)
 }
 
+// isBlockedDialIP reports whether an address is unsafe to reach through the
+// egress proxy after hostname resolution: loopback, private, link-local
+// (including cloud metadata 169.254.169.254), CGNAT, unspecified, multicast,
+// and IPv4-mapped IPv6 forms of those ranges.
+func isBlockedDialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	// Carrier-grade NAT 100.64.0.0/10 is not classified private by net.IP.
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
 // dialTarget resolves a host once and dials the resolved address, so the
-// destination that was checked is the destination that is reached.
+// destination that was checked is the destination that is reached. Hostnames
+// that resolve to loopback/private/link-local addresses are refused to prevent
+// SSRF and DNS-rebinding bypasses; literal IPs still follow the explicit
+// egress policy allowlist.
 func (p *egressProxy) dialTarget(host string, port int) (net.Conn, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return p.dialer.Dial("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
@@ -522,12 +547,21 @@ func (p *egressProxy) dialTarget(host string, port int) (net.Conn, error) {
 		return nil, fmt.Errorf("域名 %s 无解析结果", host)
 	}
 	var lastErr error
+	dialed := false
 	for _, addr := range addrs {
+		if isBlockedDialIP(addr.IP) {
+			lastErr = fmt.Errorf("域名 %s 解析到受限地址 %s，已拒绝连接", host, addr.IP.String())
+			continue
+		}
 		conn, dialErr := p.dialer.Dial("tcp", net.JoinHostPort(addr.IP.String(), strconv.Itoa(port)))
 		if dialErr == nil {
 			return conn, nil
 		}
 		lastErr = dialErr
+		dialed = true
+	}
+	if lastErr == nil && !dialed {
+		lastErr = fmt.Errorf("域名 %s 无可用地址", host)
 	}
 	return nil, lastErr
 }

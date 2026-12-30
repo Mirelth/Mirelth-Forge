@@ -4,6 +4,7 @@ package security
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -126,8 +127,39 @@ func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
 	return planSandboxForKind(detectSandboxKind(), command, opts)
 }
 
+// probeBubblewrap checks whether the bwrap binary is not just installed but
+// actually usable in this environment (e.g. unprivileged user namespaces are
+// permitted). Containers often ship bwrap while blocking unshare(CLONE_NEWUSER),
+// in which case claiming bwrap isolation would be dishonest.
+var probeBubblewrap = func() bool {
+	path, err := exec.LookPath("bwrap")
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true")
+	if err := cmd.Run(); err != nil {
+		// Some minimal images lack /bin/true; retry with /usr/bin/env true.
+		if ctx.Err() != nil {
+			return false
+		}
+		cmd2 := exec.CommandContext(ctx, path, "--unshare-all", "--ro-bind", "/", "/", "--", "/usr/bin/env", "true")
+		return cmd2.Run() == nil
+	}
+	return true
+}
+
+var (
+	bwrapProbeOnce sync.Once
+	bwrapUsable    bool
+)
+
 func detectSandboxKind() SandboxKind {
-	if _, err := exec.LookPath("bwrap"); err == nil {
+	bwrapProbeOnce.Do(func() {
+		bwrapUsable = probeBubblewrap()
+	})
+	if bwrapUsable {
 		return SandboxBubblewrap
 	}
 	if landlockABI() >= 1 {
