@@ -144,7 +144,20 @@ func (t *StreamTelemetry) Snapshot() StreamTelemetry {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	cp := *t
-	cp.mu = sync.Mutex{}
-	return cp
+	return StreamTelemetry{
+		Attempts:         t.Attempts,
+		Retries:          t.Retries,
+		Retry429:         t.Retry429,
+		Retry5xx:         t.Retry5xx,
+		BackoffMs:        t.BackoffMs,
+		RequestID:        t.RequestID,
+		ResponseModel:    t.ResponseModel,
+		FinishReason:     t.FinishReason,
+		LastStatus:       t.LastStatus,
+		PromptTokens:     t.PromptTokens,
+		CompletionTokens: t.CompletionTokens,
+		CacheRead:        t.CacheRead,
+		CacheCreate:      t.CacheCreate,
+		CacheMiss:        t.CacheMiss,
+	}
 }

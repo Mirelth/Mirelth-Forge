@@ -9,11 +9,10 @@ import (
 
 func TestH04DetectSandboxFallsBackToLandlockWhenBwrapUnusable(t *testing.T) {
 	origProbe := probeBubblewrap
-	origOnce := bwrapProbeOnce
 	origUsable := bwrapUsable
 	t.Cleanup(func() {
 		probeBubblewrap = origProbe
-		bwrapProbeOnce = origOnce
+		bwrapProbeOnce = sync.Once{}
 		bwrapUsable = origUsable
 	})
 	probeBubblewrap = func() bool { return false }
