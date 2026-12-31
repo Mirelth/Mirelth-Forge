@@ -41,16 +41,19 @@ func TestPromptCacheOrderAndInstructionsTrust(t *testing.T) {
 		t.Fatal("expected upgraded versioned basePrompt with anti-injection policy")
 	}
 
-	// After trusting, AGENTS.md appears BEFORE <persistent-memory> and <environment>
+	// After trusting, AGENTS.md appears in the static prefix before <environment>,
+	// while persistent *.md memory is no longer injected unconditionally.
 	if !security.TrustProjectInstructions(cfg) {
 		t.Fatal("TrustProjectInstructions failed")
 	}
 	sp2 := BuildSystemPrompt(cfg)
 	idxProj := strings.Index(sp2, "TRUSTED_MARKER_XYZ")
-	idxMem := strings.Index(sp2, "<persistent-memory>")
 	idxEnv := strings.Index(sp2, "<environment>")
-	if idxProj < 0 || idxMem < 0 || idxEnv < 0 || !(idxProj < idxMem && idxMem < idxEnv) {
-		t.Fatalf("unexpected prompt cache ordering: proj=%d mem=%d env=%d", idxProj, idxMem, idxEnv)
+	if idxProj < 0 || idxEnv < 0 || !(idxProj < idxEnv) {
+		t.Fatalf("unexpected prompt cache ordering: proj=%d env=%d", idxProj, idxEnv)
+	}
+	if strings.Contains(sp2, "MEM_MARKER_ABC") || strings.Contains(sp2, "<persistent-memory>") {
+		t.Fatal("persistent *.md memory must not be injected unconditionally into BuildSystemPrompt")
 	}
 }
 

@@ -218,18 +218,19 @@ func BuildSystemPrompt(cfg config.Config) string {
 	if skillIdx := tools.SkillIndexText(tools.LoadSkills(cfg.Cwd, cfg.DataDir)); skillIdx != "" {
 		parts = append(parts, skillIdx)
 	}
-	// Keep dynamic per-turn/session metadata (persistent memory + environment)
-	// at the tail so the leading static prefix stays byte-stable for LLM Prompt Caching.
-	if mem := session.LoadPersistentMemory(cfg.DataDir, cfg.Cwd, 8000); mem != "" {
-		parts = append(parts, "<persistent-memory>\n"+mem+"\n</persistent-memory>")
+	// User instructions are static session configuration, so place them inside
+	// the cached prompt prefix before the dynamic environment tail.
+	if cfg.SystemPromptExtra != "" {
+		parts = append(parts, "<user-instructions>\n"+cfg.SystemPromptExtra+"\n</user-instructions>")
 	}
 	if cfg.DeferTools {
 		envBlock += "\nDeferred tools: only core tools are advertised. Call tool_search with a capability keyword (lsp, browser, computer, media, memory, web) to enable optional tools immediately for the rest of the turn."
 	}
+	// Dynamic per-turn/session metadata stays at the tail so the leading static
+	// prefix stays byte-stable for LLM Prompt Caching. Persistent *.md memory is
+	// no longer injected unconditionally; recallMemoryBlock retrieves relevant
+	// SQLite FTS5 entries on demand.
 	parts = append(parts, "<environment>\n"+envBlock+"\n</environment>")
-	if cfg.SystemPromptExtra != "" {
-		parts = append(parts, "<user-instructions>\n"+cfg.SystemPromptExtra+"\n</user-instructions>")
-	}
 	return strings.Join(parts, "\n\n")
 }
 
