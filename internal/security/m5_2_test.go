@@ -1,0 +1,59 @@
+package security
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSuggestAllowRulesFromAudit(t *testing.T) {
+	entries := []AuditEntry{
+		{Tool: "read_file", Target: "internal/runtime/a.go", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
+		{Tool: "read_file", Target: "internal/runtime/b.go", ReadOnly: true, Decision: "ask", UserChoice: "always"},
+		{Tool: "read_file", Target: "internal/runtime/c.go", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
+		{Tool: "web_fetch", Target: "https://docs.example.com/page", ReadOnly: true, Decision: "ask", UserChoice: "allow_once"},
+		{Tool: "web_fetch", Target: "https://docs.example.com/other", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
+		// High-risk / tainted / once-only entries must not produce suggestions.
+		{Tool: "bash", Target: "ls", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
+		{Tool: "bash", Target: "ls", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
+		{Tool: "read_file", Target: "/etc/shadow", ReadOnly: true, Decision: "ask", UserChoice: "yes", Tainted: true},
+		{Tool: "read_file", Target: "/etc/shadow", ReadOnly: true, Decision: "ask", UserChoice: "yes", Tainted: true},
+		{Tool: "grep", Target: "src/**", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
+	}
+	rules := SuggestAllowRules(entries, 2)
+	if len(rules) != 2 {
+		t.Fatalf("suggestions = %+v, want 2", rules)
+	}
+	byTool := map[string]AllowSuggestion{}
+	for _, r := range rules {
+		byTool[r.Tool] = r
+	}
+	if r := byTool["read_file"]; r.Pattern != "internal/runtime/**" || r.Count != 3 || r.Label != "read_file:internal/runtime/**" {
+		t.Fatalf("read_file suggestion = %+v", r)
+	}
+	if r := byTool["web_fetch"]; r.Pattern != "https://docs.example.com/**" || r.Count != 2 {
+		t.Fatalf("web_fetch suggestion = %+v", r)
+	}
+	if _, ok := byTool["bash"]; ok {
+		t.Fatal("bash must never be suggested")
+	}
+}
+
+func TestAuditReadEntriesAndSummary(t *testing.T) {
+	dir := t.TempDir()
+	a := NewAuditLogger(dir)
+	if err := a.Record(AuditEntry{Tool: "read_file", Target: "a.go", ReadOnly: true, Decision: "ask", UserChoice: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "audit.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := a.Entries()
+	if err != nil || len(entries) != 1 || entries[0].Tool != "read_file" {
+		t.Fatalf("entries = %+v err=%v", entries, err)
+	}
+	sum, err := a.Summary()
+	if err != nil || sum["total"] != 1 || sum["choice:yes"] != 1 || sum["tool:read_file"] != 1 {
+		t.Fatalf("summary = %+v err=%v", sum, err)
+	}
+}
