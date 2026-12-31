@@ -250,7 +250,12 @@ func (g *Guard) EnsureCron() *CronManager {
 				ttl = time.Duration(g.Cfg.CronTTLDays) * 24 * time.Hour
 			}
 		}
-		g.Cron = NewCronManager(maxTasks, ttl)
+		if g.Cfg != nil && strings.TrimSpace(g.Cfg.DataDir) != "" {
+			policy := os.Getenv("FORGE_CRON_MISFIRE")
+			g.Cron = NewPersistentCronManager(g.Cfg.DataDir, maxTasks, ttl, policy)
+		} else {
+			g.Cron = NewCronManager(maxTasks, ttl)
+		}
 	}
 	return g.Cron
 }

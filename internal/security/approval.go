@@ -280,6 +280,57 @@ func (p *Policy) SetMode(mode config.ApprovalMode) {
 	p.mode = p.clampModeLocked(mode)
 }
 
+// IrreversibleAction reports whether a tool call is an irreversible high-risk
+// action (destructive filesystem/DB/infra changes, force pushes, releases or
+// external write APIs). This is an independent stop layer: it is evaluated
+// before approval modes and allow rules so auto/--yes sessions still require
+// explicit confirmation.
+func IrreversibleAction(name string, args map[string]any) (bool, string) {
+	if name != "bash" {
+		low := strings.ToLower(strings.TrimSpace(name))
+		if strings.HasPrefix(low, "mcp__") {
+			for _, kw := range []string{"delete", "destroy", "drop", "terminate", "purge", "revoke"} {
+				if strings.Contains(low, kw) {
+					return true, "mcp:" + kw
+				}
+			}
+		}
+		return false, ""
+	}
+	cmd, _ := args["command"].(string)
+	norm := strings.ToLower(normalizeSpaces(cmd))
+	if norm == "" {
+		return false, ""
+	}
+	if (strings.HasPrefix(norm, "echo ") || strings.HasPrefix(norm, "printf ")) &&
+		!strings.ContainsAny(norm, ";&|") {
+		return false, ""
+	}
+	rules := []struct {
+		re     *regexp.Regexp
+		reason string
+	}{
+		{regexp.MustCompile(`(^|[;&|]|\s)(rm\s+(-[a-z]*[rf][a-z]*\s+)+|rm\s+(-[a-z]*\s+)*--(recursive|force))`), "rm-recursive"},
+		{regexp.MustCompile(`\bgit\s+push\b[^;&|]*(--force\b|--force-with-lease\b|\s-f(\s|$))`), "git-force-push"},
+		{regexp.MustCompile(`\bgit\s+reset\s+--hard\b`), "git-reset-hard"},
+		{regexp.MustCompile(`\bgit\s+clean\s+(-[a-z]*f[a-z]*|-f)`), "git-clean"},
+		{regexp.MustCompile(`\b(drop\s+(table|database|schema|index)|truncate\s+table)\b`), "sql-drop"},
+		{regexp.MustCompile(`\bkubectl\s+delete\b`), "kubectl-delete"},
+		{regexp.MustCompile(`\bhelm\s+(uninstall|delete)\b`), "helm-delete"},
+		{regexp.MustCompile(`\bterraform\s+(destroy|apply\s+-auto-approve)\b`), "terraform-destroy"},
+		{regexp.MustCompile(`\b(npm|pnpm|yarn|cargo|pip|poetry|gem|twine|gh)\s+(publish|release\s+create|release\s+delete)\b`), "release-publish"},
+		{regexp.MustCompile(`\bdocker\s+push\b`), "docker-push"},
+		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|\s(-d|--data|--data-raw|--data-binary)\b)`), "external-write-api"},
+		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-F|--form|--form-string|--post-data|--post-file)\b`), "external-write-api"},
+	}
+	for _, r := range rules {
+		if r.re.MatchString(norm) {
+			return true, r.reason
+		}
+	}
+	return false, ""
+}
+
 func (r ApprovalRule) effectiveEffect() RuleEffect {
 	if r.Effect == EffectDeny || r.Effect == EffectAsk {
 		return r.Effect
@@ -331,6 +382,15 @@ func (p *Policy) Evaluate(name string, args map[string]any, readOnly bool) (Deci
 	}
 	if deny := scan(rules); deny != nil {
 		return DecisionDeny, deny
+	}
+	// Independent irreversible-action stop layer: runs before ask/allow rules
+	// and before the ApprovalNever (auto/--yes) shortcut. Deny rules above still
+	// win; nothing else can turn an irreversible action into an allow.
+	if irreversible, reason := IrreversibleAction(name, args); irreversible {
+		return DecisionAsk, &ApprovalRule{
+			Tool: name, Pattern: sub, Label: "irreversible:" + reason,
+			Effect: EffectAsk, Scope: ScopeSession,
+		}
 	}
 	if askHit != nil {
 		return DecisionAsk, askHit

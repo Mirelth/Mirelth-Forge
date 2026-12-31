@@ -307,7 +307,7 @@ func newReadFileTool(cwd string, guard *Guard) *simpleTool {
 		name:     "read_file",
 		desc:     "Read a file (text, .ipynb, or png/jpg/gif/webp image) with line numbers; images attach directly for vision models or fall back to AnalyzeImage. Use offset/limit for large files and max_chars (default/max 100000) to cap output; lines >2000 chars are truncated.",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"hashlines":{"type":"boolean","description":"若为 true，每行附带 #3位内容哈希 锚点（供 edit_file/multi_edit start_anchor/end_anchor 精确编辑）"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"max_chars":{"type":"integer"},"hashlines":{"type":"boolean","description":"若为 true，每行附带 #3位内容哈希 锚点（供 edit_file/multi_edit start_anchor/end_anchor 精确编辑）"},"question":{"type":"string","description":"读取图片时为多模态分析提供的问题"}},"required":["path"],"additionalProperties":false}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
@@ -665,7 +665,7 @@ func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 		name:     "write_file",
 		desc:     "Create or overwrite a file (auto-creating parent dirs); read existing files first, and preserve original encoding and CRLF/LF endings. Prefer edit_file for modifying existing files.",
 		readOnly: false,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {

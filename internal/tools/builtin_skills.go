@@ -21,9 +21,13 @@ var builtinSkillsFS embed.FS
 
 // BuiltinSkill is one bundled SKILL.md.
 type BuiltinSkill struct {
-	Name        string
-	Description string
-	Body        string
+	Name         string
+	Description  string
+	Version      string
+	Globs        []string
+	Paths        []string
+	AllowedTools []string
+	Body         string
 }
 
 // builtinExtraSkills are compiled-in skills that are not stored as separate
@@ -71,18 +75,27 @@ func BuiltinSkills() []BuiltinSkill {
 		if err != nil {
 			continue
 		}
-		name, desc, body := parseSkillFrontmatter(string(raw))
-		display := strings.ToLower(strings.TrimSpace(name))
+		meta, body := parseSkillMetadata(string(raw))
+		display := strings.ToLower(strings.TrimSpace(meta.Name))
 		if display == "" {
 			display = e.Name()
 		}
 		if !skillNameRe.MatchString(display) {
 			continue
 		}
+		desc := meta.Description
 		if desc == "" {
 			desc = strings.TrimSpace(strings.SplitN(body, "\n", 2)[0])
 		}
-		out = append(out, BuiltinSkill{Name: display, Description: desc, Body: body})
+		out = append(out, BuiltinSkill{
+			Name:         display,
+			Description:  desc,
+			Version:      meta.Version,
+			Globs:        meta.Globs,
+			Paths:        meta.Paths,
+			AllowedTools: meta.AllowedTools,
+			Body:         body,
+		})
 	}
 	for _, extra := range builtinExtraSkills {
 		if skillNameRe.MatchString(extra.Name) {
@@ -91,6 +104,49 @@ func BuiltinSkills() []BuiltinSkill {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// renderBuiltinSkill serializes a bundled skill back to SKILL.md, preserving the
+// extended frontmatter fields (version/globs/paths/allowed-tools).
+func renderBuiltinSkill(s BuiltinSkill) string {
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	sb.WriteString("name: " + s.Name + "\n")
+	sb.WriteString("description: " + s.Description + "\n")
+	if strings.TrimSpace(s.Version) != "" {
+		sb.WriteString("version: " + strings.TrimSpace(s.Version) + "\n")
+	}
+	writeList := func(key string, vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		clean := make([]string, 0, len(vals))
+		for _, v := range vals {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				clean = append(clean, v)
+			}
+		}
+		if len(clean) == 0 {
+			return
+		}
+		switch {
+		case len(clean) == 1 && (key == "version" || key == "description" || key == "name"):
+			sb.WriteString(key + ": " + clean[0] + "\n")
+		default:
+			sb.WriteString(key + ":\n")
+			for _, v := range clean {
+				sb.WriteString("  - " + v + "\n")
+			}
+		}
+	}
+	writeList("globs", s.Globs)
+	writeList("paths", s.Paths)
+	writeList("allowed-tools", s.AllowedTools)
+	sb.WriteString("---\n\n")
+	sb.WriteString(s.Body)
+	sb.WriteString("\n")
+	return sb.String()
 }
 
 // InstallBuiltinSkills writes each bundled skill as <targetDir>/<name>/SKILL.md.
@@ -109,7 +165,7 @@ func InstallBuiltinSkills(targetDir string, force bool) (installed, skipped []st
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return installed, skipped, err
 		}
-		content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, s.Body)
+		content := renderBuiltinSkill(s)
 		if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
 			return installed, skipped, err
 		}

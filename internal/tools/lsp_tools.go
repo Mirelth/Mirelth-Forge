@@ -3,9 +3,12 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
@@ -114,7 +117,45 @@ func newLSPWorkspaceSymbolTool(cwd string) *simpleTool {
 	}
 }
 
-func newLSPRenameTool(cwd string) *simpleTool {
+// firstGuard returns the first non-nil guard from a variadic list.
+func firstGuard(guards []*Guard) *Guard {
+	for _, g := range guards {
+		if g != nil {
+			return g
+		}
+	}
+	return nil
+}
+
+// recordLSPChangedFiles re-records the files an LSP write tool modified so the
+// read-before-write tracker does not report a false stale hash on the next edit.
+func recordLSPChangedFiles(guard *Guard, cwd, result string) {
+	if guard == nil || guard.Files == nil || cwd == "" {
+		return
+	}
+	idx := strings.Index(result, "：")
+	if idx < 0 {
+		return
+	}
+	for _, rel := range strings.Split(result[idx+len("："):], ",") {
+		rel = strings.TrimSpace(rel)
+		if rel == "" {
+			continue
+		}
+		abs, err := security.ResolveWithin(cwd, rel)
+		if err != nil {
+			abs = filepath.Join(cwd, filepath.FromSlash(rel))
+		}
+		if raw, rerr := os.ReadFile(abs); rerr == nil {
+			guard.Files.Record(abs, raw)
+		} else {
+			guard.Files.Forget(abs)
+		}
+	}
+}
+
+func newLSPRenameTool(cwd string, guards ...*Guard) *simpleTool {
+	guard := firstGuard(guards)
 	return &simpleTool{
 		name:     "lsp_rename",
 		desc:     "Safely rename a symbol across workspace files via persistent LSP (textDocument/rename); writes stay sandboxed to cwd.",
@@ -130,12 +171,14 @@ func newLSPRenameTool(cwd string) *simpleTool {
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
+			recordLSPChangedFiles(guard, cwd, out)
 			return synth.NewToolResult(out), nil
 		},
 	}
 }
 
-func newLSPCodeActionTool(cwd string) *simpleTool {
+func newLSPCodeActionTool(cwd string, guards ...*Guard) *simpleTool {
+	guard := firstGuard(guards)
 	return &simpleTool{
 		name:     "lsp_code_action",
 		desc:     "List or apply LSP code actions (imports, quick fixes, refactors) for a 1-based range via textDocument/codeAction. Omit apply_index to list; pass 1-based apply_index to apply.",
@@ -154,6 +197,9 @@ func newLSPCodeActionTool(cwd string) *simpleTool {
 			out, err := lsp.CodeActions(ctx, cwd, target, startLine, startCol, endLine, endCol, applyIdx)
 			if err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			if applyIdx > 0 {
+				recordLSPChangedFiles(guard, cwd, out)
 			}
 			return synth.NewToolResult(out), nil
 		},

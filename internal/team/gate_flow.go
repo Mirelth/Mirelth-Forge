@@ -238,6 +238,64 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		return fmt.Errorf("%s", msg)
 	}
 
+	// Risk-based routing: Tier 2 (security/auth/migrations/CI/tests/large
+	// diff) or a low-confidence reviewer never auto-merges; it is queued in
+	// the persistent Morning Digest for next-day human approval.
+	tier, tierReason := ClassifyReviewRisk(r.ChangedFiles, r.PatchText)
+	if tier == Tier2 || ReviewConfidenceLow(reviewOut) {
+		if tier == Tier2 {
+			tierReason = tier.String() + ": " + tierReason
+		} else {
+			tierReason = tier.String() + ": low reviewer confidence"
+		}
+		entry := DigestEntry{
+			ID:           rec.ID,
+			TeamID:       teamID,
+			Worker:       r.Name,
+			WorkerID:     r.ID,
+			MissionID:    rec.ID,
+			Goal:         goal,
+			Branch:       wt.Branch,
+			WorktreePath: wt.Path,
+			RepoRoot:     wt.RepoRoot,
+			Tier:         tier.String(),
+			Reason:       tierReason,
+			ChangedFiles: append([]string(nil), r.ChangedFiles...),
+			ReviewStatus: verdict,
+			ReviewOutput: reviewOut,
+			TestOutput:   testOut,
+			Status:       DigestPending,
+		}
+		if _, derr := NewDigestStore(c.Cfg.DataDir).Add(entry); derr != nil {
+			msg := fmt.Sprintf("写入 Morning Digest 失败：%v；分支 %s 已保留", derr, wt.Branch)
+			c.saveMission(rec, func(m *MissionRecord) {
+				m.Status = MissionMergeBlocked
+				m.MergeError = msg
+			})
+			r.MergeStatus = MissionMergeBlocked
+			r.MergeError = msg
+			return fmt.Errorf("%s", msg)
+		}
+		msg := fmt.Sprintf("分支 %s 进入人工复核队列（%s，尚未合并）；请在 Morning Digest 中批准或回滚。", wt.Branch, tierReason)
+		c.saveMission(rec, func(m *MissionRecord) {
+			m.Status = MissionAwaitingHuman
+			m.MergeError = ""
+			m.ReviewStatus = verdict
+		})
+		r.MergeStatus = MissionAwaitingHuman
+		r.MergeError = ""
+		list, _ := NewDigestStore(c.Cfg.DataDir).Pending()
+		if c.Board != nil {
+			c.Board.UpdateWorker(r.ID, func(w *WorkerState) {
+				w.MissionState = MissionAwaitingHuman
+				w.MergeStatus = MissionAwaitingHuman
+				w.ReviewStatus = verdict
+			})
+			c.Board.Post("coordinator", r.Name, "review", msg+"\n"+RenderMorningDigest(list))
+		}
+		return nil
+	}
+
 	c.mergeMu.Lock()
 	mergeErr := MergeGate(ctx, wt, gateOpts)
 	c.mergeMu.Unlock()
@@ -341,10 +399,10 @@ func buildReviewPrompt(goal string, r *SubagentResult, testOut string, testErr e
 	if testErr != nil {
 		testStatus = "失败：" + testErr.Error()
 	}
+	// Full diff is sent to the reviewer: silently truncating at 12k runes hid
+	// changes from review. If a provider context cap is hit, the reviewer
+	// fails explicitly rather than approving an unseen tail.
 	diff := r.PatchText
-	if trunc, ok := textutil.TruncateRunes(diff, 12000); ok {
-		diff = trunc + "\n…(diff truncated)"
-	}
 	if strings.TrimSpace(diff) == "" {
 		diff = "(no diff captured)"
 	}
@@ -365,6 +423,6 @@ func buildReviewPrompt(goal string, r *SubagentResult, testOut string, testErr e
 	fmt.Fprintf(&sb, "自测结果：%s\n\n", testStatus)
 	sb.WriteString("验证输出：\n```\n" + tests + "\n```\n\n")
 	sb.WriteString("分支 diff：\n```diff\n" + diff + "\n```\n\n")
-	sb.WriteString("请按 P0/P1/P2 报告问题；最后一行必须且只能是 `VERDICT: PASS` 或 `VERDICT: FAIL`。")
+	sb.WriteString("请按 P0/P1/P2 报告问题；给出 `CONFIDENCE: 0.0-1.0`（低置信度将转人工复核）；最后一行必须且只能是 `VERDICT: PASS` 或 `VERDICT: FAIL`。")
 	return sb.String()
 }

@@ -489,9 +489,9 @@ func collectIndentDiffs(needle, aligned []editBlockLine) string {
 func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "edit_file",
-		desc:     "Replace a text snippet in a file (falls back to fuzzy matching with ambiguity checks) or replace a verified line range using start_anchor/end_anchor (from read_file hashlines=true), preserving original encoding, BOM, and line endings.",
+		desc:     "替换文件中一段文本（带歧义检查的模糊匹配），或用 start_anchor/end_anchor（来自 read_file hashlines=true）替换已校验的行区间，保留原编码、BOM 与换行。何时用：修改已读取的单个文件的少量局部内容。何时不用：多文件或用例式补丁用 apply_patch；同文件多处原子修改用 multi_edit；新建/整体覆盖用 write_file。反例：不要用于未读取的文件（会被先读后写守卫拒绝），也不要传 file_path/replaceAll 这类拼错参数名。",
 		readOnly: false,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"},"start_anchor":{"type":"string","description":"起始行锚点，例如 42#a3f（配合 read_file hashlines=true）"},"end_anchor":{"type":"string","description":"结束行锚点（含）；省略则仅替换 start_anchor 单行"}},"required":["path","new_str"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","minLength":1},"old_str":{"type":"string"},"new_str":{"type":"string"},"replace_all":{"type":"boolean"},"start_anchor":{"type":"string","pattern":"^[0-9]+#[0-9a-fA-F]{3}$","description":"起始行锚点，例如 42#a3f（配合 read_file hashlines=true）"},"end_anchor":{"type":"string","pattern":"^[0-9]+#[0-9a-fA-F]{3}$","description":"结束行锚点（含）；省略则仅替换 start_anchor 单行"}},"required":["path","new_str"],"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
@@ -645,7 +645,7 @@ func parseMultiEditItems(raw any) ([]multiEditItem, string) {
 func newMultiEditTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "multi_edit",
-		desc:     "Atomically apply multiple sequential text replacements (or verified hashline start_anchor/end_anchor replacements from one read_file(hashlines=true) snapshot) to a single file (all-or-nothing), preserving original encoding, BOM, and line endings.",
+		desc:     "原子地对单个文件依次应用多处替换（或基于一次 read_file hashlines=true 快照的 start_anchor/end_anchor 行替换），全部成功或全部回滚，并保留原编码、BOM 与换行。何时用：同一文件需要多处局部修改且要求原子性。何时不用：跨多个文件用 apply_patch；只改一处用 edit_file；整文件重写用 write_file。反例：不要在多处修改失败时依赖部分写入（本工具不会部分提交），也不要传 root 或 top-level replace_all 等拼错参数。",
 		readOnly: false,
 		params: json.RawMessage(`{
 			"type":"object",
@@ -659,14 +659,16 @@ func newMultiEditTool(cwd string, guard *Guard) *simpleTool {
 							"old_str":{"type":"string"},
 							"new_str":{"type":"string"},
 							"replace_all":{"type":"boolean"},
-							"start_anchor":{"type":"string"},
-							"end_anchor":{"type":"string"}
+							"start_anchor":{"type":"string","pattern":"^[0-9]+#[0-9a-fA-F]{3}$"},
+							"end_anchor":{"type":"string","pattern":"^[0-9]+#[0-9a-fA-F]{3}$"}
 						},
-						"required":["new_str"]
+						"required":["new_str"],
+						"additionalProperties":false
 					}
 				}
 			},
-			"required":["path","edits"]
+			"required":["path","edits"],
+			"additionalProperties":false
 		}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")

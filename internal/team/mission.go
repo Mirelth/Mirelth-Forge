@@ -15,15 +15,16 @@ import (
 // file is the durable record of branch, worktree, review verdict and merge
 // outcome, so a restart or a user inspection never loses track of isolated work.
 const (
-	MissionPlanned      = "planned"
-	MissionRunning      = "running"
-	MissionReviewing    = "reviewing"
-	MissionReviewed     = "reviewed"
-	MissionReviewFailed = "review-failed"
-	MissionMergeBlocked = "merge-blocked"
-	MissionMerged       = "merged"
-	MissionFailed       = "failed"
-	MissionNoChanges    = "no-changes"
+	MissionPlanned       = "planned"
+	MissionRunning       = "running"
+	MissionReviewing     = "reviewing"
+	MissionReviewed      = "reviewed"
+	MissionReviewFailed  = "review-failed"
+	MissionMergeBlocked  = "merge-blocked"
+	MissionMerged        = "merged"
+	MissionFailed        = "failed"
+	MissionNoChanges     = "no-changes"
+	MissionAwaitingHuman = "awaiting-human"
 )
 
 // Review verdict values.
@@ -41,31 +42,187 @@ const (
 	MissionCheckpointCancelled = "cancelled"
 )
 
+// MissionBrief is the executable contract fixed at kickoff for a mission:
+// goal, machine-checkable completion criteria, required evidence, known clues,
+// non-goals and hard constraints. It is persisted on MissionRecord so retries,
+// reviewers and handoffs evaluate against the same contract.
+type MissionBrief struct {
+	Goal               string   `json:"goal"`
+	CompletionCriteria []string `json:"completionCriteria"`
+	RequiredEvidence   []string `json:"requiredEvidence"`
+	KnownClues         []string `json:"knownClues,omitempty"`
+	NonGoals           []string `json:"nonGoals,omitempty"`
+	HardConstraints    []string `json:"hardConstraints,omitempty"`
+}
+
+// Validate enforces the minimum executable contract: a goal, at least one
+// machine-checkable completion criterion and at least one required evidence.
+func (b *MissionBrief) Validate() error {
+	if b == nil {
+		return fmt.Errorf("brief 不能为空")
+	}
+	if strings.TrimSpace(b.Goal) == "" {
+		return fmt.Errorf("brief 缺少目标（Goal）")
+	}
+	if len(cleanBriefList(b.CompletionCriteria)) == 0 {
+		return fmt.Errorf("brief 缺少机器可判完成线（CompletionCriteria）")
+	}
+	if len(cleanBriefList(b.RequiredEvidence)) == 0 {
+		return fmt.Errorf("brief 缺少必须提交的证据（RequiredEvidence）")
+	}
+	return nil
+}
+
+func cleanBriefList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		v = strings.TrimSpace(strings.TrimLeft(v, "-*• "))
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// Normalize trims and drops blank entries in place.
+func (b *MissionBrief) Normalize() {
+	if b == nil {
+		return
+	}
+	b.Goal = strings.TrimSpace(b.Goal)
+	b.CompletionCriteria = cleanBriefList(b.CompletionCriteria)
+	b.RequiredEvidence = cleanBriefList(b.RequiredEvidence)
+	b.KnownClues = cleanBriefList(b.KnownClues)
+	b.NonGoals = cleanBriefList(b.NonGoals)
+	b.HardConstraints = cleanBriefList(b.HardConstraints)
+}
+
+// ParseMissionBrief parses either a JSON brief or a Markdown/YAML-heading brief
+// using English or Chinese section headings (Goal/目标, CompletionCriteria/
+// 完成线, RequiredEvidence/证据, KnownClues/线索, NonGoals/非目标,
+// HardConstraints/硬约束).
+func ParseMissionBrief(raw string) (*MissionBrief, error) {
+	text := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+	if text == "" {
+		return nil, fmt.Errorf("brief 不能为空")
+	}
+	if strings.HasPrefix(text, "{") {
+		var b MissionBrief
+		if err := json.Unmarshal([]byte(text), &b); err != nil {
+			return nil, fmt.Errorf("解析 JSON brief 失败: %w", err)
+		}
+		b.Normalize()
+		if err := b.Validate(); err != nil {
+			return nil, err
+		}
+		return &b, nil
+	}
+	b := &MissionBrief{}
+	var current *[]string
+	var goalLines []string
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+		if strings.HasPrefix(trim, "#") || strings.HasSuffix(trim, "：") || strings.HasSuffix(trim, ":") {
+			heading := strings.TrimSpace(strings.TrimLeft(trim, "#"))
+			heading = strings.TrimRight(heading, "：:")
+			key := strings.ToLower(strings.TrimSpace(heading))
+			isHeading := strings.HasPrefix(trim, "#") || (strings.HasSuffix(trim, "：") && len([]rune(trim)) <= 24) || (strings.HasSuffix(trim, ":") && len([]rune(trim)) <= 32)
+			if isHeading {
+				current = nil
+				switch {
+				case strings.Contains(key, "non-goal") || strings.Contains(key, "nongoal") || strings.Contains(key, "非目标"):
+					current = &b.NonGoals
+				case strings.Contains(key, "goal") || strings.Contains(key, "目标"):
+					current = &goalLines
+				case strings.Contains(key, "completion") || strings.Contains(key, "criteria") || strings.Contains(key, "完成线") || strings.Contains(key, "验收"):
+					current = &b.CompletionCriteria
+				case strings.Contains(key, "evidence") || strings.Contains(key, "证据"):
+					current = &b.RequiredEvidence
+				case strings.Contains(key, "clue") || strings.Contains(key, "线索"):
+					current = &b.KnownClues
+				case strings.Contains(key, "constraint") || strings.Contains(key, "约束"):
+					current = &b.HardConstraints
+				default:
+					current = nil
+				}
+				continue
+			}
+		}
+		item := strings.TrimSpace(strings.TrimLeft(trim, "-*• "))
+		if item == "" {
+			continue
+		}
+		if current == nil {
+			continue
+		}
+		if current == &goalLines {
+			goalLines = append(goalLines, item)
+		} else {
+			*current = append(*current, item)
+		}
+	}
+	b.Goal = strings.Join(goalLines, " ")
+	b.Normalize()
+	if err := b.Validate(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// RenderMarkdown renders the brief back into a stable Markdown contract.
+func (b *MissionBrief) RenderMarkdown() string {
+	if b == nil {
+		return ""
+	}
+	var sb strings.Builder
+	writeSection := func(title string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		sb.WriteString("## " + title + "\n")
+		for _, it := range items {
+			sb.WriteString("- " + it + "\n")
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("## Goal\n" + strings.TrimSpace(b.Goal) + "\n\n")
+	writeSection("Completion Criteria", b.CompletionCriteria)
+	writeSection("Required Evidence", b.RequiredEvidence)
+	writeSection("Known Clues", b.KnownClues)
+	writeSection("Non-Goals", b.NonGoals)
+	writeSection("Hard Constraints", b.HardConstraints)
+	return strings.TrimSpace(sb.String())
+}
+
 // MissionRecord is the lightweight persistent state file for one team worker.
 type MissionRecord struct {
-	ID              string    `json:"id"`
-	TeamID          string    `json:"teamId,omitempty"`
-	Worker          string    `json:"worker"`
-	WorkerID        string    `json:"workerId,omitempty"`
-	Role            string    `json:"role"`
-	Goal            string    `json:"goal,omitempty"`
-	Task            string    `json:"task,omitempty"`
-	Branch          string    `json:"branch"`
-	WorktreePath    string    `json:"worktreePath"`
-	BaseRef         string    `json:"baseRef,omitempty"`
-	Status          string    `json:"status"`
-	ReviewStatus    string    `json:"reviewStatus,omitempty"`
-	ReviewOutput    string    `json:"reviewOutput,omitempty"`
-	TestOutput      string    `json:"testOutput,omitempty"`
-	ChangedFiles    []string  `json:"changedFiles,omitempty"`
-	MergeError      string    `json:"mergeError,omitempty"`
-	Error           string    `json:"error,omitempty"`
-	ResumeID        string    `json:"resumeId,omitempty"`
-	CheckpointState string    `json:"checkpointState,omitempty"`
-	Attempts        int       `json:"attempts,omitempty"`
-	PartialOutput   string    `json:"partialOutput,omitempty"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	ID              string        `json:"id"`
+	TeamID          string        `json:"teamId,omitempty"`
+	Worker          string        `json:"worker"`
+	WorkerID        string        `json:"workerId,omitempty"`
+	Role            string        `json:"role"`
+	Goal            string        `json:"goal,omitempty"`
+	Task            string        `json:"task,omitempty"`
+	Brief           *MissionBrief `json:"brief,omitempty"`
+	Branch          string        `json:"branch"`
+	WorktreePath    string        `json:"worktreePath"`
+	BaseRef         string        `json:"baseRef,omitempty"`
+	Status          string        `json:"status"`
+	ReviewStatus    string        `json:"reviewStatus,omitempty"`
+	ReviewOutput    string        `json:"reviewOutput,omitempty"`
+	TestOutput      string        `json:"testOutput,omitempty"`
+	ChangedFiles    []string      `json:"changedFiles,omitempty"`
+	MergeError      string        `json:"mergeError,omitempty"`
+	Error           string        `json:"error,omitempty"`
+	ResumeID        string        `json:"resumeId,omitempty"`
+	CheckpointState string        `json:"checkpointState,omitempty"`
+	Attempts        int           `json:"attempts,omitempty"`
+	PartialOutput   string        `json:"partialOutput,omitempty"`
+	CreatedAt       time.Time     `json:"createdAt"`
+	UpdatedAt       time.Time     `json:"updatedAt"`
 }
 
 // Retryable reports whether the mission stopped with a preserved checkpoint

@@ -39,43 +39,122 @@ var skillNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // Plugin prompt fragments are exposed as virtual skills and are capped by the
 // plugins package.
 type SkillSpec struct {
-	Name        string
-	Description string
-	File        string
-	Dir         string // non-empty for directory-based skills with bundled resources
-	Source      string // "global" | "user" | "extra" | "project-agents" | "project" | "plugin:<name>"
+	Name         string
+	Description  string
+	Version      string
+	Globs        []string // optional frontmatter file patterns where the skill applies
+	Paths        []string // optional frontmatter path prefixes where the skill applies
+	AllowedTools []string // optional frontmatter tool allow-list hint
+	File         string
+	Dir          string // non-empty for directory-based skills with bundled resources
+	Source       string // "global" | "user" | "extra" | "project-agents" | "project" | "plugin:<name>"
 	// Inline carries a non-file body (plugin prompt fragments). use_skill
 	// serves it directly instead of reading File.
 	Inline string
 }
 
-func parseSkillFrontmatter(raw string) (name, desc, body string) {
+type skillFrontmatter struct {
+	Name         string
+	Description  string
+	Version      string
+	Globs        []string
+	Paths        []string
+	AllowedTools []string
+}
+
+func parseFrontmatterList(v string) []string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		item := strings.Trim(strings.TrimSpace(part), `"'`)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func parseSkillMetadata(raw string) (skillFrontmatter, string) {
+	var meta skillFrontmatter
 	text := strings.TrimPrefix(strings.ReplaceAll(raw, "\r\n", "\n"), "\ufeff")
 	if !strings.HasPrefix(text, "---\n") {
-		return "", "", strings.TrimSpace(text)
+		return meta, strings.TrimSpace(text)
 	}
 	rest := text[4:]
 	end := strings.Index(rest, "\n---")
 	if end < 0 {
-		return "", "", strings.TrimSpace(text)
+		return meta, strings.TrimSpace(text)
 	}
 	head := rest[:end]
-	body = strings.TrimSpace(rest[end+4:])
-	for _, line := range strings.Split(head, "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+	body := strings.TrimSpace(rest[end+4:])
+	currentListKey := ""
+	for _, rawLine := range strings.Split(head, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "- ") && currentListKey != "" {
+			item := strings.Trim(strings.TrimSpace(line[2:]), `"'`)
+			if item == "" {
+				continue
+			}
+			switch currentListKey {
+			case "globs":
+				meta.Globs = append(meta.Globs, item)
+			case "paths":
+				meta.Paths = append(meta.Paths, item)
+			case "allowed-tools", "allowed_tools":
+				meta.AllowedTools = append(meta.AllowedTools, item)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
 		if !ok {
+			currentListKey = ""
 			continue
 		}
 		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		v = strings.TrimSpace(v)
+		currentListKey = ""
 		switch k {
 		case "name":
-			name = v
+			meta.Name = strings.Trim(v, `"'`)
 		case "description":
-			desc = v
+			meta.Description = strings.Trim(v, `"'`)
+		case "version":
+			meta.Version = strings.Trim(v, `"'`)
+		case "globs":
+			if list := parseFrontmatterList(v); len(list) > 0 {
+				meta.Globs = append(meta.Globs, list...)
+			} else {
+				currentListKey = "globs"
+			}
+		case "paths":
+			if list := parseFrontmatterList(v); len(list) > 0 {
+				meta.Paths = append(meta.Paths, list...)
+			} else {
+				currentListKey = "paths"
+			}
+		case "allowed-tools", "allowed_tools":
+			if list := parseFrontmatterList(v); len(list) > 0 {
+				meta.AllowedTools = append(meta.AllowedTools, list...)
+			} else {
+				currentListKey = "allowed-tools"
+			}
 		}
 	}
-	return name, desc, body
+	return meta, body
+}
+
+func parseSkillFrontmatter(raw string) (name, desc, body string) {
+	meta, body := parseSkillMetadata(raw)
+	return meta.Name, meta.Description, body
 }
 
 func readSkillSpec(file, dir, fallbackName, source string) (SkillSpec, bool) {
@@ -87,7 +166,8 @@ func readSkillSpec(file, dir, fallbackName, source string) (SkillSpec, bool) {
 	if txt == "" {
 		return SkillSpec{}, false
 	}
-	name, desc, body := parseSkillFrontmatter(txt)
+	meta, body := parseSkillMetadata(txt)
+	name, desc := meta.Name, meta.Description
 	finalName := strings.ToLower(strings.TrimSpace(name))
 	if finalName == "" {
 		finalName = strings.ToLower(strings.TrimSpace(fallbackName))
@@ -104,11 +184,15 @@ func readSkillSpec(file, dir, fallbackName, source string) (SkillSpec, bool) {
 		desc = firstLine
 	}
 	return SkillSpec{
-		Name:        finalName,
-		Description: desc,
-		File:        file,
-		Dir:         dir,
-		Source:      source,
+		Name:         finalName,
+		Description:  desc,
+		Version:      meta.Version,
+		Globs:        meta.Globs,
+		Paths:        meta.Paths,
+		AllowedTools: meta.AllowedTools,
+		File:         file,
+		Dir:          dir,
+		Source:       source,
 	}, true
 }
 
@@ -146,11 +230,15 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 			continue
 		}
 		byName[builtin.Name] = SkillSpec{
-			Name:        builtin.Name,
-			Description: builtin.Description,
-			File:        filepath.Join("builtin", builtin.Name, "SKILL.md"),
-			Source:      "builtin",
-			Inline:      builtin.Body,
+			Name:         builtin.Name,
+			Description:  builtin.Description,
+			Version:      builtin.Version,
+			Globs:        builtin.Globs,
+			Paths:        builtin.Paths,
+			AllowedTools: builtin.AllowedTools,
+			File:         filepath.Join("builtin", builtin.Name, "SKILL.md"),
+			Source:       "builtin",
+			Inline:       builtin.Body,
 		}
 	}
 	if dataDir != "" {

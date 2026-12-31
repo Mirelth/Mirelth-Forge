@@ -24,9 +24,9 @@ import (
 func newListDirTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "list_dir",
-		desc:     "List directory entries.",
+		desc:     "列出单个目录的直接子项（目录带 /）。何时用：想确认某个目录下有哪些文件/子目录、或 glob 结果为空时定位路径。何时不用：已知文件名前缀找文件用 glob；按内容搜索用 grep；需要跨文件概览用 repo_map。反例：不要用 list_dir 递归扫描整个仓库（一次只看一层）。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","minLength":1}},"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			target, _ := strArg(args, "path")
 			if target == "" {
@@ -141,9 +141,9 @@ func walkRepoPruned(start string, pruneDir func(relSlash string) bool, fn func(a
 func newGlobTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "glob",
-		desc:     "Find files matching a glob pattern (supports *, ?, **).",
+		desc:     "按路径 glob 查找文件（支持 *, ?, **），返回匹配的相对路径。何时用：知道文件名/扩展名模式（如 **/*_test.go、internal/**/*.go）时快速定位文件。何时不用：按文件内容搜索用 grep；只看一个目录用 list_dir。反例：不要把内容关键词当 pattern 传入（应使用 grep）。",
 		readOnly: true,
-		params:   json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}`),
+		params:   json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","minLength":1},"path":{"type":"string"}},"required":["pattern"],"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			pat, _ := strArg(args, "pattern")
 			if pat == "" {
@@ -534,20 +534,20 @@ func renderGrepResult(cwd string, opts grepOptions, res grepResult) (string, boo
 func newGrepTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "grep",
-		desc:     "Search file contents by regex (prefers ripgrep, respects .gitignore). output_mode: content (default), files_with_matches (sorted by mtime), or count; supports case_sensitive, context, multiline, offset, head_limit.",
+		desc:     "按正则搜索文件内容（优先使用 ripgrep，尊重 .gitignore）。何时用：按符号名、错误信息或代码片段定位所在文件与行号；先用 files_with_matches 缩小文件范围再用 content 精读。何时不用：找文件名用 glob；看目录结构用 list_dir；需要整体符号轮廓用 repo_map。反例：不要用 grep 搜索文件路径（应使用 glob）；正则里的 * 不表示通配任意文本（应使用 .*）。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
-			"pattern":{"type":"string"},
+			"pattern":{"type":"string","minLength":1},
 			"path":{"type":"string"},
 			"glob":{"type":"string"},
 			"output_mode":{"type":"string","enum":["content","files_with_matches","count"]},
 			"case_sensitive":{"type":"boolean"},
-			"context":{"type":"integer"},
+			"context":{"type":"integer","minimum":0},
 			"multiline":{"type":"boolean"},
-			"offset":{"type":"integer"},
-			"head_limit":{"type":"integer"},
-			"limit":{"type":"integer"}
-		},"required":["pattern"]}`),
+			"offset":{"type":"integer","minimum":0},
+			"head_limit":{"type":"integer","minimum":1},
+			"limit":{"type":"integer","minimum":1}
+		},"required":["pattern"],"additionalProperties":false}`),
 		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
 			pat, _ := strArg(args, "pattern")
 			if pat == "" {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,13 @@ const (
 	CronDefaultTTL = 7 * 24 * time.Hour
 	// cronSearchHorizon bounds how far ahead a schedule is resolved.
 	cronSearchHorizon = 4 * 366 * 24 * time.Hour
+)
+
+// Misfire policies for persisted tasks whose NextRun elapsed while the process
+// was stopped.
+const (
+	CronMisfireSkip    = "skip"
+	CronMisfireRunOnce = "run-once"
 )
 
 // CronTask is one prompt scheduled on a standard 5-field local-time expression.
@@ -54,15 +63,23 @@ type CronSchedule struct {
 	dow    cronField
 }
 
-// CronManager owns the session's scheduled prompts. Tasks are in-memory for the
-// session lifetime and expire automatically.
+// CronManager owns the session's scheduled prompts. When dataDir is set,
+// tasks are atomically persisted to <dataDir>/cron/tasks.json so they survive
+// process restarts; otherwise they are in-memory for the session lifetime.
 type CronManager struct {
-	mu       sync.Mutex
-	seq      int
-	tasks    []*CronTask
-	maxTasks int
-	ttl      time.Duration
-	now      func() time.Time
+	mu            sync.Mutex
+	seq           int
+	tasks         []*CronTask
+	maxTasks      int
+	ttl           time.Duration
+	now           func() time.Time
+	dataDir       string
+	misfirePolicy string
+}
+
+// CronStorePath returns the persistence path for a dataDir.
+func CronStorePath(dataDir string) string {
+	return filepath.Join(dataDir, "cron", "tasks.json")
 }
 
 // NewCronManager builds a manager. Non-positive limits fall back to the
@@ -74,7 +91,121 @@ func NewCronManager(maxTasks int, ttl time.Duration) *CronManager {
 	if ttl <= 0 {
 		ttl = CronDefaultTTL
 	}
-	return &CronManager{maxTasks: maxTasks, ttl: ttl, now: time.Now}
+	return &CronManager{maxTasks: maxTasks, ttl: ttl, now: time.Now, misfirePolicy: CronMisfireSkip}
+}
+
+// NewPersistentCronManager builds a manager that restores tasks from
+// <dataDir>/cron/tasks.json. policy is CronMisfireSkip (default) or
+// CronMisfireRunOnce for tasks missed while the process was down.
+func NewPersistentCronManager(dataDir string, maxTasks int, ttl time.Duration, policy string) *CronManager {
+	m := NewCronManager(maxTasks, ttl)
+	m.dataDir = strings.TrimSpace(dataDir)
+	if policy == CronMisfireRunOnce {
+		m.misfirePolicy = CronMisfireRunOnce
+	}
+	if m.dataDir != "" {
+		m.loadLocked()
+	}
+	return m
+}
+
+// Load restores persisted tasks (used after restart). It is a no-op for
+// in-memory managers.
+func (m *CronManager) Load() error {
+	if m == nil || m.dataDir == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loadLocked()
+}
+
+type cronPersistFile struct {
+	Tasks []*CronTask `json:"tasks"`
+}
+
+func (m *CronManager) loadLocked() error {
+	if m.dataDir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(CronStorePath(m.dataDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var pf cronPersistFile
+	if err := json.Unmarshal(raw, &pf); err != nil {
+		return err
+	}
+	now := m.now()
+	var restored []*CronTask
+	maxSeq := 0
+	for _, t := range pf.Tasks {
+		if t == nil {
+			continue
+		}
+		expr, perr := parseCronSchedule(t.Schedule)
+		if perr != nil {
+			continue
+		}
+		t.expr = expr
+		if !t.ExpiresAt.IsZero() && !now.Before(t.ExpiresAt) {
+			continue
+		}
+		if t.NextRun.IsZero() {
+			next, ok := expr.next(now)
+			if !ok {
+				continue
+			}
+			t.NextRun = next
+		} else if !t.NextRun.After(now) {
+			if m.misfirePolicy == CronMisfireRunOnce {
+				// Keep the overdue NextRun so TakeDue executes it once now.
+			} else if t.Recurring {
+				next, ok := expr.next(now)
+				if !ok {
+					continue
+				}
+				t.NextRun = next
+			} else {
+				// One-shot missed during downtime with skip policy: drop.
+				continue
+			}
+		}
+		if strings.HasPrefix(t.ID, "cron-") {
+			if n, aerr := strconv.Atoi(strings.TrimPrefix(t.ID, "cron-")); aerr == nil && n > maxSeq {
+				maxSeq = n
+			}
+		}
+		restored = append(restored, t)
+	}
+	m.tasks = restored
+	if maxSeq > m.seq {
+		m.seq = maxSeq
+	}
+	return nil
+}
+
+func (m *CronManager) persistLocked() error {
+	if m.dataDir == "" {
+		return nil
+	}
+	dir := filepath.Join(m.dataDir, "cron")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cronPersistFile{Tasks: m.tasks}, "", "  ")
+	if err != nil {
+		return err
+	}
+	target := CronStorePath(m.dataDir)
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
 }
 
 // parseCronSchedule parses a standard 5-field cron expression.
@@ -250,6 +381,7 @@ func (m *CronManager) Create(schedule, prompt string, recurring bool) (*CronTask
 		expr:      expr,
 	}
 	m.tasks = append(m.tasks, task)
+	_ = m.persistLocked()
 	cp := *task
 	return &cp, nil
 }
@@ -297,6 +429,7 @@ func (m *CronManager) Delete(id string) error {
 			continue
 		}
 		m.tasks = append(m.tasks[:i], m.tasks[i+1:]...)
+		_ = m.persistLocked()
 		return nil
 	}
 	return fmt.Errorf("未找到定时任务：%s", key)
@@ -332,6 +465,9 @@ func (m *CronManager) TakeDue(now time.Time) []CronTask {
 		kept = append(kept, t)
 	}
 	m.tasks = kept
+	if len(due) > 0 {
+		_ = m.persistLocked()
+	}
 	return due
 }
 
@@ -342,7 +478,11 @@ func (m *CronManager) PurgeExpired(now time.Time) int {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.purgeLocked(now)
+	removed := m.purgeLocked(now)
+	if removed > 0 {
+		_ = m.persistLocked()
+	}
+	return removed
 }
 
 func (m *CronManager) purgeLocked(now time.Time) int {

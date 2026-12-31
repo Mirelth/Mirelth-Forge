@@ -33,9 +33,11 @@ type repoMapSymbol struct {
 }
 
 type repoMapFile struct {
-	rel   string // path relative to cwd
-	group string // first path segment relative to scan root
-	syms  []repoMapSymbol
+	rel     string // path relative to cwd
+	group   string // first path segment relative to scan root
+	syms    []repoMapSymbol
+	idents  map[string]struct{} // identifier tokens for cross-file reference edges
+	imports []string            // raw import/include specifiers
 }
 
 // repoMapLang identifies a supported source language.
@@ -91,6 +93,9 @@ var (
 	cTemplateRe    = regexp.MustCompile(`^template\s*<`)
 	externCRe      = regexp.MustCompile(`^extern\s+"C"`)
 	cFuncNameRe    = regexp.MustCompile(`([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:const\s*)?(?:noexcept(?:\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?::.*)?\{`)
+	tsMethodRe     = regexp.MustCompile(`^(?:(?:public|private|protected|static|async|readonly|override|abstract|get|set|declare)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;{}]*\)\s*(?::[^{]+)?\{`)
+	rustMethodRe   = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)`)
+	javaMethodRe   = regexp.MustCompile(`^(?:(?:public|private|protected|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:<[^>]+>\s+)?(?:[A-Za-z_$][\w$<>\[\],.?]*\s+)+([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws[^{]+)?\{`)
 )
 
 func leadingGoIdent(line string) string {
@@ -432,6 +437,35 @@ func extractBraceSymbols(lines []string, lang repoMapLang) []repoMapSymbol {
 				}
 			}
 			continue
+		}
+		// Methods inside classes/structs/impl blocks (depth 1) for languages
+		// whose top-level declarations are only extracted at depth 0.
+		if depth == 1 && lang != langGo && lang != langPony {
+			switch lang {
+			case langTSJS:
+				if m := tsMethodRe.FindStringSubmatch(trimmed); m != nil {
+					if m[1] != "constructor" && !cControlKeywords[strings.ToLower(m[1])] {
+						add(m[1], "method", i, i)
+					}
+				}
+			case langRust:
+				if m := rustMethodRe.FindStringSubmatch(trimmed); m != nil {
+					add(m[1], "method", i, i)
+				}
+			case langJava:
+				if m := javaMethodRe.FindStringSubmatch(trimmed); m != nil {
+					name := m[1]
+					if name != "if" && name != "for" && name != "while" && name != "switch" && name != "catch" {
+						add(name, "method", i, i)
+					}
+				}
+			case langC:
+				if !cAllowed[i] && !strings.HasPrefix(trimmed, "#") {
+					if name, ok := matchCFunction(trimmed); ok {
+						add(name, "method", i, i)
+					}
+				}
+			}
 		}
 		switch lang {
 		case langGo:
@@ -883,6 +917,47 @@ func extractPythonSymbols(lines []string) []repoMapSymbol {
 		}
 		pendingDecorator = -1
 	}
+	// Direct methods/nested classes inside top-level classes.
+	classes := append([]repoMapSymbol(nil), syms...)
+	for _, cls := range classes {
+		if cls.Kind != "class" || len(syms) >= repoMapMaxSymbolsPerFile {
+			continue
+		}
+		bodyIndent := -1
+		for i := cls.StartLine - 1; i < cls.EndLine && i < len(lines); i++ {
+			line := strings.TrimRight(lines[i], " \t")
+			trimmed := strings.TrimSpace(line)
+			if i == cls.StartLine-1 || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			indent := repoMapIndent(line)
+			if indent == 0 {
+				break
+			}
+			if bodyIndent < 0 {
+				bodyIndent = indent
+			}
+			if indent != bodyIndent {
+				continue
+			}
+			startLine := i
+			if i > cls.StartLine-1 && strings.HasPrefix(strings.TrimSpace(lines[i-1]), "@") && repoMapIndent(lines[i-1]) == bodyIndent {
+				startLine = i - 1
+			}
+			if m := pyDeclRe.FindStringSubmatch(trimmed); m != nil {
+				name, kind := m[1], "method"
+				if name == "" {
+					name, kind = m[2], "class"
+				}
+				if name == "" || seen[name] || len(syms) >= repoMapMaxSymbolsPerFile {
+					continue
+				}
+				seen[name] = true
+				end := pythonBlockEnd(lines, i, bodyIndent)
+				syms = append(syms, repoMapSymbol{Name: name, Kind: kind, StartLine: startLine + 1, EndLine: clipEnd(lines, startLine, end) + 1})
+			}
+		}
+	}
 	return syms
 }
 
@@ -1041,9 +1116,11 @@ func scanRepoMap(cwd, start string, opts repoMapOptions) (files []repoMapFile, s
 					top = p.rel[:slash]
 				}
 				results[idx] = repoMapFile{
-					rel:   disp,
-					group: top,
-					syms:  extractSymbols(p.abs, raw),
+					rel:     disp,
+					group:   top,
+					syms:    extractSymbols(p.abs, raw),
+					idents:  repoMapIdents(raw),
+					imports: repoMapImportSpecs(p.abs, raw),
 				}
 				ok[idx] = true
 			}
@@ -1062,14 +1139,12 @@ func scanRepoMap(cwd, start string, opts repoMapOptions) (files []repoMapFile, s
 
 func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned int) string {
 	query := strings.ToLower(strings.TrimSpace(opts.query))
-	groups := map[string][]string{}
+	scores := repoMapImportance(files)
+	candidates := make([]repoMapCandidate, 0, len(files))
 	matchedSyms := 0
-	listed := 0
-	for _, f := range files {
-		if opts.limit > 0 && listed >= opts.limit {
-			break
-		}
+	for i, f := range files {
 		syms := f.syms
+		score := scores[i]
 		if query != "" {
 			pathMatch := strings.Contains(strings.ToLower(f.rel), query)
 			var filtered []repoMapSymbol
@@ -1078,33 +1153,62 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 					filtered = append(filtered, s)
 				}
 			}
+			matchedSyms += len(filtered)
 			if pathMatch {
 				// Path match keeps the file's declarations; symbol-only matches
 				// are narrowed to the declarations that matched.
+				score += 1.0
 			} else if len(filtered) > 0 {
 				syms = filtered
+				score += 0.75*float64(len(filtered)) + 0.25
 			} else {
 				continue
 			}
-			matchedSyms += len(filtered)
 		}
-		groups[f.group] = append(groups[f.group], formatRepoMapEntry(f, syms))
-		listed++
+		candidates = append(candidates, repoMapCandidate{file: f, syms: syms, score: score})
 	}
-	dirs := make([]string, 0, len(groups))
-	for d := range groups {
-		dirs = append(dirs, d)
+	sortRepoMapCandidates(candidates)
+	listed := len(candidates)
+	if opts.limit > 0 && len(candidates) > opts.limit {
+		candidates = candidates[:opts.limit]
+		listed = len(candidates)
 	}
-	sort.Strings(dirs)
+	type groupBucket struct {
+		name     string
+		entries  []string
+		topScore float64
+	}
+	groupMap := map[string]*groupBucket{}
+	var groupOrder []string
+	for _, c := range candidates {
+		name := c.file.group
+		b, ok := groupMap[name]
+		if !ok {
+			b = &groupBucket{name: name, topScore: c.score}
+			groupMap[name] = b
+			groupOrder = append(groupOrder, name)
+		}
+		if c.score > b.topScore {
+			b.topScore = c.score
+		}
+		b.entries = append(b.entries, formatRepoMapEntry(c.file, c.syms))
+	}
+	sort.SliceStable(groupOrder, func(i, j int) bool {
+		a, b := groupMap[groupOrder[i]], groupMap[groupOrder[j]]
+		if a.topScore != b.topScore {
+			return a.topScore > b.topScore
+		}
+		return a.name < b.name
+	})
 	var lines []string
 	truncated := false
-	for _, d := range dirs {
+	for _, name := range groupOrder {
 		if len(lines) >= opts.maxLines {
 			truncated = true
 			break
 		}
-		lines = append(lines, d+"/")
-		for _, e := range groups[d] {
+		lines = append(lines, name+"/")
+		for _, e := range groupMap[name].entries {
 			if len(lines) >= opts.maxLines {
 				truncated = true
 				break
@@ -1138,15 +1242,15 @@ func renderRepoMap(cwd string, opts repoMapOptions, files []repoMapFile, scanned
 func newRepoMapTool(cwd string) *simpleTool {
 	return &simpleTool{
 		name:     "repo_map",
-		desc:     "Outline repository structure and top-level declarations with line ranges (Go/TS/JS/Rust/Python/Java/C/C++/Pony). Optional filters: path, query, depth (1=current dir, 0=unlimited), max_lines (default 200, max 600), limit (default 600, max 2000).",
+		desc:     "生成仓库结构与顶层符号/方法轮廓（Go/TS/JS/Rust/Python/Java/C/C++/Pony），按引用重要度排序并带行号范围。何时用：新仓库首轮探索、定位高被引核心符号、决定接下来 grep/read 的目标。何时不用：已知精确文件或行时直接 read_file；找所有匹配内容用 grep；只列目录用 list_dir。反例：不要对整个大仓直接逐个 read_file 霰弹探索（应先 repo_map → grep → read_file）。",
 		readOnly: true,
 		params: json.RawMessage(`{"type":"object","properties":{
 			"path":{"type":"string","description":"要扫描的子目录（相对工作区）"},
 			"query":{"type":"string","description":"按路径或符号名（不区分大小写）过滤"},
 			"max_lines":{"type":"integer","description":"输出最大行数，默认 200，上限 600"},
-			"depth":{"type":"integer","description":"最大目录深度：1 只含当前目录文件，2 含一层子目录，0 为不限"},
+			"depth":{"type":"integer","minimum":0,"description":"最大目录深度：1 只含当前目录文件，2 含一层子目录，0 为不限"},
 			"limit":{"type":"integer","description":"结果最多列出的文件数，默认 600，上限 2000（扫描统计仍覆盖整个目录）"}
-		}}`),
+		},"additionalProperties":false}`),
 		fn: func(_ context.Context, args map[string]any) (*synth.ToolResult, error) {
 			opts := repoMapOptions{
 				path:     ".",

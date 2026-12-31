@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // toolParamSchema is the subset of JSON Schema used for pre-execution argument
@@ -15,13 +17,19 @@ import (
 // built-in tool parameters: object/array/primitive types, required fields,
 // enums, nested properties and oneOf alternatives for item types.
 type toolParamSchema struct {
-	Type        string                     `json:"type"`
-	Description string                     `json:"description"`
-	Enum        []any                      `json:"enum"`
-	Properties  map[string]toolParamSchema `json:"properties"`
-	Required    []string                   `json:"required"`
-	Items       *toolParamSchema           `json:"items"`
-	OneOf       []toolParamSchema          `json:"oneOf"`
+	Type                 string                     `json:"type"`
+	Description          string                     `json:"description"`
+	Enum                 []any                      `json:"enum"`
+	Properties           map[string]toolParamSchema `json:"properties"`
+	Required             []string                   `json:"required"`
+	Items                *toolParamSchema           `json:"items"`
+	OneOf                []toolParamSchema          `json:"oneOf"`
+	AdditionalProperties json.RawMessage            `json:"additionalProperties"`
+	Minimum              *float64                   `json:"minimum"`
+	Maximum              *float64                   `json:"maximum"`
+	MinLength            *int                       `json:"minLength"`
+	MaxLength            *int                       `json:"maxLength"`
+	Pattern              string                     `json:"pattern"`
 }
 
 type argSchemaIssue struct {
@@ -97,6 +105,10 @@ func validateToolArguments(toolName string, schemaRaw json.RawMessage, args map[
 			fmt.Fprintf(&sb, "字段 %q 类型错误：期望 %s，实际为 %s；示例：%s", issue.field, issue.expected, issue.actual, issue.example)
 		case "enum":
 			fmt.Fprintf(&sb, "字段 %q 取值非法：期望为 %s 之一，实际为 %s；示例：%s", issue.field, issue.expected, issue.actual, issue.example)
+		case "unknown":
+			fmt.Fprintf(&sb, "未知参数 %q（%s）；允许的字段：%s", issue.field, issue.expected, issue.actual)
+		case "minimum", "maximum", "minLength", "maxLength", "pattern", "oneOf":
+			fmt.Fprintf(&sb, "字段 %q %s（实际为 %s）", issue.field, issue.expected, issue.actual)
 		default:
 			fmt.Fprintf(&sb, "字段 %q %s；示例：%s", issue.field, issue.expected, issue.example)
 		}
@@ -150,6 +162,40 @@ func validateSchemaValue(path string, value any, schema toolParamSchema, root bo
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		// Extra/unknown keys: honour additionalProperties:false (and schema
+		// form) so misspelled arguments like file_path/replaceAll are rejected
+		// before execution instead of being silently ignored.
+		extraKeys := make([]string, 0)
+		for k := range obj {
+			if _, known := schema.Properties[k]; !known {
+				extraKeys = append(extraKeys, k)
+			}
+		}
+		sort.Strings(extraKeys)
+		rawAP := strings.TrimSpace(string(schema.AdditionalProperties))
+		switch {
+		case rawAP == "false":
+			allowed := strings.Join(keys, ", ")
+			for _, k := range extraKeys {
+				issues = append(issues, argSchemaIssue{
+					field:    joinFieldPath(path, k),
+					expected: "不允许未知参数",
+					actual:   allowed,
+					message:  "unknown",
+				})
+			}
+		case rawAP != "" && rawAP != "true" && rawAP != "null":
+			var apSchema toolParamSchema
+			if err := json.Unmarshal(schema.AdditionalProperties, &apSchema); err == nil {
+				for _, k := range extraKeys {
+					v := obj[k]
+					if v == nil {
+						continue
+					}
+					issues = append(issues, validateSchemaValue(joinFieldPath(path, k), v, apSchema, false)...)
+				}
+			}
+		}
 		for _, k := range keys {
 			v, present := obj[k]
 			if !present || v == nil {
@@ -161,28 +207,51 @@ func validateSchemaValue(path string, value any, schema toolParamSchema, root bo
 	}
 
 	if schema.Type == "" && len(schema.OneOf) > 0 {
-		var matched *toolParamSchema
+		// Strict oneOf: exactly one alternative must match AND validate cleanly.
+		field := pathOrRoot(path)
+		matched := -1
+		var firstIssues []argSchemaIssue
 		for i := range schema.OneOf {
-			if matchesSchemaType(value, expectedTypeLabel(schema.OneOf[i])) {
-				matched = &schema.OneOf[i]
-				break
+			altIssues := validateSchemaValue(field, value, schema.OneOf[i], false)
+			if len(altIssues) == 0 {
+				if matched >= 0 {
+					issues = append(issues, argSchemaIssue{
+						field:    field,
+						expected: "oneOf 只能匹配一个分支，但多个分支同时匹配",
+						actual:   describeValue(value),
+						example:  exampleForSchema(fieldName(field), schema.OneOf[matched]),
+						message:  "oneOf",
+					})
+					return issues
+				}
+				matched = i
+			} else if firstIssues == nil {
+				firstIssues = altIssues
 			}
 		}
-		if matched == nil {
-			field := pathOrRoot(path)
-			exampleSchema := schema.OneOf[0]
-			issues = append(issues, argSchemaIssue{
-				field:    field,
-				expected: expectedTypeLabel(schema),
-				actual:   describeValue(value),
-				example:  exampleForSchema(fieldName(field), exampleSchema),
-				message:  "type",
-			})
+		if matched >= 0 {
 			return issues
 		}
-		// Recurse into the matching alternative so nested enums/objects/arrays
-		// under oneOf still get validated.
-		return append(issues, validateSchemaValue(pathOrRoot(path), value, *matched, false)...)
+		if len(firstIssues) > 0 {
+			onlyType := true
+			for _, fi := range firstIssues {
+				if fi.message != "type" {
+					onlyType = false
+					break
+				}
+			}
+			if !onlyType {
+				return append(issues, firstIssues...)
+			}
+		}
+		issues = append(issues, argSchemaIssue{
+			field:    field,
+			expected: expectedTypeLabel(schema),
+			actual:   describeValue(value),
+			example:  exampleForSchema(fieldName(field), schema.OneOf[0]),
+			message:  "type",
+		})
+		return issues
 	}
 
 	if !matchesSchemaType(value, schema.Type) {
@@ -211,6 +280,46 @@ func validateSchemaValue(path string, value any, schema toolParamSchema, root bo
 				example:  exampleForSchema(fieldName(field), schema),
 				message:  "enum",
 			})
+		}
+	}
+
+	if isNumber(value) {
+		if f, ok := toFloat(value); ok {
+			if schema.Minimum != nil && f < *schema.Minimum {
+				issues = append(issues, argSchemaIssue{
+					field: pathOrRoot(path), expected: fmt.Sprintf("必须 >= %v", *schema.Minimum),
+					actual: describeValue(value), message: "minimum",
+				})
+			}
+			if schema.Maximum != nil && f > *schema.Maximum {
+				issues = append(issues, argSchemaIssue{
+					field: pathOrRoot(path), expected: fmt.Sprintf("必须 <= %v", *schema.Maximum),
+					actual: describeValue(value), message: "maximum",
+				})
+			}
+		}
+	}
+	if str, ok := value.(string); ok {
+		n := utf8.RuneCountInString(str)
+		if schema.MinLength != nil && n < *schema.MinLength {
+			issues = append(issues, argSchemaIssue{
+				field: pathOrRoot(path), expected: fmt.Sprintf("长度必须 >= %d", *schema.MinLength),
+				actual: fmt.Sprintf("%d", n), message: "minLength",
+			})
+		}
+		if schema.MaxLength != nil && n > *schema.MaxLength {
+			issues = append(issues, argSchemaIssue{
+				field: pathOrRoot(path), expected: fmt.Sprintf("长度必须 <= %d", *schema.MaxLength),
+				actual: fmt.Sprintf("%d", n), message: "maxLength",
+			})
+		}
+		if schema.Pattern != "" {
+			if re, err := regexp.Compile(schema.Pattern); err == nil && !re.MatchString(str) {
+				issues = append(issues, argSchemaIssue{
+					field: pathOrRoot(path), expected: "必须匹配正则 " + schema.Pattern,
+					actual: describeValue(value), message: "pattern",
+				})
+			}
 		}
 	}
 

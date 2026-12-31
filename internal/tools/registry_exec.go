@@ -140,6 +140,11 @@ func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
 	if g.inner.Name() == ProgressNoteToolName {
 		return ProgressNoteReadOnly(args)
 	}
+	if g.inner.Name() == "lsp_code_action" {
+		// Listing available actions (no apply_index) is a read-only query;
+		// applying a WorkspaceEdit remains a write.
+		return intArg(args, "apply_index", 0) <= 0
+	}
 	if g.readOnly {
 		return true
 	}
