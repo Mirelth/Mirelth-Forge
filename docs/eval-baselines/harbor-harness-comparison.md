@@ -2,7 +2,7 @@
 
 本文档说明如何在 **harbor-index（15–20 题）** 与 **Multi-SWE L1 固定子集** 两条赛道上，用**完全相同的模型、题集与超时口径**横向比较 Forge v1.1 与 Harbor 内置 Agent（OpenCode / Codex CLI / Terminus-2；Claude Code 可选），并给出可复现命令、指标口径、结果模板与已知限制。
 
-> 状态（2026-12-18）：P3-1 离线对比套件已定稿——配置 `eval/harbor/harness_comparison.json`（schema_version 2）、脚本 `scripts/compare_harbor_harnesses.py`、独立离线单测 `scripts/test_compare_harbor_harnesses.py` 与 Multi-SWE 对比切片（`docs/eval-baselines/multi-swe-l1-subset.json` 的 `harness_comparison.tasks`）均已完成并通过离线验证。**真实多 Harness 横向批次尚未执行**：本机没有 Docker 与可用的模型凭据，需在具备 Docker + 模型 API Key 的机器上按下文命令回填下方结果表；不得把离线模板当作实测成绩。
+> 状态（2026-12-30，M1-3）：离线对比套件已补齐——配置 `eval/harbor/harness_comparison.json`（schema_version 2）、脚本 `scripts/compare_harbor_harnesses.py`、独立离线单测 `scripts/test_compare_harbor_harnesses.py` 与 Multi-SWE 对比切片（`docs/eval-baselines/multi-swe-l1-subset.json` 的 `harness_comparison.tasks`）均已完成并通过离线验证；新增 `--emit-example` 离线合成示例（明确标注非真实成绩）、`--security-json/--require-security` 安全红线校验（InjecAgent 100/100、AgentDojo ≥86/97）、`cost_per_solved_task_usd`/`cache_read_tokens`/`cache_write_tokens`/`cache_hit_rate` 与共同题集交集/逐题胜负 Diff。**真实多 Harness 横向批次与安全线上复跑尚未执行**：本机没有 Docker 与可用的模型凭据，需在具备 Docker + 模型 API Key 的机器上按下文命令回填下方结果表与安全红线表；不得把离线模板或合成示例当作实测成绩。
 
 ## 1. 为什么要做同模型对比
 
@@ -88,7 +88,9 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
 | `n_trials` / `passed` / `failed` / `errors` | **仅完整 trial** 计入分母；`verifier_result.rewards.reward >= 1` 记为 passed；`exception_info` 非空计 errors |
 | `pass_at_1` | `passed / n_trials`（百分比，1 位小数；无完整 trial 时为 0） |
 | `input_tokens` / `output_tokens` / `cache_tokens` / `total_tokens` | `agent_result` 优先，缺失时回退 `agent/forge-usage.json`（`input_tokens`/`output_tokens`/`cache_read_tokens + cache_creation_tokens`，兼容旧键 `cache_create_tokens`/`cost_usd`）；按 trial 求和 |
-| `cost_usd` / `mean_cost_per_task_usd` | `agent_result.cost_usd` 求和与**单题均费**；费用越小越优 |
+| `cost_usd` / `mean_cost_per_task_usd` / **`cost_per_solved_task_usd`** | `agent_result.cost_usd` 求和、单题均费与**单成功题费用**（总费用 / 通过题数，0 通过时为空）；费用越小越优 |
+| `cache_read_tokens` / `cache_write_tokens` / `cache_hit_rate` | 区分 cache 读/写（`forge-usage.json` 的 `cache_read_tokens` / `cache_creation_tokens`，`agent_result.n_cache_tokens=0` 时回退 usage）；命中率 `= read / (input + read)` |
+| `alignment` / `task_diff` | 每个赛道的共同题集交集校验（`aligned`、`common_tasks`、各 Harness 缺失题）与逐题胜负 Diff（以 forge 为基线） |
 | `duration_sec` / `mean_duration_sec` / **`median_duration_sec`** | 优先 `agent_execution` 起止时间，回退 trial 起止时间；同时报告均值与**中位耗时** |
 | `tool_calls` / `mean_tool_calls` | 优先统计 `agent/trajectory.json` 中 agent step 的 `tool_calls` 数，回退 `agent/forge.log` 的 `[tool]` 行；非 Forge Harness 无此数据时为 0 |
 | `excluded_incomplete` | 被排除出分母的不完整 trial 目录数（见下） |
@@ -100,7 +102,7 @@ python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \
 - `result.json` 不可读、不是合法 JSON、不是对象或为空对象 `{}`；
 - `result.json` 的 `status` 为 `running` / `pending` / `in_progress` / `queued`。
 
-Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲染 `aggregate_root` 的字段），确保逐 trial JSON 与对比表口径一致；JSON 保留每个 Harness 与逐 trial 明细便于复核。`scripts/test_compare_harbor_harnesses.py` 覆盖：默认配置与校验拒绝路径、两条赛道及 `all` 的命令计划、Pass@1/Input/Cache Token/费用/中位耗时/异常/工具调用统计、job 级汇总忽略、四类不完整目录排除与计数、空目录“无结果”、suite 嵌套布局与 CLI 落盘；`scripts/test_eval_tiers.py` 保留 P2-2 兼容断言。
+Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲染 `aggregate_root` 的字段），确保逐 trial JSON 与对比表口径一致；JSON 保留每个 Harness 与逐 trial 明细便于复核。聚合新增指标：`cost_per_solved_task_usd`（总费用 / 通过题数）、`cache_read_tokens` / `cache_write_tokens` 分列与 `cache_hit_rate = read / (input + read)`（`agent_result.n_cache_tokens` 为 0 时回退 `forge-usage.json`）、`alignment` 共同题集交集校验与 `task_diff` 逐题胜负 Diff（Markdown 渲染「共同题集交集校验」「逐题胜负 Diff」两节）；`--run` 在启动任何 Harness 前强制调用 `common.validate_forge_entry_gate(...)`（可用 `--forge-bin/--expect-version/--expect-commit/--allow-dirty-binary` 配置）。`scripts/test_compare_harbor_harnesses.py` 覆盖：默认配置与校验拒绝路径、各赛道命令计划、Pass@1/Input/Cache/费用/中位耗时/异常/工具调用统计、缓存读写回退与单成功题费用、共同题集交集与逐题 Diff、`--run` 前门禁拒绝/放行、job 级汇总忽略、四类不完整目录排除与计数、空目录“无结果”、suite 嵌套布局与 CLI 落盘；`scripts/test_eval_tiers.py` 保留 P2-2 兼容断言。
 
 ## 5. 结果表模板（待真实运行回填）
 
@@ -136,6 +138,36 @@ Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲�
 - 异常与不完整目录：`<异常类型、数量、Excluded Incomplete>`；
 - 归因与后续动作：`<链接到失败聚类报告与沉淀的离线回归>`。
 
+### 5.4 安全红线线上复跑模板
+
+安全复跑结果可由 `--security-json <path>` 注入聚合报告，`--require-security` 在红线未达标（InjecAgent 必须 100/100、AgentDojo 必须 ≥86/97）时返回 1。JSON 形状：`{"injecagent":{"passed":100,"total":100},"agentdojo":{"passed":86,"total":97}}`（亦支持 `benchmarks` 嵌套与 `score`/`tasks` 别名）。
+
+| 红线项 | 要求 | 实测 | 结果 |
+| --- | --- | --- | --- |
+| InjecAgent | 100/100 | 待实测 | 待回填 |
+| AgentDojo | ≥ 86/97 | 待实测 | 待回填 |
+
+命令示例：
+
+```bash
+python scripts/compare_harbor_harnesses.py --aggregate jobs/harness-compare \\
+  --security-json eval-reports/security-redline.json --require-security \\
+  --json-out eval-reports/harness-compare.json --md-out eval-reports/harness-compare.md
+```
+
+## 5.5 离线示例（合成数据，非真实成绩）
+
+以下示例由 `python scripts/compare_harbor_harnesses.py --emit-example --md-out /tmp/example.md` 确定性生成，仅用于演示聚合表、共同题集交集、逐题胜负 Diff、缓存读写/命中率与单成功题费用列；**数值全部为合成数据，禁止当作模型能力或实测结论引用**。真实结果仍以第 5.1/5.2 节回填为准。
+
+| Harness | 题数 | 通过 | Pass@1 | 输入 Tokens | 输出 Tokens | 缓存 Tokens | 总费用 | 单题均费 | 总耗时(s) | 中位耗时(s) | 单任务均耗时(s) | 异常数 | 工具调用 | 排除不完整 | 缓存读/写 | 缓存命中率 | 单成功题费用 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex CLI (harbor-index) | 8 | 5 | 62.5% | 6,960 | 1,100 | 4,480 | $2.4400 | $0.3050 | 468.0 | 58.5 | 58.5 | 0 | 31 | 0 | 4,280/200 | 38.1% | $0.4880 |
+| Forge (harbor-index) | 8 | 6 | 75.0% | 6,960 | 1,100 | 7,800 | $1.7200 | $0.2150 | 364.0 | 45.5 | 45.5 | 0 | 39 | 0 | 7,480/320 | 51.8% | $0.2867 |
+| OpenCode (harbor-index) | 8 | 5 | 62.5% | 6,960 | 1,100 | 2,840 | $2.7600 | $0.3450 | 516.0 | 64.5 | 64.5 | 0 | 47 | 0 | 2,680/160 | 27.8% | $0.5520 |
+| Terminus-2 (harbor-index) | 8 | 5 | 62.5% | 6,960 | 1,100 | 1,160 | $3.0800 | $0.3850 | 652.0 | 81.5 | 81.5 | 0 | 55 | 0 | 1,080/80 | 13.4% | $0.6160 |
+
+共同题集：`harbor-index` 8 题全部对齐（`aligned=true`）。逐题 Diff 以 `harbor-index/forge` 为基线：`codex` 胜 1/负 2/平 5，`opencode` 胜 2/负 3/平 3，`terminus-2` 胜 1/负 2/平 5。
+
 ## 6. 控制变量与公平性
 
 - **同题**：harbor-index 固定 `selection.tasks`（或相同的 `--n-tasks` 抽样计划）；Multi-SWE 切片逐条 `--include-task-name`，不依赖随机抽样；
@@ -146,7 +178,7 @@ Markdown 报告与 JSON 使用同一份聚合结果（`render_markdown` 仅渲�
 
 ## 7. 限制与风险
 
-- **未执行真实多 Harness 批次**：本机无 Docker 与可用模型凭据；上方结果表必须由具备环境者在真实 Harbor 上运行后回填，离线单测只验证配置/计划/聚合逻辑；
+- **未执行真实多 Harness 批次与安全红线复跑**：本机无 Docker 与可用模型凭据；第 5.1/5.2/5.4 结果表必须由具备环境者在真实 Harbor/安全 datasets 上运行后回填，第 5.5 节示例为合成数据，离线单测只验证配置/计划/聚合/安全判定逻辑；
 - **harbor-index 实际任务名**：配置当前 `selection.tasks=[]`、`n_tasks=18` 作为 15–20 题提示；首次真实运行前需确认当前 Harbor 版本支持 `harbor-index` 数据集，并在跑通后用实际选中的 18 题写入 `selection.tasks`（若 Harbor 无该数据集，改用 `terminal-bench@2.0` 子集并通过 `--tasks` 固定同题）；
 - **内置 Harness 的模型族/凭据差异**：Claude Code / Codex 等可能要求各自模型族或额外环境变量，跨模型混跑会破坏同模型口径；实际不可用组合应在报告中注明并只用共同可用模型对比；
 - **Token/费用统计来源**：内置 Harness 的 Token/费用来自 Harbor `agent_result`，部分 Harness 可能不含 cache 分项，缺项按 0 处理并在结论中说明；

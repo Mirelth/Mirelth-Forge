@@ -15,6 +15,31 @@
 
 ---
 
+## 实施状态快照（2026-12-30）
+
+> 核对范围：`main`（`0529526`）+ `legion/charlie`（`ec8a974`）、`legion/delta`（`10d199e`）、`legion/echo`（`f6b61a5`）的 git log 与工作树；四个工作树均干净。勾选只认“已提交代码 + 单测/离线证据”；模板、合成示例与离线脚本不得当作真实模型成绩。
+
+### 离线已完成与验证证据
+
+- **47 包勾选汇总**：`[x]` **34 项**（H0-1～H0-18 全部；M2-1～M2-7 全部；M3-1/M3-2/M3-4/M3-7；M4-1/M4-2/M4-3/M4-4；M5-3）；`[ ]` **13 项**（M1-1～M1-4、M3-3、M3-5、M3-6、M4-5、M4-6、M5-1、M5-2、M5-4、M5-5），逐项原因见 8.4。
+- **L0/单测证据（legion/echo 工作树，最后一次修改后实测）**：`env -u FORGE_BIN python3 scripts/eval_l0_gate.py --full` 10/10 步 OK（31.1s），含全部 Python 套件（38+32+21+16+8+7+10+15+17=164 项）与 `go test ./internal/eval`；`go test ./internal/eval/... ./cmd/... -count=1` 全绿（27.9s / 0.29s）；`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w"` 成功。
+- **未在本次快照重跑**：跨四分支合并后的全仓 `go test -race` / `go vet ./...` 与 `go build ./...` 全平台矩阵；charlie/delta/echo 分支尚未合并回 main，只核对了各提交文件与单测存在性，未把跨分支全量 CI 记为已通过。
+
+### 8.1 Exit Criteria 核对
+
+| 批次 | 8.4 勾选 | 离线可验证部分 | 真实环境 / 阻塞项 |
+| :--- | :---: | :--- | :--- |
+| Batch 0（止血 + 真 ATIF） | 18/18 `[x]` | H0-1～H0-18 均已提交并带单测/离线校验；L0 `--full` 通过；见 8.4 commit | 全分支合并后的全仓 race/vet/全平台构建待 CI；无真实模型依赖 |
+| Batch 1（`v1.3.0` 实测） | 0/4 `[ ]` | 四个脚本/模板/阈值门禁与离线单测已提交（`4fe387d`、`248ba72`、`c79954f`+`dbdbb9c`、`c981034`+`aabfff4`） | **L2-89、Multi-SWE L1-40、多 Harness、安全红线线上复跑、规则盲测均未执行**（本机无 Docker/模型 API Key）；v1.3.0 未 bump/打 tag/push，仅 CHANGELOG 草稿 |
+| Batch 2（数据底座） | 7/7 `[x]` | M2-1～M2-7 已提交并带单测（main 6 项 + echo M2-3 `dbdbb9c`）；本地 eval/L0 通过 | 无额外线上门槛 |
+| Batch 3（核心提分） | 4/7 `[x]` | M3-1/2/4/7 已提交并带单测（legion/charlie/delta） | M3-3 批量 A/B 报告未入库（需真实模型）；M3-5 Colony 收口与 M3-6 跨模型路由/升级链未实现 |
+| Batch 4（过夜与自进化） | 4/6 `[x]` | M4-1/2/3/4 已提交并带单测（legion/charlie/delta） | M4-5 三层纯化与向量持久化未实现；M4-6 仅 7 个技能+frontmatter+触发/redteam 门禁已提交，**失败轨迹蒸馏闭环未见提交** |
+| Batch 5（生态瘦身） | 1/5 `[x]` | M5-3 已提交并带单测（legion/delta）；M5-1/2/4 部分后端/单测已提交；M5-5 体积测量脚本+文档已提交（`f6b61a5`） | M5-1 pre-send/机密路由、M5-2 CLI、M5-4 Wayland/锻造探索缺失；**M5-5 静态二进制实测 36.77 MB > 28 MB 目标**（需上游 `Mirelth-Synth` 瘦身），Harbor 上游 PR 未提交 |
+
+- **发版映射**：v1.3.0 仅备好 CHANGELOG 草稿与离线合规基线脚本，**尚未发版**；v1.4.0 的核心代码多数已提交但 M3-5/M3-6/M4-5 未完成且三分支未合并，**不具备发布条件**；v1.5 仅部分实现。真实成绩回填前，对外可引用基线仍为 v1.0.0。
+
+---
+
 ## 定位、明确不做与回归红线
 
 ### 总体目标
@@ -242,50 +267,50 @@ python3 scripts/compare_harbor_harnesses.py --dry-run --suite all --model openai
 
 | # | ID | 批次 / 目标版本 | 交付包 | 状态 | 验收证据 / 提交哈希 |
 | :-: | :--- | :--- | :--- | :-: | :--- |
-| 1 | `H0-1` | Batch 0 / `v1.3.0` | 写权限策略（`writeTools`）与污点审批（`isExfilSensitiveTool`）补全 | `[ ]` | — |
-| 2 | `H0-2` | Batch 0 / `v1.3.0` | 未信任仓库三处自动加载信任门控（Skills / Roles / ACP MCP） | `[ ]` | — |
-| 3 | `H0-3` | Batch 0 / `v1.3.0` | MCP 供应链、描述投毒、Rug-Pull 与资源工具策略防护 | `[ ]` | — |
-| 4 | `H0-4` | Batch 0 / `v1.3.0` | Egress Proxy SSRF 修复与 Linux `bwrap` 容器探针降级 | `[ ]` | — |
-| 5 | `H0-5` | Batch 0 / `v1.3.0` | Vertex 请求头认证与导出 `t.Title`/`t.Cwd` 脱敏 | `[ ]` | — |
-| 6 | `H0-6` | Batch 0 / `v1.3.0` | 只读模式越权修复（`cron_*` 与 WASM 插件工具） | `[ ]` | — |
-| 7 | `H0-7` | Batch 0 / `v1.3.0` | 反改绿测试防线加固（`MergeGate` / `isProtectedSeedFile` / 负例） | `[ ]` | — |
-| 8 | `H0-8` | Batch 0 / `v1.3.0` | 工作区卫生收口（`1.1.1` 版本对齐与 gzip 模型目录提交） | `[ ]` | — |
-| 9 | `H0-9` | Batch 0 / `v1.3.0` | Anthropic Interleaved Thinking、缓存重算与 User-Agent 修复 | `[ ]` | — |
-| 10 | `H0-10` | Batch 0 / `v1.3.0` | OpenAI Responses API 四连修复与 Azure `prompt_cache_key` | `[ ]` | — |
-| 11 | `H0-11` | Batch 0 / `v1.3.0` | `v1.3` 写工具全链路接线（收敛/交接/`HandoffBundle`/LSP 原子回滚） | `[ ]` | — |
-| 12 | `H0-12` | Batch 0 / `v1.3.0` | 编辑/Hashline 边界加固（先读后写含 `@file`/禁裸行号/BOM）与多屏负坐标 | `[ ]` | — |
-| 13 | `H0-13` | Batch 0 / `v1.3.0` | 中文/短记忆子串误合并与 SQLite/`*.md` 双存储同步修复 | `[ ]` | — |
-| 14 | `H0-14` | Batch 0 / `v1.3.0` | 服务层修复（`ServeAGUI` 走 `RunTurn` / ACP 互斥 / RPC 退出） | `[ ]` | — |
-| 15 | `H0-15` | Batch 0 / `v1.3.0` | Harbor 动态超时/档位接线、去宿主机 `go` 依赖与 L0 补齐 4 个测试 | `[ ]` | — |
-| 16 | `H0-16` | Batch 0 / `v1.3.0` | 内置技能默认回退加载、Verifier 切单流与 Vertex 安全阻断修复 | `[ ]` | — |
-| 17 | `H0-17` | Batch 0 / `v1.3.0` | 遥测并发锁/放行 `token`、日志脏头截断与 `idleBody.Read` 重构 | `[ ]` | — |
-| 18 | `H0-18` | Batch 0 / `v1.3.0` | `events.jsonl` 持久化完整工具轨迹与真 ATIF 导出（前置） | `[ ]` | — |
-| 19 | `M1-1` | Batch 1 / `v1.3.0` | Terminal-Bench 2.0 全量 L2-89 官方合规基线 | `[ ]` | — |
-| 20 | `M1-2` | Batch 1 / `v1.3.0` | Multi-SWE L1-40 + BFCL/ITBench 抽样复测 | `[ ]` | — |
-| 21 | `M1-3` | Batch 1 / `v1.3.0` | 同模型多 Harness 横向对比 + 安全红线线上复跑 | `[ ]` | — |
-| 22 | `M1-4` | Batch 1 / `v1.3.0` | 规则/提示词盲测消融、关键 A/B 与 `v1.3.0` Release | `[ ]` | — |
-| 23 | `M2-1` | Batch 2 / `v1.4.0` | 本地 `internal/eval` 升级（trace/cache/口径/种子预失败/新难题） | `[ ]` | — |
-| 24 | `M2-2` | Batch 2 / `v1.4.0` | 轨迹级 Grader + 独立裁判 + 金标自验 + `ask_user` 套件 | `[ ]` | — |
-| 25 | `M2-3` | Batch 2 / `v1.4.0` | Harbor 聚类（读真 ATIF/Pass^k）与横向对比（单解成本/缓存率）升级 | `[ ]` | — |
-| 26 | `M2-4` | Batch 2 / `v1.4.0` | ConsciousRide 分层 Span、TTFT/429/`unknown` 与四流解耦 | `[ ]` | — |
-| 27 | `M2-5` | Batch 2 / `v1.4.0` | 版本化价格表、全链路补记账与不可变 `billing.jsonl` | `[ ]` | — |
-| 28 | `M2-6` | Batch 2 / `v1.4.0` | 真预算熔断（`--max-cost-usd` 接入 `CostTracker` 与循环） | `[ ]` | — |
-| 29 | `M2-7` | Batch 2 / `v1.4.0` | 确定性无副作用轨迹回放与版本 Diff（`forge replay-diff`） | `[ ]` | — |
-| 30 | `M3-1` | Batch 3 / `v1.4.0` | `repomap` 跨文件引用/导入图排序 + `convergence.go` 探索漏斗 | `[ ]` | — |
-| 31 | `M3-2` | Batch 3 / `v1.4.0` | `internal/lsp/` 可配注册表、`clangd`/`jdtls` 与语义方法扩展 | `[ ]` | — |
-| 32 | `M3-3` | Batch 3 / `v1.4.0` | 真 MCP 代码执行（`ptc_bridge` 动态桥接 + JSON + 去 GC + A/B） | `[ ]` | — |
-| 33 | `M3-4` | Batch 3 / `v1.4.0` | `tool_args.go` 严格 Schema 校验与核心工具描述产品化改写 | `[ ]` | — |
-| 34 | `M3-5` | Batch 3 / `v1.4.0` | Colony 多 Agent 全面收口（inbox/DAG/ROI/提示词/中断纠偏） | `[ ]` | — |
-| 35 | `M3-6` | Batch 3 / `v1.4.0` | 跨模型分级路由与失败自动升级/降级链 | `[ ]` | — |
-| 36 | `M3-7` | Batch 3 / `v1.4.0` | Headless `best-of-N` 并行 Worktree 候选 + Verifier 重排 | `[ ]` | — |
-| 37 | `M4-1` | Batch 4 / `v1.4.0` | 不可逆操作独立分级停机层与可执行 Brief 契约 | `[ ]` | — |
-| 38 | `M4-2` | Batch 4 / `v1.4.0` | 过夜托管五开关一键工作流（`forge run --autonomous --brief`） | `[ ]` | — |
-| 39 | `M4-3` | Batch 4 / `v1.4.0` | 风险分级审查（Tier 0/1/2）与 HITL Morning Digest | `[ ]` | — |
-| 40 | `M4-4` | Batch 4 / `v1.4.0` | 持久化 Cron 与 DAG 状态机 + 过期 worktree/mission GC | `[ ]` | — |
-| 41 | `M4-5` | Batch 4 / `v1.4.0` | Context / Skills / Memory 三层纯化与向量持久化 | `[ ]` | — |
-| 42 | `M4-6` | Batch 4 / `v1.4.0` | 失败轨迹蒸馏闭环 + 7 个工作流内置技能与触发/redteam 门禁 | `[ ]` | — |
-| 43 | `M5-1` | Batch 5 / `v1.5` | 送模型前敏感数据拦截/脱敏与机密/ZDR 分级路由 | `[ ]` | — |
-| 44 | `M5-2` | Batch 5 / `v1.5` | 低风险自动授权挖掘（`forge permissions suggest`） | `[ ]` | — |
-| 45 | `M5-3` | Batch 5 / `v1.5` | 远程 `ExecutionBackend`、MCP Server 异步取消与 A2A 接口 | `[ ]` | — |
-| 46 | `M5-4` | Batch 5 / `v1.5` | 多云缓存、跨平台沙箱/CU 纵深与 `forge_tool` 动态锻造探索 | `[ ]` | — |
-| 47 | `M5-5` | Batch 5 / `v1.5` | 上游 `Mirelth-Synth` 依赖瘦身（≤ 28 MB）与 Harbor 上游 PR | `[ ]` | — |
+| 1 | `H0-1` | Batch 0 / `v1.3.0` | 写权限策略（`writeTools`）与污点审批（`isExfilSensitiveTool`）补全 | `[x]` | `ea7e65a`（main）：`writeTools` 覆盖 `multi_edit`/`lsp_*`，审批与 exfil 污点单测 |
+| 2 | `H0-2` | Batch 0 / `v1.3.0` | 未信任仓库三处自动加载信任门控（Skills / Roles / ACP MCP） | `[x]` | `19f15b7`（main）：项目 Skills/Roles 信任门控 + `use_skill` 未信任包装 |
+| 3 | `H0-3` | Batch 0 / `v1.3.0` | MCP 供应链、描述投毒、Rug-Pull 与资源工具策略防护 | `[x]` | `3addf12`（main）：MCP env/schema 清洗、rug-pull 漂移检测、资源工具治理 + 单测 |
+| 4 | `H0-4` | Batch 0 / `v1.3.0` | Egress Proxy SSRF 修复与 Linux `bwrap` 容器探针降级 | `[x]` | `9841d04`（main）：`dialTarget` 拦截 SSRF 网段、bwrap 可用性探针降级 + 单测 |
+| 5 | `H0-5` | Batch 0 / `v1.3.0` | Vertex 请求头认证与导出 `t.Title`/`t.Cwd` 脱敏 | `[x]` | `045bb43`、`828a562`（main）：导出 title/cwd 脱敏、Vertex key header + 单测 |
+| 6 | `H0-6` | Batch 0 / `v1.3.0` | 只读模式越权修复（`cron_*` 与 WASM 插件工具） | `[x]` | `40ef895`（main）：cron 写工具标 mutating、WASM 只读能力校验 + 单测 |
+| 7 | `H0-7` | Batch 0 / `v1.3.0` | 反改绿测试防线加固（`MergeGate` / `isProtectedSeedFile` / 负例） | `[x]` | `3bf2a63`、`3b8f064`（main）：MergeGate 跑测试/禁改测试/杀进程组；evaluate 种子保护与 redteam 红删探针 |
+| 8 | `H0-8` | Batch 0 / `v1.3.0` | 工作区卫生收口（`1.1.1` 版本对齐与 gzip 模型目录提交） | `[x]` | `ace7983`（main）：1.1.1 版本对齐、`models_catalog.json.gz`、v1.4 roadmap 入库 |
+| 9 | `H0-9` | Batch 0 / `v1.3.0` | Anthropic Interleaved Thinking、缓存重算与 User-Agent 修复 | `[x]` | `252cb4b`（main）：thinking signature 回传、cache 重算、UA 修复 + 单测 |
+| 10 | `H0-10` | Batch 0 / `v1.3.0` | OpenAI Responses API 四连修复与 Azure `prompt_cache_key` | `[x]` | `252cb4b`（main）：Responses temperature/images/Azure/`done`+`incomplete` + 单测 |
+| 11 | `H0-11` | Batch 0 / `v1.3.0` | `v1.3` 写工具全链路接线（收敛/交接/`HandoffBundle`/LSP 原子回滚） | `[x]` | `6edb93f`（legion/delta）：收敛/交接覆盖 `multi_edit`+LSP 写工具、`HandoffBundle.RenderMarkdown`；`d4d60ce`（legion/charlie）：LSP 写同步读追踪/多文件回滚与单测 |
+| 12 | `H0-12` | Batch 0 / `v1.3.0` | 编辑/Hashline 边界加固（先读后写含 `@file`/禁裸行号/BOM）与多屏负坐标 | `[x]` | `eded5b9`、`1216de6`（main）：先读后写、禁裸 Hashline 锚点、BOM 保留、负 region 坐标 + 测试适配 |
+| 13 | `H0-13` | Batch 0 / `v1.3.0` | 中文/短记忆子串误合并与 SQLite/`*.md` 双存储同步修复 | `[x]` | `cc9acc5`（main）：极性/rune 合并守卫、唯一安全合并、Markdown 同步 + 单测 |
+| 14 | `H0-14` | Batch 0 / `v1.3.0` | 服务层修复（`ServeAGUI` 走 `RunTurn` / ACP 互斥 / RPC 退出） | `[x]` | `d63c53a`（main）：AG-UI 经 `RunTurn` + CORS/body 限流、ACP 锁/权限超时/ask_user 桥、RPC 退出取消 |
+| 15 | `H0-15` | Batch 0 / `v1.3.0` | Harbor 动态超时/档位接线、去宿主机 `go` 依赖与 L0 补齐 4 个测试 | `[x]` | `64e89d4`（main）：按题动态超时水位、离线 build-info、`verify`/`tool_profile` 接线、L0 补 Python 套件 |
+| 16 | `H0-16` | Batch 0 / `v1.3.0` | 内置技能默认回退加载、Verifier 切单流与 Vertex 安全阻断修复 | `[x]` | `c7c6b45`、`ee215e8`、`828a562`（main）：Verifier 统一 `NativeToolStreamer`、内置技能默认低优先级回退、Vertex 安全拒绝处理 + 单测 |
+| 17 | `H0-17` | Batch 0 / `v1.3.0` | 遥测并发锁/放行 `token`、日志脏头截断与 `idleBody.Read` 重构 | `[x]` | `2c76f26`、`828a562`（main）：遥测写串行化、token 计数放行、脏日志头截断、`idleBody` 单读重构 + 单测 |
+| 18 | `H0-18` | Batch 0 / `v1.3.0` | `events.jsonl` 持久化完整工具轨迹与真 ATIF 导出（前置） | `[x]` | `301b221`、`b14d472`（main）：节点持久化结构化 tool calls/results/usage；ATIF 读真实字段并移除 `forge.log` 假调用合成 + 单测 |
+| 19 | `M1-1` | Batch 1 / `v1.3.0` | Terminal-Bench 2.0 全量 L2-89 官方合规基线 | `[ ]` 部分 | `4fe387d`（legion/echo）：L2-89 合规脚本（真 ATIF 校验/AgentTimeout/费用/Pass@1/89 题门槛/`--analyze-dir`）与单测通过，`terminal-bench-2.0-v1.3.0.{md,json}` 为 `status=template` 不含分数；**真实 L2-89 未执行（需 Docker+API Key）** |
+| 20 | `M1-2` | Batch 1 / `v1.3.0` | Multi-SWE L1-40 + BFCL/ITBench 抽样复测 | `[ ]` 部分 | `248ba72`（legion/echo）：40 题固定命令/空 patch 率 <15% 门槛 + BFCL/ITBench 确定性抽样与工具错误率分析，8 项单测通过；**真实 Multi-SWE/BFCL/ITBench 复测未执行** |
+| 21 | `M1-3` | Batch 1 / `v1.3.0` | 同模型多 Harness 横向对比 + 安全红线线上复跑 | `[ ]` 部分 | `c79954f`、`dbdbb9c`（legion/echo）：离线示例/共同题集交集/逐题 Diff/单解成本/缓存读写命中率 + 安全红线脚本校验（16 项单测）；**真实多 Harness 与 InjecAgent 100/100、AgentDojo ≥86/97 线上复跑未执行** |
+| 22 | `M1-4` | Batch 1 / `v1.3.0` | 规则/提示词盲测消融、关键 A/B 与 `v1.3.0` Release | `[ ]` 部分 | `c981034`（legion/echo）：三组盲测消融脚本+安全保护区/7 变体/安全红线（7 项单测）、CHANGELOG v1.3.0 草稿；`aabfff4`（main）：消融 env 透传；**真实盲测/Verifier/obs_mask A/B 未执行，未 bump/打 tag/push，v1.3.0 Release 未发布** |
+| 23 | `M2-1` | Batch 2 / `v1.4.0` | 本地 `internal/eval` 升级（trace/cache/口径/种子预失败/新难题） | `[x]` | `f8aee12`（main）：`--eval-trace-dir`、cache token 记账、多轮 Pass@1/Pass^k 口径、种子修复前必失败、Python/TS/Rust 新题 + 单测 |
+| 24 | `M2-2` | Batch 2 / `v1.4.0` | 轨迹级 Grader + 独立裁判 + 金标自验 + `ask_user` 套件 | `[x]` | `61675a1`（main）：严格 judge JSON 解析与错误上报、独立裁判模型 CLI、轨迹 Grader+金标校准、`ask_user` 套件与模拟回调 + 单测 |
+| 25 | `M2-3` | Batch 2 / `v1.4.0` | Harbor 聚类（读真 ATIF/Pass^k）与横向对比（单解成本/缓存率）升级 | `[x]` | `dbdbb9c`、`c79954f`（legion/echo）：ATIF 细分 `verifier_failed`/Pass^k/LLM judge stdout 注入；对比脚本单解成本/缓存读写命中率/交集/逐题 Diff + 单测 |
+| 26 | `M2-4` | Batch 2 / `v1.4.0` | ConsciousRide 分层 Span、TTFT/429/`unknown` 与四流解耦 | `[x]` | `a5789f7`（main）：分层 trace spans、stream retry/TTFT 遥测、脱敏/轮转/采样、tool timeout `unknown` + 单测 |
+| 27 | `M2-5` | Batch 2 / `v1.4.0` | 版本化价格表、全链路补记账与不可变 `billing.jsonl` | `[x]` | `fa23516`（main）：cache-aware 全目录价格表、`billing.jsonl` 账本、compaction/verifier 补计费 + 单测 |
+| 28 | `M2-6` | Batch 2 / `v1.4.0` | 真预算熔断（`--max-cost-usd` 接入 `CostTracker` 与循环） | `[x]` | `c7c6b45`（main）：`maxCostUSD` 熔断接入 config/CLI/native loop + 单测 |
+| 29 | `M2-7` | Batch 2 / `v1.4.0` | 确定性无副作用轨迹回放与版本 Diff（`forge replay-diff`） | `[x]` | `9bfae6c`（main）：`forge replay-diff` 离线轨迹分歧与成本对比 + 单测 |
+| 30 | `M3-1` | Batch 3 / `v1.4.0` | `repomap` 跨文件引用/导入图排序 + `convergence.go` 探索漏斗 | `[x]` | `c991239`（legion/charlie）：引用/导入图+PageRank+多语言方法提取，Top-200 高被引核心单测通过；`convergence.go` 探索漏斗未见本包增量改动（基线已含 `repo_map`/`grep`/`batch_read` 收敛守卫） |
+| 31 | `M3-2` | Batch 3 / `v1.4.0` | `internal/lsp/` 可配注册表、`clangd`/`jdtls` 与语义方法扩展 | `[x]` | `38865c1`（legion/delta）：LSP 可配注册表、`clangd`/`jdtls`、callHierarchy/implementation/typeDefinition/prepareRename/codeAction-resolve + 单测 |
+| 32 | `M3-3` | Batch 3 / `v1.4.0` | 真 MCP 代码执行（`ptc_bridge` 动态桥接 + JSON + 去 GC + A/B） | `[ ]` 部分 | `59dc68e`（legion/delta）：动态桥接主 registry 的 `mcp__*`/LSP 等、结构化 JSON 结果、签名自省、去 `runtime.GC()` + 单测；**批量 MCP/多文件 A/B 报告未见入库（需真实模型），默认开关未据此拍板** |
+| 33 | `M3-4` | Batch 3 / `v1.4.0` | `tool_args.go` 严格 Schema 校验与核心工具描述产品化改写 | `[x]` | `6b2d22d`（legion/charlie）：附加属性/数值范围/pattern/oneOf 校验、核心工具描述修订 + 单测 |
+| 34 | `M3-5` | Batch 3 / `v1.4.0` | Colony 多 Agent 全面收口（inbox/DAG/ROI/提示词/中断纠偏） | `[ ]` 未实现 | main / legion/charlie / legion/delta / legion/echo 均无 M3-5 提交；Colony inbox 消费、DAG 依赖、单 worker ROI 记账、子代理提示词隔离与中断纠偏未见收口 |
+| 35 | `M3-6` | Batch 3 / `v1.4.0` | 跨模型分级路由与失败自动升级/降级链 | `[ ]` 未实现 | 全分支无 `escalationModel`/`fallbackChain`/按角色与阶段路由提交（M3-7 `best-of-N` 独立存在但不等价） |
+| 36 | `M3-7` | Batch 3 / `v1.4.0` | Headless `best-of-N` 并行 Worktree 候选 + Verifier 重排 | `[x]` | `2c1defa`（legion/delta）：`--best-of-n` 隔离 worktree 候选、verify 过滤、最小改动重排与应用 + 单测 |
+| 37 | `M4-1` | Batch 4 / `v1.4.0` | 不可逆操作独立分级停机层与可执行 Brief 契约 | `[x]` | `225a65e`（legion/charlie）：不可逆操作硬停机层 + `MissionBrief` 契约 + 单测 |
+| 38 | `M4-2` | Batch 4 / `v1.4.0` | 过夜托管五开关一键工作流（`forge run --autonomous --brief`） | `[x]` | `8bb1983`（legion/delta）：`--autonomous --brief` 五开关、隔离 worktree、决策日志、硬停与交付包 + 单测 |
+| 39 | `M4-3` | Batch 4 / `v1.4.0` | 风险分级审查（Tier 0/1/2）与 HITL Morning Digest | `[x]` | `fa7137d`（legion/charlie）：Tier 0/1/2 审查路由、全 diff reviewer prompt、持久化 Morning Digest + 单测 |
+| 40 | `M4-4` | Batch 4 / `v1.4.0` | 持久化 Cron 与 DAG 状态机 + 过期 worktree/mission GC | `[x]` | `f170412`（legion/charlie）：Cron/DAG 持久化续跑与 GC + 模拟重启单测 |
+| 41 | `M4-5` | Batch 4 / `v1.4.0` | Context / Skills / Memory 三层纯化与向量持久化 | `[ ]` 未实现 | 全分支无三层纯化/向量持久化提交；8 KiB 记忆注入、前缀缓存 `<user-instructions>`、BM25+向量持久化与 supersedes 跨作用域未见收口 |
+| 42 | `M4-6` | Batch 4 / `v1.4.0` | 失败轨迹蒸馏闭环 + 7 个工作流内置技能与触发/redteam 门禁 | `[ ]` 部分 | `ec8a974`（legion/charlie）：7 个工作流内置技能、扩展 frontmatter、触发/redteam 门禁 + 单测；**失败轨迹自动蒸馏/冻结集正增益门禁/记忆降权未见提交** |
+| 43 | `M5-1` | Batch 5 / `v1.5` | 送模型前敏感数据拦截/脱敏与机密/ZDR 分级路由 | `[ ]` 部分 | `026e10f`、`5e45ba1`（legion/charlie）：扩充 `secretRedactRules`、高熵密钥检测与误伤修复 + 单测；**送云端前 pre-send 拦截层与本地 Ollama/ZDR 分级路由未见提交** |
+| 44 | `M5-2` | Batch 5 / `v1.5` | 低风险自动授权挖掘（`forge permissions suggest`） | `[ ]` 部分 | `026e10f`（legion/charlie）：`audit.jsonl` 读取/聚合/`SuggestAllowRulesFromFile` + 单测；**`forge permissions suggest` CLI 命令未见提交** |
+| 45 | `M5-3` | Batch 5 / `v1.5` | 远程 `ExecutionBackend`、MCP Server 异步取消与 A2A 接口 | `[x]` | `d87399f`（legion/delta）：异步 MCP stream 取消/策略/图像、`ExecutionBackend` 抽象、A2A card/task 端点 + 并发/适配单测 |
+| 46 | `M5-4` | Batch 5 / `v1.5` | 多云缓存、跨平台沙箱/CU 纵深与 `forge_tool` 动态锻造探索 | `[ ]` 部分 | `10d199e`（legion/delta）：Vertex/Gemini `cachedContent`、Bedrock `cachePoint`+工具排序、browser DNS TTL、seccomp `clone3`/`TIOCSTI`、macOS 多屏 + 单测；**Linux Wayland 输入（`ydotool`/`wtype`）、`forge_tool` 动态锻造探索未见提交，跨平台真机 CI 未验证** |
+| 47 | `M5-5` | Batch 5 / `v1.5` | 上游 `Mirelth-Synth` 依赖瘦身（≤ 28 MB）与 Harbor 上游 PR | `[ ]` 部分 | `f6b61a5`（legion/echo）：体积测量脚本（≤28 MB 目标/ELF 静态校验/`--enforce`）与 `harbor-upstream-pr.md` 更新；**静态二进制实测 36.77 MB > 28 MB（需上游 Synth 依赖瘦身），Harbor 上游 PR 未提交** |

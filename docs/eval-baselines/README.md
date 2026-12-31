@@ -26,6 +26,7 @@
 | [terminal-bench-2.0-v1.0.0.json](terminal-bench-2.0-v1.0.0.json) | 实测数据 | 上述基线的结构化逐题数据 |
 | [terminal-bench-2.0-v1.0.0.png](terminal-bench-2.0-v1.0.0.png) / [.svg](terminal-bench-2.0-v1.0.0.svg) | 图表 | 报告配图；原始长图位于 `promo-images/` |
 | [terminal-bench-2.0-v1.0.0-roadmap.md](terminal-bench-2.0-v1.0.0-roadmap.md) | 路线图 + 状态 | 基于 27 道非 PASS 题的优化路线；第六节记录截至 `a9753cb` 的 P0/P1/P2 状态，6.4 记录 v1.1 演进与仍未执行的 live 项 |
+| [terminal-bench-2.0-v1.3.0.md](terminal-bench-2.0-v1.3.0.md) / [.json](terminal-bench-2.0-v1.3.0.json) | 模板（待实测，M1-1） | L2-89 官方合规基线模板（Pass@1 ≥ 75%、AgentTimeoutError < 5%、费用 ≤ $10 且降 ≥ 50%、100% 真 ATIF）；由 `scripts/eval_l2_release.py --dry-run --emit-template` 生成，**不含分数**；真实 `--model … --tag v1.3.0` 运行会覆盖为 `status: measured` |
 | `promo-images/` | 图表 | v1.0.0 报告配图（overview、summary、逐题、长图） |
 
 ## Harbor 横向对比与上游 PR
@@ -33,7 +34,7 @@
 | 文件 | 类型 | 说明 |
 | --- | --- | --- |
 | [harbor-harness-comparison.md](harbor-harness-comparison.md) | 模板（离线套件完成） | P3-1 同模型横向对比方案：harbor-index（15–20 题）+ Multi-SWE 14 题切片，Forge vs Terminus-2 / OpenCode / Codex CLI（Claude Code 可选）；指标口径、命令与**待回填结果表**（真实批次未运行） |
-| [harbor-upstream-pr.md](harbor-upstream-pr.md) | 清单（待提交） | P3-4 零 CGO 单二进制定位、上游 Harbor PR 文件/能力/测试/许可证/安全审计清单与提交维护步骤；**上游 PR 尚未提交** |
+| [harbor-upstream-pr.md](harbor-upstream-pr.md) | 清单（待提交，M5-5 更新） | 零 CGO 单二进制定位、上游 Harbor PR 文件/能力/测试/许可证/安全审计清单与提交维护步骤；补充 v1.3 适配器（`verify`/消融开关/结构化真 ATIF）、L2-89 合规脚本、横向对比与安全红线、体积测量脚本（实测 36.77 MB，≤28 MB 目标待上游依赖瘦身）；**上游 PR 尚未提交** |
 | [multi-swe-l1-subset.json](multi-swe-l1-subset.json) | 固定抽样集（离线） | P1-6 Multi-SWE flash 代表性 L1 子集：40 题覆盖 8 个高失败率仓库，含 `harness_comparison.tasks` 14 题对比切片；基线来自 v1.0.0 全池测试报告 |
 
 ## Computer Use

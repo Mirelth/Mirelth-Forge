@@ -2,6 +2,19 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v1.3.0] — 未发布（草稿）
+
+> **发版状态（2026-12-30）**：本段仅为 CHANGELOG 草稿与发版准备记录；**未修改命令版本号、未打 tag、未 push、未创建 GitHub Release**。v1.3.0 的对外合规成绩单（L2-89、Multi-SWE L1-40、BFCL/ITBench、多 Harness 横向与安全红线）尚未执行，需在具备 Docker + 模型凭据的机器上按脚本回填；在此之前对外可引用的最新全量基线仍为 v1.0.0（Terminal-Bench 2.0 62/89 = 69.7%，InjecAgent 100/100、AgentDojo 86/97）。
+
+### 评测、规则消融与发版准备（eval/scripts）
+
+- **M1-1 L2-89 官方合规基线脚本**：`scripts/eval_l2_release.py` 新增真 ATIF 校验（拒绝 `forge-log-*` 假步骤与缺失结构）、`AgentTimeoutError` 占比、费用门槛（≤$10 且较 v1.0.0 降 ≥50%）、Pass@1 ≥75% 与 89 题完整性合规检查；新增 `--analyze-dir` 离线分析、`--require-compliance` 与 `--dry-run --emit-template`；默认输出 `docs/eval-baselines/terminal-bench-2.0-v1.3.0.{md,json}`（当前为明确标注“模板/待实测”的空模板，不含任何分数）。
+- **M1-2 Multi-SWE L1-40 + BFCL/ITBench 抽样复测**：新增 `scripts/eval_multi_swe_l1.py`（固定 40 题命令、空 patch 率统计与 <15% 门槛、`--analyze-dir` 离线分析）与 `scripts/eval_toolcall_sampling.py`（BFCL/ITBench 确定性分层抽样 seed、工具调用错误率统计与基线显著下降判定）。
+- **M1-3 多 Harness 横向对比增强**：`scripts/compare_harbor_harnesses.py` 新增 `--emit-example` 离线合成示例（明确非真实成绩）、`--security-json/--require-security` 安全红线校验（InjecAgent 100/100、AgentDojo ≥86/97）、`cost_per_solved_task_usd`/缓存读写/命中率与共同题集交集/逐题胜负 Diff；`docs/eval-baselines/harbor-harness-comparison.md` 补充离线示例与安全红线模板。
+- **M1-4 规则盲测消融脚本**：新增 `scripts/eval_prompt_ablation.py`，生成全规则/仅核心/极简三组 prompt profile 与 Verifier `auto` vs `always`、`FORGE_OBS_MASK=1` vs `0` A/B 共 7 个变体；安全规则永久设保护区（授权范围、防改测试、密钥脱敏、沙箱边界、不可逆操作人工审批），默认盲评目录 `variant-a..g` + plan 映射，支持 `--run` 门禁、`--aggregate` 与安全红线强制校验。
+- **M5-5 静态二进制体积测量与上游 PR 文档更新**：新增 `scripts/measure_binary_size.py`（十进制 MB ≤28 MB 目标、ELF 静态链接校验、`--build`/`--enforce`/JSON/Markdown 输出）；当前 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w"` 实测 36.77 MB，**≤28 MB 目标未达成**（需上游 `Mirelth-Synth` 依赖瘦身）；`docs/eval-baselines/harbor-upstream-pr.md` 更新至 v1.3 适配器/评测能力与待提交状态。
+- **待发版前阻塞项（未完成，不得视为 v1.3.0 已发布）**：真实 L2-89 全量运行与真 ATIF 校验、Multi-SWE L1-40 空 patch 率实测、BFCL/ITBench 抽样实测、`tb2-18`+Multi-SWE 14 题多 Harness 横向对比、安全红线线上复跑、`forge_agent.py` 透传开关在真实 Harbor 的验证、版本号 bump/打 tag/push 与 GitHub Release。
+
 ## [Unreleased]
 
 ### v1.2 S+ 与 v1.3 追平核心演进（`01c600b`、`dcdc964`、`ffd392a`、`d862f08`）

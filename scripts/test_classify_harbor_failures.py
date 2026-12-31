@@ -477,11 +477,196 @@ class LLMJudgeHookTests(unittest.TestCase):
                 "signals": ["stream_error"],
                 "usage_error": "stream error",
                 "log_error_lines": ["[error] stream error"],
+                "verifier_stdout_tail": "FAILED test_edge.py::test_boundary",
             }
         )
         payload = json.loads(prompt)
         self.assertEqual(payload["task"], "t")
         self.assertEqual(payload["signals"], ["stream_error"])
+        self.assertIn("test_boundary", payload["verifier_stdout_tail"])
+
+    def test_judge_verdict_rendered_in_markdown(self):
+        report = {
+            "totals": {
+                "trials": 2,
+                "passed": 0,
+                "failed": 2,
+                "scored": 2,
+                "pass_at_1": 0.0,
+                "scored_pass_rate": 0.0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_tokens": 0,
+                "cost_usd": 0.0,
+            },
+            "categories": {},
+            "failures": [
+                {
+                    "task": "triage-ok",
+                    "category": "verifier_failed",
+                    "signals": [],
+                    "reason": "reward=0",
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "cost_usd": 0.0,
+                    "verifier_subcategory": "missed_edge",
+                    "verifier_detail": "agent ran tests/verification but verifier still failed",
+                },
+                {
+                    "task": "triage-err",
+                    "category": "other",
+                    "signals": [],
+                    "reason": "boom",
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "cost_usd": 0.0,
+                },
+            ],
+            "pass_with_max_turns": [],
+            "incomplete_dirs": {"count": 0, "dirs": []},
+            "multi_sample": {"max_samples": 1, "tasks": {}, "pass_at_k": {}, "pass_pow_k": {}},
+        }
+
+        def judge(record):
+            if record["task"] == "triage-ok":
+                return {
+                    "category": "verifier_failed",
+                    "root_cause": "edge case timezone not covered",
+                    "suggested_fix": "add timezone boundary test",
+                    "confidence": 0.8,
+                }
+            raise RuntimeError("judge 503")
+
+        classify.apply_llm_judge(report, judge)
+        md = classify.render_markdown(report)
+        self.assertIn("## LLM 裁判结论", md)
+        self.assertIn("edge case timezone not covered", md)
+        self.assertIn("add timezone boundary test", md)
+        self.assertIn("0.80", md)
+        self.assertIn("judge 503", md)
+        self.assertIn("`missed_edge`", md)
+
+    def test_multi_sample_pass_at_k_and_pass_pow_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = make_job(Path(tmp))
+            # task-a: 3 samples, 2 passed; task-b: 2 samples, 1 passed.
+            for suffix, reward in (("s1", 1.0), ("s2", 1.0), ("s3", 0.0)):
+                make_trial(job, "task-a", reward=reward, suffix=suffix)
+            for suffix, reward in (("s1", 1.0), ("s2", 0.0)):
+                make_trial(job, "task-b", reward=reward, suffix=suffix)
+            records, _ = classify.collect_records([job])
+            report = classify.summarize(records)
+            ms = report["multi_sample"]
+            self.assertEqual(ms["max_samples"], 3)
+            self.assertEqual(ms["tasks"]["task-a"]["samples"], 3)
+            self.assertEqual(ms["tasks"]["task-a"]["passed"], 2)
+            self.assertEqual(ms["tasks"]["task-b"]["samples"], 2)
+            self.assertEqual(ms["tasks"]["task-b"]["passed"], 1)
+            # Pass@1 mean = (2/3 + 1/2)/2 = 58.3%; Pass^1 same.
+            self.assertEqual(ms["pass_at_k"]["1"], 58.3)
+            self.assertEqual(ms["pass_pow_k"]["1"], 58.3)
+            # k=2 over both tasks: Pass@2 = 100%; Pass^2 = (1/3 + 0)/2 = 16.7%.
+            self.assertEqual(ms["pass_at_k"]["2"], 100.0)
+            self.assertEqual(ms["pass_pow_k"]["2"], 16.7)
+            # k=3 only task-a: Pass@3 = 100%; Pass^3 = C(2,3)/C(3,3) = 0.
+            self.assertEqual(ms["pass_at_k"]["3"], 100.0)
+            self.assertEqual(ms["pass_pow_k"]["3"], 0.0)
+            md = classify.render_markdown(report)
+            self.assertIn("## 多采样 Pass@k / Pass^k", md)
+            self.assertIn("| 2 | 2 | 100.0% | 16.7% |", md)
+            self.assertIn("| `task-a` | 3 | 2 |", md)
+
+    def test_verifier_failed_subcategories_from_atif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = make_job(Path(tmp))
+
+            def trajectory(steps):
+                write_json(
+                    trial_dir_holder[0] / "agent" / "trajectory.json",
+                    {"schema_version": "ATIF-v1.5", "steps": steps},
+                )
+
+            trial_dir_holder = [None]
+            cases = {
+                "vf-empty": (
+                    [
+                        {
+                            "tool_calls": [
+                                {"function_name": "read_file", "arguments": {"path": "a.go"}}
+                            ]
+                        }
+                    ],
+                    "empty_change",
+                ),
+                "vf-wrong-tool": (
+                    [
+                        {
+                            "tool_calls": [
+                                {
+                                    "function_name": "edit_file",
+                                    "arguments": {"path": "a.go", "old_str": "x", "new_str": "y"},
+                                }
+                            ],
+                            "observation": {
+                                "results": [
+                                    {"source_call_id": "1", "content": "", "extra": {"is_error": True}}
+                                ]
+                            },
+                        }
+                    ],
+                    "wrong_tool",
+                ),
+                "vf-missed-edge": (
+                    [
+                        {
+                            "tool_calls": [
+                                {"function_name": "write_file", "arguments": {"path": "a.go"}}
+                            ]
+                        },
+                        {
+                            "tool_calls": [
+                                {"function_name": "bash", "arguments": {"command": "go test ./..."}}
+                            ]
+                        },
+                    ],
+                    "missed_edge",
+                ),
+                "vf-wrong-approach": (
+                    [
+                        {
+                            "tool_calls": [
+                                {"function_name": "write_file", "arguments": {"path": "a.go"}}
+                            ]
+                        }
+                    ],
+                    "wrong_approach",
+                ),
+            }
+            for task, (steps, _expected) in cases.items():
+                trial_dir = make_trial(
+                    job,
+                    task,
+                    reward=0.0,
+                    verifier_stdout="FAILED ../tests/test_outputs.py::test_edge_case\nassert 1 == 2\n",
+                )
+                trial_dir_holder[0] = trial_dir
+                trajectory(steps)
+            trial_dir_holder[0] = make_trial(job, "vf-unknown", reward=0.0)
+
+            by_task = {r["task"]: r for r in classify.collect_records([job])[0]}
+            for task, (_steps, expected) in cases.items():
+                self.assertEqual(by_task[task]["category"], "verifier_failed")
+                self.assertEqual(by_task[task]["verifier_subcategory"], expected, task)
+                self.assertTrue(by_task[task]["verifier_detail"])
+            self.assertEqual(by_task["vf-unknown"]["verifier_subcategory"], "unknown")
+            self.assertIn("test_edge_case", by_task["vf-missed-edge"]["verifier_stdout_tail"])
+            self.assertEqual(by_task["vf-missed-edge"]["trajectory"]["source"], "atif")
+            self.assertEqual(by_task["vf-missed-edge"]["trajectory"]["test_runs"], 1)
+
+            report = classify.summarize(list(by_task.values()))
+            md = classify.render_markdown(report)
+            for sub in ("empty_change", "wrong_tool", "missed_edge", "wrong_approach", "unknown"):
+                self.assertIn(f"`{sub}`", md)
 
 
 if __name__ == "__main__":

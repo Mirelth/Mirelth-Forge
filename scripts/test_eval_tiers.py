@@ -149,6 +149,8 @@ class L2Tests(unittest.TestCase):
         self.assertIn("--timeout-multiplier 1", text)
         self.assertIn("--agent-timeout-multiplier 1", text)
         self.assertIn("--job-name release-v1.1.0", text)
+        self.assertIn("Compliance: Pass@1>=75.0%", text)
+        self.assertIn("terminal-bench-2.0-v1.1.0.json", text)
         self.assertNotIn("--include-task-name", text)
 
     def test_l2_requires_model(self):
@@ -156,6 +158,268 @@ class L2Tests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             code = l2.main([])
         self.assertEqual(code, 2)
+
+    @staticmethod
+    def _atif(synthetic: bool = False, tool_errors: int = 0) -> dict:
+        call_id = "forge-log-1" if synthetic else "call-1"
+        results = [
+            {
+                "source_call_id": call_id,
+                "content": "ok",
+                "extra": {"is_error": True} if tool_errors else {},
+            }
+        ]
+        return {
+            "schema_version": "ATIF-v1.5",
+            "session_id": "s",
+            "agent": {"name": "forge", "version": "1.3.0"},
+            "steps": [
+                {
+                    "source": "user",
+                    "message": "fix it",
+                },
+                {
+                    "source": "agent",
+                    "message": "",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": call_id,
+                            "function_name": "read_file",
+                            "arguments": {"path": "a.go"},
+                        }
+                    ],
+                    "observation": {"results": results},
+                },
+            ],
+            "final_metrics": {"total_prompt_tokens": 10},
+        }
+
+    @staticmethod
+    def _write_trial(
+        job: Path,
+        idx: int,
+        *,
+        reward: float | None = 1.0,
+        exception: str | None = None,
+        atif: dict | None = None,
+        cost: float = 0.1,
+    ) -> Path:
+        trial = job / f"task-{idx:03d}__abc"
+        (trial / "agent").mkdir(parents=True, exist_ok=True)
+        result = {
+            "task_name": f"task-{idx:03d}",
+            "trial_name": trial.name,
+            "verifier_result": {"rewards": {"reward": reward}} if reward is not None else None,
+            "exception_info": (
+                {"exception_type": exception, "exception_message": "boom"} if exception else None
+            ),
+            "agent_result": {
+                "n_input_tokens": 100,
+                "n_output_tokens": 20,
+                "n_cache_tokens": 5,
+                "cost_usd": cost,
+            },
+            "started_at": "2026-12-30T10:00:00Z",
+            "finished_at": "2026-12-30T10:00:30Z",
+        }
+        (trial / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        if atif is not None:
+            (trial / "agent" / "trajectory.json").write_text(
+                json.dumps(atif), encoding="utf-8"
+            )
+        return trial
+
+    def test_validate_atif_true_trajectory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid = root / "valid.json"
+            valid.write_text(json.dumps(self._atif()), encoding="utf-8")
+            result = l2.validate_atif_trajectory(valid)
+            self.assertTrue(result["valid"], result["errors"])
+            self.assertEqual(result["tool_calls"], 1)
+            self.assertEqual(result["synthetic_calls"], 0)
+
+            synthetic = root / "synthetic.json"
+            synthetic.write_text(json.dumps(self._atif(synthetic=True)), encoding="utf-8")
+            result = l2.validate_atif_trajectory(synthetic)
+            self.assertFalse(result["valid"])
+            self.assertEqual(result["synthetic_calls"], 1)
+            self.assertTrue(any("forge-log" in e for e in result["errors"]))
+
+            missing = l2.validate_atif_trajectory(root / "missing.json")
+            self.assertFalse(missing["valid"])
+            self.assertIn("trajectory.json missing", missing["errors"])
+
+            bad = root / "bad.json"
+            bad.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "ATIF-v1.5",
+                        "steps": [{"tool_calls": [{"function_name": "read_file", "arguments": "x"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = l2.validate_atif_trajectory(bad)
+            self.assertFalse(result["valid"])
+            self.assertTrue(any("tool_call_id" in e for e in result["errors"]))
+            self.assertTrue(any("arguments" in e for e in result["errors"]))
+            self.assertTrue(any("final_metrics" in e for e in result["errors"]))
+
+    def test_l2_compliance_pass_and_fail_thresholds(self):
+        passing = {
+            "tasks": 89,
+            "passed": 67,
+            "overall_pass_rate": 75.3,
+            "agent_timeout_errors": 4,
+            "agent_timeout_rate": 4.5,
+            "cost_usd": 9.8,
+            "atif_valid": 89,
+            "atif_valid_rate": 100.0,
+            "incomplete_trials": 0,
+        }
+        result = l2.evaluate_l2_compliance(passing)
+        self.assertTrue(result["compliant"], result)
+        self.assertEqual({c["id"] for c in result["checks"]}, {
+            "pass_at_1", "agent_timeout_rate", "cost_budget", "true_atif", "full_tasks"
+        })
+
+        failing = dict(passing, passed=62, overall_pass_rate=69.7)
+        failing["agent_timeout_rate"] = 5.0
+        failing["cost_usd"] = 11.0
+        failing["atif_valid_rate"] = 98.9
+        failing["atif_valid"] = 88
+        result = l2.evaluate_l2_compliance(failing)
+        self.assertFalse(result["compliant"])
+        failed_ids = {c["id"] for c in result["checks"] if not c["passed"]}
+        self.assertEqual(
+            failed_ids, {"pass_at_1", "agent_timeout_rate", "cost_budget", "true_atif"}
+        )
+
+        partial = dict(passing, tasks=34, passed=26, overall_pass_rate=76.5, atif_valid=34)
+        result = l2.evaluate_l2_compliance(partial)
+        self.assertFalse(result["compliant"])
+        self.assertIn("full_tasks", {c["id"] for c in result["checks"] if not c["passed"]})
+
+    def test_l2_analyze_job_dir_generates_baseline_and_compliance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            for idx in range(89):
+                passed = idx < 67
+                exception = "AgentTimeoutError" if idx in (85, 86, 87, 88) else None
+                self._write_trial(
+                    job,
+                    idx,
+                    reward=1.0 if passed else (None if exception else 0.0),
+                    exception=exception,
+                    atif=self._atif(),
+                    cost=0.1,
+                )
+            # Incomplete trial directory must be counted but not in denominator.
+            (job / "crashed__def" / "agent").mkdir(parents=True)
+            (job / "crashed__def" / "exception.txt").write_text("x\n", encoding="utf-8")
+
+            json_out = Path(tmp) / "base.json"
+            md_out = Path(tmp) / "base.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = l2.main(
+                    [
+                        "--analyze-dir",
+                        str(job),
+                        "--tag",
+                        "v1.3.0",
+                        "--baseline-json-out",
+                        str(json_out),
+                        "--baseline-md-out",
+                        str(md_out),
+                        "--require-compliance",
+                    ]
+                )
+            self.assertEqual(code, 0, buf.getvalue())
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "measured")
+            self.assertEqual(data["summary"]["tasks"], 89)
+            self.assertEqual(data["summary"]["passed"], 67)
+            self.assertEqual(data["summary"]["overall_pass_rate"], 75.3)
+            self.assertEqual(data["summary"]["agent_timeout_errors"], 4)
+            self.assertEqual(data["summary"]["agent_timeout_rate"], 4.5)
+            self.assertEqual(data["summary"]["atif_valid_rate"], 100.0)
+            self.assertEqual(data["summary"]["incomplete_trials"], 1)
+            self.assertAlmostEqual(data["summary"]["cost_usd"], 8.9)
+            self.assertTrue(data["compliance"]["compliant"])
+            md = md_out.read_text(encoding="utf-8")
+            self.assertIn("合规验收", md)
+            self.assertIn("75.3%", md)
+            self.assertIn("4.5%", md)
+            self.assertIn("100.0%", md)
+
+    def test_l2_analyze_dir_fails_compliance_without_true_atif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            for idx in range(2):
+                self._write_trial(
+                    job,
+                    idx,
+                    reward=1.0,
+                    atif=self._atif(synthetic=idx == 1),
+                    cost=0.1,
+                )
+            json_out = Path(tmp) / "base.json"
+            md_out = Path(tmp) / "base.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = l2.main(
+                    [
+                        "--analyze-dir",
+                        str(job),
+                        "--tag",
+                        "v1.3.0",
+                        "--baseline-json-out",
+                        str(json_out),
+                        "--baseline-md-out",
+                        str(md_out),
+                        "--require-compliance",
+                    ]
+                )
+            self.assertEqual(code, 1)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            checks = {c["id"]: c for c in data["compliance"]["checks"]}
+            self.assertFalse(checks["true_atif"]["passed"])
+            self.assertFalse(checks["full_tasks"]["passed"])
+            self.assertFalse(data["compliance"]["compliant"])
+            self.assertIn("ATIF", md_out.read_text(encoding="utf-8"))
+
+    def test_l2_dry_run_emits_offline_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "tb2-v1.3.0.json"
+            md_out = Path(tmp) / "tb2-v1.3.0.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = l2.main(
+                    [
+                        "--dry-run",
+                        "--emit-template",
+                        "--model",
+                        "openai/m",
+                        "--baseline-json-out",
+                        str(json_out),
+                        "--baseline-md-out",
+                        str(md_out),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["status"], "template")
+            self.assertEqual(data["summary"]["tasks"], 0)
+            self.assertTrue(data["compliance"]["pending"])
+            self.assertFalse(data["compliance"]["compliant"])
+            self.assertTrue(all(c["pending"] for c in data["compliance"]["checks"]))
+            md = md_out.read_text(encoding="utf-8")
+            self.assertIn("模板 / 待实测", md)
+            self.assertNotIn("75.3%", md)
+            self.assertIn("Compliance: Pass@1>=75.0%", buf.getvalue())
 
 
 class L0GateTests(unittest.TestCase):

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -93,6 +94,116 @@ _VERIFIER_INFRA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 MAX_LOG_SCAN_BYTES = 512 * 1024
 MAX_VERIFIER_SCAN_BYTES = 512 * 1024
 MAX_EXCERPT_CHARS = 600
+MAX_VERIFIER_TAIL_CHARS = 1500
+
+_MUTATING_TOOLS = {
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "apply_patch",
+    "lsp_rename",
+    "lsp_code_action",
+}
+_TEST_CMD_RE = re.compile(
+    r"\b(?:go\s+test|pytest|python3?\s+-m\s+(?:unittest|pytest)|unittest|"
+    r"npm\s+(?:run\s+)?test|cargo\s+test|make\s+test|node\s+--test|vitest|jest)\b",
+    re.IGNORECASE,
+)
+
+
+def summarize_atif_trajectory(trial_dir: Path) -> dict[str, Any]:
+    """Summarize real ATIF trajectory (``agent/trajectory.json``) for one trial.
+
+    Falls back to ``agent/forge.log`` ``[tool]`` lines when no ATIF is present
+    (older runs) so ``empty_change`` detection still has a signal source.
+    """
+    summary: dict[str, Any] = {
+        "present": False,
+        "source": "",
+        "steps": 0,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "mutating_calls": 0,
+        "test_runs": 0,
+        "duplicate_calls": 0,
+        "tool_names": [],
+    }
+    data = _read_json(trial_dir / "agent" / "trajectory.json")
+    if isinstance(data, dict) and isinstance(data.get("steps"), list):
+        steps = data["steps"]
+        summary["present"] = True
+        summary["source"] = "atif"
+        summary["steps"] = len(steps)
+        names: list[str] = []
+        sig_counts: dict[str, int] = {}
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            calls = step.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    name = str(call.get("function_name") or call.get("name") or "")
+                    args = call.get("arguments")
+                    if name:
+                        names.append(name)
+                        if name in _MUTATING_TOOLS:
+                            summary["mutating_calls"] += 1
+                    if name == "bash":
+                        command = args
+                        if isinstance(args, str):
+                            try:
+                                parsed = json.loads(args)
+                                command = parsed.get("command") if isinstance(parsed, dict) else args
+                            except json.JSONDecodeError:
+                                command = args
+                        elif isinstance(args, dict):
+                            command = args.get("command")
+                        if isinstance(command, str) and _TEST_CMD_RE.search(command):
+                            summary["test_runs"] += 1
+                    try:
+                        sig = f"{name}|{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                    except (TypeError, ValueError):
+                        sig = f"{name}|{args!r}"
+                    sig_counts[sig] = sig_counts.get(sig, 0) + 1
+            observation = step.get("observation")
+            if isinstance(observation, dict):
+                results = observation.get("results")
+                if isinstance(results, list):
+                    for res in results:
+                        if not isinstance(res, dict):
+                            continue
+                        extra = res.get("extra") if isinstance(res.get("extra"), dict) else {}
+                        if (
+                            extra.get("is_error") is True
+                            or extra.get("error_code")
+                            or res.get("is_error") is True
+                        ):
+                            summary["tool_errors"] += 1
+        summary["tool_calls"] = len(names)
+        summary["tool_names"] = names
+        summary["duplicate_calls"] = sum(c - 1 for c in sig_counts.values() if c > 1)
+        return summary
+
+    log_text = _read_text(trial_dir / "agent" / "forge.log", limit=MAX_LOG_SCAN_BYTES)
+    names = [
+        ln.strip()[len("[tool]") :].strip()
+        for ln in log_text.splitlines()
+        if ln.strip().startswith("[tool]")
+    ]
+    names = [n for n in names if n]
+    if names:
+        summary.update(
+            {
+                "present": True,
+                "source": "log",
+                "tool_calls": len(names),
+                "tool_names": names,
+                "mutating_calls": sum(1 for n in names if n in _MUTATING_TOOLS),
+            }
+        )
+    return summary
 
 
 def _read_text(path: Path, limit: int | None = None) -> str:
@@ -394,6 +505,8 @@ def extract_trial(trial_dir: Path, job_dir: Path | None = None) -> dict[str, Any
             trial_dir / "verifier" / "stdout.txt", MAX_VERIFIER_SCAN_BYTES
         )
     verifier_infra = detect_verifier_infra_error(verifier_stdout)
+    trajectory = summarize_atif_trajectory(trial_dir)
+    verifier_tail = verifier_stdout.strip()[-MAX_VERIFIER_TAIL_CHARS:] if verifier_stdout else ""
 
     return {
         "job": job_dir.name if job_dir is not None else "",
@@ -416,7 +529,33 @@ def extract_trial(trial_dir: Path, job_dir: Path | None = None) -> dict[str, Any
         "has_result": bool(result),
         "has_exception_txt": bool(exception_text.strip()),
         "verifier_infra": verifier_infra,
+        "verifier_stdout_tail": verifier_tail,
+        "trajectory": trajectory,
     }
+
+
+def classify_verifier_failed(record: dict[str, Any]) -> tuple[str, str]:
+    """Sub-classify a ``verifier_failed`` trial using the real ATIF trajectory.
+
+    Returns one of ``missed_edge`` / ``wrong_tool`` / ``wrong_approach`` /
+    ``empty_change`` / ``unknown`` plus a short evidence string.
+    """
+    trajectory = record.get("trajectory")
+    if not isinstance(trajectory, dict) or not trajectory.get("present"):
+        return "unknown", "no ATIF trajectory available"
+    mutating = _coerce_int(trajectory.get("mutating_calls"))
+    if mutating == 0:
+        return "empty_change", "trajectory has no mutating tool call"
+    tool_errors = _coerce_int(trajectory.get("tool_errors"))
+    duplicates = _coerce_int(trajectory.get("duplicate_calls"))
+    if tool_errors > 0:
+        return "wrong_tool", f"{tool_errors} tool error(s) recorded in trajectory"
+    if duplicates >= 3:
+        return "wrong_tool", f"{duplicates} repeated tool call(s) in trajectory"
+    test_runs = _coerce_int(trajectory.get("test_runs"))
+    if test_runs > 0:
+        return "missed_edge", "agent ran tests/verification but verifier still failed"
+    return "wrong_approach", "edits made without running verification tests"
 
 
 def classify_trial(record: dict[str, Any]) -> tuple[str, list[str], str]:
@@ -529,6 +668,10 @@ def classify_record(record: dict[str, Any]) -> dict[str, Any]:
     enriched["category"] = category
     enriched["signals"] = signals
     enriched["reason"] = reason
+    if category == "verifier_failed":
+        subcategory, detail = classify_verifier_failed(enriched)
+        enriched["verifier_subcategory"] = subcategory
+        enriched["verifier_detail"] = detail
     return enriched
 
 
@@ -566,6 +709,30 @@ def summarize(
 
     failures = [r for r in records if r["category"] != "passed"]
     incomplete = sorted(str(d) for d in (incomplete_dirs or []))
+    by_task: dict[str, dict[str, Any]] = {}
+    for record in records:
+        entry = by_task.setdefault(
+            record["task"], {"samples": 0, "passed": 0, "trials": []}
+        )
+        entry["samples"] += 1
+        if record["category"] == "passed":
+            entry["passed"] += 1
+        entry["trials"].append(record["trial"])
+    max_samples = max((v["samples"] for v in by_task.values()), default=0)
+    pass_at_k: dict[str, float] = {}
+    pass_pow_k: dict[str, float] = {}
+    for k in range(1, max_samples + 1):
+        considered = [v for v in by_task.values() if v["samples"] >= k]
+        if not considered:
+            continue
+        at_k = 0.0
+        pow_k = 0.0
+        for entry in considered:
+            n, c = entry["samples"], entry["passed"]
+            at_k += 1.0 - math.comb(n - c, k) / math.comb(n, k)
+            pow_k += math.comb(c, k) / math.comb(n, k)
+        pass_at_k[str(k)] = round(100.0 * at_k / len(considered), 1)
+        pass_pow_k[str(k)] = round(100.0 * pow_k / len(considered), 1)
     return {
         "schema_version": 1,
         "jobs": job_paths or [],
@@ -584,6 +751,12 @@ def summarize(
         },
         "categories": {
             name: data for name, data in by_category.items() if data["count"] or name == "passed"
+        },
+        "multi_sample": {
+            "max_samples": max_samples,
+            "tasks": by_task,
+            "pass_at_k": pass_at_k,
+            "pass_pow_k": pass_pow_k,
         },
         "pass_with_max_turns": [
             r["task"]
@@ -623,6 +796,28 @@ def render_markdown(report: dict[str, Any]) -> str:
             "- 带伤 PASS（触发 max_turns 仍通过）："
             + "、".join(f"`{t}`" for t in report["pass_with_max_turns"])
         )
+    multi = report.get("multi_sample") or {}
+    if int(multi.get("max_samples") or 0) >= 2:
+        tasks = multi.get("tasks") or {}
+        lines.append("")
+        lines.append("## 多采样 Pass@k / Pass^k")
+        lines.append("")
+        lines.append("| k | 计入任务数 | Pass@k | Pass^k |")
+        lines.append("| ---: | ---: | ---: | ---: |")
+        for k in sorted((multi.get("pass_at_k") or {}), key=int):
+            considered = sum(
+                1 for v in tasks.values() if int(v.get("samples") or 0) >= int(k)
+            )
+            lines.append(
+                f"| {k} | {considered} | {multi['pass_at_k'][k]}% | "
+                f"{(multi.get('pass_pow_k') or {}).get(k, 0.0)}% |"
+            )
+        lines.append("")
+        lines.append("| 任务 | 采样数 | 通过数 |")
+        lines.append("| --- | ---: | ---: |")
+        for task in sorted(tasks):
+            v = tasks[task]
+            lines.append(f"| `{task}` | {v['samples']} | {v['passed']} |")
     lines.append("")
     lines.append("## 失败分类")
     lines.append("")
@@ -640,18 +835,52 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 失败明细")
     lines.append("")
-    lines.append("| 任务 | 分类 | 触发信号 | 原因 | Tokens(in/out) | 费用 | 耗时(s) |")
-    lines.append("| --- | --- | --- | --- | --- | ---: | ---: |")
+    lines.append("| 任务 | 分类 | 细分 | 触发信号 | 原因 | Tokens(in/out) | 费用 | 耗时(s) |")
+    lines.append("| --- | --- | --- | --- | --- | --- | ---: | ---: |")
     for record in report["failures"]:
         signals = ", ".join(record.get("signals") or []) or "-"
+        subcategory = record.get("verifier_subcategory")
+        if subcategory:
+            detail = record.get("verifier_detail") or ""
+            sub_text = f"`{subcategory}`" + (f"：{detail}" if detail else "")
+        else:
+            sub_text = "-"
         tokens = f"{record['input_tokens']:,}/{record['output_tokens']:,}"
         duration = record.get("duration_sec")
         duration_text = f"{duration:.0f}" if isinstance(duration, (int, float)) else "-"
         lines.append(
-            f"| `{record['task']}` | `{record['category']}` | {_md_escape(signals)} | "
+            f"| `{record['task']}` | `{record['category']}` | {_md_escape(sub_text)} | "
+            f"{_md_escape(signals)} | "
             f"{_md_escape(record.get('reason') or '')} | {tokens} | "
             f"${record['cost_usd']:.4f} | {duration_text} |"
         )
+    judged = [r for r in report["failures"] if isinstance(r.get("llm_judge"), dict)]
+    if judged:
+        lines.append("")
+        lines.append("## LLM 裁判结论")
+        lines.append("")
+        lines.append("| 任务 | 规则分类 | 裁判分类 | 根因 | 建议修复 | 置信度 |")
+        lines.append("| --- | --- | --- | --- | --- | ---: |")
+        for record in judged:
+            verdict = record["llm_judge"]
+            if verdict.get("ok") is False:
+                lines.append(
+                    f"| `{record['task']}` | `{record['category']}` | 失败 | "
+                    f"{_md_escape(verdict.get('error') or 'judge error')} | - | - |"
+                )
+                continue
+            confidence = verdict.get("confidence")
+            conf_text = (
+                f"{float(confidence):.2f}"
+                if isinstance(confidence, (int, float)) and not isinstance(confidence, bool)
+                else "-"
+            )
+            lines.append(
+                f"| `{record['task']}` | `{record['category']}` | "
+                f"`{verdict.get('category', 'other')}` | "
+                f"{_md_escape(verdict.get('root_cause') or '')} | "
+                f"{_md_escape(verdict.get('suggested_fix') or '')} | {conf_text} |"
+            )
     if report["failures"]:
         lines.append("")
         lines.append("> 分类由 `scripts/classify_harbor_failures.py` 根据 trial 的 `result.json`、"
@@ -681,6 +910,8 @@ def build_judge_prompt(record: dict[str, Any]) -> str:
     payload = {
         "task": record.get("task"),
         "category_rule_based": record.get("category"),
+        "verifier_subcategory": record.get("verifier_subcategory"),
+        "verifier_detail": record.get("verifier_detail"),
         "signals": record.get("signals"),
         "reward": record.get("reward"),
         "exception_type": record.get("exception_type"),
@@ -688,6 +919,8 @@ def build_judge_prompt(record: dict[str, Any]) -> str:
         "usage_error": record.get("usage_error"),
         "log_error_lines": record.get("log_error_lines"),
         "log_excerpt": record.get("log_excerpt"),
+        "verifier_stdout_tail": record.get("verifier_stdout_tail"),
+        "trajectory": record.get("trajectory"),
         "tool_calls_logged": record.get("tool_calls_logged"),
         "verifier_infra": record.get("verifier_infra"),
     }
