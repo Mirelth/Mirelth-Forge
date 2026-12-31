@@ -14,8 +14,8 @@ func TestSuggestAllowRulesFromAudit(t *testing.T) {
 		{Tool: "web_fetch", Target: "https://docs.example.com/page", ReadOnly: true, Decision: "ask", UserChoice: "allow_once"},
 		{Tool: "web_fetch", Target: "https://docs.example.com/other", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
 		// High-risk / tainted / once-only entries must not produce suggestions.
-		{Tool: "bash", Target: "ls", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
-		{Tool: "bash", Target: "ls", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
+		{Tool: "bash", Target: "rm -rf /", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
+		{Tool: "bash", Target: "rm -rf /", ReadOnly: false, Decision: "ask", UserChoice: "yes"},
 		{Tool: "read_file", Target: "/etc/shadow", ReadOnly: true, Decision: "ask", UserChoice: "yes", Tainted: true},
 		{Tool: "read_file", Target: "/etc/shadow", ReadOnly: true, Decision: "ask", UserChoice: "yes", Tainted: true},
 		{Tool: "grep", Target: "src/**", ReadOnly: true, Decision: "ask", UserChoice: "yes"},
