@@ -57,6 +57,14 @@ func MemoryEmbedderFromEnv() MemoryEmbedder {
 	}
 }
 
+// EmbeddingModel returns the stable model identifier used as the vector cache key.
+func (e *OpenAIMemoryEmbedder) EmbeddingModel() string {
+	if e == nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Model)
+}
+
 func (e *OpenAIMemoryEmbedder) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
 	if e == nil || strings.TrimSpace(e.Endpoint) == "" || strings.TrimSpace(e.Model) == "" {
 		return nil, fmt.Errorf("memory embedder not configured")
@@ -149,7 +157,9 @@ func CosineSimilarity(a, b []float32) float64 {
 
 // HybridRerankMemories blends lexical FTS rank (weight 0.55) with cosine
 // similarity (weight 0.45). When emb is nil or fails, it falls back gracefully
-// and returns recs in their original order.
+// and returns recs in their original order. Lexical scores come from the real
+// BM25/coverage rank plus importance and recency decay when present; records
+// without a lexical rank keep positional order.
 func HybridRerankMemories(ctx context.Context, emb MemoryEmbedder, query string, recs []MemoryRecord) []MemoryRecord {
 	out := append([]MemoryRecord(nil), recs...)
 	if emb == nil || strings.TrimSpace(query) == "" || len(out) <= 1 {
@@ -164,7 +174,26 @@ func HybridRerankMemories(ctx context.Context, emb MemoryEmbedder, query string,
 	if err != nil || len(vecs) != len(inputs) {
 		return out
 	}
-	qVec := vecs[0]
+	return rerankMemoriesWithVectors(vecs[0], out, vecs[1:])
+}
+
+// rerankMemoriesWithVectors fuses normalized lexical scores (BM25/coverage +
+// importance * decay) with semantic cosine similarity. If every record lacks a
+// lexical rank (rank == 0), positional order is used as the lexical signal.
+func rerankMemoriesWithVectors(qVec []float32, recs []MemoryRecord, vecs [][]float32) []MemoryRecord {
+	out := append([]MemoryRecord(nil), recs...)
+	if len(out) == 0 || len(vecs) != len(out) {
+		return out
+	}
+	now := time.Now().UnixMilli()
+	lex := make([]float64, len(out))
+	maxLex := 0.0
+	for i, r := range out {
+		lex[i] = memoryRankScore(r, now)
+		if lex[i] > maxLex {
+			maxLex = lex[i]
+		}
+	}
 	type scored struct {
 		rec   MemoryRecord
 		score float64
@@ -173,16 +202,17 @@ func HybridRerankMemories(ctx context.Context, emb MemoryEmbedder, query string,
 	items := make([]scored, len(out))
 	n := float64(len(out))
 	for i, r := range out {
-		ftsScore := 1.0 - float64(i)/n
-		semScore := CosineSimilarity(qVec, vecs[i+1])
+		var lexical float64
+		if maxLex > 0 {
+			lexical = lex[i] / maxLex
+		} else {
+			lexical = 1.0 - float64(i)/n
+		}
+		semScore := CosineSimilarity(qVec, vecs[i])
 		if semScore < 0 {
 			semScore = 0
 		}
-		items[i] = scored{
-			rec:   r,
-			score: 0.55*ftsScore + 0.45*semScore,
-			orig:  i,
-		}
+		items[i] = scored{rec: r, score: 0.55*lexical + 0.45*semScore, orig: i}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].score != items[j].score {

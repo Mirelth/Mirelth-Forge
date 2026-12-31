@@ -80,7 +80,10 @@ func initMemorySchema(db *sql.DB) error {
 	_, _ = db.Exec(`PRAGMA busy_timeout=5000`)
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err == nil && version >= memorySchemaVersion {
-		return nil
+		// The core v3 schema is present; ensure the idempotent v4 embedding
+		// tables/triggers exist (kept out of user_version to preserve the v3
+		// migration contract expected by existing v3 fixtures).
+		return ensureMemoryEmbeddingSchema(db)
 	}
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
 		// A concurrent opener already holds the database; WAL is a persistent
@@ -164,7 +167,45 @@ func initMemorySchema(db *sql.DB) error {
 			return err
 		}
 	}
+	if err := ensureMemoryEmbeddingSchema(db); err != nil {
+		return err
+	}
 	return execMemoryDDL(db, fmt.Sprintf(`PRAGMA user_version = %d`, memorySchemaVersion))
+}
+
+// ensureMemoryEmbeddingSchema installs the idempotent dense-vector persistence
+// tables (per-memory embeddings + query-vector cache) and invalidation triggers.
+// It runs on every open so v3 indexes created before vector persistence gain
+// the tables without changing user_version.
+func ensureMemoryEmbeddingSchema(db *sql.DB) error {
+	for _, s := range []string{
+		`CREATE TABLE IF NOT EXISTS memory_embeddings (
+			memory_id INTEGER PRIMARY KEY,
+			model TEXT NOT NULL,
+			dim INTEGER NOT NULL,
+			vector BLOB NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS memory_query_embeddings (
+			model TEXT NOT NULL,
+			query_hash TEXT NOT NULL,
+			dim INTEGER NOT NULL,
+			vector BLOB NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (model, query_hash)
+		);`,
+		`CREATE TRIGGER IF NOT EXISTS memories_embedding_ad AFTER DELETE ON memories BEGIN
+			DELETE FROM memory_embeddings WHERE memory_id = old.id;
+		END;`,
+		`CREATE TRIGGER IF NOT EXISTS memories_embedding_au AFTER UPDATE OF content, norm_content, tags ON memories BEGIN
+			DELETE FROM memory_embeddings WHERE memory_id = old.id;
+		END;`,
+	} {
+		if err := execMemoryDDL(db, s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // backfillMemoryFTS tokenizes every existing row with tokenizeForFTS so v1/v2
@@ -593,7 +634,10 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 	if m == nil || m.db == nil || len(targets) == 0 {
 		return 0, nil
 	}
-	sc, pKey := normalizeMemoryScope(c.Scope, cwd)
+	pKey := ""
+	if strings.TrimSpace(cwd) != "" {
+		pKey = projectMemoryKey(cwd)
+	}
 	own := normalizeMemoryContent(c.Content)
 	candidatePref := memoryIsPreference(c.Domain, c.Tags)
 	weight := c.Importance
@@ -610,20 +654,28 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 			continue
 		}
 		longEnough := utf8.RuneCountInString(norm) >= 10
+		// Supersede across both project and global scopes: a global preference
+		// can replace a stale project copy and vice versa, subject to the same
+		// importance protection for preferences.
 		rows, err := m.db.Query(
-			`SELECT id, content, tags, importance FROM memories WHERE scope=? AND project_key=?`,
-			sc, pKey,
+			`SELECT id, scope, content, tags, importance FROM memories
+			 WHERE scope='global' OR (scope='project' AND project_key=?)`,
+			pKey,
 		)
 		if err != nil {
 			return deleted, err
 		}
-		var ids []int64
-		var contents []string
+		type supersededRow struct {
+			id      int64
+			scope   string
+			content string
+		}
+		var matched []supersededRow
 		for rows.Next() {
 			var id int64
-			var content, tags string
+			var scope, content, tags string
 			var importance float64
-			if err := rows.Scan(&id, &content, &tags, &importance); err != nil {
+			if err := rows.Scan(&id, &scope, &content, &tags, &importance); err != nil {
 				_ = rows.Close()
 				return deleted, err
 			}
@@ -637,25 +689,24 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 					continue
 				}
 			}
-			ids = append(ids, id)
-			contents = append(contents, content)
+			matched = append(matched, supersededRow{id: id, scope: scope, content: content})
 		}
 		if err := rows.Close(); err != nil {
 			return deleted, err
 		}
-		var removed []string
-		for i, id := range ids {
+		removedByScope := map[string][]string{}
+		for _, row := range matched {
 			if deleted >= memoryMaxSupersedesPerCandidate {
 				break
 			}
-			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, id); err != nil {
+			if _, err := m.db.Exec(`DELETE FROM memories WHERE id=?`, row.id); err != nil {
 				return deleted, err
 			}
-			removed = append(removed, contents[i])
+			removedByScope[row.scope] = append(removedByScope[row.scope], row.content)
 			deleted++
 		}
-		if len(removed) > 0 {
-			m.removeMarkdownMemories(cwd, sc, removed)
+		for scope, removed := range removedByScope {
+			m.removeMarkdownMemories(cwd, scope, removed)
 		}
 	}
 	return deleted, nil
@@ -1046,10 +1097,7 @@ func (m *MemoryIndex) search(cwd, query string, limit int, touch bool) ([]Memory
 						topN = 16
 					}
 					candidates := m.finishMemoryRecords(recs, topN, false)
-					reranked := HybridRerankMemories(context.Background(), emb, q, candidates)
-					if len(reranked) > limit {
-						reranked = reranked[:limit]
-					}
+					reranked := m.hybridRerankPersisted(context.Background(), emb, q, candidates, limit)
 					if touch {
 						m.touch(reranked)
 					}

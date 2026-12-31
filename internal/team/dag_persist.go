@@ -27,20 +27,24 @@ type DAGEdge struct {
 
 // DAGNodeState is the persisted state of one DAG node.
 type DAGNodeState struct {
-	Name         string   `json:"name"`
-	Role         string   `json:"role,omitempty"`
-	Task         string   `json:"task,omitempty"`
-	DependsOn    []string `json:"dependsOn,omitempty"`
-	Status       string   `json:"status"`
-	ErrMsg       string   `json:"errMsg,omitempty"`
-	Output       string   `json:"output,omitempty"`
-	ChangedFiles []string `json:"changedFiles,omitempty"`
-	Branch       string   `json:"branch,omitempty"`
-	WorktreePath string   `json:"worktreePath,omitempty"`
-	MissionID    string   `json:"missionId,omitempty"`
-	Attempts     int      `json:"attempts,omitempty"`
-	Tokens       int      `json:"tokens,omitempty"`
-	UpdatedAt    string   `json:"updatedAt,omitempty"`
+	Name             string   `json:"name"`
+	Role             string   `json:"role,omitempty"`
+	Task             string   `json:"task,omitempty"`
+	DependsOn        []string `json:"dependsOn,omitempty"`
+	Status           string   `json:"status"`
+	ErrMsg           string   `json:"errMsg,omitempty"`
+	Output           string   `json:"output,omitempty"`
+	ChangedFiles     []string `json:"changedFiles,omitempty"`
+	Branch           string   `json:"branch,omitempty"`
+	WorktreePath     string   `json:"worktreePath,omitempty"`
+	MissionID        string   `json:"missionId,omitempty"`
+	Attempts         int      `json:"attempts,omitempty"`
+	Tokens           int      `json:"tokens,omitempty"`
+	PromptTokens     int      `json:"promptTokens,omitempty"`
+	CompletionTokens int      `json:"completionTokens,omitempty"`
+	CostUSD          float64  `json:"costUsd,omitempty"`
+	Turns            int      `json:"turns,omitempty"`
+	UpdatedAt        string   `json:"updatedAt,omitempty"`
 }
 
 // DAGState is the durable DAG state machine written to <dataDir>/team/dag/<id>.json.

@@ -117,6 +117,8 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 		}
 		c.Board.StartRun(fmt.Sprintf("dag-%d", time.Now().UnixMilli()%1000000), "dag", title)
 	}
+	stopInbox := c.beginInboxTracking(ctx)
+	defer stopInbox()
 
 	n := len(normalized)
 	nameToIdx := make(map[string]int, n)
@@ -177,11 +179,17 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 				state.Nodes[i].MissionID = pn.MissionID
 				state.Nodes[i].Attempts = pn.Attempts
 				state.Nodes[i].Tokens = pn.Tokens
+				state.Nodes[i].PromptTokens = pn.PromptTokens
+				state.Nodes[i].CompletionTokens = pn.CompletionTokens
+				state.Nodes[i].CostUSD = pn.CostUSD
+				state.Nodes[i].Turns = pn.Turns
 				results[i] = SubagentResult{
 					ID: fmt.Sprintf("dag-%d-%s", i+1, state.Nodes[i].Name), Name: state.Nodes[i].Name,
 					Role: state.Nodes[i].Role, Model: c.Cfg.Model,
 					Output: pn.Output, ChangedFiles: append([]string(nil), pn.ChangedFiles...),
 					Branch: pn.Branch, WorktreePath: pn.WorktreePath, MissionID: pn.MissionID,
+					PromptTokens: pn.PromptTokens, CompletionTokens: pn.CompletionTokens,
+					TotalTokens: pn.Tokens, CostUSD: pn.CostUSD, Turns: pn.Turns,
 				}
 				preDone[i] = true
 			}
@@ -230,6 +238,11 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 					node.Branch = res.Branch
 					node.WorktreePath = res.WorktreePath
 					node.MissionID = res.MissionID
+					node.Tokens = res.TokenUsage()
+					node.PromptTokens = res.PromptTokens
+					node.CompletionTokens = res.CompletionTokens
+					node.CostUSD = res.CostUSD
+					node.Turns = res.Turns
 				})
 			}()
 
@@ -323,29 +336,46 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 
 			attempts := 1 + task.MaxRetries
 			var lastRes SubagentResult
+			okCount := 0
 			for a := 0; a < attempts; a++ {
 				if ctx.Err() != nil {
 					lastRes = SubagentResult{Name: task.Name, Role: task.Role, Err: ctx.Err()}
 					break
 				}
-				subRes, derr := c.DispatchSubagents(ctx, goal, []SubagentTask{task}, true)
+				subRes, derr := c.dispatchSubagentsDirect(ctx, goal, []SubagentTask{task}, true)
 				if derr != nil {
 					lastRes = SubagentResult{Name: task.Name, Role: task.Role, Err: derr}
 					continue
 				}
 				if len(subRes) > 0 {
 					lastRes = subRes[0]
+					okCount = a + 1
 					if lastRes.Err == nil {
 						break
 					}
 				}
 			}
+			if okCount == 0 {
+				okCount = attempts
+			}
 
 			results[idx] = lastRes
 			mu.Lock()
-			nodeTokens := session.EstimateTokens(task.Task) + session.EstimateTokens(lastRes.Output)
+			// Prefer real round usage reported by provider streams; fall back to
+			// a deterministic estimate only when the provider reports no usage.
+			nodeTokens := lastRes.TokenUsage()
+			if nodeTokens == 0 {
+				nodeTokens = session.EstimateTokens(task.Task) + session.EstimateTokens(lastRes.Output)
+			}
 			usedTokens += nodeTokens
-			tracker.update(task.Name, func(node *DAGNodeState) { node.Tokens = nodeTokens; node.Attempts = attempts })
+			tracker.update(task.Name, func(node *DAGNodeState) {
+				node.Tokens = nodeTokens
+				node.PromptTokens = lastRes.PromptTokens
+				node.CompletionTokens = lastRes.CompletionTokens
+				node.CostUSD = lastRes.CostUSD
+				node.Turns = lastRes.Turns
+				node.Attempts = okCount
+			})
 			if lastRes.Err == nil && isCacheable && strings.TrimSpace(lastRes.Output) != "" {
 				sharedCache[cacheKey] = lastRes.Output
 			}
