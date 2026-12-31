@@ -229,10 +229,27 @@ func TestParseReviewVerdict(t *testing.T) {
 	}{
 		{"P1: minor\nVERDICT: PASS", ReviewPassed},
 		{"**VERDICT: FAIL**", ReviewFailed},
+		{"VERDICT：PASS", ReviewPassed},
+		{"VERDICT PASS\nREASON: ok", ReviewPassed},
+		{"**VERDICT:** fail", ReviewFailed},
 		{"review failed: missing tests", ReviewFailed},
 		{"审查通过，可以合并", ReviewPassed},
 		{"审查不通过：存在竞态", ReviewFailed},
 		{"looks fine to me", ReviewUnknown},
+		// Negation must never become PASS.
+		{"尚未审查通过，存在风险", ReviewFailed},
+		{"未审查通过", ReviewFailed},
+		{"审查未通过", ReviewFailed},
+		{"。\nVERDICT: FAIL", ReviewFailed},
+		// Word-boundary and anchoring guards.
+		{"VERDICT: password", ReviewUnknown},
+		{"请按要求输出 VERDICT: PASS", ReviewUnknown},
+		{"综合来看，理应输出 VERDICT: PASS 作为最后一行", ReviewUnknown},
+		{"VERDICT: PASS 但还有一些小建议", ReviewUnknown},
+		{"如果所有测试通过则审查通过", ReviewUnknown},
+		{"审查意见：看起来不错", ReviewUnknown},
+		{"P1: minor\n**VERDICT: PASS**", ReviewPassed},
+		{"CONFIDENCE: 0.9\nVERDICT：PASS", ReviewPassed},
 	}
 	for _, tc := range cases {
 		if got := ParseReviewVerdict(tc.out); got != tc.want {
@@ -292,7 +309,7 @@ func TestBranchReviewMergeGate(t *testing.T) {
 		Gate:     GateOptions{VerifyCommands: []string{"git diff --check"}, Timeout: time.Minute},
 		Reviewer: func(_ context.Context, prompt string) (string, error) {
 			reviewPrompt = prompt
-			return "审查意见：改动最小且无阻塞问题。\nVERDICT: PASS", nil
+			return "CONFIDENCE: 0.95\n审查意见：改动最小且无阻塞问题。\nVERDICT: PASS", nil
 		},
 	}
 
@@ -711,5 +728,171 @@ func TestBoardSteerRejectsTerminalWorker(t *testing.T) {
 	}
 	if msgs := board.DrainSteering("w-done"); len(msgs) != 0 {
 		t.Fatalf("no steering should be queued for terminal workers, got %v", msgs)
+	}
+}
+
+func TestReviewGateNormalizesUnknownVerdict(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: repo, DataDir: dataDir, Mode: config.ModeBuild, Yes: true})
+	board := NewBoard()
+	board.StartRun("team-verdict", "team", "goal")
+
+	calls := 0
+	var retryPrompt string
+	coord := &Coordinator{
+		Cfg:      cfg,
+		Board:    board,
+		AutoGate: true,
+		Gate:     GateOptions{VerifyCommands: []string{"git diff --check"}, Timeout: time.Minute},
+		Reviewer: func(_ context.Context, prompt string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "CONFIDENCE: 0.95\n审查意见：改动最小且正确，没有发现阻塞问题。", nil
+			}
+			retryPrompt = prompt
+			return "VERDICT: PASS", nil
+		},
+	}
+
+	wt, err := CreateWorktree(repo, dataDir, "w-v-1")
+	if err != nil || wt == nil {
+		t.Fatalf("CreateWorktree failed: %v", err)
+	}
+	writeFile(t, filepath.Join(wt.Path, "hello.txt"), "normalized\n")
+	board.AddWorker(WorkerState{ID: "w-v-1", Name: "coder-v", Role: "coder", Branch: wt.Branch, Task: "demo", Status: StatusRunning})
+	res := SubagentResult{
+		ID:           "w-v-1",
+		Name:         "coder-v",
+		Role:         "coder",
+		Branch:       wt.Branch,
+		WorktreePath: wt.Path,
+		MissionID:    missionID("team-verdict", "w-v-1"),
+		worktree:     wt,
+	}
+	res.ChangedFiles, res.PatchText = wt.CaptureChanges()
+	results := []SubagentResult{res}
+	coord.runReviewGate(context.Background(), "team-verdict", "goal", results)
+	if results[0].Err != nil {
+		t.Fatalf("expected normalized verdict to pass gate, got %v", results[0].Err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected reviewer + one verdict-normalizer call, got %d", calls)
+	}
+	if !strings.Contains(retryPrompt, "<review-output>") || !strings.Contains(retryPrompt, "VERDICT: PASS") {
+		t.Fatalf("verdict normalizer prompt missing review output / instruction:\n%s", retryPrompt)
+	}
+	if results[0].ReviewStatus != ReviewPassed || results[0].MergeStatus != MissionMerged {
+		t.Fatalf("unexpected gate result: review=%q merge=%q", results[0].ReviewStatus, results[0].MergeStatus)
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if strings.TrimSpace(string(raw)) != "normalized" {
+		t.Fatalf("merge did not land: %q", string(raw))
+	}
+
+	// Still-unparseable output stays fail-safe (no merge).
+	calls2 := 0
+	coord.Reviewer = func(context.Context, string) (string, error) {
+		calls2++
+		return "感觉还行但说不清结论", nil
+	}
+	wt2, err := CreateWorktree(repo, dataDir, "w-v-2")
+	if err != nil || wt2 == nil {
+		t.Fatalf("CreateWorktree 2 failed: %v", err)
+	}
+	writeFile(t, filepath.Join(wt2.Path, "hello.txt"), "should-not-merge\n")
+	board.AddWorker(WorkerState{ID: "w-v-2", Name: "coder-v2", Role: "coder", Branch: wt2.Branch, Task: "demo", Status: StatusRunning})
+	res2 := SubagentResult{
+		ID:           "w-v-2",
+		Name:         "coder-v2",
+		Role:         "coder",
+		Branch:       wt2.Branch,
+		WorktreePath: wt2.Path,
+		MissionID:    missionID("team-verdict", "w-v-2"),
+		worktree:     wt2,
+	}
+	res2.ChangedFiles, res2.PatchText = wt2.CaptureChanges()
+	results2 := []SubagentResult{res2}
+	coord.runReviewGate(context.Background(), "team-verdict", "goal", results2)
+	if results2[0].Err == nil {
+		t.Fatalf("expected unparseable verdict to block merge")
+	}
+	if calls2 != 2 {
+		t.Fatalf("expected one normalizer retry for unknown verdict, got %d calls", calls2)
+	}
+	raw, _ = os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if strings.TrimSpace(string(raw)) != "normalized" {
+		t.Fatalf("unknown verdict must not modify main: %q", string(raw))
+	}
+}
+
+func TestReviewGateNeverNormalizesBlockingReview(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	dataDir := filepath.Join(root, "data")
+	initGitRepo(t, repo)
+	writeFile(t, filepath.Join(repo, "hello.txt"), "hello\n")
+	commitAll(t, repo, "init")
+
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: repo, DataDir: dataDir, Mode: config.ModeBuild, Yes: true})
+	board := NewBoard()
+	board.StartRun("team-block", "team", "goal")
+
+	run := func(name, reviewOut, normalizerOut string) (calls int, res SubagentResult) {
+		t.Helper()
+		calls = 0
+		coord := &Coordinator{
+			Cfg: cfg, Board: board, AutoGate: true,
+			Gate: GateOptions{VerifyCommands: []string{"git diff --check"}, Timeout: time.Minute},
+			Reviewer: func(context.Context, string) (string, error) {
+				calls++
+				if calls == 1 {
+					return reviewOut, nil
+				}
+				return normalizerOut, nil
+			},
+		}
+		wt, err := CreateWorktree(repo, dataDir, name)
+		if err != nil || wt == nil {
+			t.Fatalf("CreateWorktree %s: %v", name, err)
+		}
+		writeFile(t, filepath.Join(wt.Path, "hello.txt"), name+"\n")
+		board.AddWorker(WorkerState{ID: name, Name: name, Role: "coder", Branch: wt.Branch, Task: "demo", Status: StatusRunning})
+		results := []SubagentResult{{
+			ID: name, Name: name, Role: "coder", Branch: wt.Branch, WorktreePath: wt.Path,
+			MissionID: missionID("team-block", name), worktree: wt,
+		}}
+		results[0].ChangedFiles, results[0].PatchText = wt.CaptureChanges()
+		coord.runReviewGate(context.Background(), "team-block", "goal", results)
+		_ = wt.CleanupWorktree(true)
+		return calls, results[0]
+	}
+
+	// A review with P0 findings but no verdict line must block without asking
+	// the normalizer at all.
+	calls, res := run("w-block-p0", "P0: 存在数据丢失风险，缺少回归测试。", "VERDICT: PASS")
+	if calls != 1 {
+		t.Fatalf("normalizer must not run for blocking review, calls=%d", calls)
+	}
+	if res.Err == nil || res.ReviewStatus == ReviewPassed {
+		t.Fatalf("blocking review without verdict must stay blocked: review=%q err=%v", res.ReviewStatus, res.Err)
+	}
+
+	// A normalizer answer that is not a strict single line is rejected.
+	calls, res = run("w-block-loose", "审查意见：实现简洁清晰，无阻塞问题，可以合并。", "VERDICT: PASS\n理由：看起来没问题")
+	if calls != 2 {
+		t.Fatalf("expected one normalizer call, got %d", calls)
+	}
+	if res.Err == nil || res.ReviewStatus == ReviewPassed {
+		t.Fatalf("loose normalizer answer must not pass: review=%q err=%v", res.ReviewStatus, res.Err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if strings.TrimSpace(string(raw)) != "hello" {
+		t.Fatalf("blocked branch mutated main: %q", string(raw))
 	}
 }

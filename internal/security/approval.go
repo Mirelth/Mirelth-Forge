@@ -303,14 +303,23 @@ func IrreversibleAction(name string, args map[string]any) (bool, string) {
 		return false, ""
 	}
 	if (strings.HasPrefix(norm, "echo ") || strings.HasPrefix(norm, "printf ")) &&
-		!strings.ContainsAny(norm, ";&|") {
+		!strings.ContainsAny(norm, ";&|`\n\r") && !strings.Contains(norm, "$(") {
 		return false, ""
+	}
+	// Also evaluate a de-quoted view so destructive commands hidden inside
+	// quoted shell payloads ("sh -c 'rm -rf /'", $(rm -rf ...)) or interpreter
+	// one-liners (python -c "shutil.rmtree(...)") are still caught. The raw
+	// view is kept so quoting-sensitive patterns keep working.
+	dequoted := strings.ToLower(normalizeSpaces(stripShellQuotes(cmd)))
+	candidates := []string{norm}
+	if dequoted != norm {
+		candidates = append(candidates, dequoted)
 	}
 	rules := []struct {
 		re     *regexp.Regexp
 		reason string
 	}{
-		{regexp.MustCompile(`(^|[;&|]|\s)(rm\s+(-[a-z]*[rf][a-z]*\s+)+|rm\s+(-[a-z]*\s+)*--(recursive|force))`), "rm-recursive"},
+		{regexp.MustCompile(`(^|[;&|()\s])(rm\s+(-[a-z]*[rf][a-z]*\s+)+|rm\s+(-[a-z]*\s+)*--(recursive|force))|(^|[;&|()\s])rm\s+(-[a-z]*\s+)*--recursive`), "rm-recursive"},
 		{regexp.MustCompile(`\bgit\s+push\b[^;&|]*(--force\b|--force-with-lease\b|\s-f(\s|$))`), "git-force-push"},
 		{regexp.MustCompile(`\bgit\s+reset\s+--hard\b`), "git-reset-hard"},
 		{regexp.MustCompile(`\bgit\s+clean\s+(-[a-z]*f[a-z]*|-f)`), "git-clean"},
@@ -322,13 +331,38 @@ func IrreversibleAction(name string, args map[string]any) (bool, string) {
 		{regexp.MustCompile(`\bdocker\s+push\b`), "docker-push"},
 		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|(-d|--data|--data-raw|--data-binary)\b)`), "external-write-api"},
 		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-F|--form|--form-string|--post-data|--post-file)\b`), "external-write-api"},
+		{regexp.MustCompile(`\bfind\b[^;&|]*\s-delete\b`), "find-delete"},
+		{regexp.MustCompile(`\b(shred|wipefs)\b|\bmkfs(\.[a-z0-9]+)?\b`), "disk-destroy"},
+		{regexp.MustCompile(`\bdd\b[^;&|]*\bof=/dev/`), "raw-disk-write"},
+		{regexp.MustCompile(`(?i)\b(python[0-9.]*|node|perl|ruby|php)\b[^\n]*\b(shutil\.rmtree|os\.(remove|unlink|rmdir|removedirs)|fs\s*\)?\s*\.\s*(rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync)|file\.delete|fileutils\.rm_rf|unlink\s*\()`), "interpreter-delete"},
 	}
-	for _, r := range rules {
-		if r.re.MatchString(norm) {
-			return true, r.reason
+	for _, candidate := range candidates {
+		for _, r := range rules {
+			if r.re.MatchString(candidate) {
+				return true, r.reason
+			}
 		}
 	}
 	return false, ""
+}
+
+// stripShellQuotes removes shell quote characters (single, double, backtick,
+// backslash) so destructive payloads wrapped in quotes are visible to the
+// irreversible-action rules. Whitespace inside the original quoting does not
+// change the tokenization meaningfully for these patterns.
+func stripShellQuotes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '`', '\\':
+			// Drop quote characters so quoted payloads keep their exact token
+			// boundaries: sh -c 'rm -rf /' -> sh -c rm -rf /.
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
 }
 
 func (r ApprovalRule) effectiveEffect() RuleEffect {
@@ -344,30 +378,42 @@ func (r ApprovalRule) effectiveEffect() RuleEffect {
 func patchTargetPaths(patch string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
-		var rest string
-		switch {
-		case strings.HasPrefix(line, "+++ "):
-			rest = strings.TrimPrefix(line, "+++ ")
-		case strings.HasPrefix(line, "--- "):
-			rest = strings.TrimPrefix(line, "--- ")
-		default:
-			continue
+	add := func(raw string, stripAB bool) {
+		if idx := strings.IndexByte(raw, '\t'); idx >= 0 {
+			raw = raw[:idx]
 		}
-		if idx := strings.IndexByte(rest, '\t'); idx >= 0 {
-			rest = rest[:idx]
+		p := strings.TrimSpace(raw)
+		if stripAB {
+			// Unified diff headers carry a/ and b/ prefixes; Codex "*** File:"
+			// headers carry the literal repo path and must not be trimmed.
+			p = strings.TrimPrefix(p, "a/")
+			p = strings.TrimPrefix(p, "b/")
 		}
-		p := strings.TrimSpace(rest)
-		p = strings.TrimPrefix(p, "a/")
-		p = strings.TrimPrefix(p, "b/")
 		if p == "" || p == "/dev/null" {
-			continue
+			return
 		}
 		p = strings.ReplaceAll(p, "\\", "/")
 		p = strings.TrimPrefix(p, "./")
-		if !seen[p] {
+		if p != "" && !seen[p] {
 			seen[p] = true
 			out = append(out, p)
+		}
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "+++ "):
+			add(strings.TrimPrefix(line, "+++ "), true)
+		case strings.HasPrefix(line, "--- "):
+			add(strings.TrimPrefix(line, "--- "), true)
+		// Codex-style patch headers used by apply_patch's own parser
+		// (internal/tools/fs_edit.go): "*** Update File:", "*** Add File:",
+		// "*** Delete File:".
+		case strings.HasPrefix(line, "*** Update File:"):
+			add(strings.TrimPrefix(line, "*** Update File:"), false)
+		case strings.HasPrefix(line, "*** Add File:"):
+			add(strings.TrimPrefix(line, "*** Add File:"), false)
+		case strings.HasPrefix(line, "*** Delete File:"):
+			add(strings.TrimPrefix(line, "*** Delete File:"), false)
 		}
 	}
 	return out

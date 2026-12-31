@@ -40,6 +40,9 @@ func DetectLandlockABI() int { return 0 }
 
 func landlockABI() int { return 0 }
 
+// bwrapEgressEnforceable is false on Windows: there is no Landlock port rule.
+func bwrapEgressEnforceable() bool { return false }
+
 // windowsCurrentUserSID returns the SID of the user running forge.
 func windowsCurrentUserSID() (*windows.SID, error) {
 	var token windows.Token

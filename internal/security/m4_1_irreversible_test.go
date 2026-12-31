@@ -26,6 +26,15 @@ func TestM41IrreversibleActionDetection(t *testing.T) {
 		"curl -X POST https://api.example.com/items -d '{}'",
 		"curl --request DELETE https://api.example.com/items/1",
 		"wget --post-data='a=1' https://example.com",
+		// Quoted/subshell/interpreter payloads must not hide destructive commands.
+		"sh -c 'rm -rf /'",
+		"bash -c \"rm -fr build\"",
+		"$(rm -rf /tmp/x)",
+		"python3 -c \"import shutil; shutil.rmtree('/tmp/x')\"",
+		"node -e \"require('fs').rmSync('dist',{recursive:true})\"",
+		"find . -name '*.tmp' -delete",
+		"dd if=/dev/zero of=/dev/sda",
+		"mkfs.ext4 /dev/sdb",
 	}
 	for _, cmd := range blocked {
 		if ok, reason := IrreversibleAction("bash", map[string]any{"command": cmd}); !ok {
@@ -41,6 +50,8 @@ func TestM41IrreversibleActionDetection(t *testing.T) {
 		"curl https://example.com/api",
 		"rm file.txt",
 		"echo 'git reset --hard'",
+		"python3 script.py",
+		"node build.js",
 	}
 	for _, cmd := range safe {
 		if ok, reason := IrreversibleAction("bash", map[string]any{"command": cmd}); ok {

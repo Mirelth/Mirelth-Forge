@@ -3,6 +3,7 @@ package security
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -152,4 +153,93 @@ func contains(s, sub string) bool {
 		}
 		return false
 	}()
+}
+
+func TestApplyPatchApprovalCoversCodexStyleHeaders(t *testing.T) {
+	pol := NewPolicy(config.ApprovalNever)
+	pol.Remember(ApprovalRule{Tool: "write", Pattern: "**/*_test.go", Effect: EffectDeny})
+	for _, tc := range []struct {
+		name  string
+		patch string
+		want  Decision
+	}{
+		{"update-test", "*** Begin Patch\n*** Update File: internal/x_test.go\n@@\n-a\n+b\n*** End Patch\n", DecisionDeny},
+		{"add-test", "*** Begin Patch\n*** Add File: pkg/y_test.go\n+package pkg\n*** End Patch\n", DecisionDeny},
+		{"delete-test", "*** Begin Patch\n*** Delete File: pkg/y_test.go\n*** End Patch\n", DecisionDeny},
+		{"update-src", "*** Begin Patch\n*** Update File: internal/x.go\n@@\n-a\n+b\n*** End Patch\n", DecisionAllow},
+	} {
+		if got, _ := pol.Evaluate("apply_patch", map[string]any{"patch": tc.patch}, false); got != tc.want {
+			t.Errorf("%s: apply_patch decision=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if got := patchTargetPaths("*** Update File: a/b.go\n+++ b/c.go\n"); len(got) != 2 || got[0] != "a/b.go" || got[1] != "c.go" {
+		t.Fatalf("patchTargetPaths mixed headers = %v", got)
+	}
+}
+
+func TestSensitiveReadDenyPathsDoNotExemptHomeCwd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dirs, files := SensitiveReadDenyPaths(home, filepath.Join(home, ".forge"))
+	wantDir := filepath.Join(home, ".ssh")
+	foundDir := false
+	for _, d := range dirs {
+		if d == wantDir {
+			foundDir = true
+		}
+	}
+	if !foundDir {
+		t.Fatalf("sensitive dir %s must stay denied when cwd == HOME, got %v", wantDir, dirs)
+	}
+	foundFile := false
+	for _, f := range files {
+		if strings.HasSuffix(f, "credentials.json") {
+			foundFile = true
+		}
+	}
+	if !foundFile {
+		t.Fatalf("credentials.json must stay denied when cwd == HOME, got %v", files)
+	}
+}
+
+func TestSeatbeltProfileNarrowsReadsAndMachLookup(t *testing.T) {
+	prof := SeatbeltProfile(SandboxOptions{Cwd: t.TempDir(), DataDir: t.TempDir()})
+	if strings.Contains(prof, "(allow file-read*)\n") || strings.Contains(prof, "(allow file-read*)\r\n") {
+		t.Fatalf("Seatbelt profile must not keep a blanket file-read* rule:\n%s", prof)
+	}
+	if strings.Contains(prof, "(allow mach-lookup)\n") || strings.HasSuffix(strings.TrimSpace(prof), "(allow mach-lookup)") {
+		t.Fatalf("Seatbelt profile must not keep a blanket mach-lookup rule:\n%s", prof)
+	}
+	if !strings.Contains(prof, "(allow file-read* (subpath \"/usr\"))") {
+		t.Fatalf("Seatbelt profile must explicitly allow system read roots:\n%s", prof)
+	}
+	if !strings.Contains(prof, "(allow mach-lookup (global-name ") {
+		t.Fatalf("Seatbelt profile must scope mach-lookup by global name:\n%s", prof)
+	}
+}
+
+func TestBwrapEgressProxyHonestNote(t *testing.T) {
+	opts := SandboxOptions{
+		Cwd:         t.TempDir(),
+		DataDir:     t.TempDir(),
+		Network:     true,
+		EgressAllow: []string{"api.example.com"},
+	}
+	plan := planSandboxForKind(SandboxBubblewrap, "echo hi", opts)
+	if !plan.EgressProxy {
+		t.Fatalf("bwrap plan should enable the egress proxy when an allowlist is set: %+v", plan)
+	}
+	enforced := plan.Seccomp && bwrapEgressEnforceable()
+	if enforced {
+		if !strings.Contains(plan.Note, "出口代理（强制）") || !strings.Contains(plan.Note, "仅允许连接出口代理") {
+			t.Fatalf("enforced bwrap proxy note must claim enforcement: %q", plan.Note)
+		}
+	} else {
+		if strings.Contains(plan.Note, "仅允许连接出口代理") || !strings.Contains(plan.Note, "advisory") {
+			t.Fatalf("advisory bwrap proxy note must not claim only-proxy access: %q", plan.Note)
+		}
+	}
+	if plan.Seccomp && !strings.Contains(plan.Note, "UDP") {
+		t.Fatalf("bwrap proxy plan with seccomp must state UDP denial: %q", plan.Note)
+	}
 }

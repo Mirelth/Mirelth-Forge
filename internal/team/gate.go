@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strings"
 	"time"
@@ -124,28 +125,113 @@ func RunVerification(ctx context.Context, dir string, opts GateOptions) (string,
 	return transcript.String(), nil
 }
 
-// ParseReviewVerdict extracts the reviewer's explicit verdict. An unknown
-// verdict is treated as not passed by the gate (fail-safe).
-func ParseReviewVerdict(output string) string {
-	lower := strings.ToLower(output)
-	idx := strings.LastIndex(lower, "verdict:")
-	if idx >= 0 {
-		tail := strings.TrimSpace(lower[idx+len("verdict:"):])
-		tail = strings.TrimLeft(tail, "*`_ ")
-		switch {
-		case strings.HasPrefix(tail, "pass"), strings.HasPrefix(tail, "approve"), strings.HasPrefix(tail, "lgtm"):
-			return ReviewPassed
-		case strings.HasPrefix(tail, "fail"), strings.HasPrefix(tail, "block"), strings.HasPrefix(tail, "reject"), strings.HasPrefix(tail, "changes"):
+// englishVerdictRe matches a standalone verdict line: the whole line (after
+// stripping markdown decoration) must be "VERDICT: <keyword>" with a word
+// boundary after the keyword. This rejects prose like "理应输出 VERDICT: PASS"
+// or "VERDICT: password".
+var englishVerdictRe = regexp.MustCompile(`(?i)^verdict\s*[:：]?\s*(pass|passed|approve|approved|lgtm|fail|failed|block|blocked|reject|rejected|changes\s+requested|changes\s+required|changes)(?:[.!。])?$`)
+
+var reviewLineRe = regexp.MustCompile(`(?i)^review\s+(passed|failed|not\s+passed)(?:\b|$)`)
+
+// chineseVerdictPrefix strips optional labels before a Chinese verdict phrase.
+var chineseVerdictPrefixRe = regexp.MustCompile(`^(?:最终(?:审查)?|审查)?(?:结论|结果)?\s*[:：]?\s*`)
+
+func isVerdictBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	r := []rune(rest)[0]
+	switch r {
+	case ' ', '\t', '，', '。', ',', '.', '!', '！', ';', '；', ':', '：', ')', '）', ']', '】', '\n', '\r':
+		return true
+	}
+	return false
+}
+
+func chineseVerdictLine(line string) string {
+	s := chineseVerdictPrefixRe.ReplaceAllString(line, "")
+	if s == "" {
+		return ""
+	}
+	// Negation first: a negated pass ("尚未审查通过") is a failure, never a pass.
+	for _, neg := range []string{"尚未审查通过", "未审查通过", "尚未通过", "未通过", "不通过", "没有通过", "无法通过", "审查未通过", "审查不通过", "审查失败", "审查结论未通过"} {
+		if strings.HasPrefix(s, neg) && isVerdictBoundary(s[len(neg):]) {
 			return ReviewFailed
 		}
 	}
-	switch {
-	case strings.Contains(output, "审查通过"), strings.Contains(lower, "review passed"):
-		return ReviewPassed
-	case strings.Contains(output, "审查不通过"), strings.Contains(output, "必须修复"), strings.Contains(lower, "review failed"), strings.Contains(lower, "changes requested"):
-		return ReviewFailed
+	for _, pass := range []string{"审查通过", "通过审查", "审查结论通过", "通过"} {
+		if strings.HasPrefix(s, pass) && isVerdictBoundary(s[len(pass):]) {
+			return ReviewPassed
+		}
+	}
+	return ""
+}
+
+// ParseReviewVerdict extracts the reviewer's explicit verdict from a line
+// anchored to the start of a line (the last matching line wins). An unknown
+// verdict is treated as not passed by the gate (fail-safe).
+func ParseReviewVerdict(output string) string {
+	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		// Strip markdown decoration (bold/backticks/underscores) and wrapping
+		// list markers before matching the whole line.
+		clean := strings.NewReplacer("*", "", "`", "", "_", "").Replace(trimmed)
+		clean = strings.TrimSpace(strings.TrimLeft(clean, ">-• "))
+		if clean == "" {
+			continue
+		}
+		if m := englishVerdictRe.FindStringSubmatch(clean); m != nil {
+			switch strings.ToLower(m[1]) {
+			case "pass", "passed", "approve", "approved", "lgtm":
+				return ReviewPassed
+			default:
+				return ReviewFailed
+			}
+		}
+		if m := reviewLineRe.FindStringSubmatch(clean); m != nil {
+			if strings.HasPrefix(strings.ToLower(m[1]), "fail") || strings.Contains(strings.ToLower(m[1]), "not") {
+				return ReviewFailed
+			}
+			return ReviewPassed
+		}
+		if v := chineseVerdictLine(clean); v != "" {
+			return v
+		}
 	}
 	return ReviewUnknown
+}
+
+// ParseStrictNormalizedVerdict accepts only a single-line "VERDICT: PASS" or
+// "VERDICT: FAIL" answer (used for the optional second-opinion normalizer).
+func ParseStrictNormalizedVerdict(output string) string {
+	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	var found string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if found != "" {
+			// More than one non-empty line is not a strict single-line verdict.
+			return ReviewUnknown
+		}
+		found = trimmed
+	}
+	if found == "" {
+		return ReviewUnknown
+	}
+	clean := strings.TrimSpace(strings.NewReplacer("*", "", "`", "").Replace(found))
+	if !regexp.MustCompile(`(?i)^verdict\s*[:：]?\s*(pass|fail)[.!。]?$`).MatchString(clean) {
+		return ReviewUnknown
+	}
+	if strings.Contains(strings.ToLower(clean), "pass") {
+		return ReviewPassed
+	}
+	return ReviewFailed
 }
 
 // branchTouchesProtectedConfig reports whether the committed branch changes the

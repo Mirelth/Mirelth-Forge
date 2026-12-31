@@ -13,6 +13,9 @@ func DetectLandlockABI() int { return 0 }
 
 func landlockABI() int { return 0 }
 
+// bwrapEgressEnforceable is false off Linux: there is no Landlock port rule.
+func bwrapEgressEnforceable() bool { return false }
+
 func planDetectedSandbox(command string, opts SandboxOptions) SandboxPlan {
 	return planSandboxForKind(detectSandboxKind(), command, opts)
 }

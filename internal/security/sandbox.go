@@ -148,9 +148,11 @@ func isInsideDir(base, target string) bool {
 	return withinReal(absBase, absTarget)
 }
 
-// SensitiveReadDenyPaths returns credential/key directories and files outside cwd
-// that should be blocked from reads inside OS command sandboxes.
+// SensitiveReadDenyPaths returns credential/key directories and files that
+// should be blocked from reads inside OS command sandboxes. Protection is
+// independent of cwd so running from the home directory does not exempt them.
 func SensitiveReadDenyPaths(cwd, dataDir string) (dirs []string, files []string) {
+	_ = cwd
 	home, _ := os.UserHomeDir()
 	seenDir := map[string]bool{}
 	seenFile := map[string]bool{}
@@ -159,14 +161,17 @@ func SensitiveReadDenyPaths(cwd, dataDir string) (dirs []string, files []string)
 			return
 		}
 		abs, err := filepath.Abs(p)
-		if err != nil || isInsideDir(cwd, abs) {
+		if err != nil {
 			return
 		}
+		// Sensitive credential locations stay denied even when cwd is $HOME (or
+		// an ancestor of them); exempting anything inside cwd would make the
+		// sandbox leak ~/.ssh and ~/.aws whenever forge runs from the home dir.
 		if !seenDir[abs] {
 			seenDir[abs] = true
 			dirs = append(dirs, abs)
 		}
-		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !isInsideDir(cwd, realP) && !seenDir[realP] {
+		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !seenDir[realP] {
 			seenDir[realP] = true
 			dirs = append(dirs, realP)
 		}
@@ -176,14 +181,14 @@ func SensitiveReadDenyPaths(cwd, dataDir string) (dirs []string, files []string)
 			return
 		}
 		abs, err := filepath.Abs(p)
-		if err != nil || isInsideDir(cwd, abs) {
+		if err != nil {
 			return
 		}
 		if !seenFile[abs] {
 			seenFile[abs] = true
 			files = append(files, abs)
 		}
-		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !isInsideDir(cwd, realP) && !seenFile[realP] {
+		if realP, rerr := filepath.EvalSymlinks(abs); rerr == nil && !seenFile[realP] {
 			seenFile[realP] = true
 			files = append(files, realP)
 		}
@@ -283,8 +288,45 @@ func SeatbeltProfile(opts SandboxOptions) string {
 		"(allow process-fork)",
 		"(allow signal (target self))",
 		"(allow sysctl-read)",
-		"(allow mach-lookup)",
-		"(allow file-read*)",
+		// Narrowed from a blanket (allow mach-lookup): only the system
+		// services a shell/toolchain needs to start and log.
+		`(allow mach-lookup (global-name "com.apple.system.logger"))`,
+		`(allow mach-lookup (global-name "com.apple.system.notification_center"))`,
+		`(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))`,
+		`(allow mach-lookup (global-name "com.apple.SecurityServer"))`,
+		`(allow mach-lookup (global-name "com.apple.lsd.mapdb"))`,
+		`(allow mach-lookup (global-name "com.apple.lsd.modifydb"))`,
+		`(allow mach-lookup (global-name "com.apple.coreservices.launchservicesd"))`,
+	}
+	// Narrowed from a blanket (allow file-read*): system toolchain/runtime
+	// roots plus the workspace and temp roots. Credential dirs are denied below
+	// and stay unreadable even when cwd is the home directory.
+	readRoots := []string{
+		"/usr", "/bin", "/sbin", "/lib", "/System", "/Library", "/private/etc",
+		"/private/var", "/opt", "/dev", "/private/tmp", os.TempDir(),
+	}
+	readRoots = append(readRoots, writable...)
+	seenRead := map[string]bool{}
+	addRead := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if seenRead[clean] {
+			return
+		}
+		seenRead[clean] = true
+		lines = append(lines, fmt.Sprintf("(allow file-read* (subpath %s))", SeatbeltQuote(clean)))
+		if realP, rerr := filepath.EvalSymlinks(clean); rerr == nil {
+			realP = filepath.Clean(realP)
+			if !seenRead[realP] {
+				seenRead[realP] = true
+				lines = append(lines, fmt.Sprintf("(allow file-read* (subpath %s))", SeatbeltQuote(realP)))
+			}
+		}
+	}
+	for _, p := range readRoots {
+		addRead(p)
 	}
 	denyDirs, denyFiles := SensitiveReadDenyPaths(opts.Cwd, opts.DataDir)
 	for _, d := range denyDirs {
@@ -395,13 +437,20 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		seccomp := seccompFilterAvailable()
 		egressAllow := egressEntriesFor(opts)
 		useEgressProxy := opts.Network && len(egressAllow) > 0
+		// The egress allowlist is only enforceable when we can both start the
+		// proxy and add a Landlock TCP connect-port rule inside the wrapper.
+		// Otherwise the plan must say "advisory" instead of claiming the proxy
+		// is the only way out.
+		egressEnforced := useEgressProxy && seccomp && bwrapEgressEnforceable()
+		blockUDP := seccomp && useEgressProxy
 		if seccomp || useEgressProxy {
 			spec := sandboxExecSpec{
-				Kind:        sandboxSpecSeccompOnly,
-				Argv:        innerArgv,
-				Seccomp:     seccomp,
-				EgressProxy: useEgressProxy,
-				EgressAllow: egressAllow,
+				Kind:            sandboxSpecSeccompOnly,
+				Argv:            innerArgv,
+				Seccomp:         seccomp,
+				SeccompBlockUDP: blockUDP,
+				EgressProxy:     useEgressProxy,
+				EgressAllow:     egressAllow,
 			}
 			if exe, exeErr := os.Executable(); exeErr == nil {
 				if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil {
@@ -423,20 +472,27 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		args = append(args, innerArgv...)
 		netLabel := "禁止"
 		if opts.Network {
-			if useEgressProxy {
-				netLabel = "仅允许连接出口代理（白名单：" + strings.Join(egressAllow, ", ") + "）"
-			} else {
+			switch {
+			case egressEnforced:
+				netLabel = "仅允许连接出口代理（强制，白名单：" + strings.Join(egressAllow, ", ") + "）"
+			case useEgressProxy:
+				netLabel = "允许（出口白名单仅经代理引导，未强制：" + strings.Join(egressAllow, ", ") + "）"
+			default:
 				netLabel = "允许"
 			}
 		}
 		note := fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel)
 		if seccomp {
-			note += "；" + seccompNoteText(false)
+			note += "；" + seccompNoteText(blockUDP)
 		} else {
 			note += "；seccomp-bpf 不可用（探测失败）：高危系统调用未过滤"
 		}
 		if useEgressProxy {
-			note += "；出口代理：仅回环监听，按域名白名单放行，已注入 http_proxy/https_proxy/all_proxy"
+			if egressEnforced {
+				note += "；出口代理（强制）：TCP 仅允许连接代理端口（Landlock 端口规则），UDP 由 seccomp 拒绝，已注入 http_proxy/https_proxy/all_proxy"
+			} else {
+				note += "；出口代理（advisory，未强制）：仅通过环境变量引导并经回环代理按域名白名单放行，进程可绕过代理直连；当前内核/配置无法强制 TCP 端口限制"
+			}
 		}
 		return SandboxPlan{
 			Kind:        kind,

@@ -230,6 +230,13 @@ func applySandboxAndExec(spec *sandboxExecSpec) error {
 				return err
 			}
 			proxyPort = port
+			// Make the proxy mandatory: allow TCP connect only to the proxy
+			// port when the kernel supports Landlock network port rules.
+			if spec.Seccomp && bwrapEgressEnforceable() && proxyPort > 0 {
+				if err := landlockApplyNetOnly(proxyPort); err != nil {
+					return err
+				}
+			}
 		}
 	default:
 		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
@@ -383,6 +390,33 @@ func landlockApply(spec *sandboxExecSpec, abi int, proxyPort int) error {
 		}
 	}
 	return landlockRestrictSelf(rulesetFD)
+}
+
+// landlockApplyNetOnly installs a Landlock ruleset that mediates nothing but
+// TCP connect and allows it only to the loopback egress proxy port. It is used
+// inside bwrap so an allowlisted egress proxy is enforced rather than advisory.
+func landlockApplyNetOnly(proxyPort int) error {
+	abi := landlockABI()
+	netMask := landlockNetMask(abi)
+	if netMask == 0 || proxyPort <= 0 {
+		return nil
+	}
+	attr := landlockRulesetAttr{HandledAccessNet: netMask}
+	rulesetFD, err := landlockCreateRuleset(&attr, landlockRulesetAttrSize(abi))
+	if err != nil {
+		return fmt.Errorf("landlock_create_ruleset(网络端口) 失败：%w", err)
+	}
+	defer syscall.Close(rulesetFD)
+	if err := landlockAddNetPortRule(rulesetFD, landlockAccessNetConnectTCP, proxyPort); err != nil {
+		return fmt.Errorf("landlock_add_rule(TCP 代理端口 %d) 失败：%w", proxyPort, err)
+	}
+	return landlockRestrictSelf(rulesetFD)
+}
+
+// bwrapEgressEnforceable reports whether a bwrap plan can force TCP egress
+// through the proxy port (Landlock network port rules require ABI v4+).
+func bwrapEgressEnforceable() bool {
+	return landlockNetMask(landlockABI()) != 0
 }
 
 func landlockAddNetPortRule(rulesetFD int, access uint64, port int) error {
