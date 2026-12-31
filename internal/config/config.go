@@ -477,14 +477,21 @@ type Config struct {
 	EscalationModel    string       `json:"escalationModel,omitempty"`
 	EscalationProvider string       `json:"escalationProvider,omitempty"`
 	FallbackChain      []ModelRoute `json:"fallbackChain,omitempty"`
-	Temperature        float64      `json:"temperature"`
-	Mode               Mode         `json:"mode"`
-	Approval           ApprovalMode `json:"approval"`
-	Cwd                string       `json:"-"`
-	DataDir            string       `json:"-"`
-	Sandbox            bool         `json:"sandbox"`
-	SandboxNetwork     bool         `json:"sandboxNetwork"`
-	ComputerUse        bool         `json:"computerUse"`
+	// PreSendRedact scrubs API keys/tokens from outbound model messages before
+	// they leave the process (optional, FORGE_PRE_SEND_REDACT=1).
+	PreSendRedact bool `json:"preSendRedact,omitempty"`
+	// ZDREndpoint routes sensitive/tainted context to a zero-data-retention
+	// OpenAI-compatible endpoint. SensitiveRoute overrides it with a full route.
+	ZDREndpoint    string       `json:"zdrEndpoint,omitempty"`
+	SensitiveRoute ModelRoute   `json:"sensitiveRoute,omitempty"`
+	Temperature    float64      `json:"temperature"`
+	Mode           Mode         `json:"mode"`
+	Approval       ApprovalMode `json:"approval"`
+	Cwd            string       `json:"-"`
+	DataDir        string       `json:"-"`
+	Sandbox        bool         `json:"sandbox"`
+	SandboxNetwork bool         `json:"sandboxNetwork"`
+	ComputerUse    bool         `json:"computerUse"`
 	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
 	BrowserUse bool `json:"browserUse"`
 	// BrowserAllowLoopback explicitly authorizes browser navigation to loopback
@@ -645,6 +652,9 @@ type fileConfig struct {
 	EscalationModel         string                `json:"escalationModel,omitempty"`
 	EscalationProvider      string                `json:"escalationProvider,omitempty"`
 	FallbackChain           []ModelRoute          `json:"fallbackChain,omitempty"`
+	PreSendRedact           bool                  `json:"preSendRedact,omitempty"`
+	ZDREndpoint             string                `json:"zdrEndpoint,omitempty"`
+	SensitiveRoute          ModelRoute            `json:"sensitiveRoute,omitempty"`
 	Temperature             *float64              `json:"temperature"`
 	Mode                    Mode                  `json:"mode"`
 	Approval                ApprovalMode          `json:"approval"`
@@ -1298,6 +1308,18 @@ func Load(ov Overrides) Config {
 		maxCostUSD = 0
 	}
 	agentModels, escalationModel, escalationProvider, fallbackChain := resolveAgentModelRoutes(fc)
+	preSendRedact := fc.PreSendRedact
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PRE_SEND_REDACT"))); raw == "1" || raw == "true" || raw == "on" || raw == "yes" {
+		preSendRedact = true
+	}
+	zdrEndpoint := strings.TrimSpace(fc.ZDREndpoint)
+	if v := strings.TrimSpace(os.Getenv("FORGE_ZDR_ENDPOINT")); v != "" {
+		zdrEndpoint = v
+	}
+	sensitiveRoute := fc.SensitiveRoute
+	if v := strings.TrimSpace(os.Getenv("FORGE_SENSITIVE_ROUTE")); v != "" {
+		sensitiveRoute = ParseModelRouteSpec(v)
+	}
 	workspaceProgressMirror := fc.WorkspaceProgressMirror
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PROGRESS_MIRROR"))) {
 	case "1", "on", "true", "yes":
@@ -1416,6 +1438,9 @@ func Load(ov Overrides) Config {
 		EscalationModel:         escalationModel,
 		EscalationProvider:      escalationProvider,
 		FallbackChain:           fallbackChain,
+		PreSendRedact:           preSendRedact,
+		ZDREndpoint:             zdrEndpoint,
+		SensitiveRoute:          sensitiveRoute,
 		MaxTokens:               maxTokens,
 		Temperature:             temp,
 		Mode:                    mode,
@@ -1578,6 +1603,9 @@ func SaveNonSensitive(cfg Config) error {
 		EscalationModel:         cfg.EscalationModel,
 		EscalationProvider:      cfg.EscalationProvider,
 		FallbackChain:           cfg.FallbackChain,
+		PreSendRedact:           cfg.PreSendRedact,
+		ZDREndpoint:             cfg.ZDREndpoint,
+		SensitiveRoute:          cfg.SensitiveRoute,
 		MaxTokens:               cfg.MaxTokens,
 		Temperature:             &cfg.Temperature,
 		Mode:                    cfg.Mode,

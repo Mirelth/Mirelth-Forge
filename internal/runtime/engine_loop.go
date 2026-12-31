@@ -313,6 +313,9 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	// Sensitive/tainted context auto-routing must happen before the turn's
+	// first model request (pre-send privacy boundary).
+	e.maybeRouteSensitiveContext(userInput, onThought)
 	ctx, turnSpan := e.startTraceSpan(ctx, "turn.run", map[string]any{
 		"provider":      e.Cfg.Provider,
 		"model":         e.Cfg.Model,
