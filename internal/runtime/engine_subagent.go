@@ -221,14 +221,36 @@ func (e *Engine) describeMultimodalParts(ctx context.Context, msg synth.Message,
 	return strings.TrimSpace(sb.String()), nil
 }
 
+// subagentBasePrompt builds the isolated base prompt for subagents from the
+// dedicated explore/worker agent prompt packs. Subagents must not inherit the
+// main TUI/base prompt (nor main-session persistent memory).
+func subagentBasePrompt() string {
+	parts := []string{}
+	if p := promptFragment("agents", "explore", ""); p != "" {
+		parts = append(parts, p)
+	}
+	if p := promptFragment("agents", "worker", ""); p != "" {
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "Agent: explore.\nAgent: worker.")
+	}
+	if c := tools.SubagentConciseSummaryContract; c != "" {
+		parts = append(parts, c)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 // TeamCoordinator returns a live multi-role team coordinator bound to this engine.
 func (e *Engine) TeamCoordinator() *team.Coordinator {
+	subBase := subagentBasePrompt()
 	return &team.Coordinator{
-		Cfg:           e.Cfg,
-		Provider:      e.Provider,
-		Cost:          e.Cost,
-		Board:         e.TeamBoard,
-		BaseSysPrompt: BuildSystemPrompt(e.Cfg) + "\n\n" + tools.SubagentConciseSummaryContract,
+		Cfg:                e.Cfg,
+		Provider:           e.Provider,
+		Cost:               e.Cost,
+		Board:              e.TeamBoard,
+		BaseSysPrompt:      subBase,
+		SubagentBasePrompt: subBase,
 		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
 			return tools.ScopedSubagentTools(&e.Cfg, e.Guard, targetCwd, readOnly)
 		},
@@ -358,9 +380,15 @@ func (e *Engine) ApplyTeamWorkerPatch(ctx context.Context, workerQuery string) (
 			rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
 			if res, rerr := e.TeamCoordinator().DispatchSubagents(rctx, i18n.T("自动解决 Worktree 合并冲突"), []team.SubagentTask{resolveTask}, true); rerr == nil && len(res) == 1 && res[0].Err == nil {
+				// Conflict fallback must never mark success without re-running the
+				// deterministic verification gate on the merged workspace.
+				verifyOut, verr := team.RunVerification(rctx, e.Cfg.Cwd, team.GateOptions{Timeout: 2 * time.Minute})
+				if verr != nil {
+					return "", snapID, fmt.Errorf("冲突已由子代理合并，但强制验证失败（未标记成功）：%v\n%s", verr, verifyOut)
+				}
 				e.TeamBoard.UpdateWorker(w.ID, func(ws *team.WorkerState) { ws.PatchApplied = true })
-				e.TeamBoard.Post("coordinator", "all", "system", fmt.Sprintf(i18n.T("已通过冲突解决子代理自动合回 %s 的改动（快照 #%d）"), w.Name, snapID))
-				return fmt.Sprintf(i18n.T("✓ 检测到补丁冲突并已由冲突解决子代理自动合回 %s 的改动（快照 #%d，/undo %d 可一键回滚）。"), w.Name, snapID, snapID), snapID, nil
+				e.TeamBoard.Post("coordinator", "all", "system", fmt.Sprintf(i18n.T("已通过冲突解决子代理自动合回并验证 %s 的改动（快照 #%d）"), w.Name, snapID))
+				return fmt.Sprintf(i18n.T("✓ 检测到补丁冲突并已由冲突解决子代理自动合回并验证 %s 的改动（快照 #%d，/undo %d 可一键回滚）。"), w.Name, snapID, snapID), snapID, nil
 			}
 		}
 		return "", snapID, err

@@ -1324,7 +1324,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"outcome": "promptRequired"}})
 				continue
 			}
-			eng.Steer(text)
+			eng.InterruptToolAndSteer(text)
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"outcome": "injected"}})
 		case "session/cancel":
 			stateMu.Lock()

@@ -311,6 +311,24 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					"tasks":     eng.Tasks.List(),
 				},
 			})
+		case "steer", "_session/steering":
+			var p struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(frame.Params, &p)
+			if strings.TrimSpace(p.Text) == "" {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32602, Message: "missing params.text"}})
+				continue
+			}
+			stateMu.Lock()
+			running := activeTurnCancel != nil
+			stateMu.Unlock()
+			if !running {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"outcome": "promptRequired"}})
+				continue
+			}
+			eng.InterruptToolAndSteer(p.Text)
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{"outcome": "injected"}})
 		case "cancel":
 			stateMu.Lock()
 			cancel := activeTurnCancel

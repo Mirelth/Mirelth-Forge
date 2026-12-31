@@ -106,8 +106,19 @@ func (e *Engine) InterruptToolAndSteer(msg string) {
 	}
 }
 
-// HasCancellableTool reports whether a serial bash tool is currently running
-// and can be canceled immediately by InterruptToolAndSteer.
+// interruptibleTool reports whether a long-running serial tool should be
+// wrapped so InterruptToolAndSteer can cancel it immediately (bash, run_code,
+// spawn_agent, web_fetch, browser_* and all MCP tools).
+func interruptibleTool(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "bash" || n == "run_code" || n == "spawn_agent" || n == "web_fetch" {
+		return true
+	}
+	return strings.HasPrefix(n, "browser_") || strings.HasPrefix(n, "mcp__")
+}
+
+// HasCancellableTool reports whether a long-running serial tool is currently
+// running and can be canceled immediately by InterruptToolAndSteer.
 func (e *Engine) HasCancellableTool() bool {
 	if e == nil {
 		return false

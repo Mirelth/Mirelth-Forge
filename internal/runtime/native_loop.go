@@ -193,10 +193,8 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.Cost != nil && e.Cost.CheckBudget() {
 			return e.budgetExceededError(round, *toolCalls)
 		}
-		if round > 0 {
-			if frame := e.takeSteeringFrame(); frame != "" {
-				messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
-			}
+		if frame := e.takeSteeringFrame(); frame != "" {
+			messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
 		}
 		toolDefs := e.currentToolDefinitions()
 		roundStart := time.Now()
@@ -468,7 +466,7 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 	for i := 0; i < len(calls); {
 		if !isParallel(calls[i]) {
 			e.emitNativeCallStart(calls[i], onTool)
-			if strings.EqualFold(calls[i].Name, "bash") {
+			if interruptibleTool(calls[i].Name) {
 				toolCtx, cancel := e.beginCancellableTool(ctx)
 				res := execOneWithCtx(toolCtx, calls[i])
 				interrupted := e.consumeToolSteerInterrupt()
