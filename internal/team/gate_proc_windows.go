@@ -2,7 +2,10 @@
 
 package team
 
-import "os/exec"
+import (
+	"os/exec"
+	"strconv"
+)
 
 func configureShellCmd(cmd *exec.Cmd) {
 	// Windows taskkill /T terminates the tree; default CommandContext already
@@ -11,7 +14,7 @@ func configureShellCmd(cmd *exec.Cmd) {
 		if cmd.Process == nil {
 			return nil
 		}
-		kill := exec.Command("taskkill", "/T", "/F", "/PID", cmd.Process.Pid)
+		kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
 		_ = kill.Run()
 		return cmd.Process.Kill()
 	}
