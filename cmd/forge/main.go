@@ -137,6 +137,14 @@ func run(args []string) int {
 		return runPermissions(opts.positional[1:], cliDataDir(ov))
 	}
 
+	if len(opts.positional) > 0 && opts.positional[0] == "distill" {
+		cwd := ov.Cwd
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		return runDistill(opts.positional[1:], cliDataDir(ov), cwd, opts.distillApply, opts.importJSON)
+	}
+
 	if ov.Cwd != "" {
 		if err := os.Chdir(ov.Cwd); err != nil {
 			fmt.Fprintf(os.Stderr, "无法进入工作目录 %s：%v\n", ov.Cwd, err)

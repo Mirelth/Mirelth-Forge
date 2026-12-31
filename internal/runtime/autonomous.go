@@ -486,6 +486,18 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 	}
 	appendDecision(decPath, &decisions, "verify", fmt.Sprintf("passed=%v output=%s", ver.passed, truncateForLog(ver.output, 200)))
 
+	// Failed-trajectory distillation gate: best-effort, never blocks/fails the
+	// autonomous run; failures are recorded in the decision log only.
+	distillCtx, distillCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	distillReport, distillErr := DistillFailedTrajectories(distillCtx, cfg.DataDir, wt.Path, DistillGateOptions{})
+	distillCancel()
+	if distillErr != nil {
+		appendDecision(decPath, &decisions, "distill_failed", truncateForLog(distillErr.Error(), 200))
+	} else if distillReport != nil {
+		appendDecision(decPath, &decisions, "distill", fmt.Sprintf("candidates=%d promoted=%d rejected=%d downweighted=%d",
+			len(distillReport.Candidates), len(distillReport.Promoted), len(distillReport.Rejected), len(distillReport.Downweighted)))
+	}
+
 	status := "completed"
 	if finalStopReason != "" {
 		status = "stopped"

@@ -60,6 +60,7 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
 子命令：
   forge replay-diff <runA> <runB> [--json]  离线对比两条轨迹的首个工具调用分叉与成本变化（无副作用）
   forge permissions suggest [--min-count N] [--json]  从 audit.jsonl 高频手动放行中提炼最小权限 Allow 模板
+  forge distill [--apply] [--json] [--min-evidence N]  失败轨迹蒸馏门禁：候选→冻结回归验证→晋升/降权（默认 dry-run）
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
   --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
   --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
@@ -273,6 +274,7 @@ type cliOptions struct {
 	autonomous        bool
 	briefPath         string
 	autonomousWallSec int
+	distillApply      bool
 	debugLogPath      string
 	images            []string
 	modelsLimit       int
@@ -639,6 +641,8 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				return opts, 1, true
 			}
 			opts.ov.TurnTimeBudgetSec, opts.ov.TurnTimeBudgetSet, i = n, true, ni
+		case "--apply":
+			opts.distillApply = true
 		case "--autonomous":
 			opts.autonomous = true
 		case "--brief":
