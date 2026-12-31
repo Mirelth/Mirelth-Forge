@@ -1323,3 +1323,35 @@ func SearchPersistentMemory(dataDir, cwd, query string, limit int) ([]MemoryReco
 	defer idx.Close()
 	return idx.Search(cwd, query, limit)
 }
+
+// DownweightMemories multiplies the importance of memories whose content
+// matches needle (substring, case-insensitive) by factor, clamped to [0.1, 1.0].
+// Used by the failed-trajectory distillation loop to demote memories that keep
+// appearing in failed recalls. Returns the number of updated rows.
+func DownweightMemories(dataDir, cwd, needle string, factor float64) (int, error) {
+	needle = strings.TrimSpace(needle)
+	if needle == "" {
+		return 0, fmt.Errorf("needle 不能为空")
+	}
+	if factor <= 0 || factor >= 1 {
+		return 0, fmt.Errorf("downweight factor 必须在 (0,1) 内")
+	}
+	idx, err := OpenMemoryIndex(dataDir)
+	if err != nil {
+		return 0, err
+	}
+	defer idx.Close()
+	_, pkey := normalizeMemoryScope("project", cwd)
+	if pkey == "" {
+		pkey = cwd
+	}
+	like := "%" + escapeMemoryLike(strings.ToLower(needle)) + "%"
+	res, err := idx.db.Exec(`UPDATE memories SET importance = MAX(0.1, importance * ?)
+		WHERE LOWER(content) LIKE ? ESCAPE '\' AND (project_key = ? OR scope = 'global')`,
+		factor, like, pkey)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
