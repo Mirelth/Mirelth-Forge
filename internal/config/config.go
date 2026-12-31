@@ -467,15 +467,24 @@ type Config struct {
 	MaxTokens         int `json:"maxTokens,omitempty"`
 	// MaxCostUSD hard-caps cumulative model spend for a process; 0 disables the
 	// budget fuse. The runtime checks it before every native-loop round.
-	MaxCostUSD     float64      `json:"maxCostUSD,omitempty"`
-	Temperature    float64      `json:"temperature"`
-	Mode           Mode         `json:"mode"`
-	Approval       ApprovalMode `json:"approval"`
-	Cwd            string       `json:"-"`
-	DataDir        string       `json:"-"`
-	Sandbox        bool         `json:"sandbox"`
-	SandboxNetwork bool         `json:"sandboxNetwork"`
-	ComputerUse    bool         `json:"computerUse"`
+	MaxCostUSD float64 `json:"maxCostUSD,omitempty"`
+	// AgentModels routes role/stage names (main, verifier, compaction,
+	// memory_extraction, explorer, worker, reviewer) to different providers/models.
+	AgentModels map[string]ModelRoute `json:"agentModels,omitempty"`
+	// EscalationModel / EscalationProvider / FallbackChain drive automatic
+	// model escalation on doom loops, verifier rework failures, 429/5xx storms
+	// and context overflow.
+	EscalationModel    string       `json:"escalationModel,omitempty"`
+	EscalationProvider string       `json:"escalationProvider,omitempty"`
+	FallbackChain      []ModelRoute `json:"fallbackChain,omitempty"`
+	Temperature        float64      `json:"temperature"`
+	Mode               Mode         `json:"mode"`
+	Approval           ApprovalMode `json:"approval"`
+	Cwd                string       `json:"-"`
+	DataDir            string       `json:"-"`
+	Sandbox            bool         `json:"sandbox"`
+	SandboxNetwork     bool         `json:"sandboxNetwork"`
+	ComputerUse        bool         `json:"computerUse"`
 	// BrowserUse enables the headless-Chrome browser_* tools (opt-in).
 	BrowserUse bool `json:"browserUse"`
 	// BrowserAllowLoopback explicitly authorizes browser navigation to loopback
@@ -623,52 +632,56 @@ type Overrides struct {
 }
 
 type fileConfig struct {
-	Provider                string          `json:"provider"`
-	BaseURL                 string          `json:"baseURL"`
-	Model                   string          `json:"model"`
-	ContextLength           int             `json:"contextLength,omitempty"`
-	Compaction              *compactionFile `json:"compaction,omitempty"`
-	ThinkingEffort          ThinkingEffort  `json:"thinkingEffort,omitempty"`
-	MaxTurns                int             `json:"maxTurns"`
-	MaxTokens               int             `json:"maxTokens"`
-	MaxCostUSD              float64         `json:"maxCostUSD,omitempty"`
-	Temperature             *float64        `json:"temperature"`
-	Mode                    Mode            `json:"mode"`
-	Approval                ApprovalMode    `json:"approval"`
-	Sandbox                 *bool           `json:"sandbox"`
-	SandboxNetwork          *bool           `json:"sandboxNetwork"`
-	ComputerUse             *bool           `json:"computerUse,omitempty"`
-	BrowserUse              *bool           `json:"browserUse,omitempty"`
-	BrowserAllowLoopback    *bool           `json:"browserAllowLoopback,omitempty"`
-	ComputerUseScope        string          `json:"computerUseScope,omitempty"`
-	ComputerUseConfirm      string          `json:"computerUseConfirm,omitempty"`
-	MemoryPath              string          `json:"memoryPath"`
-	AutoMemory              *bool           `json:"autoMemory,omitempty"`
-	MemoryExtraction        string          `json:"memoryExtraction,omitempty"`
-	DeferTools              *bool           `json:"deferTools,omitempty"`
-	ToolProfile             string          `json:"toolProfile,omitempty"`
-	ToolSearchMode          string          `json:"toolSearchMode,omitempty"`
-	RunCode                 bool            `json:"runCode,omitempty"`
-	ShellTimeout            int             `json:"shellTimeout,omitempty"`
-	CronMaxTasks            int             `json:"cronMaxTasks,omitempty"`
-	CronTTLDays             int             `json:"cronTTLDays,omitempty"`
-	WebSearchBackend        string          `json:"webSearchBackend,omitempty"`
-	SearXNGURL              string          `json:"searxngURL,omitempty"`
-	SearXNGAllowPrivate     bool            `json:"searxngAllowPrivate,omitempty"`
-	SearXNGAPIKey           string          `json:"searxngAPIKey,omitempty"`
-	TavilyAPIKey            string          `json:"tavilyAPIKey,omitempty"`
-	GoalContinuations       int             `json:"goalContinuations,omitempty"`
-	TurnTimeBudgetSec       int             `json:"turnTimeBudgetSec,omitempty"`
-	WorkspaceProgressMirror bool            `json:"workspaceProgressMirror,omitempty"`
-	AutoVerify              string          `json:"autoVerify,omitempty"`
-	AutoVerifySnake         string          `json:"auto_verify,omitempty"`
-	Theme                   string          `json:"theme,omitempty"`
-	StatuslineCompact       bool            `json:"statuslineCompact,omitempty"`
-	Agent                   string          `json:"agent,omitempty"`
-	SystemPrompt            string          `json:"systemPrompt"`
-	ExtraSkillDirs          []string        `json:"extra_skill_dirs,omitempty"`
-	DisabledSkills          []string        `json:"disabled_skills,omitempty"`
-	MCPLazySchemas          *bool           `json:"mcpLazySchemas,omitempty"`
+	Provider                string                `json:"provider"`
+	BaseURL                 string                `json:"baseURL"`
+	Model                   string                `json:"model"`
+	ContextLength           int                   `json:"contextLength,omitempty"`
+	Compaction              *compactionFile       `json:"compaction,omitempty"`
+	ThinkingEffort          ThinkingEffort        `json:"thinkingEffort,omitempty"`
+	MaxTurns                int                   `json:"maxTurns"`
+	MaxTokens               int                   `json:"maxTokens"`
+	MaxCostUSD              float64               `json:"maxCostUSD,omitempty"`
+	AgentModels             map[string]ModelRoute `json:"agentModels,omitempty"`
+	EscalationModel         string                `json:"escalationModel,omitempty"`
+	EscalationProvider      string                `json:"escalationProvider,omitempty"`
+	FallbackChain           []ModelRoute          `json:"fallbackChain,omitempty"`
+	Temperature             *float64              `json:"temperature"`
+	Mode                    Mode                  `json:"mode"`
+	Approval                ApprovalMode          `json:"approval"`
+	Sandbox                 *bool                 `json:"sandbox"`
+	SandboxNetwork          *bool                 `json:"sandboxNetwork"`
+	ComputerUse             *bool                 `json:"computerUse,omitempty"`
+	BrowserUse              *bool                 `json:"browserUse,omitempty"`
+	BrowserAllowLoopback    *bool                 `json:"browserAllowLoopback,omitempty"`
+	ComputerUseScope        string                `json:"computerUseScope,omitempty"`
+	ComputerUseConfirm      string                `json:"computerUseConfirm,omitempty"`
+	MemoryPath              string                `json:"memoryPath"`
+	AutoMemory              *bool                 `json:"autoMemory,omitempty"`
+	MemoryExtraction        string                `json:"memoryExtraction,omitempty"`
+	DeferTools              *bool                 `json:"deferTools,omitempty"`
+	ToolProfile             string                `json:"toolProfile,omitempty"`
+	ToolSearchMode          string                `json:"toolSearchMode,omitempty"`
+	RunCode                 bool                  `json:"runCode,omitempty"`
+	ShellTimeout            int                   `json:"shellTimeout,omitempty"`
+	CronMaxTasks            int                   `json:"cronMaxTasks,omitempty"`
+	CronTTLDays             int                   `json:"cronTTLDays,omitempty"`
+	WebSearchBackend        string                `json:"webSearchBackend,omitempty"`
+	SearXNGURL              string                `json:"searxngURL,omitempty"`
+	SearXNGAllowPrivate     bool                  `json:"searxngAllowPrivate,omitempty"`
+	SearXNGAPIKey           string                `json:"searxngAPIKey,omitempty"`
+	TavilyAPIKey            string                `json:"tavilyAPIKey,omitempty"`
+	GoalContinuations       int                   `json:"goalContinuations,omitempty"`
+	TurnTimeBudgetSec       int                   `json:"turnTimeBudgetSec,omitempty"`
+	WorkspaceProgressMirror bool                  `json:"workspaceProgressMirror,omitempty"`
+	AutoVerify              string                `json:"autoVerify,omitempty"`
+	AutoVerifySnake         string                `json:"auto_verify,omitempty"`
+	Theme                   string                `json:"theme,omitempty"`
+	StatuslineCompact       bool                  `json:"statuslineCompact,omitempty"`
+	Agent                   string                `json:"agent,omitempty"`
+	SystemPrompt            string                `json:"systemPrompt"`
+	ExtraSkillDirs          []string              `json:"extra_skill_dirs,omitempty"`
+	DisabledSkills          []string              `json:"disabled_skills,omitempty"`
+	MCPLazySchemas          *bool                 `json:"mcpLazySchemas,omitempty"`
 }
 
 type credentialsFile struct {
@@ -1284,6 +1297,7 @@ func Load(ov Overrides) Config {
 	if maxCostUSD < 0 {
 		maxCostUSD = 0
 	}
+	agentModels, escalationModel, escalationProvider, fallbackChain := resolveAgentModelRoutes(fc)
 	workspaceProgressMirror := fc.WorkspaceProgressMirror
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PROGRESS_MIRROR"))) {
 	case "1", "on", "true", "yes":
@@ -1398,6 +1412,10 @@ func Load(ov Overrides) Config {
 		ThinkingEffort:          thinking,
 		MaxTurns:                maxTurns,
 		MaxCostUSD:              maxCostUSD,
+		AgentModels:             agentModels,
+		EscalationModel:         escalationModel,
+		EscalationProvider:      escalationProvider,
+		FallbackChain:           fallbackChain,
 		MaxTokens:               maxTokens,
 		Temperature:             temp,
 		Mode:                    mode,
@@ -1556,6 +1574,10 @@ func SaveNonSensitive(cfg Config) error {
 		ThinkingEffort:          cfg.ThinkingEffort,
 		MaxTurns:                cfg.MaxTurns,
 		MaxCostUSD:              cfg.MaxCostUSD,
+		AgentModels:             cfg.AgentModels,
+		EscalationModel:         cfg.EscalationModel,
+		EscalationProvider:      cfg.EscalationProvider,
+		FallbackChain:           cfg.FallbackChain,
 		MaxTokens:               cfg.MaxTokens,
 		Temperature:             &cfg.Temperature,
 		Mode:                    cfg.Mode,

@@ -323,6 +323,14 @@ func (e *Engine) compactionProviderAvailable() bool {
 }
 
 func (e *Engine) compactionCompletion(ctx context.Context, model, transcript, focus string) (string, error) {
+	provider := e.Provider
+	if route, ok := e.Cfg.RoleRoute("compaction"); ok && (route.Provider != "" || route.Model != "") {
+		p, roleModel := e.providerForRole("compaction")
+		provider = p
+		if roleModel != "" {
+			model = roleModel
+		}
+	}
 	prompt := compactionHandoffPrompt
 	if strings.TrimSpace(focus) != "" {
 		prompt += "\n\n本轮压缩重点：" + strings.TrimSpace(focus)
@@ -330,7 +338,7 @@ func (e *Engine) compactionCompletion(ctx context.Context, model, transcript, fo
 	prompt += "\n\n" + transcript
 	cCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	resp, err := e.Provider.Complete(cCtx, &synth.CompletionRequest{
+	resp, err := provider.Complete(cCtx, &synth.CompletionRequest{
 		Model: model,
 		Messages: []synth.ChatMessage{
 			{Role: "system", Content: compactionSystemPrompt},
@@ -686,12 +694,12 @@ func (e *Engine) memoryCompleter() (session.MemoryCompleter, bool) {
 	if _, unconfigured := e.Provider.(*unconfiguredProvider); unconfigured {
 		return nil, false
 	}
-	provider := e.Provider
+	provider, memoryModel := e.providerForRole("memory_extraction")
 	// Capture attribution now: a model switch, branch change or ResumeSession
 	// while the pass is in flight must not move this call's cost to the new
 	// model/session/tree.
 	attribution := memoryUsageAttribution{
-		model: e.Cfg.Model,
+		model: memoryModel,
 		sid:   e.MemorySessionID(),
 		tree:  e.Tree,
 		cost:  e.Cost,

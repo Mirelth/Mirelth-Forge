@@ -501,6 +501,30 @@ func (e *Engine) RunTurn(
 		if streamErr == nil || ctx.Err() != nil {
 			break
 		}
+		if errors.Is(streamErr, errEscalatedRetry) {
+			if onThought != nil {
+				onThought(e.escalationNotice(e.lastEscalationReason) + "\n")
+			}
+			continue
+		}
+		// Automatic model escalation: context overflow (before any tool ran),
+		// retryable 429/5xx storms, and verifier-driven rework all advance the
+		// configured escalation/fallback chain before giving up.
+		if e.Cfg.MaxTurns > 0 || true {
+			reason := ""
+			switch {
+			case isContextOverflowError(streamErr) && toolCalls == 0:
+				reason = "context-overflow"
+			case isRetryableProviderError(streamErr):
+				reason = "retryable-provider-error"
+			}
+			if reason != "" && e.escalateModel(reason) {
+				if onThought != nil {
+					onThought(e.escalationNotice(reason) + "\n")
+				}
+				continue
+			}
+		}
 		if toolCalls > 0 {
 			if !isContextOverflowError(streamErr) || handoff.handoffsUsed() >= maxTurnHandoffs {
 				break
