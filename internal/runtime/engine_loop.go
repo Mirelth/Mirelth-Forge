@@ -313,6 +313,9 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
+	// Sensitive/tainted context auto-routing must happen before the turn's
+	// first model request (pre-send privacy boundary).
+	e.maybeRouteSensitiveContext(userInput, onThought)
 	ctx, turnSpan := e.startTraceSpan(ctx, "turn.run", map[string]any{
 		"provider":      e.Cfg.Provider,
 		"model":         e.Cfg.Model,
@@ -500,6 +503,30 @@ func (e *Engine) RunTurn(
 
 		if streamErr == nil || ctx.Err() != nil {
 			break
+		}
+		if errors.Is(streamErr, errEscalatedRetry) {
+			if onThought != nil {
+				onThought(e.escalationNotice(e.lastEscalationReason) + "\n")
+			}
+			continue
+		}
+		// Automatic model escalation: context overflow (before any tool ran),
+		// retryable 429/5xx storms, and verifier-driven rework all advance the
+		// configured escalation/fallback chain before giving up.
+		if e.Cfg.MaxTurns > 0 || true {
+			reason := ""
+			switch {
+			case isContextOverflowError(streamErr) && toolCalls == 0:
+				reason = "context-overflow"
+			case isRetryableProviderError(streamErr):
+				reason = "retryable-provider-error"
+			}
+			if reason != "" && e.escalateModel(reason) {
+				if onThought != nil {
+					onThought(e.escalationNotice(reason) + "\n")
+				}
+				continue
+			}
 		}
 		if toolCalls > 0 {
 			if !isContextOverflowError(streamErr) || handoff.handoffsUsed() >= maxTurnHandoffs {

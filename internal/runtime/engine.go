@@ -88,6 +88,10 @@ type Engine struct {
 	progressRestoredGoal  string
 	progressRestoredTodos bool
 	progressEditLauncher  ProgressEditLauncher
+	routeMu               sync.Mutex
+	roleProviders         map[string]synth.Provider
+	escalationStep        int
+	lastEscalationReason  string
 	steerMu               sync.Mutex
 	steerCancel           context.CancelFunc
 	steerPending          atomic.Bool

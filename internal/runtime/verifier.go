@@ -366,7 +366,8 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 	}()
 	reg := e.verifierTools()
 	verifierDefs := config.ToolDefinitionsFromRegistry(reg.Definitions())
-	scoped := config.ScopedToolProvider(e.Provider, verifierDefs)
+	verifierProvider, verifierModel := e.providerForRole("verifier")
+	scoped := config.ScopedToolProvider(verifierProvider, verifierDefs)
 	streamer := config.AsNativeToolStreamer(scoped)
 	if streamer == nil {
 		return nil, 0, fmt.Errorf("verifier: provider does not support streaming")
@@ -392,7 +393,7 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 		}
 		turnsUsed = round + 1
 		ch, err := streamer.StreamTurn(ctx, &config.TurnStreamRequest{
-			Model:       e.Cfg.Model,
+			Model:       verifierModel,
 			Messages:    messages,
 			Tools:       verifierDefs,
 			Temperature: &temp,
@@ -431,9 +432,9 @@ func (e *Engine) runCleanVerifier(ctx context.Context, requirement string, art v
 		}
 		if usage != nil && (usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.TotalTokens > 0) {
 			if e.Cost != nil {
-				_ = e.Cost.Record(e.Cfg.Model, e.MemorySessionID(), "forge-verifier", *usage)
+				_ = e.Cost.Record(verifierModel, e.MemorySessionID(), "forge-verifier", *usage)
 			}
-			e.recordBilling(ctx, "forge-verifier", "", e.Cfg.Model, "", usage, 0, 0, false)
+			e.recordBilling(ctx, "forge-verifier", "", verifierModel, "", usage, 0, 0, false)
 		}
 		if len(calls) == 0 {
 			rawAnswer = strings.TrimSpace(content.String())
@@ -853,6 +854,9 @@ func (e *Engine) maybeRunIndependentVerifier(
 			return out
 		}
 		st.reworkRounds++
+		if e.escalateModel("verifier-rework") && onThought != nil {
+			onThought(e.escalationNotice("verifier-rework") + "\n")
+		}
 		feedback := buildVerifierFeedbackPrompt(res, st.reworkRounds, maxVerifierReworkRounds)
 		if onThought != nil {
 			onThought(fmt.Sprintf(i18n.T("\n[独立验收] 未通过：%s；注入返工反馈（%d/%d）\n"), res.Reason, st.reworkRounds, maxVerifierReworkRounds))

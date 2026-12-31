@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -204,6 +205,44 @@ func isLowRiskAuditBash(cmd string) bool {
 	return false
 }
 
+func auditAllowPattern(tool, target string) (string, bool) {
+	target = strings.TrimSpace(target)
+	if target == "" || target == "{}" {
+		return "", false
+	}
+	lowTool := strings.ToLower(strings.TrimSpace(tool))
+	if strings.Contains(lowTool, "web_") {
+		if strings.Contains(target, "://") {
+			parts := strings.SplitN(target, "://", 2)
+			rest := parts[1]
+			host := rest
+			if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+				host = rest[:idx]
+			}
+			if host == "" {
+				return "", false
+			}
+			return parts[0] + "://" + host + "/**", true
+		}
+		return target, true
+	}
+	if strings.ContainsAny(target, "*?[]{}$`\n\r") {
+		return "", false
+	}
+	clean := filepath.ToSlash(filepath.Clean(target))
+	if clean == "." || clean == "/" || strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
+		return "", false
+	}
+	if strings.Contains(clean, "/") {
+		dir := path.Dir(clean)
+		if dir == "." || dir == "/" {
+			return clean, true
+		}
+		return dir + "/**", true
+	}
+	return clean, true
+}
+
 // SuggestAllowRules mines repeated manual approvals (yes/always/persist) from
 // audit entries into minimal Allow rules. High-risk/irreversible commands,
 // tainted approvals, sensitive paths and denied tools are never suggested.
@@ -245,11 +284,18 @@ func SuggestAllowRules(entries []AuditEntry, minCount int) []AllowRuleSuggestion
 			continue
 		}
 		switch strings.ToLower(e.UserChoice) {
-		case "yes", "always", "persist", "allow":
+		case "yes", "always", "persist", "allow", "allow_once", "allow_always", "y":
 		default:
 			continue
 		}
 		if deniedTools[e.Tool] {
+			continue
+		}
+		if e.ReadOnly && e.Tool != "bash" && !writeTools[e.Tool] {
+			if pat, ok := auditAllowPattern(e.Tool, e.Target); ok {
+				rule := ApprovalRule{Tool: strings.ToLower(e.Tool), Pattern: pat, Label: strings.ToLower(e.Tool) + ":" + pat, Scope: ScopeProject, Effect: EffectAllow}
+				record(rule.Tool+"|"+rule.Pattern, rule)
+			}
 			continue
 		}
 		switch {

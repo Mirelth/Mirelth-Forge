@@ -221,6 +221,7 @@ func (p *toolStreamProvider) StreamTurn(ctx context.Context, req *TurnStreamRequ
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	req = p.redactTurnRequest(req)
 	ctx = withTurnStreamRequest(ctx, req)
 
 	tools := req.Tools

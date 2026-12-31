@@ -28,10 +28,7 @@ func newPlatformBackend() Backend {
 			break
 		}
 	}
-	input := ""
-	if _, err := exec.LookPath("xdotool"); err == nil {
-		input = "xdotool"
-	}
+	input := chooseLinuxInputBackend(exec.LookPath, linuxWaylandSession())
 	return &linuxBackend{capture: capture, input: input}
 }
 
@@ -52,6 +49,11 @@ func (b *linuxBackend) Available() bool {
 
 func (b *linuxBackend) ScreenSize(ctx context.Context) (int, int, float64, error) {
 	if b.input != "xdotool" {
+		if b.input == "ydotool" {
+			if out, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", "0", "-y", "0"); err == nil {
+				_ = out
+			}
+		}
 		return 0, 0, 1, nil
 	}
 	out, err := runLinuxCmd(ctx, nil, "xdotool", "getdisplaygeometry")
@@ -215,14 +217,28 @@ func (b *linuxBackend) Capture(ctx context.Context, path string, region *Rect) e
 }
 
 func (b *linuxBackend) requireInput() error {
-	if b.input != "xdotool" {
-		return errors.New("未找到 xdotool，请安装（Debian/Ubuntu: apt install xdotool；Arch: pacman -S xdotool）")
+	if b.input == "" {
+		return errors.New("未找到输入工具，请安装 xdotool（X11）或 ydotool/wtype（Wayland）")
+	}
+	return nil
+}
+
+func (b *linuxBackend) requirePointerInput() error {
+	if err := b.requireInput(); err != nil {
+		return err
+	}
+	if b.input == "wtype" {
+		return errors.New("wtype 仅支持 Wayland 文本输入；鼠标/按键组合操作请安装 ydotool")
 	}
 	return nil
 }
 
 func (b *linuxBackend) Move(ctx context.Context, x, y int) error {
-	if err := b.requireInput(); err != nil {
+	if err := b.requirePointerInput(); err != nil {
+		return err
+	}
+	if b.input == "ydotool" {
+		_, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y))
 		return err
 	}
 	_, err := runLinuxCmd(ctx, nil, "xdotool", "mousemove", "--sync", strconv.Itoa(x), strconv.Itoa(y))
@@ -230,8 +246,26 @@ func (b *linuxBackend) Move(ctx context.Context, x, y int) error {
 }
 
 func (b *linuxBackend) Click(ctx context.Context, x, y int, button string, count int) error {
-	if err := b.requireInput(); err != nil {
+	if err := b.requirePointerInput(); err != nil {
 		return err
+	}
+	if b.input == "ydotool" {
+		code := "0xC0"
+		switch strings.ToLower(strings.TrimSpace(button)) {
+		case "right":
+			code = "0xC1"
+		case "middle":
+			code = "0xC2"
+		}
+		if _, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)); err != nil {
+			return err
+		}
+		for i := 0; i < count; i++ {
+			if _, err := runLinuxCmd(ctx, nil, "ydotool", "click", code); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	btn, err := xdotoolButton(button)
 	if err != nil {
@@ -243,7 +277,24 @@ func (b *linuxBackend) Click(ctx context.Context, x, y int, button string, count
 }
 
 func (b *linuxBackend) Drag(ctx context.Context, fromX, fromY, toX, toY int, button string) error {
-	if err := b.requireInput(); err != nil {
+	if err := b.requirePointerInput(); err != nil {
+		return err
+	}
+	if b.input == "ydotool" {
+		if err := b.Move(ctx, fromX, fromY); err != nil {
+			return err
+		}
+		code := "0xC0"
+		if strings.ToLower(strings.TrimSpace(button)) == "right" {
+			code = "0xC1"
+		}
+		if _, err := runLinuxCmd(ctx, nil, "ydotool", "mousedown", code); err != nil {
+			return err
+		}
+		if _, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(toX), "-y", strconv.Itoa(toY)); err != nil {
+			return err
+		}
+		_, err := runLinuxCmd(ctx, nil, "ydotool", "mouseup", code)
 		return err
 	}
 	btn, err := xdotoolButton(button)
@@ -263,12 +314,24 @@ func (b *linuxBackend) Type(ctx context.Context, text string) error {
 	if err := b.requireInput(); err != nil {
 		return err
 	}
+	switch b.input {
+	case "wtype":
+		_, err := runLinuxCmd(ctx, nil, "wtype", "--", text)
+		return err
+	case "ydotool":
+		_, err := runLinuxCmd(ctx, nil, "ydotool", "type", "--", text)
+		return err
+	}
 	_, err := runLinuxCmd(ctx, nil, "xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text)
 	return err
 }
 
 func (b *linuxBackend) Key(ctx context.Context, combo KeyCombo) error {
-	if err := b.requireInput(); err != nil {
+	if err := b.requirePointerInput(); err != nil {
+		return err
+	}
+	if b.input == "ydotool" {
+		_, err := runLinuxCmd(ctx, nil, "ydotool", "key", ydotoolKeySpec(combo))
 		return err
 	}
 	parts := make([]string, 0, len(combo.Mods)+1)
@@ -289,8 +352,38 @@ func (b *linuxBackend) Key(ctx context.Context, combo KeyCombo) error {
 }
 
 func (b *linuxBackend) Scroll(ctx context.Context, x, y, dx, dy int) error {
-	if err := b.requireInput(); err != nil {
+	if err := b.requirePointerInput(); err != nil {
 		return err
+	}
+	if b.input == "ydotool" {
+		code := ""
+		steps := 0
+		switch {
+		case dy > 0:
+			code, steps = "0xC4", dy
+		case dy < 0:
+			code, steps = "0xC5", -dy
+		case dx > 0:
+			code, steps = "0xC6", dx
+		case dx < 0:
+			code, steps = "0xC7", -dx
+		default:
+			return nil
+		}
+		if steps > 20 {
+			steps = 20
+		}
+		if x != NoCoord && y != NoCoord {
+			if err := b.Move(ctx, x, y); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < steps; i++ {
+			if _, err := runLinuxCmd(ctx, nil, "ydotool", "click", code); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	button := ""
 	steps := 0

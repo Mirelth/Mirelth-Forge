@@ -235,9 +235,37 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 	}
 }
 
+// applyRoleRoutesToTasks fills provider/model on subagent tasks from the
+// configured AgentModels role routes when the task itself did not pin one.
+func (e *Engine) applyRoleRoutesToTasks(tasks []team.SubagentTask) []team.SubagentTask {
+	if e == nil || len(e.Cfg.AgentModels) == 0 {
+		return tasks
+	}
+	out := make([]team.SubagentTask, len(tasks))
+	copy(out, tasks)
+	for i := range out {
+		if strings.TrimSpace(out[i].Provider) != "" || strings.TrimSpace(out[i].Model) != "" {
+			continue
+		}
+		role := strings.TrimSpace(out[i].Role)
+		if role == "" {
+			role = "explorer"
+		}
+		if route, ok := e.Cfg.RoleRoute(role); ok {
+			if route.Provider != "" {
+				out[i].Provider = route.Provider
+			}
+			if route.Model != "" {
+				out[i].Model = route.Model
+			}
+		}
+	}
+	return out
+}
+
 // DispatchSubagents dispatches specialized role-based subagents with live Board tracking.
 func (e *Engine) DispatchSubagents(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error) {
-	return e.TeamCoordinator().DispatchSubagents(ctx, "", withExplorerSummaryContracts(tasks), false)
+	return e.TeamCoordinator().DispatchSubagents(ctx, "", withExplorerSummaryContracts(e.applyRoleRoutesToTasks(tasks)), false)
 }
 
 // withExplorerSummaryContracts appends the concise read-only summary contract to

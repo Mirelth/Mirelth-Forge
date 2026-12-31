@@ -384,6 +384,13 @@ func (e *Engine) runNativeLoopAttempt(
 		if frame := e.takeSteeringFrame(); frame != "" {
 			messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
 		}
+		// Doom-loop escalation: repeated identical errors or repeated targets
+		// advance the escalation/fallback chain and retry in a fresh attempt.
+		if sig, detail := detectDoomLoop(messages); sig != "" {
+			if e.escalateModel("doom-loop: " + detail) {
+				return errEscalatedRetry
+			}
+		}
 	}
 	return fmt.Errorf("max turns exceeded (%d)", maxTurns)
 }
