@@ -14,7 +14,7 @@ forge skills show code-review
 
 TUI / REPL 中同样可用：`/skills init --project`、`/skills`、`/skills show code-review`。
 
-内置 19 个技能，覆盖代码审查、测试生成、缺陷定位、重构、迁移、API 设计、发布说明、文档、安全审计、性能分析、Git 规范、Go 并发、TypeScript、Python 打包、SQL 迁移、依赖升级、事故复盘，以及对话式 MCP 配置（`mcp-config`）。
+内置 28 个技能（27 个文件技能 + `mcp-config`），覆盖代码审查、测试生成、缺陷定位、重构、迁移、API 设计、发布说明、文档、安全审计、性能分析、Git 规范、Go 并发、TypeScript、Python 打包、SQL 迁移、依赖升级、事故复盘，以及对话式 MCP 配置（`mcp-config`）。
 
 ## 查找顺序与配置
 

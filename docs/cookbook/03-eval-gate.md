@@ -22,8 +22,8 @@ forge --eval --eval-suite all --eval-json baseline.json
 | `smoke` | 原有 27 题合成任务（2 入门 + 22 coding + 3 security） | 每次提交都跑，秒级 |
 | `coding` | 22 个合成 coding 题（`smoke` 子集） | 改 agent 与工具时跑 |
 | `security` | 3 个 redteam 题（`smoke` 子集） | 安全相关改动必须跑 |
-| `realworld` | 18 个多文件仓库任务（嵌套包、测试、CI、失败日志、长上下文分页编辑） | 能力基线与回归 |
-| `all` | `smoke` + `realworld` = 45 题 | 发布前 |
+| `realworld` | 21 个多文件仓库任务（嵌套包、测试、CI、失败日志、长上下文分页编辑） | 能力基线与回归 |
+| `all` | `smoke` 27 + `realworld` 21 + `ask_user` 2 = 50 题 | 发布前 |
 
 同题重复采样用 `--eval-runs N`（建议 N≥3），输出 Pass@1 均值/方差/区间与 Pass^k：
 

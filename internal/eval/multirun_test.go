@@ -95,6 +95,11 @@ func TestAggregateRunsStatistics(t *testing.T) {
 	if got := byID["b"]; got.Samples != 3 || got.Passes != 1 {
 		t.Fatalf("case b aggregate wrong: %+v", got)
 	}
+	// Case-level Pass@1 reflects the first single attempt, not a >50% majority.
+	if !byID["a"].PassAt1 || byID["b"].PassAt1 || !byID["c"].PassAt1 {
+		t.Fatalf("case PassAt1 must mirror the first sample: a=%v b=%v c=%v",
+			byID["a"].PassAt1, byID["b"].PassAt1, byID["c"].PassAt1)
+	}
 	rel(t, byID["a"].SamplePassRate, 200.0/3.0)
 	rel(t, byID["a"].SampleVariance, (200.0/3.0)*(100-200.0/3.0))
 	md := agg.RenderMarkdown()
@@ -285,5 +290,24 @@ func TestAggregateRunsPreservesJudgeScores(t *testing.T) {
 	}
 	if agg.AvgJudgeScore < 4.49 || agg.AvgJudgeScore > 4.51 {
 		t.Fatalf("report.AvgJudgeScore = %v, want 4.5", agg.AvgJudgeScore)
+	}
+}
+
+func TestAggregateRunsPassAt1UsesSingleAttempt(t *testing.T) {
+	runs := []SuiteReport{
+		syntheticRun("r1", CaseResult{ID: "x", Passed: false}),
+		syntheticRun("r2", CaseResult{ID: "x", Passed: true}),
+		syntheticRun("r3", CaseResult{ID: "x", Passed: true}),
+	}
+	agg := AggregateRuns("multi", config.Config{Provider: "demo", Model: "synthetic"}, runs)
+	if len(agg.Results) != 1 {
+		t.Fatalf("expected one aggregated case, got %+v", agg.Results)
+	}
+	got := agg.Results[0]
+	if got.PassAt1 {
+		t.Fatalf("PassAt1 must reflect the first single attempt (failed), got %+v", got)
+	}
+	if !got.PassAtK || got.PassAllK {
+		t.Fatalf("PassAtK/PassAllK wrong: %+v", got)
 	}
 }

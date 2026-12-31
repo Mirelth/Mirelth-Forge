@@ -2,7 +2,7 @@
 
 ## 内置预设
 
-`forge --provider <名称>` 支持 15 个内置适配器：
+`forge --provider <名称>` 支持 15 个内置适配器工厂（其中 `azure-openai` 是 `azure` 的别名）与离线 `demo`/`mock`，共 17 个预设名：
 
 `openai`、`anthropic`、`gemini`、`deepseek`、`qwen`、`glm`、`ollama`、`mistral`、`cohere`、`openrouter`、`siliconflow`，企业协议 `azure`（Azure OpenAI）、`vertex`（Vertex AI `generateContent`）、`bedrock`（Bedrock Converse + SigV4），以及离线的 `demo` / `mock`。
 

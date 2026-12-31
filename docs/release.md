@@ -77,7 +77,7 @@ go run ./scripts/docs_site -src docs -out dist-docs
 ## 发布检查表
 
 - [ ] `go vet ./...` 与 `go test ./...` 通过
-- [ ] `forge --selftest` 10/10
+- [ ] `forge --selftest` 13/13
 - [ ] 六个平台归档与 `SHA256SUMS.txt` 齐全
 - [ ] `forge --version`、ACP initialize、MCP clientInfo 版本一致
 - [ ] CHANGELOG 将 `[Unreleased]` 移到对应版本

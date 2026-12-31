@@ -17,6 +17,8 @@
 
 ## [Unreleased]
 
+- **文档口径与当前实现同步**：`--selftest` 为 13 项；`realworld` 21 题、`all` = `smoke` 27 + `realworld` 21 + `ask_user` 2 = 50 题；内置 Agent Skills 28 个（27 个文件技能 + `mcp-config`）；常驻 LSP 工具 11 个；provider 工厂 15 个（+`azure-openai` 别名，含离线 `demo`/`mock` 共 17 个预设名）。
+
 ### v1.2 S+ 与 v1.3 追平核心演进（`01c600b`、`dcdc964`、`ffd392a`、`d862f08`）
 
 - **执行内核与协议前沿**：落地单流 `NativeToolStreamer`（并发只读实时事件 + 独立 `user` 帧 Steering + 纯文本软抢占 + 墙钟 `<time-budget-reminder>` 守卫）；新增 Anthropic Extended/Interleaved Thinking 与可选原生 `defer_loading`（`FORGE_ANTHROPIC_DEFER_LOADING=1`）、OpenAI Responses API（`/v1/responses`，`FORGE_OPENAI_WIRE_API=responses`）与 OpenAI/Azure `prompt_cache_key`（`FORGE_PROMPT_CACHE_KEY`）。

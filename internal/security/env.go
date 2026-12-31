@@ -15,13 +15,19 @@ var exactSensitiveEnvKeys = map[string]bool{
 	"MISTRAL_API_KEY":       true,
 	"COHERE_API_KEY":        true,
 	"AWS_SECRET_ACCESS_KEY": true,
+	"AWS_ACCESS_KEY_ID":     true,
 	"AWS_SESSION_TOKEN":     true,
 	"GITHUB_TOKEN":          true,
 	"GH_TOKEN":              true,
+	"GITLAB_TOKEN":          true,
 	"NPM_TOKEN":             true,
 	"PYPI_API_TOKEN":        true,
 	"DOCKER_PASSWORD":       true,
 	"SLACK_BOT_TOKEN":       true,
+	"SSH_AUTH_SOCK":         true,
+	"PGPASSWORD":            true,
+	"VAULT_TOKEN":           true,
+	"AZURE_CLIENT_SECRET":   true,
 }
 
 var sensitiveEnvSuffixes = []string{
@@ -31,7 +37,8 @@ var sensitiveEnvSuffixes = []string{
 	"_AUTH_TOKEN",
 	"_PRIVATE_KEY",
 	"_CLIENT_SECRET",
-	"_DB_PASSWORD",
+	"_PASSWORD",
+	"_PASSWD",
 }
 
 // IsSensitiveEnvKey reports whether an environment variable name holds host

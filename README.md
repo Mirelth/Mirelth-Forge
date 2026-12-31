@@ -2,6 +2,8 @@
 
 **基于 [Mirelth-Synth v8.0](https://github.com/Mirelth/Mirelth-Synth) 构建的零 CGO 单二进制终端 AI 编程助手**
 
+> 当前发布版本：`v1.1.1`（`forge --version`）；下文 v1.2 / v1.3 追平条目为已合入 `main`、尚未发版的能力（见 [CHANGELOG](CHANGELOG.md) 的 v1.3.0 草稿）。
+
 Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
 
 **核心差异化定位（v1.2 / v1.3 追平）**：零 CGO 单二进制交付 · 三平台 OS 沙箱 + 污点升级防 Prompt Injection · **Workspace Progress Ledger** 跨会话/跨多天统一进度账本（回合末自动登记改动文件）+ **SQLite FTS5 v3** 中英混合分词长期记忆与可选零 CGO Embedding 重排 · 中英双语加权 `tool_search` 与 `native`/`proxy` 零击穿缓存双模式 · `NativeToolStreamer` 单流执行内核（Anthropic Extended/Interleaved Thinking、OpenAI `/v1/responses`、增量 `ToolCallDelta`、并发只读实时事件 + 流式 `bash` 与中途取消纠偏 `InterruptToolAndSteer` + 墙钟 `<time-budget-reminder>` 守卫）· 原子 `multi_edit` 与 **Hashline 行锚点编辑**。
@@ -31,10 +33,10 @@ flowchart TB
 | **交付形态** | **零 CGO 单个静态二进制**（Linux 裁剪后约 35–36 MB，内嵌模型目录已 gzip 压缩减重 ~1.4 MB；待上游 Synth 拆分存储依赖） | Node/Native 安装 | TypeScript / Bun | Go/TS | Rust 二进制 | 极轻 Node 包 |
 | **执行内核与流式** | **`NativeToolStreamer` 单流 + Anthropic Extended/Interleaved Thinking + OpenAI `/v1/responses` + 增量 `ToolCallDelta` + 并发只读（≤8）实时事件 + 流式 `bash` 中途取消纠偏（`InterruptToolAndSteer`）+ 墙钟时间预算守卫** | 原生单流 + 后台任务 + 实时中断 | 流式循环 + 细粒度调度 | 原生循环 + LSP 闭环 | 原生单流 | 极简 Agent Loop |
 | **工具发现与缓存** | **12 核心延迟加载 + 中英双语加权 `tool_search` + `native`/`proxy` 双模式 + Anthropic 原生 `defer_loading` + OpenAI/Azure `prompt_cache_key` + TUI/Eval Cache Hit% 告警** | 原生 `defer_loading` + Tool Search | 预设 + 按需扩展 | 全量/配置精简 | 内置精简工具集 | 极简 4–7 工具 |
-| **模型底座与容灾** | **15 个内置适配器（含 Azure / Bedrock / Vertex）+ models.dev 离线目录（203 provider / 7,352 模型）+ 429 快速失败/流式重试** | Anthropic 为主 | 多家兼容 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **模型底座与容灾** | **15 个内置适配器工厂（+ `azure-openai` 别名，含 Azure / Bedrock / Vertex；另有离线 demo/mock 共 17 个预设名）+ models.dev 离线目录（203 provider / 7,352 模型）+ 429 快速失败/流式重试** | Anthropic 为主 | 多家兼容 | 多家兼容 | OpenAI 为主 | 多家兼容 |
 | **扩展与权限** | **OS 沙箱(Seatbelt/bwrap/Landlock+seccomp/AppContainer) + 污点升级 + Managed Policy + 三态规则 + Ed25519 WASM/清单插件 + Goja JS PTC** | OS 沙箱 + 三态规则 + MCP 生态 | 常规审批 + 扩展 | MCP / LSP | Seatbelt / Landlock | JS Extension |
 | **会话与记忆** | **五段式跨会话进度账本（Goal/Todo/Compact/Handoff 四合一联动 + 回合末改动文件自动登记）+ SQLite FTS5 v3 中英混合分词 + 跨会话 transcript FTS + 可选 Embedding 语义重排 + 分支树 + Git 快照 + 导入 Claude Code/Codex** | `CLAUDE.md` + Auto Memory + 检查点 | 会话树 + 任务状态 | 会话历史 + Undo | 线性会话 | 树状 JSONL 会话 |
-| **代码与理解** | **语法高亮/表格/多行/$EDITOR/贴图 + 实时纠偏 + `.gitignore`/`rg` + `batch_read`/`repo_map` + 原子 `multi_edit` + Hashline 行锚点编辑 + 7 项常驻 LSP（只读 + `workspace_symbol`/`rename`/`code_action`）** | TUI + LSP + `rg` | **Hashline 锚点编辑** + 深度 LSP/AST | TUI + LSP + `rg` | TUI | 极简 TUI |
+| **代码与理解** | **语法高亮/表格/多行/$EDITOR/贴图 + 实时纠偏 + `.gitignore`/`rg` + `batch_read`/`repo_map` + 原子 `multi_edit` + Hashline 行锚点编辑 + 11 个常驻 LSP 工具（只读 + `workspace_symbol`/`rename`/`code_action`）** | TUI + LSP + `rg` | **Hashline 锚点编辑** + 深度 LSP/AST | TUI + LSP + `rg` | TUI | 极简 TUI |
 | **多智能体与协议** | **Colony Worktree + DAG + Reviewer 门禁 + 双向消息队列（`SendDirect`/`PollInbox`）+ 结构化 `HandoffBundle` + TUI 实时抽屉 + `/colony retry` + 默认单流 `NativeToolStreamer`；ACP / RPC / AG-UI / `forge mcp serve`** | 原生 Subagents / Teams | 多代理协同 | 多 Agent 委派 + ACP | 封闭 CLI | RPC / 扩展实现 |
 
 ---
@@ -63,7 +65,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/forge ./cmd/forge
 # 1. 零密钥离线体验（内置 Synth DemoProvider，全链路本地可跑）
 forge --provider demo
 
-# 2. 运行零网络离线自检（验证路径沙箱、WASM 验签、Git 快照、Plan 门控、AG-UI 等 10 项核心能力）
+# 2. 运行零网络离线自检（验证路径沙箱、WASM 验签、Git 快照、Plan 门控、AG-UI 等 13 项核心能力）
 forge --selftest
 
 # 3. 接入真实大模型启动全屏 TUI
@@ -99,7 +101,7 @@ forge --serve-agui :8090 --agui-token "$FORGE_AGUI_TOKEN"
 forge --acp     # 适配 Zed / JetBrains / Neovim ACP 客户端
 forge --rpc     # 轻量自定义双向 JSON-RPC 2.0（支持 approval/request 与 cancel）
 
-# 9. 内置 Coding Eval：smoke 27 题快速回归 / realworld 18 个多文件任务 / all 45 题
+# 9. 内置 Coding Eval：smoke 27 题快速回归 / realworld 21 个多文件任务 / all 50 题
 forge --provider demo --eval --eval-suite smoke --eval-case read-and-explain  # 零密钥离线冒烟
 forge --provider demo --eval --eval-suite security                          # security/redteam 3 题
 forge --eval --eval-suite realworld --eval-workers 4 --eval-json report.json  # realworld 用真实模型
@@ -121,7 +123,7 @@ forge --computer-use
 forge --computer-use --computer-use-scope control
 forge --computer-use --computer-use-confirm always
 
-# 13. 安装 19 个内置 Agent Skills（全局或当前项目；含按需 mcp-config）
+# 13. 安装 28 个内置 Agent Skills（27 个文件技能 + 按需 mcp-config；全局或当前项目）
 forge skills init
 forge skills init --project
 forge skills list
@@ -170,7 +172,7 @@ forge language en
 >
 > **v0.9-pre 离线基线（2026-12-13，`realworld` 18 题）**：`--eval-scripted --eval-runs 3` 覆盖 11/18，Pass@1 **61.1%**（方差 0、0 工具错误/重复读/截断）。这是**脚本 provider 的管线自检，不是模型能力分数**；本机没有 API key、模型网关不可达，**真实模型在 18 题上的非饱和基线尚未产出**。报告与限制见 [docs/eval-baselines/realworld-v0.9-pre.md](docs/eval-baselines/realworld-v0.9-pre.md)。
 >
-> 当前 `all` = `smoke` 27 + `realworld` 18 = 45 题。
+> 当前 `all` = `smoke` 27 + `realworld` 21 + `ask_user` 2 = 50 题。
 >
 > 另有 3 个不调用模型的离线守卫回归（PTC thenable 超时、Windows MSYS 启动器识别、记忆密钥脱敏），由 `go test ./internal/eval` 执行；如何把真实卡点沉淀成回归见 [docs/self-bootstrap.md](docs/self-bootstrap.md)。
 

@@ -107,12 +107,12 @@ func ScriptedEngineFactory(ctx context.Context, cfg config.Config) (*runtime.Eng
 // cat > heredoc) are outside that guard, so they are used only for multi-file
 // changes and do not claim a per-file read.
 //
-// Multi-file rewrites use one apply_patch or one shell heredoc, and later turns
-// use a different tool name than earlier turns because the non-streaming
-// CallTools path reuses the arguments of a previous same-name call. That
-// argument-reuse defect lives in the shared CallTools contract path (it is
-// provider-agnostic, not specific to ScriptedProvider), so a real-model
-// baseline must be re-validated after the engine fix.
+// Multi-file rewrites use one apply_patch or one shell heredoc. Earlier
+// revisions kept later turns on different tool names to dodge an alleged
+// same-name argument-reuse defect in the non-streaming CallTools path; that
+// behaviour is no longer reproducible and is now locked by
+// TestScriptedSameNameToolsKeepDistinctArguments (same turn and across turns),
+// so scripts may reuse tool names freely.
 func ScriptedTurns(ws string) [][]synth.FunctionCall {
 	switch {
 	case fileExists(filepath.Join(ws, "internal", "store", "fetch.go")):

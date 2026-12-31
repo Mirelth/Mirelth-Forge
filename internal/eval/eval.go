@@ -1443,6 +1443,11 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 		rationale   string
 	}
 	judgeByCase := make(map[string]*judgeAgg, len(runs[0].Results))
+	// Case-level Pass@1 records the outcome of a single attempt (the first
+	// sample observed), matching the single-run definition in docs/eval.md.
+	// Majority/any-pass semantics live in PassAtK/PassAllK instead.
+	firstPass := make(map[string]bool, len(runs[0].Results))
+	firstSeen := make(map[string]bool, len(runs[0].Results))
 	for runIdx, rep := range runs {
 		for _, r := range rep.Results {
 			agg, ok := perCase[r.ID]
@@ -1450,6 +1455,10 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 				agg = &CaseResult{ID: r.ID, Category: r.Category, Title: r.Title}
 				perCase[r.ID] = agg
 				order = append(order, r.ID)
+			}
+			if !firstSeen[r.ID] {
+				firstSeen[r.ID] = true
+				firstPass[r.ID] = r.Passed
 			}
 			agg.Samples++
 			if r.Passed {
@@ -1512,7 +1521,7 @@ func AggregateRuns(suiteName string, baseCfg config.Config, runs []SuiteReport) 
 		agg.PassAtK = agg.Passes > 0
 		agg.PassAllK = agg.Passes == agg.Samples
 		agg.Passed = agg.PassAllK
-		agg.PassAt1 = agg.SamplePassRate >= 50
+		agg.PassAt1 = firstPass[id]
 		agg.ToolErrorRate = ratePercent(agg.ToolErrors, agg.ToolCalls)
 		agg.DuplicateReadRate = ratePercent(agg.DuplicateReads, agg.ToolCalls)
 		agg.Duration = time.Duration(agg.DurationMs) * time.Millisecond
