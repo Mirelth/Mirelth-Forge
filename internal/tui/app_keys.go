@@ -32,27 +32,40 @@ func handleKeyEvent(
 ) bool {
 	// 1. Approval modal has highest priority
 	if m.Modal != nil {
+		debouncing := !m.Modal.OpenedAt.IsZero() && time.Since(m.Modal.OpenedAt) < 250*time.Millisecond
+		irreversible := m.Modal.Prompt.RiskLevel == "irreversible"
+		suppressRemember := m.Modal.Prompt.SuppressRemember || m.Modal.Prompt.Rule == nil
 		if k.Kind == KeyMouseLeftClick {
 			if hit, ok := m.HitTest(k.MouseX, k.MouseY); ok && hit.Kind == HitApprovalChoice {
 				switch hit.Text {
 				case "y":
-					m.Modal.Reply <- tools.ChoiceYes
-					m.Modal = nil
+					if !debouncing {
+						m.Modal.Reply <- tools.ChoiceYes
+						m.Modal = nil
+					}
 				case "n", "esc":
 					m.Modal.Reply <- tools.ChoiceNo
 					m.Modal = nil
 				case "a":
-					m.Modal.Reply <- tools.ChoiceAlways
-					m.Modal = nil
+					if !debouncing && !suppressRemember {
+						m.Modal.Reply <- tools.ChoiceAlways
+						m.Modal = nil
+					}
 				case "s":
-					m.Modal.Reply <- tools.ChoicePersist
-					m.Modal = nil
+					if !debouncing && !suppressRemember {
+						m.Modal.Reply <- tools.ChoicePersist
+						m.Modal = nil
+					}
 				}
 			}
 			return false
 		}
+		pageStep := max(3, m.Height/4)
 		switch k.Kind {
 		case KeyRune:
+			if debouncing {
+				return false
+			}
 			switch strings.ToLower(string(k.Rune)) {
 			case "y":
 				m.Modal.Reply <- tools.ChoiceYes
@@ -61,24 +74,38 @@ func handleKeyEvent(
 				m.Modal.Reply <- tools.ChoiceNo
 				m.Modal = nil
 			case "a":
-				m.Modal.Reply <- tools.ChoiceAlways
-				m.Modal = nil
+				if !suppressRemember {
+					m.Modal.Reply <- tools.ChoiceAlways
+					m.Modal = nil
+				}
 			case "s":
-				m.Modal.Reply <- tools.ChoicePersist
-				m.Modal = nil
+				if !suppressRemember {
+					m.Modal.Reply <- tools.ChoicePersist
+					m.Modal = nil
+				}
 			}
 		case KeyEnter:
+			if debouncing || irreversible {
+				if irreversible {
+					m.StatusNote = i18n.T("不可逆高危操作不能按 Enter 默认放行，请显式按 y 确认或按 n/Esc 拒绝")
+				}
+				return false
+			}
 			m.Modal.Reply <- tools.ChoiceYes
 			m.Modal = nil
 		case KeyEsc, KeyCtrlC:
 			m.Modal.Reply <- tools.ChoiceNo
 			m.Modal = nil
-		case KeyUp, KeyPgUp, KeyMouseWheelUp:
+		case KeyUp, KeyMouseWheelUp:
 			if m.Modal.Scroll > 0 {
 				m.Modal.Scroll--
 			}
-		case KeyDown, KeyPgDn, KeyMouseWheelDown:
+		case KeyPgUp:
+			m.Modal.Scroll = max(0, m.Modal.Scroll-pageStep)
+		case KeyDown, KeyMouseWheelDown:
 			m.Modal.Scroll++
+		case KeyPgDn:
+			m.Modal.Scroll += pageStep
 		}
 		return false
 	}
@@ -128,6 +155,10 @@ func handleKeyEvent(
 	if k.Kind == KeyMouseLeftClick {
 		hit, ok := m.HitTest(k.MouseX, k.MouseY)
 		if !ok {
+			if m.MouseCapture && !m.MouseHintShown {
+				m.MouseHintShown = true
+				m.StatusNote = i18n.T("提示：按住 Shift 拖选，或按 Alt+M 切换终端原生划选")
+			}
 			return false
 		}
 		switch hit.Kind {
@@ -279,7 +310,9 @@ func handleKeyEvent(
 			}
 		case KeyPgUp:
 			if m.Picker.Kind == "ask_user" {
-				if pending := pendingAskFor(m); pending != nil {
+				if len(m.Picker.Body) > 0 {
+					m.Picker.BodyScroll = max(0, m.Picker.BodyScroll-6)
+				} else if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Prev()
 					m.Picker.Idx = pending.ui.Index()
 				}
@@ -288,7 +321,9 @@ func handleKeyEvent(
 			}
 		case KeyPgDn:
 			if m.Picker.Kind == "ask_user" {
-				if pending := pendingAskFor(m); pending != nil {
+				if len(m.Picker.Body) > 0 {
+					m.Picker.BodyScroll += 6
+				} else if pending := pendingAskFor(m); pending != nil {
 					pending.ui.Next()
 					m.Picker.Idx = pending.ui.Index()
 				}
@@ -375,6 +410,16 @@ func handleKeyEvent(
 					refreshBanner()
 				case "statusline":
 					handleTUICommand("/statusline "+sel.ID, "/statusline", []string{"/statusline", sel.ID}, m, eng)
+					refreshBanner()
+				case "digest":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/digest approve "+sel.ID, &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+				case "permissions":
+					if out, _ := runtime.ExecuteSlash(ctx, eng, "/allow "+sel.ID+" --save", &m.PendingImages); out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
 					refreshBanner()
 				case "agents":
 					if strings.HasPrefix(sel.ID, "preset:") {
@@ -549,6 +594,14 @@ func handleKeyEvent(
 					}
 					return false
 				}
+			}
+			if m.Picker.Kind == "digest" && (k.Rune == 'r' || k.Rune == 'R') && len(m.Picker.Items) > 0 {
+				sel := m.Picker.Items[m.Picker.Idx]
+				if out, _ := runtime.ExecuteSlash(ctx, eng, "/digest rollback "+sel.ID, &m.PendingImages); out != "" {
+					m.AppendEntry(RoleNotice, "", out)
+				}
+				m.Picker = buildDigestPicker(eng)
+				return false
 			}
 			if m.Picker.Kind == "tasks" && (k.Rune == 'k' || k.Rune == 'K') && len(m.Picker.Items) > 0 {
 				sel := m.Picker.Items[m.Picker.Idx]
@@ -828,6 +881,41 @@ func handleKeyEvent(
 		}
 		if m.Streaming {
 			m.Input.PushHistory(line)
+			if strings.HasPrefix(line, "/") {
+				fields := strings.Fields(line)
+				firstCmd := strings.ToLower(fields[0])
+				safeWhileStreaming := false
+				switch firstCmd {
+				case "/queue", "/cost", "/copy", "/mouse", "/find", "/help", "/hotkeys", "/todo", "/statusline", "/theme", "/digest", "/permissions", "/doctor":
+					safeWhileStreaming = true
+				case "/colony", "/team", "/ants", "/swarm":
+					if len(fields) == 1 || strings.EqualFold(fields[1], "board") || strings.EqualFold(fields[1], "status") || strings.EqualFold(fields[1], "hub") {
+						safeWhileStreaming = true
+					}
+				}
+				if safeWhileStreaming {
+					if firstCmd == "/todo" && len(fields) == 1 {
+						if p := buildTodoPicker(m, eng); p != nil {
+							m.Picker = p
+							return false
+						}
+					}
+					if firstCmd == "/mouse" {
+						toggleMouseCapture(m)
+						return false
+					}
+					if handleTUICommand(line, firstCmd, fields, m, eng) {
+						refreshBanner()
+						return false
+					}
+					out, quit := runtime.ExecuteSlash(ctx, eng, line, &m.PendingImages)
+					if out != "" {
+						m.AppendEntry(RoleNotice, "", out)
+					}
+					refreshBanner()
+					return quit
+				}
+			}
 			if eng.HasCancellableTool() {
 				eng.InterruptToolAndSteer(line)
 				m.AppendEntry(RoleNotice, "", i18n.T("⚡ 已中断当前命令并注入纠偏指令：")+line)
@@ -965,6 +1053,18 @@ func handleKeyEvent(
 					return false
 				}
 			}
+			if firstCmd == "/digest" && len(fields) == 1 {
+				if p := buildDigestPicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
+			if firstCmd == "/permissions" && (len(fields) == 1 || (len(fields) == 2 && strings.EqualFold(fields[1], "suggest"))) {
+				if p := buildPermissionsPicker(eng); p != nil {
+					m.Picker = p
+					return false
+				}
+			}
 			if firstCmd == "/thinking" && len(fields) == 1 {
 				m.Picker = buildThinkingPicker(eng.Cfg)
 				return false
@@ -992,7 +1092,7 @@ func handleKeyEvent(
 						return false
 					}
 				}
-				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") && !strings.EqualFold(fields[1], "hub") {
+				if len(fields) >= 2 && !strings.EqualFold(fields[1], "board") && !strings.EqualFold(fields[1], "status") && !strings.EqualFold(fields[1], "clear") && !strings.EqualFold(fields[1], "apply") && !strings.EqualFold(fields[1], "steer") && !strings.EqualFold(fields[1], "retry") && !strings.EqualFold(fields[1], "hub") {
 					goal := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
 					startAsyncTeam("team", goal)
 					return false
@@ -1088,10 +1188,10 @@ func handleKeyEvent(
 	case KeyHome, KeyCtrlA:
 		m.Input.MoveLineHome()
 	case KeyEnd, KeyCtrlE:
-		if m.ScrollOffset > 0 {
+		if m.Input.MoveLineEnd() {
+			// Moved cursor to end of current input line first.
+		} else if m.ScrollOffset > 0 {
 			m.ScrollOffset = 0
-		} else {
-			m.Input.MoveLineEnd()
 		}
 	case KeyCtrlK:
 		m.Input.KillToEnd()

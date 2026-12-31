@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"github.com/stencil-hq/tern/sdk/go/tern"
@@ -35,12 +36,25 @@ func (a *chatApp) handleKey(k tern.Key) bool {
 	}
 
 	if hasPerm {
+		a.mu.Lock()
+		irrev := a.perm != nil && a.perm.prompt.RiskLevel == "irreversible"
+		suppressRemember := a.perm != nil && (a.perm.prompt.SuppressRemember || a.perm.prompt.Rule == nil)
+		a.mu.Unlock()
 		switch {
-		case k.Is("y"), k.Is("enter"):
+		case k.Is("y"):
+			a.resolvePermission(tools.ChoiceYes)
+			return true
+		case k.Is("enter"):
+			if irrev {
+				a.setNotice("不可逆高危操作不能按 Enter 默认放行，请显式按 y 确认或按 n/Esc 拒绝", ui.ToneWarning)
+				return true
+			}
 			a.resolvePermission(tools.ChoiceYes)
 			return true
 		case k.Is("a"):
-			a.resolvePermission(tools.ChoiceAlways)
+			if !suppressRemember {
+				a.resolvePermission(tools.ChoiceAlways)
+			}
 			return true
 		case k.Is("n"), k.Is("escape"):
 			a.resolvePermission(tools.ChoiceNo)
@@ -195,9 +209,14 @@ func (a *chatApp) handleSubmit(raw string) {
 	busy := a.busy
 	a.mu.Unlock()
 	if busy {
-		// Live mid-turn steering!
-		a.eng.Steer(text)
-		a.setNotice("已注入实时纠偏指令（将在当前工具完成后生效）", ui.ToneInfo)
+		// Live mid-turn steering (interrupt cancellable running tool if active).
+		if a.eng.HasCancellableTool() {
+			a.eng.InterruptToolAndSteer(text)
+			a.setNotice("⚡ 已中断当前命令并注入纠偏指令", ui.ToneWarning)
+		} else {
+			a.eng.Steer(text)
+			a.setNotice("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）", ui.ToneInfo)
+		}
 		a.render()
 		return
 	}
@@ -222,6 +241,14 @@ func (a *chatApp) handleSlash(line string) {
 		}
 		return
 	case "/clear":
+		a.mu.Lock()
+		a.messages = nil
+		a.tools = nil
+		a.agents = nil
+		a.showTree = false
+		a.mu.Unlock()
+		a.setNotice("已清空屏幕显示（会话历史已保留；如需新建空会话请用 /new）", ui.ToneInfo)
+	case "/new":
 		a.eng.Tree = session.NewTree(a.eng.Cfg.Cwd)
 		_ = a.eng.RebuildAgent()
 		a.mu.Lock()
@@ -274,12 +301,28 @@ func (a *chatApp) handleSlash(line string) {
 			a.emitResume()
 		}
 	case "/help":
-		a.setNotice("命令: /mode [build|plan|ask|auto] · /model <名> · /thinking [off|low|medium|high] · /progress [show|edit|done|archive] · /tree · /fork <名> · /checkout <目标> · /clear · /exit · Ctrl+P 切模式 · Ctrl+T 展开思考", ui.ToneInfo)
+		a.setNotice("命令: /mode [build|plan|ask|auto] · /model <名> · /thinking [off|low|medium|high] · /compact · /cost · /diff · /undo · /colony · /digest · /permissions · /doctor · /progress · /tree · /fork · /checkout · /clear · /new · /exit · Ctrl+P 切模式 · Ctrl+T 展开思考", ui.ToneInfo)
 	case "/progress":
 		a.handleProgressCommand(arg)
 		return
 	default:
-		a.submitPrompt(line, nil)
+		// Delegate all other slash commands to the shared runtime handler
+		// instead of accidentally sending "/cmd" to the LLM as a chat prompt.
+		var pendingImages []string
+		out, quit := runtime.ExecuteSlash(a.ctx, a.eng, line, &pendingImages)
+		if quit {
+			a.requestQuit()
+			return
+		}
+		if out != "" {
+			if strings.Contains(out, "未知命令") || strings.Contains(out, "Unknown command") {
+				a.setNotice(out+"（输入 /help 查看可用命令）", ui.ToneWarning)
+			} else {
+				a.setNotice(out, ui.ToneInfo)
+			}
+		} else {
+			a.setNotice("未知命令: "+cmd+"（输入 /help 查看可用命令）", ui.ToneWarning)
+		}
 	}
 	a.render()
 }

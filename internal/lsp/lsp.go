@@ -245,7 +245,9 @@ func SpecFor(file string) (ServerSpec, bool) {
 		return servers["go"], true
 	case ".rs":
 		return servers["rs"], true
-	case ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx":
+	case ".c":
+		return servers["c"], true
+	case ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx":
 		return servers["cpp"], true
 	case ".java":
 		return servers["java"], true

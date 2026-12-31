@@ -267,7 +267,7 @@ func LoadSkillsWithOptions(cwd, dataDir string, extraDirs, disabled []string) []
 	// Project-scoped skill roots are untrusted until the repository instruction
 	// files are pinned via ProjectInstructionsTrusted; an untrusted checkout
 	// must not inject skills into the prompt or use_skill index.
-	projectTrusted := security.ProjectInstructionsTrusted(config.Config{Cwd: cwd, DataDir: dataDir})
+	projectTrusted := security.ProjectAutoLoadTrusted(config.Config{Cwd: cwd, DataDir: dataDir})
 	if projectTrusted {
 		for _, root := range agentSkillRoots(cwd) {
 			addRoot(root, "project-agents")
@@ -503,12 +503,60 @@ func skillWorkspaceHints(workspace []string) map[string]bool {
 }
 
 // rankSkillsForWorkspace stably sorts workspace-matching skills ahead of the
-// rest. It only reorders skills, so the rendered index keeps the exact same
-// entries and token count.
+// rest using both keyword hints and frontmatter Globs/Paths patterns.
 func rankSkillsForWorkspace(skills []SkillSpec, workspace []string) []SkillSpec {
 	hints := skillWorkspaceHints(workspace)
-	if len(hints) == 0 || len(skills) < 2 {
+	if len(skills) < 2 {
 		return skills
+	}
+	dir := ""
+	if len(workspace) > 0 {
+		dir = strings.TrimSpace(workspace[0])
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	hasPatternMatch := func(patterns []string) bool {
+		if dir == "" || len(patterns) == 0 {
+			return false
+		}
+		for _, pat := range patterns {
+			pat = strings.TrimSpace(pat)
+			if pat == "" {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(pat))); err == nil {
+				return true
+			}
+			if matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pat))); err == nil && len(matches) > 0 {
+				return true
+			}
+			// Check top-level basename glob for patterns like "**/*.tsx".
+			if strings.HasPrefix(pat, "**/") {
+				basePat := strings.TrimPrefix(pat, "**/")
+				found := false
+				_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+					if err != nil {
+						return nil
+					}
+					if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor") {
+						return filepath.SkipDir
+					}
+					if d.IsDir() {
+						return nil
+					}
+					if ok, _ := filepath.Match(basePat, d.Name()); ok {
+						found = true
+						return filepath.SkipAll
+					}
+					return nil
+				})
+				if found {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	type rankedSkill struct {
 		spec  SkillSpec
@@ -522,6 +570,12 @@ func rankSkillsForWorkspace(skills []SkillSpec, workspace []string) []SkillSpec 
 			if tokens[kw] {
 				score++
 			}
+		}
+		if hasPatternMatch(s.Globs) {
+			score += 3
+		}
+		if hasPatternMatch(s.Paths) {
+			score += 3
 		}
 		ranked[i] = rankedSkill{spec: s, score: score}
 	}
@@ -652,7 +706,14 @@ func newUseSkillTool(cwd, dataDir string, guards ...*Guard) *simpleTool {
 				body = trunc + "\n…(技能正文已截断)"
 			}
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "# Skill: %s (%s)\n\n%s", found.Name, found.Source, body)
+			fmt.Fprintf(&sb, "# Skill: %s (%s)\n", found.Name, found.Source)
+			if strings.TrimSpace(found.Version) != "" {
+				fmt.Fprintf(&sb, "version: %s\n", strings.TrimSpace(found.Version))
+			}
+			if len(found.AllowedTools) > 0 {
+				fmt.Fprintf(&sb, "allowed-tools: %s\n", strings.Join(found.AllowedTools, ", "))
+			}
+			sb.WriteString("\n" + body)
 			if resources := listSkillResources(found.Dir); len(resources) > 0 {
 				sb.WriteString("\n\n## Bundled Resources (call use_skill with resource=...)\n")
 				for _, r := range resources {

@@ -247,6 +247,46 @@ func (x *rpcAskIO) ask(ctx context.Context, req tools.AskUserRequest) (tools.Ask
 // ServeRPCWithAskUser runs the JSON-RPC server with a structured ask_user
 // bridge: the client receives ask_user/request and answers with a normal
 // JSON-RPC response carrying {answer, selectedIndex, freeText}.
+// startHeadlessCronTicker drains due cron/background notifications in headless
+// server modes (AG-UI, RPC, ACP, MCP) so persisted scheduled tasks wake up even
+// without an interactive TUI event loop.
+func startHeadlessCronTicker(ctx context.Context, eng *Engine, onDue func(notice string)) func() {
+	if eng == nil {
+		return func() {}
+	}
+	interval := 5 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("FORGE_CRON_TICK_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			interval = time.Duration(ms) * time.Millisecond
+		}
+	}
+	tCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-tCtx.Done():
+				return
+			case <-tk.C:
+				if notices := eng.TakeIdleNotifications(); strings.TrimSpace(notices) != "" {
+					if onDue != nil {
+						onDue(notices)
+					} else {
+						fmt.Fprintf(os.Stderr, "[cron] %s\n", strings.TrimSpace(notices))
+					}
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func ServeRPCWithAskUser(ctx context.Context, cfg config.Config) int {
 	x := newRPCAskIO(os.Stdin, os.Stdout)
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
@@ -258,6 +298,8 @@ func ServeRPCWithAskUser(ctx context.Context, cfg config.Config) int {
 		return 1
 	}
 	defer eng.Close()
+	stopCron := startHeadlessCronTicker(ctx, eng, nil)
+	defer stopCron()
 	if err := ServeRPCStream(ctx, eng, x.reader, x.writer); err != nil {
 		fmt.Fprintf(os.Stderr, "RPC 错误：%v\n", err)
 		return 1
@@ -299,6 +341,8 @@ func ServeAGUI(ctx context.Context, cfg config.Config, addr, token string) int {
 		return 1
 	}
 	defer eng.Close()
+	stopCron := startHeadlessCronTicker(ctx, eng, nil)
+	defer stopCron()
 
 	readTimeout := 30 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("FORGE_AGUI_READ_TIMEOUT_SEC")); raw != "" {

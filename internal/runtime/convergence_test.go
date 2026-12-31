@@ -196,7 +196,8 @@ func TestGuardKeepsSystemPrefixStableWithMaskingAndReminders(t *testing.T) {
 				continue
 			}
 			if !strings.Contains(m.Content, editCheckpointTag) && !strings.Contains(m.Content, verifyBeforeFinishTag) &&
-				!strings.Contains(m.Content, budgetReminderTag) && !strings.Contains(m.Content, reflectionInterruptionTag) {
+				!strings.Contains(m.Content, budgetReminderTag) && !strings.Contains(m.Content, reflectionInterruptionTag) &&
+				!strings.Contains(m.Content, "<exploration-funnel>") {
 				t.Fatalf("round %d appended unexpected system message: %q", round, m.Content)
 			}
 			if strings.Contains(m.Content, verifyBeforeFinishTag) {

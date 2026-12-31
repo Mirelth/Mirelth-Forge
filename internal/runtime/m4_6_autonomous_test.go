@@ -30,6 +30,7 @@ func TestAutonomousRecordsDistillationGatePhone(t *testing.T) {
 	res, err := RunAutonomous(context.Background(), cfg, "", "implement", AutonomousOptions{
 		Runner:         runner,
 		VerifyCommands: []string{"go run verify.go"},
+		ApplyDistill:   true,
 	})
 	if err != nil {
 		t.Fatalf("RunAutonomous: %v", err)

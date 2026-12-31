@@ -319,7 +319,16 @@ func SeatbeltProfile(opts SandboxOptions) string {
 		`(allow file-ioctl (literal "/dev/null"))`,
 	)
 	if opts.Network {
-		lines = append(lines, "(allow network*)")
+		if len(egressEntriesFor(opts)) > 0 {
+			// Restrict outbound access to the local loopback egress proxy when an allowlist is set.
+			lines = append(lines,
+				`(allow network-outbound (remote ip "localhost:*"))`,
+				`(allow network-inbound (local ip "localhost:*"))`,
+				`(allow network-bind (local ip "localhost:*"))`,
+			)
+		} else {
+			lines = append(lines, "(allow network*)")
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -333,16 +342,23 @@ func PlanSandbox(command string, opts SandboxOptions) SandboxPlan {
 func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) SandboxPlan {
 	switch kind {
 	case SandboxSeatbelt:
+		egressAllow := egressEntriesFor(opts)
+		useEgressProxy := opts.Network && len(egressAllow) > 0
 		netLabel := "禁止"
 		if opts.Network {
-			netLabel = "允许"
+			if useEgressProxy {
+				netLabel = "仅允许经出口代理访问白名单"
+			} else {
+				netLabel = "允许"
+			}
 		}
 		return SandboxPlan{
-			Kind:    kind,
-			File:    "sandbox-exec",
-			Args:    []string{"-p", SeatbeltProfile(opts), "/bin/sh", "-c", command},
-			Network: opts.Network,
-			Note:    fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=%s）", netLabel),
+			Kind:        kind,
+			File:        "sandbox-exec",
+			Args:        []string{"-p", SeatbeltProfile(opts), "/bin/sh", "-c", command},
+			Network:     opts.Network,
+			EgressProxy: useEgressProxy,
+			Note:        fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=%s）", netLabel),
 		}
 	case SandboxBubblewrap:
 		args := []string{
@@ -372,13 +388,21 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		if !opts.Network {
 			args = append(args, "--unshare-net")
 		}
-		// bwrap confines the filesystem and namespaces; the syscall deny list is
-		// added by wrapping the inner command with the forge sandbox wrapper.
-		// seccomp is only advertised when the host probe succeeded.
+		// bwrap confines the filesystem and namespaces; the syscall deny list
+		// and optional loopback egress proxy are added by wrapping the inner
+		// command with the forge sandbox wrapper.
 		innerArgv := []string{"/bin/sh", "-c", command}
 		seccomp := seccompFilterAvailable()
-		if seccomp {
-			spec := sandboxExecSpec{Kind: sandboxSpecSeccompOnly, Argv: innerArgv, Seccomp: true}
+		egressAllow := egressEntriesFor(opts)
+		useEgressProxy := opts.Network && len(egressAllow) > 0
+		if seccomp || useEgressProxy {
+			spec := sandboxExecSpec{
+				Kind:        sandboxSpecSeccompOnly,
+				Argv:        innerArgv,
+				Seccomp:     seccomp,
+				EgressProxy: useEgressProxy,
+				EgressAllow: egressAllow,
+			}
 			if exe, exeErr := os.Executable(); exeErr == nil {
 				if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil {
 					exe = realExe
@@ -388,16 +412,22 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 					innerArgv = []string{exe, sandboxWrapperArg, encoded}
 				} else {
 					seccomp = false
+					useEgressProxy = false
 				}
 			} else {
 				seccomp = false
+				useEgressProxy = false
 			}
 		}
 		args = append(args, "--")
 		args = append(args, innerArgv...)
 		netLabel := "禁止"
 		if opts.Network {
-			netLabel = "允许"
+			if useEgressProxy {
+				netLabel = "仅允许连接出口代理（白名单：" + strings.Join(egressAllow, ", ") + "）"
+			} else {
+				netLabel = "允许"
+			}
 		}
 		note := fmt.Sprintf("OS 沙箱：bubblewrap（可写=工作目录+私有/tmp，网络=%s）", netLabel)
 		if seccomp {
@@ -405,16 +435,17 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 		} else {
 			note += "；seccomp-bpf 不可用（探测失败）：高危系统调用未过滤"
 		}
-		if opts.Network && len(egressEntriesFor(opts)) > 0 {
-			note += "；出口白名单只在 Landlock 路径启用，bwrap 路径未注入代理"
+		if useEgressProxy {
+			note += "；出口代理：仅回环监听，按域名白名单放行，已注入 http_proxy/https_proxy/all_proxy"
 		}
 		return SandboxPlan{
-			Kind:    kind,
-			File:    "bwrap",
-			Args:    args,
-			Network: opts.Network,
-			Seccomp: seccomp,
-			Note:    note,
+			Kind:        kind,
+			File:        "bwrap",
+			Args:        args,
+			Network:     opts.Network,
+			Seccomp:     seccomp,
+			EgressProxy: useEgressProxy,
+			Note:        note,
 		}
 	case SandboxLandlock:
 		return planLandlockSandbox(command, opts)
@@ -914,6 +945,7 @@ const (
 	seccompRetAllow       = 0x7fff0000
 	seccompRetErrno       = 0x00050000
 	seccompErrnoEPERM     = 1
+	seccompErrnoENOSYS    = 38
 
 	seccompAuditArchX86_64  = 0xc000003e
 	seccompAuditArchAarch64 = 0xc00000b7
@@ -925,6 +957,7 @@ const (
 	seccompDataArg1Offset = 24
 
 	bpfLDWAbs = 0x20 // BPF_LD | BPF_W | BPF_ABS
+	bpfJA     = 0x05 // BPF_JMP | BPF_JA
 	bpfJEQ    = 0x15 // BPF_JMP | BPF_JEQ | BPF_K
 	bpfJGE    = 0x35 // BPF_JMP | BPF_JGE | BPF_K
 	bpfAND    = 0x54 // BPF_ALU | BPF_AND | BPF_K
@@ -952,6 +985,9 @@ type seccompInstruction struct {
 type seccompFilterSpec struct {
 	Arch           uint32
 	DeniedSyscalls []uint32
+	// EnosysSyscalls return ENOSYS instead of EPERM so glibc >= 2.34 cleanly
+	// falls back (e.g. clone3 -> clone for pthread_create).
+	EnosysSyscalls []uint32
 	// BlockDatagramSockets denies socket(AF_INET|AF_INET6, SOCK_DGRAM), which is
 	// what makes an enforced egress proxy cover UDP (Landlock cannot).
 	BlockDatagramSockets bool
@@ -980,8 +1016,10 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 	if len(spec.DeniedIoctlRequests) > 0 && spec.IoctlSyscall == 0 {
 		return nil, fmt.Errorf("拒绝 ioctl 请求码需要 ioctl 系统调用号")
 	}
-	program := make([]seccompInstruction, 0, 16+2*len(spec.DeniedSyscalls))
+	program := make([]seccompInstruction, 0, 16+2*len(spec.DeniedSyscalls)+len(spec.EnosysSyscalls))
 	var denied []seccompJump
+	var enosys []seccompJump
+	var allowJumps []int
 
 	program = append(program,
 		seccompInstruction{Code: bpfLDWAbs, K: seccompDataArchOffset},
@@ -999,6 +1037,10 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 		denied = append(denied, seccompJump{index: len(program), onTrue: true})
 		program = append(program, seccompInstruction{Code: bpfJEQ, K: nr})
 	}
+	for _, nr := range spec.EnosysSyscalls {
+		enosys = append(enosys, seccompJump{index: len(program), onTrue: true})
+		program = append(program, seccompInstruction{Code: bpfJEQ, K: nr})
+	}
 	if len(spec.DeniedIoctlRequests) > 0 {
 		ioctlCheck := len(program)
 		program = append(program, seccompInstruction{Code: bpfJEQ, K: spec.IoctlSyscall})
@@ -1007,6 +1049,10 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 			denied = append(denied, seccompJump{index: len(program), onTrue: true})
 			program = append(program, seccompInstruction{Code: bpfJEQ, K: req})
 		}
+		// Non-denied ioctl requests must jump straight to ALLOW instead of
+		// falling through into BlockDatagramSockets with A == arg1.
+		allowJumps = append(allowJumps, len(program))
+		program = append(program, seccompInstruction{Code: bpfJA})
 		after := len(program)
 		program[ioctlCheck].Jf = uint8(after - (ioctlCheck + 1))
 	}
@@ -1033,15 +1079,39 @@ func buildSeccompFilter(spec seccompFilterSpec) ([]seccompInstruction, error) {
 		program[socketCheck].Jf = uint8(after - (socketCheck + 1))
 		program[typeCheck].Jf = uint8(after - (typeCheck + 1))
 	}
+	allowIndex := len(program)
 	program = append(program,
 		seccompInstruction{Code: bpfRET, K: seccompRetAllow},
 		seccompInstruction{Code: bpfRET, K: seccompRetErrno | seccompErrnoEPERM},
 	)
 	denyIndex := len(program) - 1
+	enosysIndex := -1
+	if len(enosys) > 0 {
+		enosysIndex = len(program)
+		program = append(program, seccompInstruction{Code: bpfRET, K: seccompRetErrno | seccompErrnoENOSYS})
+	}
+	for _, idx := range allowJumps {
+		offset := allowIndex - (idx + 1)
+		if offset < 0 || offset > 255 {
+			return nil, fmt.Errorf("seccomp allow 跳转偏移越界（%d）", offset)
+		}
+		program[idx].K = uint32(offset)
+	}
 	for _, jump := range denied {
 		offset := denyIndex - (jump.index + 1)
 		if offset < 0 || offset > 255 {
 			return nil, fmt.Errorf("seccomp 跳转偏移越界（%d）", offset)
+		}
+		if jump.onTrue {
+			program[jump.index].Jt = uint8(offset)
+		} else {
+			program[jump.index].Jf = uint8(offset)
+		}
+	}
+	for _, jump := range enosys {
+		offset := enosysIndex - (jump.index + 1)
+		if offset < 0 || offset > 255 {
+			return nil, fmt.Errorf("seccomp ENOSYS 跳转偏移越界（%d）", offset)
 		}
 		if jump.onTrue {
 			program[jump.index].Jt = uint8(offset)

@@ -12,13 +12,16 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 )
 
-// runDistill implements `forge distill [--apply] [--json] [--min-evidence N]`:
+// runDistill implements `forge distill [--apply] [--dry-run] [--json] [--min-evidence N]`:
 // it mines failed trajectories/feedback, validates candidates through the
 // frozen regression/safety gate, and prints (or writes) the gate verdict.
 // Without --apply it runs as a dry-run and never mutates memory.
-func runDistill(args []string, dataDir, cwd string, applyDefault, asJSON bool) int {
+func runDistill(args []string, dataDir, cwd string, applyDefault bool, minEvidenceDefault int, asJSON bool) int {
 	apply := applyDefault
-	minEvidence := 2
+	minEvidence := minEvidenceDefault
+	if minEvidence <= 0 {
+		minEvidence = 2
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {

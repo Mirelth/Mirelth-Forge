@@ -14,8 +14,20 @@ const (
 )
 
 type editorSnapshot struct {
-	buf    []rune
-	cursor int
+	buf         []rune
+	cursor      int
+	pasteChunks map[string]string
+}
+
+func clonePasteChunks(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
 }
 
 // InputEditor manages a UTF-8 rune buffer, cursor offset, undo stack,
@@ -51,7 +63,11 @@ func (e *InputEditor) pushUndo() {
 	if n := len(e.undoStack); n > 0 && e.undoStack[n-1].cursor == e.cursor && string(e.undoStack[n-1].buf) == string(cp) {
 		return
 	}
-	e.undoStack = append(e.undoStack, editorSnapshot{buf: cp, cursor: e.cursor})
+	e.undoStack = append(e.undoStack, editorSnapshot{
+		buf:         cp,
+		cursor:      e.cursor,
+		pasteChunks: clonePasteChunks(e.pasteChunks),
+	})
 	if len(e.undoStack) > editorMaxUndo {
 		e.undoStack = e.undoStack[len(e.undoStack)-editorMaxUndo:]
 	}
@@ -66,6 +82,7 @@ func (e *InputEditor) Undo() bool {
 	e.undoStack = e.undoStack[:len(e.undoStack)-1]
 	e.buf = snap.buf
 	e.cursor = snap.cursor
+	e.pasteChunks = clonePasteChunks(snap.pasteChunks)
 	if e.cursor > len(e.buf) {
 		e.cursor = len(e.buf)
 	}
@@ -142,12 +159,50 @@ func (e *InputEditor) ResolveText() string {
 	return out
 }
 
+// pasteChipRangeAt finds a folded paste-chip token spanning or bordering pos.
+func (e *InputEditor) pasteChipRangeAt(pos int) (start, end int, token string, ok bool) {
+	if len(e.pasteChunks) == 0 {
+		return 0, 0, "", false
+	}
+	text := string(e.buf)
+	for tok := range e.pasteChunks {
+		tokRunes := []rune(tok)
+		if len(tokRunes) == 0 {
+			continue
+		}
+		offset := 0
+		for {
+			idx := strings.Index(text[offset:], tok)
+			if idx < 0 {
+				break
+			}
+			byteStart := offset + idx
+			rStart := len([]rune(text[:byteStart]))
+			rEnd := rStart + len(tokRunes)
+			if pos >= rStart && pos <= rEnd {
+				return rStart, rEnd, tok, true
+			}
+			offset = byteStart + len(tok)
+		}
+	}
+	return 0, 0, "", false
+}
+
 func (e *InputEditor) Backspace() bool {
 	if e.cursor == 0 {
 		return false
 	}
 	e.pushUndo()
 	e.typeRun = 0
+	// Delete a folded paste chip atomically when backspacing into its boundary.
+	if s, end, tok, ok := e.pasteChipRangeAt(e.cursor - 1); ok && e.cursor > s && e.cursor <= end {
+		e.buf = append(e.buf[:s], e.buf[end:]...)
+		e.cursor = s
+		if !strings.Contains(string(e.buf), tok) {
+			delete(e.pasteChunks, tok)
+		}
+		return true
+	}
 	e.buf = append(e.buf[:e.cursor-1], e.buf[e.cursor:]...)
 	e.cursor--
 	return true
@@ -159,6 +214,15 @@ func (e *InputEditor) Delete() bool {
 	}
 	e.pushUndo()
 	e.typeRun = 0
+	// Delete a folded paste chip atomically when pressing Delete on its range.
+	if s, end, tok, ok := e.pasteChipRangeAt(e.cursor); ok && e.cursor >= s && e.cursor < end {
+		e.buf = append(e.buf[:s], e.buf[end:]...)
+		e.cursor = s
+		if !strings.Contains(string(e.buf), tok) {
+			delete(e.pasteChunks, tok)
+		}
+		return true
+	}
 	e.buf = append(e.buf[:e.cursor], e.buf[e.cursor+1:]...)
 	return true
 }
@@ -179,21 +243,38 @@ func (e *InputEditor) MoveRight() bool {
 	return true
 }
 
+func runeScriptClass(r rune) int {
+	switch {
+	case unicode.IsSpace(r):
+		return 0
+	case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r):
+		return 2
+	case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
+		return 1
+	default:
+		return 3
+	}
+}
+
 func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
-// MoveWordLeft moves the cursor to the start of the previous word.
+// MoveWordLeft moves the cursor to the start of the previous word/clause,
+// stopping at CJK vs ASCII vs punctuation boundaries.
 func (e *InputEditor) MoveWordLeft() bool {
 	if e.cursor == 0 {
 		return false
 	}
 	i := e.cursor
-	for i > 0 && !isWordRune(e.buf[i-1]) {
+	for i > 0 && (runeScriptClass(e.buf[i-1]) == 0 || runeScriptClass(e.buf[i-1]) == 3) {
 		i--
 	}
-	for i > 0 && isWordRune(e.buf[i-1]) {
-		i--
+	if i > 0 {
+		cls := runeScriptClass(e.buf[i-1])
+		for i > 0 && runeScriptClass(e.buf[i-1]) == cls {
+			i--
+		}
 	}
 	if i == e.cursor {
 		return false
@@ -202,18 +283,21 @@ func (e *InputEditor) MoveWordLeft() bool {
 	return true
 }
 
-// MoveWordRight moves the cursor past the next word boundary.
+// MoveWordRight moves the cursor past the next word/clause boundary.
 func (e *InputEditor) MoveWordRight() bool {
 	n := len(e.buf)
 	if e.cursor >= n {
 		return false
 	}
 	i := e.cursor
-	for i < n && !isWordRune(e.buf[i]) {
+	for i < n && (runeScriptClass(e.buf[i]) == 0 || runeScriptClass(e.buf[i]) == 3) {
 		i++
 	}
-	for i < n && isWordRune(e.buf[i]) {
-		i++
+	if i < n {
+		cls := runeScriptClass(e.buf[i])
+		for i < n && runeScriptClass(e.buf[i]) == cls {
+			i++
+		}
 	}
 	if i == e.cursor {
 		return false
@@ -349,12 +433,23 @@ func (e *InputEditor) KillWordBack() bool {
 	}
 	e.pushUndo()
 	e.typeRun = 0
+	if s, end, tok, ok := e.pasteChipRangeAt(e.cursor - 1); ok && e.cursor > s && e.cursor <= end {
+		e.buf = append(e.buf[:s], e.buf[end:]...)
+		e.cursor = s
+		if !strings.Contains(string(e.buf), tok) {
+			delete(e.pasteChunks, tok)
+		}
+		return true
+	}
 	i := e.cursor
 	for i > 0 && unicode.IsSpace(e.buf[i-1]) {
 		i--
 	}
-	for i > 0 && !unicode.IsSpace(e.buf[i-1]) {
-		i--
+	if i > 0 {
+		cls := runeScriptClass(e.buf[i-1])
+		for i > 0 && runeScriptClass(e.buf[i-1]) == cls {
+			i--
+		}
 	}
 	e.buf = append(e.buf[:i], e.buf[e.cursor:]...)
 	e.cursor = i

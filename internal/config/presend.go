@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
@@ -21,6 +22,47 @@ func redactOutboundText(s string) (string, int) {
 		return s, 0
 	}
 	return outboundRedactor(s)
+}
+
+// isLocalOrZDRDestination reports whether cfg targets a local Ollama or
+// configured ZDR endpoint where pre-send blocking is relaxed.
+func (c Config) isLocalOrZDRDestination() bool {
+	if strings.EqualFold(strings.TrimSpace(c.Provider), "ollama") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(c.BaseURL))
+	if strings.HasPrefix(lower, "http://localhost") ||
+		strings.HasPrefix(lower, "http://127.0.0.1") ||
+		strings.HasPrefix(lower, "http://[::1]") {
+		return true
+	}
+	if zdr := strings.TrimSpace(c.ZDREndpoint); zdr != "" && strings.EqualFold(strings.TrimSpace(c.BaseURL), zdr) {
+		return true
+	}
+	return false
+}
+
+// checkOutboundBlock returns a blocking error when PreSendBlock is enabled on
+// a non-local/non-ZDR cloud destination and outbound text contains secrets.
+func (c Config) checkOutboundBlock(msgs []synth.ChatMessage) error {
+	if !c.PreSendBlock || len(msgs) == 0 || c.isLocalOrZDRDestination() {
+		return nil
+	}
+	hits := 0
+	for _, m := range msgs {
+		if _, n := redactOutboundText(m.Content); n > 0 {
+			hits += n
+		}
+		for _, tc := range m.ToolCalls {
+			if _, n := redactOutboundText(tc.Arguments); n > 0 {
+				hits += n
+			}
+		}
+	}
+	if hits > 0 {
+		return fmt.Errorf("pre-send 安全阻断：检测到 %d 处敏感凭据，已阻止发往云端端点 %s/%s（请移除密钥、启用 PreSendRedact 或配置 ZDR/本地模型）", hits, c.Provider, c.Model)
+	}
+	return nil
 }
 
 // RedactOutboundMessages scrubs secrets from model-bound messages when
@@ -97,7 +139,62 @@ func (p *toolStreamProvider) redactToolCallRequest(req *synth.ToolCallRequest) *
 // Complete implements the pre-send redaction wrapper around the embedded
 // provider's non-streaming completion path.
 func (p *toolStreamProvider) Complete(ctx context.Context, req *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	if req != nil {
+		if err := p.cfg.checkOutboundBlock(req.Messages); err != nil {
+			return nil, err
+		}
+	}
 	return p.Provider.Complete(ctx, p.redactCompletionRequest(req))
+}
+
+// presendMultimodalProvider enforces PreSendBlock and PreSendRedact on the
+// multimodal provider path so attached-image turns cannot bypass pre-send
+// secret protection.
+type presendMultimodalProvider struct {
+	synth.MultimodalProvider
+	cfg Config
+}
+
+func (p *presendMultimodalProvider) StreamMultimodal(ctx context.Context, req *synth.CompletionRequestExt) (<-chan synth.Chunk, error) {
+	if req != nil && (p.cfg.PreSendBlock || p.cfg.PreSendRedact) {
+		hits := 0
+		msgs := make([]*synth.ChatMessageExt, len(req.Messages))
+		for i, m := range req.Messages {
+			if m == nil {
+				continue
+			}
+			cp := *m
+			if len(m.Contents) > 0 {
+				contents := make([]*synth.MultimodalContent, len(m.Contents))
+				for j, c := range m.Contents {
+					if c == nil {
+						continue
+					}
+					cc := *c
+					if cc.Text != "" {
+						if red, n := redactOutboundText(cc.Text); n > 0 {
+							hits += n
+							if p.cfg.PreSendRedact {
+								cc.Text = red
+							}
+						}
+					}
+					contents[j] = &cc
+				}
+				cp.Contents = contents
+			}
+			msgs[i] = &cp
+		}
+		if hits > 0 && p.cfg.PreSendBlock && !p.cfg.isLocalOrZDRDestination() {
+			return nil, fmt.Errorf("pre-send 安全阻断：多模态请求检测到 %d 处敏感凭据，已阻止发往云端端点 %s/%s", hits, p.cfg.Provider, p.cfg.Model)
+		}
+		if p.cfg.PreSendRedact && hits > 0 {
+			cpReq := *req
+			cpReq.Messages = msgs
+			req = &cpReq
+		}
+	}
+	return p.MultimodalProvider.StreamMultimodal(ctx, req)
 }
 
 // SensitiveRouteFor returns the route for sensitive/tainted context when one is

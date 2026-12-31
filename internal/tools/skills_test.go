@@ -79,6 +79,9 @@ func TestLoadSkillsDiscoversAgentsGitRootExtraAndProject(t *testing.T) {
 	extra := filepath.Join(root, "team-skills")
 	writeTestSkill(t, extra, "extra-skill", "extra level")
 
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: dataDir}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
 	skills := LoadSkillsWithOptions(cwd, dataDir, []string{extra}, nil)
 	for _, want := range []string{"root-skill", "pkg-skill", "dup", "project-only", "user-skill", "extra-skill"} {
 		if skillByName(skills, want) == nil {
@@ -163,6 +166,9 @@ func TestLoadSkillsDisabledAndConfigSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: dataDir}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
 	skills := LoadSkills(cwd, dataDir)
 	if skillByName(skills, "cfg-extra") == nil {
 		t.Fatalf("extra_skill_dirs from config.json was not loaded: %+v", skills)

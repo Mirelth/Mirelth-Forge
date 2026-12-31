@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 )
@@ -397,7 +398,7 @@ func TestHandleKeyEventInteractiveFlows(t *testing.T) {
 	} {
 		reply := make(chan tools.ApprovalChoice, 1)
 		m.Modal = &ApprovalState{
-			Prompt: tools.ApprovalPrompt{ToolName: "write_file", Detail: "a.go", Preview: "+line"},
+			Prompt: tools.ApprovalPrompt{ToolName: "write_file", Detail: "a.go", Preview: "+line", Rule: &security.ApprovalRule{Tool: "write_file", Pattern: "a.go"}},
 			Reply:  reply,
 		}
 		handleKeyEvent(ctx, eng, m, KeyEvent{Kind: KeyDown}, &turnCancel, startTurn, startAsync, refreshComp, refreshBanner)
@@ -960,6 +961,9 @@ func TestThinkingAndSkillsPickers(t *testing.T) {
 		MaxTurns:       4,
 		ContextLength:  128000,
 		ThinkingEffort: config.ThinkingMedium,
+	}
+	if !security.TrustProjectInstructions(cfg) {
+		t.Fatal("failed to trust project instructions")
 	}
 	eng, err := runtime.NewEngine(ctx, cfg, runtime.EngineOptions{AllowUnconfigured: true})
 	if err != nil {

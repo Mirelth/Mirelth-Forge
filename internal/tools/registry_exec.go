@@ -233,7 +233,10 @@ func governanceExemptTool(name string) bool {
 
 func isExfilSensitiveTool(name string, args map[string]any, effReadOnly bool) bool {
 	if name == "web_fetch" || name == "web_search" || name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" ||
-		name == "lsp_rename" || name == "lsp_code_action" || name == "run_code" || name == "mcp_add_server" {
+		name == "lsp_rename" || name == "run_code" || name == "mcp_add_server" {
+		return true
+	}
+	if name == "lsp_code_action" && !effReadOnly {
 		return true
 	}
 	if name == "bash" && !effReadOnly {
@@ -321,7 +324,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	// 0.8 Managed policy tool gate. Registration also filters denied tools, but
 	// execution is re-checked so dynamic registration paths cannot bypass it.
 	if g.guard != nil && g.guard.Cfg != nil {
-		if denial := managedToolDenial(g.guard.Cfg, name); denial != "" {
+		if denial := managedToolDenialArgs(g.guard.Cfg, name, args); denial != "" {
 			g.guard.recordAudit(security.AuditEntry{
 				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
 				Decision: "managed_denied", Rule: "managed", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
@@ -412,7 +415,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 				})
 				return synth.NewToolErrorResult(msg), nil
 			}
-			if denial := managedToolDenial(g.guard.Cfg, name); denial != "" {
+			if denial := managedToolDenialArgs(g.guard.Cfg, name, args); denial != "" {
 				g.guard.recordAudit(security.AuditEntry{
 					Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
 					Decision: "managed_denied", Rule: "managed", IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
@@ -424,7 +427,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 
 	// 3. 3-state Approval check (Deny > Ask > Allow) + Taint escalation
 	approvalReadOnly := g.readOnly
-	if name == "spawn_agent" || name == ProgressNoteToolName {
+	if name == "spawn_agent" || name == ProgressNoteToolName || name == "lsp_code_action" {
 		approvalReadOnly = effReadOnly
 	}
 	decision, matched := g.guard.Policy.Evaluate(name, args, approvalReadOnly)
@@ -463,7 +466,19 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	} else if decision == security.DecisionAsk {
 		decisionLabel = "ask"
 		detail, preview := BuildDiffPreview(g.guard.Cfg.Cwd, name, args)
+		riskLevel := ""
+		suppressRemember := false
+		if strings.HasPrefix(auditRuleLabel, "irreversible:") {
+			riskLevel = "irreversible"
+			suppressRemember = true
+			reason := strings.TrimSpace(strings.TrimPrefix(auditRuleLabel, "irreversible:"))
+			preview = fmt.Sprintf("[不可逆高危操作] 检测到潜在不可逆操作（%s），必须人工显式确认；不支持记住或持久化授权。\n%s", reason, preview)
+		}
 		if taintEscalated {
+			if riskLevel == "" {
+				riskLevel = "tainted"
+			}
+			suppressRemember = true
 			preview = fmt.Sprintf("[污点安全升级] 本会话已读取外部不可信数据源（%s），为防间接 Prompt 注入外泄已强制要求人工确认。\n%s", taintSrc, preview)
 		}
 		if pre.Decision == "ask" {
@@ -477,10 +492,12 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 		choice := ChoiceNo
 		if g.guard.Confirm != nil {
 			choice = g.guard.confirm(ApprovalPrompt{
-				ToolName: name,
-				Detail:   detail,
-				Preview:  preview,
-				Rule:     rule,
+				ToolName:         name,
+				Detail:           detail,
+				Preview:          preview,
+				Rule:             rule,
+				RiskLevel:        riskLevel,
+				SuppressRemember: suppressRemember,
 			})
 		}
 		userChoiceStr = string(choice)
@@ -493,11 +510,11 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			})
 			return synth.NewToolErrorResult("用户拒绝了此工具调用。不要假定它已执行，请说明或换一种方式。"), nil
 		case ChoiceAlways:
-			if rule != nil && !taintEscalated {
+			if rule != nil && !suppressRemember {
 				g.guard.Policy.Remember(*rule)
 			}
 		case ChoicePersist:
-			if rule != nil && !taintEscalated {
+			if rule != nil && !suppressRemember {
 				g.guard.Policy.Remember(*rule)
 				_ = security.SavePersistentRule(*g.guard.Cfg, security.ScopeProject, *rule)
 			}
@@ -547,7 +564,8 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	res, err := g.inner.Execute(ctx, raw)
 	if isUntrustedSourceTool(name) && err == nil && res != nil && !res.IsError {
 		g.guard.MarkTainted(name)
-		if strings.HasPrefix(name, "mcp__") && !strings.Contains(res.Content, "<untrusted-data ") {
+		wrapUntrusted := strings.HasPrefix(name, "mcp__") || name == "mcp_read_resource" || name == "mcp_get_prompt"
+		if wrapUntrusted && !strings.Contains(res.Content, "<untrusted-data ") {
 			res.Content = security.WrapUntrustedData(name, res.Content)
 		}
 	}
@@ -579,7 +597,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 			g.guard.resetReadOnlyCallSignatures()
 		}
 	}
-	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch") && g.guard != nil && g.guard.Cfg != nil {
+	if err == nil && res != nil && !res.IsError && (name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "apply_patch" || name == "lsp_rename" || (name == "lsp_code_action" && !effReadOnly)) && g.guard != nil && g.guard.Cfg != nil {
 		var diagParts []string
 		for _, mp := range extractModifiedPaths(name, args) {
 			if diag := lsp.AutoDiagnoseIfAvailable(ctx, g.guard.Cfg.Cwd, mp); diag != "" {
@@ -650,6 +668,7 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	if err == nil && res != nil && res.Content != "" && g.guard != nil && g.guard.Outputs != nil && !governanceExemptTool(name) {
 		res.Content = g.guard.Outputs.GovernToolOutput(name, res.Content, toolOutputMaxChars, toolOutputMaxLineChars)
 	}
+	g.guard.RecordToolDecision(name, decisionLabel, tainted || isUntrustedSourceTool(name))
 	g.guard.recordAudit(security.AuditEntry{
 		Tool:         name,
 		Target:       auditTarget(name, args),
@@ -709,11 +728,22 @@ func isMCPPolicyTool(name string) bool {
 // policy forbids the tool. MCP names are additionally checked against the MCP
 // allow/deny lists (full name and server name).
 func managedToolDenial(cfg *config.Config, name string) string {
+	return managedToolDenialArgs(cfg, name, nil)
+}
+
+func managedToolDenialArgs(cfg *config.Config, name string, args map[string]any) string {
 	if cfg == nil || cfg.Managed == nil {
 		return ""
 	}
-	if isMCPPolicyTool(name) && !cfg.Managed.MCPAllowed(name) {
-		return "managed policy 禁止 MCP 工具：" + name
+	if isMCPPolicyTool(name) {
+		if !cfg.Managed.MCPAllowed(name) {
+			return "managed policy 禁止 MCP 工具：" + name
+		}
+		if srv, _ := strArg(args, "server"); strings.TrimSpace(srv) != "" && name != "" {
+			if !cfg.Managed.MCPAllowed(strings.TrimSpace(srv)) && !cfg.Managed.MCPAllowed("mcp__"+strings.TrimSpace(srv)+"__") {
+				return "managed policy 禁止 MCP 服务器：" + strings.TrimSpace(srv)
+			}
+		}
 	}
 	if !cfg.Managed.ToolAllowed(name) {
 		return "managed policy 禁止工具：" + name
@@ -725,7 +755,7 @@ var pathArgTools = map[string]bool{
 	"read_file": true, "write_file": true, "edit_file": true, "multi_edit": true, "list_dir": true,
 	"grep": true, "glob": true, "repo_map": true, "diagnostics": true,
 	"lsp_definition": true, "lsp_references": true, "lsp_hover": true, "lsp_symbols": true,
-	"lsp_workspace_symbol": true, "lsp_rename": true, "lsp_code_action": true,
+	"lsp_workspace_symbol": true, "lsp_call_hierarchy": true, "lsp_implementation": true, "lsp_type_definition": true, "lsp_prepare_rename": true, "lsp_rename": true, "lsp_code_action": true,
 }
 
 // revalidateHookInput re-checks paths and patch targets after a hook rewrites
@@ -758,7 +788,7 @@ func revalidateHookInput(cfg *config.Config, name string, args map[string]any) e
 }
 
 func extractModifiedPaths(toolName string, args map[string]any) []string {
-	if toolName == "write_file" || toolName == "edit_file" || toolName == "multi_edit" {
+	if toolName == "write_file" || toolName == "edit_file" || toolName == "multi_edit" || toolName == "lsp_rename" || toolName == "lsp_code_action" {
 		if p, _ := strArg(args, "path"); strings.TrimSpace(p) != "" {
 			return []string{p}
 		}

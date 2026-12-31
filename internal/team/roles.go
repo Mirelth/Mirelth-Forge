@@ -101,7 +101,7 @@ func LoadRoles(cwd, dataDir string) map[string]RoleSpec {
 	if dataDir != "" {
 		loadRolesFromDir(filepath.Join(dataDir, "agents"), "global", roles)
 	}
-	if cwd != "" && security.ProjectInstructionsTrusted(config.Config{Cwd: cwd, DataDir: dataDir}) {
+	if cwd != "" && security.ProjectAutoLoadTrusted(config.Config{Cwd: cwd, DataDir: dataDir}) {
 		projectRoles := map[string]RoleSpec{}
 		loadRolesFromDir(filepath.Join(cwd, ".forge", "agents"), "project", projectRoles)
 		builtins := BuiltinRoles()

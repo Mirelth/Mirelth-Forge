@@ -373,6 +373,9 @@ func (c *Coordinator) callReviewer(ctx context.Context, goal string, r *Subagent
 	rc := &Coordinator{
 		Cfg:                c.Cfg,
 		Provider:           c.Provider,
+		Cost:               c.Cost,
+		OnBilling:          c.OnBilling,
+		AgentModels:        c.AgentModels,
 		Board:              c.Board,
 		BuildTools:         c.BuildTools,
 		BaseSysPrompt:      c.BaseSysPrompt,

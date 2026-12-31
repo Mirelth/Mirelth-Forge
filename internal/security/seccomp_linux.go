@@ -57,7 +57,6 @@ func seccompDeniedSyscalls() []seccompDeniedSyscall {
 		{"acct", unix.SYS_ACCT},
 		{"quotactl", unix.SYS_QUOTACTL},
 		{"syslog", unix.SYS_SYSLOG},
-		{"clone3", unix.SYS_CLONE3},
 	}
 }
 
@@ -95,6 +94,7 @@ func seccompFilterSpecForRuntime(blockDatagram bool) (seccompFilterSpec, error) 
 	return seccompFilterSpec{
 		Arch:                 arch,
 		DeniedSyscalls:       numbers,
+		EnosysSyscalls:       []uint32{unix.SYS_CLONE3},
 		BlockDatagramSockets: blockDatagram,
 		SocketSyscall:        unix.SYS_SOCKET,
 		DeniedIoctlRequests:  []uint32{0x5412}, // TIOCSTI terminal injection

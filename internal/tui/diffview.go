@@ -388,12 +388,5 @@ func truncatePlain(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	rs := []rune(s)
-	if len(rs) <= width {
-		return s
-	}
-	if width == 1 {
-		return string(rs[:1])
-	}
-	return string(rs[:width-1]) + "…"
+	return TruncateVisual(s, width)
 }

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
@@ -313,9 +315,6 @@ func (e *Engine) RunTurn(
 	onTool func(name, detail string),
 ) (*TurnOutput, error) {
 	turnStart := time.Now()
-	// Sensitive/tainted context auto-routing must happen before the turn's
-	// first model request (pre-send privacy boundary).
-	e.maybeRouteSensitiveContext(userInput, onThought)
 	ctx, turnSpan := e.startTraceSpan(ctx, "turn.run", map[string]any{
 		"provider":      e.Cfg.Provider,
 		"model":         e.Cfg.Model,
@@ -398,7 +397,28 @@ func (e *Engine) RunTurn(
 
 	msg, refs, warnings, err := fctx.BuildUserMessage(e.Cfg.Cwd, userInput, imagePaths)
 	if err != nil {
+		turnSpan.Finish("error", err, nil)
 		return nil, err
+	}
+	// Record @file pre-injected files in the read-before-write tracker so
+	// immediate edits to referenced files are not falsely rejected as unread.
+	if e.Guard != nil && e.Guard.Files != nil {
+		for _, r := range refs {
+			if r.Kind != "file" || strings.TrimSpace(r.Path) == "" {
+				continue
+			}
+			if abs, rerr := security.ResolveWithin(e.Cfg.Cwd, r.Path); rerr == nil {
+				if raw, readErr := os.ReadFile(abs); readErr == nil {
+					e.Guard.Files.Record(abs, raw)
+				}
+			}
+		}
+	}
+	// Sensitive/tainted context auto-routing runs AFTER @file expansion so
+	// secrets pulled in via @.env / @sa.json trigger routing on this turn.
+	if rerr := e.maybeRouteSensitiveContext(msg.Content, onThought); rerr != nil {
+		turnSpan.Finish("error", rerr, map[string]any{"stage": "sensitive_route"})
+		return nil, fmt.Errorf("隐私路由切换失败（fail-closed 已阻断发往原云端端点）：%w", rerr)
 	}
 	if resume := e.takeProgressResumeHint(); resume != "" {
 		msg.Content = resume + "\n\n" + msg.Content
@@ -413,7 +433,21 @@ func (e *Engine) RunTurn(
 		msg.Content = "<session-goal>\n" + goal + "\n</session-goal>\n完成前请调用 goal(action=\"check\") 做独立达成判定。\n\n" + msg.Content
 	}
 	if e.Cfg.MemoryExtractionMode() != config.MemoryExtractionOff {
-		if block := e.recallMemoryBlock(userInput); block != "" {
+		_, memSpan := e.startTraceSpan(ctx, "memory.recall", map[string]any{
+			"queryLen": len([]rune(userInput)),
+		})
+		block := e.recallMemoryBlock(userInput)
+		memAttrs := map[string]any{
+			"injected": block != "",
+			"bytes":    len(block),
+		}
+		if block != "" {
+			if snippet, _ := textutil.TruncateRunes(strings.TrimSpace(block), 240); snippet != "" {
+				memAttrs["recalledSnippet"] = snippet
+			}
+		}
+		memSpan.Finish("ok", nil, memAttrs)
+		if block != "" {
 			msg.Content = block + "\n\n" + msg.Content
 			if onThought != nil {
 				onThought(i18n.T("[记忆召回] 已注入相关长期记忆\n"))
@@ -508,12 +542,28 @@ func (e *Engine) RunTurn(
 			if onThought != nil {
 				onThought(e.escalationNotice(e.lastEscalationReason) + "\n")
 			}
+			if toolCalls > 0 {
+				if handoff.handoffsUsed() >= maxTurnHandoffs {
+					break
+				}
+				if narr := strings.TrimSpace(answerBuf.String()); narr != "" {
+					handoff.noteNarration(narr)
+				}
+				handoffIndex := handoff.noteHandoff()
+				summary := e.buildTurnHandoffSummary(userInput, handoff, handoffIndex)
+				cont, herr := e.applyTurnHandoff(ctx, summary, handoffIndex)
+				if herr != nil {
+					streamErr = herr
+					break
+				}
+				msg = synth.Message{Role: synth.RoleUser, Content: cont}
+			}
 			continue
 		}
 		// Automatic model escalation: context overflow (before any tool ran),
 		// retryable 429/5xx storms, and verifier-driven rework all advance the
 		// configured escalation/fallback chain before giving up.
-		if e.Cfg.MaxTurns > 0 || true {
+		{
 			reason := ""
 			switch {
 			case isContextOverflowError(streamErr) && toolCalls == 0:
@@ -524,6 +574,22 @@ func (e *Engine) RunTurn(
 			if reason != "" && e.escalateModel(reason) {
 				if onThought != nil {
 					onThought(e.escalationNotice(reason) + "\n")
+				}
+				if toolCalls > 0 {
+					if handoff.handoffsUsed() >= maxTurnHandoffs {
+						break
+					}
+					if narr := strings.TrimSpace(answerBuf.String()); narr != "" {
+						handoff.noteNarration(narr)
+					}
+					handoffIndex := handoff.noteHandoff()
+					summary := e.buildTurnHandoffSummary(userInput, handoff, handoffIndex)
+					cont, herr := e.applyTurnHandoff(ctx, summary, handoffIndex)
+					if herr != nil {
+						streamErr = herr
+						break
+					}
+					msg = synth.Message{Role: synth.RoleUser, Content: cont}
 				}
 				continue
 			}
@@ -594,6 +660,32 @@ func (e *Engine) RunTurn(
 
 	snapID := e.Guard.LastSnapshotID()
 	traj := e.Guard.TrajectorySnapshot()
+	nodeCalls, nodeResults, nodeUsage := handoff.snapshotTrajectory()
+	attachNodeTrajectory := func(node *session.Node) {
+		if node == nil {
+			return
+		}
+		if len(nodeCalls) > 0 {
+			node.ToolCalls = nodeCalls
+		}
+		if len(nodeResults) > 0 {
+			node.ToolResults = nodeResults
+		}
+		if nodeUsage != nil {
+			node.Usage = nodeUsage
+		}
+		if e.Cfg.Model != "" {
+			node.Model = e.Cfg.Model
+		}
+		node.ModelParams = map[string]any{
+			"provider":       e.Cfg.Provider,
+			"thinkingEffort": string(e.Cfg.ThinkingEffort),
+			"mode":           string(e.Cfg.Mode),
+		}
+		if e.Cfg.Temperature > 0 {
+			node.ModelParams["temperature"] = e.Cfg.Temperature
+		}
+	}
 	if streamErr != nil || ctx.Err() != nil {
 		if streamErr == nil {
 			streamErr = ctx.Err()
@@ -602,11 +694,12 @@ func (e *Engine) RunTurn(
 		// (max turns, network failure, cancellation) leaves the session with
 		// only the user message, so the effort is lost on restart and /cost
 		// reports nothing for the tokens already spent.
-		if ans != "" {
-			e.Tree.Append("assistant", ans, thoughts.String(), snapID)
+		if ans != "" || len(nodeCalls) > 0 {
+			node := e.Tree.Append("assistant", ans, thoughts.String(), snapID)
+			attachNodeTrajectory(node)
 			e.syncedHeadID = e.Tree.HeadID
 		}
-		e.recordTurnUsage(msg.Content, ans)
+		turnCost := e.recordTurnUsage(msg.Content, ans)
 		if serr := e.saveSession(); serr != nil {
 			warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
 		}
@@ -627,6 +720,7 @@ func (e *Engine) RunTurn(
 			Reasoning:  thoughts.String(),
 			SnapshotID: snapID,
 			ToolCalls:  toolCalls,
+			CostUSD:    turnCost,
 			Trajectory: traj,
 			Warnings:   warnings,
 			Refs:       refs,
@@ -646,9 +740,10 @@ func (e *Engine) RunTurn(
 		"model":         e.Cfg.Model,
 	})
 
-	e.Tree.Append("assistant", ans, thoughts.String(), snapID)
+	node := e.Tree.Append("assistant", ans, thoughts.String(), snapID)
+	attachNodeTrajectory(node)
 	e.syncedHeadID = e.Tree.HeadID
-	e.recordTurnUsage(msg.Content, ans)
+	turnCost := e.recordTurnUsage(msg.Content, ans)
 	if serr := e.saveSession(); serr != nil {
 		warnings = append(warnings, fmt.Sprintf("保存会话失败：%v", serr))
 	}
@@ -683,6 +778,7 @@ func (e *Engine) RunTurn(
 		Reasoning:  thoughts.String(),
 		SnapshotID: snapID,
 		ToolCalls:  toolCalls,
+		CostUSD:    turnCost,
 		Trajectory: traj,
 		Warnings:   warnings,
 		Refs:       refs,
@@ -789,9 +885,9 @@ func dedupRepeatedAnswer(s string) string {
 	return s
 }
 
-func (e *Engine) recordTurnUsage(promptText, answerText string) {
+func (e *Engine) recordTurnUsage(promptText, answerText string) float64 {
 	if e.Tree == nil {
-		return
+		return 0
 	}
 	var inTok, outTok int
 	var costUSD float64
@@ -815,9 +911,10 @@ func (e *Engine) recordTurnUsage(promptText, answerText string) {
 		outTok = session.EstimateTokens(answerText)
 	}
 	if costUSD == 0 && (inTok > 0 || outTok > 0) {
-		costUSD = config.EstimateCostUSD(e.Cfg.Model, inTok, outTok, 0)
+		costUSD, _ = config.EstimateCostUSDDetailed(e.Cfg.Model, inTok, outTok, 0, 0)
 	}
 	e.Tree.RecordUsage(inTok, outTok, costUSD)
+	return costUSD
 }
 
 // acpToolCallEventFromStream converts a synth tool-call stream event into a

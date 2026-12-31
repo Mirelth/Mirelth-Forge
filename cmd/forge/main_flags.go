@@ -58,9 +58,12 @@ const helpText = `Forge · Powered by Mirelth-Synth v8.0（零 CGO 单二进制�
   --autonomous-wall-seconds <秒>  --autonomous 墙钟硬上限（默认 8 小时）
 
 子命令：
+  forge doctor                   本地环境体检（模型配置/沙箱/Git/MCP/LSP/Digest 队列）
   forge replay-diff <runA> <runB> [--json]  离线对比两条轨迹的首个工具调用分叉与成本变化（无副作用）
   forge permissions suggest [--min-count N] [--json]  从 audit.jsonl 高频手动放行中提炼最小权限 Allow 模板
-  forge distill [--apply] [--json] [--min-evidence N]  失败轨迹蒸馏门禁：候选→冻结回归验证→晋升/降权（默认 dry-run）
+  forge distill [--apply] [--dry-run] [--json] [--min-evidence N]  失败轨迹蒸馏门禁：候选→冻结回归验证→晋升/降权（默认 dry-run）
+  forge digest [list|approve <id>|rollback <id> [--note ...]] [--json]  管理 Tier 2/低置信度 Morning Digest 审查队列
+  forge gc [--older-than 7d] [--json]  清理过期叶子 worktree、终态 mission 与已完成 DAG 状态
   --defer-tools            只注入核心工具，其余用 tool_search 按需启用（默认开启；FORGE_DEFER_TOOLS=1 亦可）
   --no-defer-tools         关闭延迟加载并一次性注入全部工具 schema（FORGE_DEFER_TOOLS=0 亦可）
   --tool-profile <档位>    full（默认）| coding | headless | desktop | minimal；minimal 仅保留 6 个核心原语，headless 隐藏非编码工具并默认延迟加载，-p/run 默认 headless（亦可 FORGE_TOOL_PROFILE）
@@ -149,6 +152,12 @@ Usage:
   forge telemetry [status|on|off|export]  Local anonymous telemetry (off by default, never uploaded)
   forge language [zh|en|auto]    Switch CLI/TUI display language and persist it
   forge import-sessions          Import Claude Code / Codex sessions (--source/--since/--limit/--root/--dry-run)
+  forge doctor                   Diagnose local provider, sandbox, git, MCP, LSP, and digest status
+  forge replay-diff <runA> <runB> [--json]  Compare two trace runs for first tool-call divergence and cost delta
+  forge permissions suggest [--min-count N] [--json]  Mine audit.jsonl for least-privilege Allow rule templates
+  forge distill [--apply] [--dry-run] [--json] [--min-evidence N]  Run failed-trajectory distillation gate (dry-run by default)
+  forge digest [list|approve <id>|rollback <id> [--note ...]] [--json]  Inspect/approve/rollback Morning Digest entries
+  forge gc [--older-than 7d] [--json]  Prune expired leaf worktrees, terminal missions, and finished DAGs
 
 TUI Shortcuts:
   Ctrl+G / /setup  Open setup wizard (provider / API key / base URL / context length / thinking effort)
@@ -274,8 +283,12 @@ type cliOptions struct {
 	autonomous        bool
 	briefPath         string
 	autonomousWallSec int
-	distillApply      bool
-	debugLogPath      string
+	distillApply       bool
+	distillMinEvidence int
+	gcOlderThan        string
+	minCount           int
+	digestNote         string
+	debugLogPath       string
 	images            []string
 	modelsLimit       int
 	upgradeCheck      bool
@@ -321,9 +334,17 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			opts.positional = append(opts.positional, args[i+1:]...)
+			break
+		}
 		flag := strings.SplitN(arg, "=", 2)[0]
 		switch flag {
 		case "-h", "--help":
+			if sub := findHelpSubcommand(args); sub != "" {
+				fmt.Println(subcommandUsage(sub))
+				return opts, 0, true
+			}
 			fmt.Println(renderHelpText(config.DefaultDataDir()))
 			return opts, 0, true
 		case "-v", "--version":
@@ -386,6 +407,32 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.importDryRun = true
 		case "--json":
 			opts.importJSON = true
+		case "--older-than":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.gcOlderThan, i = v, ni
+		case "--min-count":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, convErr := strconv.Atoi(v)
+			if convErr != nil || n <= 0 {
+				fmt.Fprintf(os.Stderr, "无效的 --min-count: %s（需要正整数）\n", v)
+				return opts, 1, true
+			}
+			opts.minCount, i = n, ni
+		case "--note":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			opts.digestNote, i = v, ni
 		case "--out":
 			v, ni, err := take(i, arg)
 			if err != nil {
@@ -508,7 +555,7 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 				if opts.ov.ResumeSession == "" {
 					opts.ov.ResumeSession = "latest"
 				}
-			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !looksLikePromptOrSubcmd(args[i+1]) {
 				opts.ov.ResumeSession = strings.TrimSpace(args[i+1])
 				i++
 			} else {
@@ -643,6 +690,18 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.ov.TurnTimeBudgetSec, opts.ov.TurnTimeBudgetSet, i = n, true, ni
 		case "--apply":
 			opts.distillApply = true
+		case "--min-evidence":
+			v, ni, err := take(i, arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return opts, 1, true
+			}
+			n, perr := strconv.Atoi(strings.TrimSpace(v))
+			if perr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "无效的 --min-evidence: %s（需要 >= 1 的整数）\n", v)
+				return opts, 1, true
+			}
+			opts.distillMinEvidence, i = n, ni
 		case "--autonomous":
 			opts.autonomous = true
 		case "--brief":
@@ -711,7 +770,7 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.worktree = true
 			if idx := strings.IndexByte(arg, '='); idx >= 0 {
 				opts.worktreeName = strings.TrimSpace(arg[idx+1:])
-			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !looksLikePromptOrSubcmd(args[i+1]) {
 				opts.worktreeName = strings.TrimSpace(args[i+1])
 				i++
 			}
@@ -838,10 +897,24 @@ func parseFlags(args []string) (opts cliOptions, code int, done bool) {
 			opts.debugLogPath, i = v, ni
 		default:
 			if strings.HasPrefix(arg, "-") {
-				fmt.Fprintf(os.Stderr, "未知参数: %s（输入 forge --help 查看用法）\n", arg)
+				if hint := suggestFlag(flag); hint != "" {
+					fmt.Fprintf(os.Stderr, "未知参数: %s — 你是否想输入 %s？（输入 forge --help 查看用法）\n", arg, hint)
+				} else {
+					fmt.Fprintf(os.Stderr, "未知参数: %s（输入 forge --help 查看用法）\n", arg)
+				}
 				return opts, 1, true
 			}
 			opts.positional = append(opts.positional, arg)
+		}
+	}
+
+	if opts.ov.Provider != "" && opts.ov.BaseURL == "" {
+		prov := strings.ToLower(strings.TrimSpace(opts.ov.Provider))
+		if _, ok := config.Presets[prov]; !ok && prov != "demo" && prov != "mock" {
+			if sug := config.DetectProviderSuggestion(prov); sug != "" {
+				fmt.Fprintf(os.Stderr, "未知 --provider: %s — 你是否想输入 %s？（自定义 OpenAI 兼容地址请同时传入 --base-url）\n", opts.ov.Provider, sug)
+				return opts, 1, true
+			}
 		}
 	}
 

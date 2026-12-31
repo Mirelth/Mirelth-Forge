@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -209,6 +210,7 @@ type digestFile struct {
 // DigestStore persists the Morning Digest queue atomically at
 // <dataDir>/team/morning-digest.json.
 type DigestStore struct {
+	mu   sync.Mutex
 	Path string
 }
 
@@ -243,8 +245,23 @@ func (s *DigestStore) save(entries []DigestEntry) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.Path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(s.Path), ".morning-digest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(append(raw, '\n')); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, s.Path)
@@ -252,6 +269,8 @@ func (s *DigestStore) save(entries []DigestEntry) error {
 
 // Add inserts or updates an entry by ID (pending by default).
 func (s *DigestStore) Add(entry DigestEntry) (*DigestEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if strings.TrimSpace(entry.ID) == "" {
 		entry.ID = fmt.Sprintf("digest-%d", time.Now().UnixNano())
 	}
@@ -292,6 +311,8 @@ func (s *DigestStore) Add(entry DigestEntry) (*DigestEntry, error) {
 
 // List returns every digest entry ordered by creation time.
 func (s *DigestStore) List() ([]DigestEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := s.load()
 	if err != nil {
 		return nil, err

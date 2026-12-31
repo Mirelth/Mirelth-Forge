@@ -120,11 +120,13 @@ func (a *chatApp) view() tern.View {
 			continue
 		}
 		for _, t := range m.tools {
-			main = append(main, renderToolCard(t))
+			main = append(main, a.renderToolCard(t))
 		}
 		var body []tern.Element
-		if a.showThinking && strings.TrimSpace(m.reasoning) != "" {
-			open := true
+		if strings.TrimSpace(m.reasoning) != "" {
+			open := a.showThinking
+			lines := len(strings.Split(strings.TrimRight(m.reasoning, "\n"), "\n"))
+			title := ui.T(fmt.Sprintf("思考过程（%d 行）", lines))
 			body = append(body, ui.Trace{
 				CommonWithoutTitle: ui.CommonWithoutTitle{
 					Key: m.key + "-th",
@@ -136,7 +138,7 @@ func (a *chatApp) view() tern.View {
 					},
 				},
 				Variant:  ui.TraceCard,
-				Title:    ui.T("思考过程"),
+				Title:    title,
 				Open:     &open,
 				Children: ui.Nodes(ui.Md{Text: m.reasoning}),
 			})
@@ -163,7 +165,7 @@ func (a *chatApp) view() tern.View {
 	}
 
 	for _, t := range a.tools {
-		main = append(main, renderToolCard(t))
+		main = append(main, a.renderToolCard(t))
 	}
 
 	for _, w := range a.agents {
@@ -606,7 +608,12 @@ func (a *chatApp) completionCwd() string {
 
 // slashCommands are the chat dock commands completion offers.
 var slashCommands = []string{
-	"/checkout", "/clear", "/exit", "/fork", "/help", "/mode", "/model", "/progress", "/quit", "/thinking", "/tree",
+	"/agents", "/allow", "/audit", "/checkout", "/clear", "/colony", "/compact",
+	"/cost", "/debate", "/deny", "/diff", "/digest", "/distill", "/doctor",
+	"/exit", "/export", "/feedback", "/fork", "/gc", "/goal", "/help", "/hooks",
+	"/lsp", "/mcp", "/memory", "/mode", "/model", "/models", "/new", "/permissions",
+	"/plugins", "/progress", "/provider", "/quit", "/resume", "/skills", "/tasks",
+	"/team", "/telemetry", "/thinking", "/tools", "/trace", "/tree", "/undo", "/wasm",
 }
 
 // completionGhost returns the dim suffix completing draft's last token: a
@@ -618,10 +625,14 @@ func completionGhost(draft, cwd string) string {
 	}
 	switch {
 	case strings.HasPrefix(token, "/"):
+		match := ""
 		for _, cmd := range slashCommands {
-			if cmd != token && strings.HasPrefix(cmd, token) {
-				return cmd[len(token):]
+			if cmd != token && strings.HasPrefix(cmd, token) && (match == "" || len(cmd) < len(match)) {
+				match = cmd
 			}
+		}
+		if match != "" {
+			return match[len(token):]
 		}
 	case strings.HasPrefix(token, "@"):
 		return fileGhost(strings.TrimPrefix(token, "@"), cwd)
@@ -735,7 +746,7 @@ func toolBody(output string) []tern.Element {
 	return ui.Nodes(ui.Text{Text: output})
 }
 
-func renderToolCard(t chatTool) ui.Tool {
+func (a *chatApp) renderToolCard(t chatTool) ui.Tool {
 	var took *float64
 	if t.took > 0 {
 		ms := float64(t.took.Milliseconds())
@@ -743,16 +754,41 @@ func renderToolCard(t chatTool) ui.Tool {
 	}
 	body := toolBody(t.output)
 	collapsed := t.status == ui.Done
+	if t.hasState {
+		collapsed = !t.expanded
+	}
+	toolKey := t.key
 	return ui.Tool{
-		CommonWithoutTitle: ui.CommonWithoutTitle{Key: t.key},
-		Name:               t.name,
-		Title:              ui.T(t.name),
-		Target:             ui.T(t.target),
-		Status:             t.status,
-		Took:               took,
-		Collapsible:        len(body) > 0,
-		Collapsed:          &collapsed,
-		Children:           body,
+		CommonWithoutTitle: ui.CommonWithoutTitle{
+			Key: t.key,
+			OnToggle: func(ev *tern.Toggle) {
+				a.mu.Lock()
+				for i := range a.messages {
+					for j := range a.messages[i].tools {
+						if a.messages[i].tools[j].key == toolKey {
+							a.messages[i].tools[j].hasState = true
+							a.messages[i].tools[j].expanded = ev.Open
+						}
+					}
+				}
+				for i := range a.tools {
+					if a.tools[i].key == toolKey {
+						a.tools[i].hasState = true
+						a.tools[i].expanded = ev.Open
+					}
+				}
+				a.mu.Unlock()
+				a.render()
+			},
+		},
+		Name:        t.name,
+		Title:       ui.T(t.name),
+		Target:      ui.T(t.target),
+		Status:      t.status,
+		Took:        took,
+		Collapsible: len(body) > 0,
+		Collapsed:   &collapsed,
+		Children:    body,
 	}
 }
 

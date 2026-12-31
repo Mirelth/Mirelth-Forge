@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -173,7 +172,8 @@ func auditSensitivePath(p string) bool {
 var safeTestPrefixes = []string{
 	"go test", "go vet", "go build", "go list", "go version", "go env",
 	"cargo test", "cargo check", "cargo build", "cargo clippy",
-	"npm test", "npm run", "pnpm test", "yarn test", "pytest", "python -m pytest",
+	"npm test", "npm run test", "npm run lint", "npm run build", "npm run check", "npm run typecheck",
+	"pnpm test", "yarn test", "pytest", "python -m pytest",
 	"make test", "make build", "make check", "git status", "git diff", "git log", "git show", "git branch",
 }
 
@@ -203,44 +203,6 @@ func isLowRiskAuditBash(cmd string) bool {
 		}
 	}
 	return false
-}
-
-func auditAllowPattern(tool, target string) (string, bool) {
-	target = strings.TrimSpace(target)
-	if target == "" || target == "{}" {
-		return "", false
-	}
-	lowTool := strings.ToLower(strings.TrimSpace(tool))
-	if strings.Contains(lowTool, "web_") {
-		if strings.Contains(target, "://") {
-			parts := strings.SplitN(target, "://", 2)
-			rest := parts[1]
-			host := rest
-			if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
-				host = rest[:idx]
-			}
-			if host == "" {
-				return "", false
-			}
-			return parts[0] + "://" + host + "/**", true
-		}
-		return target, true
-	}
-	if strings.ContainsAny(target, "*?[]{}$`\n\r") {
-		return "", false
-	}
-	clean := filepath.ToSlash(filepath.Clean(target))
-	if clean == "." || clean == "/" || strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
-		return "", false
-	}
-	if strings.Contains(clean, "/") {
-		dir := path.Dir(clean)
-		if dir == "." || dir == "/" {
-			return clean, true
-		}
-		return dir + "/**", true
-	}
-	return clean, true
 }
 
 // SuggestAllowRules mines repeated manual approvals (yes/always/persist) from
@@ -275,11 +237,54 @@ func SuggestAllowRules(entries []AuditEntry, minCount int) []AllowRuleSuggestion
 		if e.Decision != "ask" {
 			continue
 		}
-		keyBase := e.Tool + "|" + e.Rule + "|" + e.Target
-		if e.Tool == "bash" {
-			keyBase = "bash|" + normalizeSpaces(e.Target)
+		// Derive the normalized rule key FIRST so askTotals counts rejections
+		// under the exact same key used for groups (accurate approval Share).
+		var candKey string
+		var candRule ApprovalRule
+		var candOK bool
+		switch {
+		case e.ReadOnly && e.Tool != "bash" && !writeTools[e.Tool]:
+			lowTool := strings.ToLower(strings.TrimSpace(e.Tool))
+			if lowTool == "web_fetch" {
+				if host := subjectFor("web_fetch", map[string]any{"url": e.Target}); host != "" && host != "web_fetch" {
+					candRule = ApprovalRule{Tool: "web_fetch", Pattern: host, Label: "web_fetch:" + host, Scope: ScopeProject, Effect: EffectAllow}
+					candKey = candRule.Tool + "|" + candRule.Pattern
+					candOK = true
+				}
+			} else if lowTool != "" {
+				// Never suggest read-only allow rules targeting sensitive/absolute/dotfile paths.
+				cleanTarget := filepath.ToSlash(filepath.Clean(strings.TrimSpace(e.Target)))
+				if e.Target != "" && (auditSensitivePath(cleanTarget) || strings.HasPrefix(cleanTarget, "/") || strings.HasPrefix(filepath.Base(cleanTarget), ".")) {
+					break
+				}
+				candRule = ApprovalRule{Tool: lowTool, Pattern: lowTool, Label: lowTool + ":" + lowTool, Scope: ScopeProject, Effect: EffectAllow}
+				candKey = candRule.Tool + "|" + candRule.Pattern
+				candOK = true
+			}
+		case e.Tool == "bash":
+			cmd := normalizeSpaces(e.Target)
+			if isLowRiskAuditBash(cmd) {
+				if pat := bashPattern(cmd); pat != "" {
+					candRule = ApprovalRule{Tool: "bash", Pattern: pat, Label: "bash:" + pat, Scope: ScopeProject, Effect: EffectAllow}
+					candKey = "bash|" + pat
+					candOK = true
+				}
+			}
+		case writeTools[e.Tool]:
+			target := strings.TrimPrefix(strings.ReplaceAll(e.Target, "\\", "/"), "./")
+			if target != "" && !auditSensitivePath(target) {
+				if rule := RuleFor(e.Tool, map[string]any{"path": target}); rule != nil {
+					rule.Scope = ScopeProject
+					rule.Effect = EffectAllow
+					candRule = *rule
+					candKey = candRule.Tool + "|" + candRule.Pattern
+					candOK = true
+				}
+			}
 		}
-		askTotals[keyBase]++
+		if candOK {
+			askTotals[candKey]++
+		}
 		if e.Tainted || e.IsError {
 			continue
 		}
@@ -288,41 +293,10 @@ func SuggestAllowRules(entries []AuditEntry, minCount int) []AllowRuleSuggestion
 		default:
 			continue
 		}
-		if deniedTools[e.Tool] {
+		if deniedTools[e.Tool] || !candOK {
 			continue
 		}
-		if e.ReadOnly && e.Tool != "bash" && !writeTools[e.Tool] {
-			if pat, ok := auditAllowPattern(e.Tool, e.Target); ok {
-				rule := ApprovalRule{Tool: strings.ToLower(e.Tool), Pattern: pat, Label: strings.ToLower(e.Tool) + ":" + pat, Scope: ScopeProject, Effect: EffectAllow}
-				record(rule.Tool+"|"+rule.Pattern, rule)
-			}
-			continue
-		}
-		switch {
-		case e.Tool == "bash":
-			cmd := normalizeSpaces(e.Target)
-			if !isLowRiskAuditBash(cmd) {
-				continue
-			}
-			pat := bashPattern(cmd)
-			if pat == "" {
-				continue
-			}
-			rule := ApprovalRule{Tool: "bash", Pattern: pat, Label: "bash:" + pat, Scope: ScopeProject, Effect: EffectAllow}
-			record("bash|"+pat, rule)
-		case writeTools[e.Tool]:
-			target := strings.TrimPrefix(strings.ReplaceAll(e.Target, "\\", "/"), "./")
-			if target == "" || auditSensitivePath(target) {
-				continue
-			}
-			rule := RuleFor(e.Tool, map[string]any{"path": target})
-			if rule == nil {
-				continue
-			}
-			rule.Scope = ScopeProject
-			rule.Effect = EffectAllow
-			record(rule.Tool+"|"+rule.Pattern, *rule)
-		}
+		record(candKey, candRule)
 	}
 	out := make([]AllowRuleSuggestion, 0, len(groups))
 	for key, g := range groups {

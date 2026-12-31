@@ -292,8 +292,11 @@ func (e *Engine) startTraceSpan(ctx context.Context, name string, attrs map[stri
 	for k, v := range attrs {
 		merged[k] = v
 	}
+	var sessionID, branch string
 	if e.Tree != nil {
 		if sid, br, _ := e.Tree.SnapshotMeta(); sid != "" {
+			sessionID = sid
+			branch = br
 			merged["sessionId"] = sid
 			merged["branch"] = br
 		}
@@ -302,6 +305,8 @@ func (e *Engine) startTraceSpan(ctx context.Context, name string, attrs map[stri
 		TraceID:      traceID,
 		SpanID:       newSpanID(),
 		ParentSpanID: parentID,
+		SessionID:    sessionID,
+		Branch:       branch,
 		Name:         name,
 		StartTime:    now.UTC().Format(time.RFC3339Nano),
 		Attributes:   merged,

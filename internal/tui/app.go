@@ -44,6 +44,10 @@ type asyncReportDoneMsg struct {
 	report string
 	err    error
 }
+type setupTestDoneMsg struct {
+	msg string
+	err error
+}
 type turnDoneMsg struct {
 	out *runtime.TurnOutput
 	err error
@@ -174,11 +178,39 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	if notice := mcpext.PendingProjectNotice(eng.Cfg); notice != "" {
 		m.AppendEntry(RoleNotice, "", "[mcp] "+notice+i18n.T("（可用 /mcp-trust 信任）"))
 	}
+	if eng.MCP != nil {
+		for _, st := range eng.MCP.Status {
+			low := strings.ToLower(st)
+			if strings.Contains(low, "fail") || strings.Contains(st, "失败") || strings.Contains(low, "error") {
+				m.AppendEntry(RoleNotice, "", "[mcp] "+st)
+			}
+		}
+	}
+	if inotice := security.PendingInstructionsNotice(eng.Cfg); inotice != "" {
+		m.AppendEntry(RoleNotice, "", "[instructions] "+inotice)
+	}
 	if hnotice := tools.PendingHooksNotice(eng.Cfg); hnotice != "" {
 		m.AppendEntry(RoleNotice, "", "[hooks] "+hnotice)
 	}
 	if wnotice := security.PendingWASMNotice(eng.Cfg.DataDir, filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")); wnotice != "" {
 		m.AppendEntry(RoleNotice, "", "[wasm] "+wnotice)
+	}
+	countPendingDigest := func() int {
+		entries, derr := team.NewDigestStore(eng.Cfg.DataDir).List()
+		if derr != nil {
+			return 0
+		}
+		n := 0
+		for _, e := range entries {
+			if strings.EqualFold(e.Status, "pending") {
+				n++
+			}
+		}
+		return n
+	}
+	pendingDigestCount := countPendingDigest()
+	if pendingDigestCount > 0 {
+		m.AppendEntry(RoleNotice, "", fmt.Sprintf(i18n.T("[digest] 当前有 %d 条待审 Morning Digest 项（输入 /digest 查看并审批或回滚）"), pendingDigestCount))
 	}
 	refreshBanner := func() {
 		if eng.Cfg.Provider == "demo" || eng.Cfg.Provider == "mock" {
@@ -203,6 +235,21 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	defer loopCancel()
+
+	attachSetupAsync := func(s *SetupState) {
+		if s == nil {
+			return
+		}
+		s.AsyncTest = func(testCfg config.Config) {
+			go func() {
+				msg, terr := testSetupConnection(testCfg)
+				select {
+				case msgCh <- setupTestDoneMsg{msg: msg, err: terr}:
+				case <-loopCtx.Done():
+				}
+			}()
+		}
+	}
 
 	// Batch provider tokens into at most one flush per frame. Without this every
 	// token would wake the event loop and force a full-screen repaint.
@@ -355,11 +402,19 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 
 	var turnCancel context.CancelFunc
 	var approvalQueue []approvalReqMsg
+	var askUserQueue []askUserReqMsg
 	dequeueApproval := func() {
 		if m.Modal == nil && len(approvalQueue) > 0 {
 			next := approvalQueue[0]
 			approvalQueue = approvalQueue[1:]
-			m.Modal = &ApprovalState{Prompt: next.prompt, Reply: next.reply}
+			m.Modal = &ApprovalState{Prompt: next.prompt, Reply: next.reply, OpenedAt: time.Now()}
+		}
+		if m.Modal == nil && m.Picker == nil && m.Setup == nil && len(askUserQueue) > 0 {
+			next := askUserQueue[0]
+			askUserQueue = askUserQueue[1:]
+			p := newAskUserPicker(next.req)
+			askUserPending.Store(p, &pendingAskUser{msg: next, ui: tools.NewAskUserSession(next.req)})
+			m.Picker = p
 		}
 	}
 	startAsyncTeam := func(kind, prompt string) {
@@ -428,6 +483,12 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 	renderFrame := func() {
 		usage := eng.UsageSnapshot()
 		_, branch, _ := eng.Tree.SnapshotMeta()
+		cacheHitPct := 0
+		hasCacheStats := false
+		if usage.InputTokens > 0 && usage.CacheReadTokens > 0 {
+			hasCacheStats = true
+			cacheHitPct = min(100, (usage.CacheReadTokens*100)/usage.InputTokens)
+		}
 		meta := HeaderMeta{
 			Version:        appVersion,
 			Provider:       eng.Cfg.Provider,
@@ -445,6 +506,13 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			InputTokens:    usage.InputTokens,
 			OutputTokens:   usage.OutputTokens,
 			CostUSD:        usage.CostUSD,
+			MaxCostUSD:     eng.Cfg.MaxCostUSD,
+			CacheHitPct:    cacheHitPct,
+			HasCacheStats:  hasCacheStats,
+			SensitiveRoute: eng.SensitiveRouteBadge(),
+			Tainted:        eng.IsTainted(),
+			PendingDigest:  pendingDigestCount,
+			MouseOff:       !m.MouseCapture,
 		}
 		frame, _, _ := Render(m, meta)
 		if m.Mono {
@@ -473,6 +541,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		m.IntroFrame = introMaxFrames
 		if wantSetupOnStart && m.Setup == nil {
 			m.Setup = NewSetupState(eng.Cfg, !openSetup)
+			attachSetupAsync(m.Setup)
 			wantSetupOnStart = false
 		}
 	}
@@ -595,8 +664,24 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				if note := formatToolDeltaStatus(te.Name, te.Detail); note != "" {
 					m.StatusNote = note
 				}
+			case "notice":
+				if strings.TrimSpace(te.Detail) != "" {
+					m.AppendEntry(RoleNotice, "", te.Detail)
+				}
 			default:
 				// Ignore unknown event phases.
+			}
+		case setupTestDoneMsg:
+			immediateRender = true
+			if m.Setup != nil {
+				m.Setup.Testing = false
+				if ev.err != nil {
+					m.Setup.TestOK = false
+					m.Setup.TestMsg = ev.err.Error()
+				} else {
+					m.Setup.TestOK = true
+					m.Setup.TestMsg = ev.msg
+				}
 			}
 		case toolDetailMsg:
 			m.SetActiveToolDetail(ev.name, ev.detail)
@@ -655,7 +740,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 			if m.Modal != nil {
 				approvalQueue = append(approvalQueue, ev)
 			} else {
-				m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply}
+				m.Modal = &ApprovalState{Prompt: ev.prompt, Reply: ev.reply, OpenedAt: time.Now()}
 				if os.Getenv("FORGE_NO_BELL") != "1" {
 					_, _ = os.Stdout.WriteString("\x07")
 				}
@@ -663,10 +748,7 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 		case askUserReqMsg:
 			immediateRender = true
 			if m.Picker != nil || m.Modal != nil || m.Setup != nil {
-				select {
-				case ev.reply <- askUserReply{err: errors.New("当前已有交互弹窗，无法展示 ask_user")}:
-				default:
-				}
+				askUserQueue = append(askUserQueue, ev)
 			} else {
 				p := newAskUserPicker(ev.req)
 				askUserPending.Store(p, &pendingAskUser{msg: ev, ui: tools.NewAskUserSession(ev.req)})
@@ -697,6 +779,14 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				q.reply <- tools.ChoiceNo
 			}
 			approvalQueue = nil
+			for _, q := range askUserQueue {
+				select {
+				case q.reply <- askUserReply{resp: tools.AskUserResponse{SelectedIndex: -1}, err: errors.New("本轮已结束，未收到回答")}:
+				default:
+				}
+			}
+			askUserQueue = nil
+			pendingDigestCount = countPendingDigest()
 			thought := strings.TrimSpace(m.StreamThought)
 			ans := m.StreamAnswer
 			if ev.out != nil {
@@ -755,10 +845,17 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				}
 			}
 			if ev.err != nil {
-				m.LastFailedPrompt = m.LastPrompt
-				m.LastFailedImages = append([]string(nil), m.LastImages...)
-				m.AppendEntry(RoleError, "", ev.err.Error())
-				m.Entries[len(m.Entries)-1].Retryable = true
+				uerr := runtime.FormatUserError(ev.err, eng.Cfg)
+				if uerr.IsCancel {
+					m.LastFailedPrompt = ""
+					m.LastFailedImages = nil
+					m.AppendEntry(RoleNotice, "", "⏹ "+uerr.Summary)
+				} else {
+					m.LastFailedPrompt = m.LastPrompt
+					m.LastFailedImages = append([]string(nil), m.LastImages...)
+					m.AppendEntry(RoleError, "", uerr.FormatString())
+					m.Entries[len(m.Entries)-1].Retryable = uerr.Retryable
+				}
 			} else {
 				m.LastFailedPrompt = ""
 				m.LastFailedImages = nil
@@ -791,6 +888,9 @@ func Run(ctx context.Context, cfg config.Config, initialPrompt string, initialIm
 				}
 				if handleKeyEvent(loopCtx, eng, m, k, &turnCancel, startTurn, startAsyncTeam, refreshComp, refreshBanner) {
 					return 0
+				}
+				if m.Setup != nil && m.Setup.AsyncTest == nil {
+					attachSetupAsync(m.Setup)
 				}
 				dequeueApproval()
 			}

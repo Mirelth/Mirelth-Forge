@@ -221,6 +221,13 @@ func (e *Engine) runNativeLoopAttempt(
 			ThinkingEnabled: thinking != "" && thinking != config.ThinkingOff,
 			DeferredTools:   e.anthropicDeferredToolsForRequest(),
 		})
+		if n := e.promptGuard.lastObsMaskedCount(); n > 0 {
+			_, maskSpan := e.startTraceSpan(roundBaseCtx, "guard.mask", map[string]any{
+				"maskedObservations": n,
+				"round":              round,
+			})
+			maskSpan.Finish("ok", nil, nil)
+		}
 		if err != nil {
 			llmSpan.Finish("error", err, map[string]any{"retries": roundTel.Snapshot().Retries})
 			streamCanceled := streamCtx.Err() != nil
@@ -318,11 +325,14 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.consumeSteerInterrupt() || streamCanceled {
 			if e.Cost != nil && roundUsage != nil {
 				_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
-				e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
+				rc, _ := config.EstimateCostUSDDetailed(model, roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens)
+				handoff.recordRoundUsage(roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, rc)
 				if e.Cost.CheckBudget() {
+					e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 					return e.budgetExceededError(round+1, *toolCalls)
 				}
 			}
+			e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 			messages = append(messages, synth.ChatMessage{
 				Role:    "assistant",
 				Content: interruptedAssistantContent(roundContent.String()),
@@ -338,11 +348,19 @@ func (e *Engine) runNativeLoopAttempt(
 		}
 		if e.Cost != nil && roundUsage != nil {
 			_ = e.Cost.Record(model, sessionID, "forge", *roundUsage)
-			e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
+			rc, _ := config.EstimateCostUSDDetailed(model, roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens)
+			handoff.recordRoundUsage(roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, rc)
 			if e.Cost.CheckBudget() {
+				e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 				return e.budgetExceededError(round+1, *toolCalls)
 			}
+		} else if roundUsage != nil {
+			rc, _ := config.EstimateCostUSDDetailed(model, roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens)
+			handoff.recordRoundUsage(roundUsage.PromptTokens, roundUsage.CompletionTokens, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, rc)
 		}
+		// Always record billing for the round (even when roundUsage == nil so
+		// billing.jsonl captures explicit JSON null for unknown usage).
+		e.recordBilling(roundBaseCtx, "forge", "", model, "", roundUsage, roundCache.CacheReadTokens, roundCache.CacheCreationTokens, false)
 
 		roundText := roundContent.String()
 		if len(calls) == 0 {
@@ -357,6 +375,7 @@ func (e *Engine) runNativeLoopAttempt(
 				answerBuf.Reset()
 				continue
 			}
+			e.emitRoundEnd(round, false)
 			e.checkpointProgressFromTurnHandoff(handoff)
 			*completeText = strings.TrimSpace(roundText)
 			return nil
@@ -377,11 +396,19 @@ func (e *Engine) runNativeLoopAttempt(
 		})
 		finalBuf.Reset()
 
-		results := e.executeNativeToolRound(toolRoundCtx, reg, normalizedCalls, onTool)
+		roundToolStart := time.Now()
+		results, toolDurations := e.executeNativeToolRoundWithTiming(toolRoundCtx, reg, normalizedCalls, onTool)
+		var roundResultText strings.Builder
 		for i, tc := range normalizedCalls {
 			res := results[i]
 			*toolCalls++
-			handoff.recordToolExecution(tc.ID, tc.Name, tc.Arguments, res.Content, res.IsError)
+			durMs := int64(0)
+			if i < len(toolDurations) {
+				durMs = toolDurations[i]
+			}
+			handoff.recordToolExecutionDetailed(tc.ID, tc.Name, tc.Arguments, res.Content, res.IsError, roundToolStart.UnixMilli(), durMs)
+			roundResultText.WriteString(res.Content)
+			roundResultText.WriteByte('\n')
 			messages = append(messages, synth.ChatMessage{
 				Role:        "tool",
 				ToolCallID:  tc.ID,
@@ -389,6 +416,20 @@ func (e *Engine) runNativeLoopAttempt(
 				IsToolError: res.IsError,
 			})
 		}
+		e.emitRoundEnd(round, true)
+		// Mid-turn sensitive/tainted auto-routing: if a tool read a secret or
+		// pulled untrusted content, switch subsequent rounds immediately.
+		if rerr := e.maybeRouteSensitiveContext(roundResultText.String(), nil); rerr != nil {
+			return fmt.Errorf("回合中隐私路由切换失败（fail-closed）：%w", rerr)
+		}
+		e.metaMu.RLock()
+		if e.loopProvider != nil {
+			if updated := config.AsNativeToolStreamer(e.loopProvider); updated != nil {
+				streamer = updated
+				model = e.Cfg.Model
+			}
+		}
+		e.metaMu.RUnlock()
 		// Drain only after the whole tool batch finishes so concurrent read-only
 		// tools never race to consume the same steering instruction, and deliver
 		// it as an independent user frame after every tool result.
@@ -407,7 +448,13 @@ func (e *Engine) runNativeLoopAttempt(
 }
 
 func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall, onTool func(name, detail string)) []*synth.ToolResult {
+	results, _ := e.executeNativeToolRoundWithTiming(ctx, reg, calls, onTool)
+	return results
+}
+
+func (e *Engine) executeNativeToolRoundWithTiming(ctx context.Context, reg *synth.ToolRegistry, calls []synth.FunctionCall, onTool func(name, detail string)) ([]*synth.ToolResult, []int64) {
 	results := make([]*synth.ToolResult, len(calls))
+	durations := make([]int64, len(calls))
 	execInner := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
 		if reg == nil {
 			return synth.NewToolErrorResult("unknown tool: " + tc.Name)
@@ -429,7 +476,8 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 		}
 		return res
 	}
-	execOneWithCtx := func(execCtx context.Context, tc synth.FunctionCall) *synth.ToolResult {
+	execOneWithCtx := func(execCtx context.Context, idx int, tc synth.FunctionCall) *synth.ToolResult {
+		start := time.Now()
 		argsValid := json.Valid([]byte(strings.TrimSpace(tc.Arguments))) && strings.TrimSpace(tc.Arguments) != ""
 		spanCtx, span := e.startTraceSpan(execCtx, "tool.exec", map[string]any{
 			"tool":         tc.Name,
@@ -438,6 +486,7 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 			"approvalMode": string(e.Cfg.Approval),
 		})
 		res := execInner(spanCtx, tc)
+		durations[idx] = time.Since(start).Milliseconds()
 		status := ""
 		var spanErr error
 		if res != nil && res.IsError {
@@ -452,13 +501,21 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 				spanErr = fmt.Errorf("tool timed out; write outcome unknown")
 			}
 		}
-		span.Finish(status, spanErr, map[string]any{
-			"isError": res != nil && res.IsError,
-		})
+		finishAttrs := map[string]any{
+			"isError":          res != nil && res.IsError,
+			"injectionChecked": true,
+		}
+		if e.Guard != nil {
+			if dec, tainted := e.Guard.LastToolDecision(tc.Name); dec != "" {
+				finishAttrs["approvalDecision"] = dec
+				finishAttrs["tainted"] = tainted
+			}
+		}
+		span.Finish(status, spanErr, finishAttrs)
 		return res
 	}
-	execOne := func(tc synth.FunctionCall) *synth.ToolResult {
-		return execOneWithCtx(ctx, tc)
+	execOne := func(idx int, tc synth.FunctionCall) *synth.ToolResult {
+		return execOneWithCtx(ctx, idx, tc)
 	}
 
 	isParallel := func(tc synth.FunctionCall) bool {
@@ -476,25 +533,34 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 		return nativeParallelAllowed(tool, raw)
 	}
 
+	markInterrupted := func(res *synth.ToolResult) *synth.ToolResult {
+		if res == nil {
+			res = synth.NewToolErrorResult(steeringInterruptedLabel)
+			return res
+		}
+		prefix := steeringInterruptedLabel + "\n"
+		if !strings.HasPrefix(res.Content, steeringInterruptedLabel) {
+			res.Content = prefix + res.Content
+		}
+		res.IsError = true
+		return res
+	}
+
 	for i := 0; i < len(calls); {
 		if !isParallel(calls[i]) {
 			e.emitNativeCallStart(calls[i], onTool)
 			if interruptibleTool(calls[i].Name) {
 				toolCtx, cancel := e.beginCancellableTool(ctx)
-				res := execOneWithCtx(toolCtx, calls[i])
+				res := execOneWithCtx(toolCtx, i, calls[i])
 				interrupted := e.consumeToolSteerInterrupt()
 				e.endCancellableTool()
 				cancel()
 				if interrupted {
-					prefix := steeringInterruptedLabel + "\n"
-					if !strings.HasPrefix(res.Content, steeringInterruptedLabel) {
-						res.Content = prefix + res.Content
-					}
-					res.IsError = true
+					res = markInterrupted(res)
 				}
 				results[i] = res
 			} else {
-				results[i] = execOne(calls[i])
+				results[i] = execOne(i, calls[i])
 			}
 			e.emitNativeToolResult(calls[i], results[i], onTool)
 			i++
@@ -506,15 +572,36 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 		}
 		if j-i == 1 {
 			e.emitNativeCallStart(calls[i], onTool)
-			results[i] = execOne(calls[i])
+			if interruptibleTool(calls[i].Name) {
+				toolCtx, cancel := e.beginCancellableTool(ctx)
+				res := execOneWithCtx(toolCtx, i, calls[i])
+				interrupted := e.consumeToolSteerInterrupt()
+				e.endCancellableTool()
+				cancel()
+				if interrupted {
+					res = markInterrupted(res)
+				}
+				results[i] = res
+			} else {
+				results[i] = execOne(i, calls[i])
+			}
 			e.emitNativeToolResult(calls[i], results[i], onTool)
 			i = j
 			continue
 		}
 		// Emit every call event before any goroutine starts so the UI shows
 		// the whole parallel batch immediately instead of after wg.Wait().
+		anyInterruptible := false
 		for idx := i; idx < j; idx++ {
 			e.emitNativeCallStart(calls[idx], onTool)
+			if interruptibleTool(calls[idx].Name) {
+				anyInterruptible = true
+			}
+		}
+		batchCtx := ctx
+		var batchCancel context.CancelFunc
+		if anyInterruptible {
+			batchCtx, batchCancel = e.beginCancellableTool(ctx)
 		}
 		sem := make(chan struct{}, maxNativeParallelTools)
 		var wg sync.WaitGroup
@@ -526,17 +613,26 @@ func (e *Engine) executeNativeToolRound(ctx context.Context, reg *synth.ToolRegi
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				results[idx] = execOne(calls[idx])
+				results[idx] = execOneWithCtx(batchCtx, idx, calls[idx])
 				e.emitNativeProgress(calls[idx], results[idx], onTool, &progressMu)
 			}()
 		}
 		wg.Wait()
+		interrupted := false
+		if anyInterruptible {
+			interrupted = e.consumeToolSteerInterrupt()
+			e.endCancellableTool()
+			batchCancel()
+		}
 		for idx := i; idx < j; idx++ {
+			if interrupted && interruptibleTool(calls[idx].Name) {
+				results[idx] = markInterrupted(results[idx])
+			}
 			e.emitNativeToolResult(calls[idx], results[idx], onTool)
 		}
 		i = j
 	}
-	return results
+	return results, durations
 }
 
 // emitNativeCallStart publishes the "call" phase for one tool invocation:

@@ -20,7 +20,7 @@ func runPermissions(args []string, dataDir string) int {
 		fmt.Fprintln(os.Stderr, "用法: forge permissions suggest [--min-count N] [--json]")
 		return 2
 	}
-	minCount := 2
+	minCount := 3
 	asJSON := false
 	for _, a := range args[1:] {
 		switch {

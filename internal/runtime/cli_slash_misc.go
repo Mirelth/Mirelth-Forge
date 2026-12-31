@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
@@ -80,10 +83,164 @@ func slashMiscCommands(sc *slashContext) (bool, bool) {
 		}
 	case "lsp":
 		sc.out.WriteString(i18n.T("支持常驻 LSP 扩展名：") + strings.Join(lsp.SupportedExtensions(), ", "))
+		bins := []struct {
+			lang string
+			bin  string
+			hint string
+		}{
+			{"Go", "gopls", "go install golang.org/x/tools/gopls@latest"},
+			{"TS/JS", "typescript-language-server", "npm i -g typescript-language-server typescript"},
+			{"Python", "pyright-langserver", "npm i -g pyright"},
+			{"Rust", "rust-analyzer", "rustup component add rust-analyzer"},
+			{"C/C++", "clangd", "apt/brew install clangd"},
+		}
+		for _, item := range bins {
+			if _, err := exec.LookPath(item.bin); err == nil {
+				fmt.Fprintf(&sc.out, "\n  [✓] %s (%s)", item.lang, item.bin)
+			} else {
+				fmt.Fprintf(&sc.out, "\n  [✗] %s (%s) — %s", item.lang, item.bin, item.hint)
+			}
+		}
+	case "doctor":
+		sc.out.WriteString(FormatDoctorReport(sc.ctx, sc.eng.Cfg, sc.eng))
+	case "digest":
+		handleSlashDigest(sc)
+	case "permissions":
+		handleSlashPermissions(sc)
+	case "distill":
+		handleSlashDistill(sc)
+	case "gc":
+		handleSlashGC(sc)
 	default:
 		return false, false
 	}
 	return true, false
+}
+
+func handleSlashDigest(sc *slashContext) {
+	store := team.NewDigestStore(sc.eng.Cfg.DataDir)
+	sub := "list"
+	if len(sc.args) > 0 {
+		sub = strings.ToLower(strings.TrimSpace(sc.args[0]))
+	}
+	switch sub {
+	case "list":
+		entries, err := store.List()
+		if err != nil {
+			fmt.Fprintf(&sc.out, "digest list 失败：%v", err)
+			return
+		}
+		if len(entries) == 0 {
+			sc.out.WriteString(i18n.T("Morning Digest 队列为空。"))
+			return
+		}
+		for i, e := range entries {
+			if i > 0 {
+				sc.out.WriteByte('\n')
+			}
+			fmt.Fprintf(&sc.out, "[%s] %s tier=%s worker=%s branch=%s %s", e.Status, e.ID, e.Tier, e.WorkerID, e.Branch, e.Reason)
+		}
+	case "approve":
+		if len(sc.args) < 2 {
+			sc.out.WriteString(i18n.T("用法：/digest approve <id>"))
+			return
+		}
+		updated, err := team.ApproveDigestEntry(sc.ctx, store, sc.args[1], team.GateOptions{})
+		if err != nil {
+			fmt.Fprintf(&sc.out, "digest approve 失败：%v", err)
+			return
+		}
+		fmt.Fprintf(&sc.out, "已批准并合并：%s (status=%s commit=%s)", updated.ID, updated.Status, updated.MergeCommit)
+	case "rollback", "reject":
+		if len(sc.args) < 2 {
+			sc.out.WriteString(i18n.T("用法：/digest rollback <id> [备注]"))
+			return
+		}
+		note := strings.TrimSpace(strings.Join(sc.args[2:], " "))
+		updated, err := team.RollbackDigestEntry(sc.ctx, store, sc.args[1], note)
+		if err != nil {
+			fmt.Fprintf(&sc.out, "digest rollback 失败：%v", err)
+			return
+		}
+		fmt.Fprintf(&sc.out, "已回滚/拒绝：%s (status=%s)", updated.ID, updated.Status)
+	default:
+		sc.out.WriteString(i18n.T("用法：/digest [list|approve <id>|rollback <id> [备注]]"))
+	}
+}
+
+func handleSlashPermissions(sc *slashContext) {
+	minCount := 3
+	for i := 0; i < len(sc.args); i++ {
+		if sc.args[i] == "--min-count" && i+1 < len(sc.args) {
+			if n, err := strconv.Atoi(sc.args[i+1]); err == nil && n > 0 {
+				minCount = n
+			}
+		} else if strings.HasPrefix(sc.args[i], "--min-count=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(sc.args[i], "--min-count=")); err == nil && n > 0 {
+				minCount = n
+			}
+		}
+	}
+	auditPath := filepath.Join(sc.eng.Cfg.DataDir, "audit.jsonl")
+	sugs, summary, malformed, err := security.SuggestAllowRulesFromFile(auditPath, minCount)
+	if err != nil {
+		fmt.Fprintf(&sc.out, "读取审计日志失败：%v", err)
+		return
+	}
+	fmt.Fprintf(&sc.out, "审计日志：%d 条记录（损坏 %d 行）", summary.Total, malformed)
+	if len(sugs) == 0 {
+		sc.out.WriteString("\n" + i18n.T("未发现达到阈值的高频手动放行记录。"))
+		return
+	}
+	sc.out.WriteString("\n候选最小权限 Allow 规则（人工确认后可用 /allow <规则> --save 持久化）：")
+	for _, s := range sugs {
+		fmt.Fprintf(&sc.out, "\n  allow:%s:%s  (%d 次, %.0f%%)", s.Rule.Tool, s.Rule.Pattern, s.Approvals, s.Share*100)
+	}
+}
+
+func handleSlashDistill(sc *slashContext) {
+	apply := false
+	for _, a := range sc.args {
+		if a == "--apply" {
+			apply = true
+		}
+	}
+	rep, err := DistillFailedTrajectories(sc.ctx, sc.eng.Cfg.DataDir, sc.eng.Cfg.Cwd, DistillGateOptions{DryRun: !apply})
+	if err != nil {
+		fmt.Fprintf(&sc.out, "distill 失败：%v", err)
+		return
+	}
+	mode := "dry-run"
+	if apply {
+		mode = "apply"
+	}
+	fmt.Fprintf(&sc.out, "distill (%s): candidates=%d promoted=%d rejected=%d downweighted=%d",
+		mode, len(rep.Candidates), len(rep.Promoted), len(rep.Rejected), len(rep.Downweighted))
+}
+
+func handleSlashGC(sc *slashContext) {
+	olderThan := 7 * 24 * time.Hour
+	for i := 0; i < len(sc.args); i++ {
+		raw := ""
+		if sc.args[i] == "--older-than" && i+1 < len(sc.args) {
+			raw = sc.args[i+1]
+		} else if strings.HasPrefix(sc.args[i], "--older-than=") {
+			raw = strings.TrimPrefix(sc.args[i], "--older-than=")
+		}
+		if raw != "" {
+			if strings.HasSuffix(raw, "d") {
+				if days, err := strconv.Atoi(strings.TrimSuffix(raw, "d")); err == nil && days > 0 {
+					olderThan = time.Duration(days) * 24 * time.Hour
+				}
+			} else if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+				olderThan = d
+			}
+		}
+	}
+	wt, _ := team.GarbageCollectWorktrees(sc.eng.Cfg.DataDir, olderThan)
+	ms, _ := team.NewMissionStore(sc.eng.Cfg.DataDir).GC(olderThan)
+	ds, _ := team.NewDAGStore(sc.eng.Cfg.DataDir).GC(olderThan)
+	fmt.Fprintf(&sc.out, "gc 完成（olderThan=%s）：清理 worktree %d 个，mission %d 条，DAG %d 条", olderThan, len(wt), len(ms), len(ds))
 }
 
 // handleColonyRetry implements `/colony retry <成员>`: it resumes a failed or

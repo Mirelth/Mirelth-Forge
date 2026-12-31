@@ -154,11 +154,8 @@ func (b *DockerExecutionBackend) Run(ctx context.Context, req ExecutionRequest) 
 	}
 	args = append(args, image)
 	if req.Shell {
-		exe, shellArgs := execShellArgv(req.Command)
 		// Inside Linux containers always use /bin/sh regardless of host OS.
-		exe, shellArgs = "/bin/sh", []string{"-c", req.Command}
-		args = append(args, exe)
-		args = append(args, shellArgs...)
+		args = append(args, "/bin/sh", "-c", req.Command)
 	} else {
 		args = append(args, req.Command)
 		args = append(args, req.Args...)

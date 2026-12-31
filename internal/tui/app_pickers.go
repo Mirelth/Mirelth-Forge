@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -32,15 +34,11 @@ func newAskUserPicker(req tools.AskUserRequest) *PickerState {
 		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 			lines = lines[:len(lines)-1]
 		}
-		const maxBodyLines = 16
-		if len(lines) > maxBodyLines {
-			lines = append(lines[:maxBodyLines-1], "…")
-		}
 		return &PickerState{
 			Kind:       "ask_user",
 			PlanReview: true,
 			Title:      i18n.T("Plan 审阅"),
-			Hint:       i18n.T("↑/↓ 选择方案 · Enter 批准 · 输入文字=修订反馈 · Esc 取消"),
+			Hint:       i18n.T("↑/↓ 选择方案 · PgUp/PgDn 滚动计划 · Enter 批准 · 输入文字=修订反馈 · Esc 取消"),
 			Items:      items,
 			Body:       lines,
 		}
@@ -286,6 +284,66 @@ func handleTUICommand(line, firstCmd string, fields []string, m *Model, eng *run
 		return true
 	}
 	return false
+}
+
+// buildDigestPicker lists pending Morning Digest entries for one-click approve
+// or rollback inside the TUI.
+func buildDigestPicker(eng *runtime.Engine) *PickerState {
+	if eng == nil {
+		return nil
+	}
+	entries, err := team.NewDigestStore(eng.Cfg.DataDir).List()
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var items []PickerItem
+	for _, e := range entries {
+		if !strings.EqualFold(e.Status, "pending") {
+			continue
+		}
+		items = append(items, PickerItem{
+			ID:     e.ID,
+			Label:  e.ID,
+			Detail: fmt.Sprintf("[%s] %s · %s", e.Tier, e.WorkerID, e.Reason),
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return &PickerState{
+		Kind:  "digest",
+		Title: i18n.T("Morning Digest 待审队列"),
+		Hint:  i18n.T("Enter 批准并合并 · r 回滚拒绝 · Esc 关闭"),
+		Items: items,
+	}
+}
+
+// buildPermissionsPicker mines audit.jsonl for repeated manual approvals so
+// the user can persist a least-privilege Allow rule with one keystroke.
+func buildPermissionsPicker(eng *runtime.Engine) *PickerState {
+	if eng == nil {
+		return nil
+	}
+	auditPath := filepath.Join(eng.Cfg.DataDir, "audit.jsonl")
+	sugs, _, _, err := security.SuggestAllowRulesFromFile(auditPath, 3)
+	if err != nil || len(sugs) == 0 {
+		return nil
+	}
+	items := make([]PickerItem, 0, len(sugs))
+	for _, s := range sugs {
+		spec := fmt.Sprintf("allow:%s:%s", s.Rule.Tool, s.Rule.Pattern)
+		items = append(items, PickerItem{
+			ID:     spec,
+			Label:  spec,
+			Detail: fmt.Sprintf(i18n.T("%d 次人工放行（%.0f%%）"), s.Approvals, s.Share*100),
+		})
+	}
+	return &PickerState{
+		Kind:  "permissions",
+		Title: i18n.T("最小权限 Allow 建议"),
+		Hint:  i18n.T("Enter 保存到项目策略 · Esc 关闭"),
+		Items: items,
+	}
 }
 
 // applyTurnOutputMode refreshes the UI-owned mode snapshot from the turn's

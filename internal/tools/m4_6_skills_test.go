@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -213,6 +214,30 @@ func TestM46SkillTriggerAccuracyEval(t *testing.T) {
 		t.Fatalf("skill trigger accuracy %.2f below 0.85 threshold", accuracy)
 	}
 	t.Logf("skill trigger accuracy: %d/%d (%.2f)", correct, len(cases), accuracy)
+}
+
+func TestM46RankSkillsGlobsPathsAndUseSkillMetadata(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(ws, "web"), 0o755)
+	_ = os.WriteFile(filepath.Join(ws, "web", "app.tsx"), []byte("export const App = () => null\n"), 0o644)
+
+	skills := []SkillSpec{
+		{Name: "generic", Description: "generic skill"},
+		{Name: "ui-match", Description: "helper", Globs: []string{"**/*.tsx"}, Version: "1.2.3", AllowedTools: []string{"read_file", "browser_open"}, Inline: "check ui"},
+	}
+	ranked := rankSkillsForWorkspace(skills, []string{ws})
+	if len(ranked) != 2 || ranked[0].Name != "ui-match" {
+		t.Fatalf("expected ui-match ranked first via Globs, got %+v", ranked)
+	}
+	guard := &Guard{Files: NewFileReadTracker()}
+	tool := newUseSkillTool(ws, t.TempDir(), guard)
+	res, err := tool.fn(context.Background(), map[string]any{"name": "tdd-workflow"})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("use_skill tdd-workflow failed: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, "version:") || !strings.Contains(res.Content, "allowed-tools:") {
+		t.Fatalf("use_skill output missing version/allowed-tools metadata:\n%s", res.Content)
+	}
 }
 
 func TestM46WorkflowSkillsRedteamGate(t *testing.T) {

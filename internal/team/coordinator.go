@@ -27,6 +27,7 @@ type SubagentTask struct {
 	ResumeID       string                `json:"resume_id,omitempty"`
 	Provider       string                `json:"provider,omitempty"`
 	Model          string                `json:"model,omitempty"`
+	BaseURL        string                `json:"base_url,omitempty"`
 	Thinking       config.ThinkingEffort `json:"thinking,omitempty"`
 	FilesScope     []string              `json:"files_scope,omitempty"`
 	Worktree       *bool                 `json:"worktree,omitempty"`
@@ -45,6 +46,9 @@ type Coordinator struct {
 	Board         *Board
 	BuildTools    ToolBuilder
 	BaseSysPrompt string
+	AgentModels   map[string]config.ModelRoute
+	// OnBilling optionally books LLM calls into the persistent billing ledger.
+	OnBilling func(agent, worker, model string, usage *synth.Usage)
 
 	// AutoGate enables the review + merge gate for writable workers. RunTeam
 	// turns it on; direct spawn_agent dispatches keep it off.
@@ -684,11 +688,34 @@ func (c *Coordinator) dispatchSubagentsDirect(ctx context.Context, goal string, 
 		if t.Provider != "" {
 			subCfg.Provider = strings.ToLower(strings.TrimSpace(t.Provider))
 		}
+		if strings.TrimSpace(t.Provider) == "" && strings.TrimSpace(t.Model) == "" && len(c.AgentModels) > 0 {
+			rName := strings.TrimSpace(t.Role)
+			if rName == "" {
+				rName = "explorer"
+			}
+			if route, ok := c.AgentModels[strings.ToLower(rName)]; ok {
+				if route.Provider != "" {
+					t.Provider = route.Provider
+				}
+				if route.Model != "" {
+					t.Model = route.Model
+				}
+				if route.BaseURL != "" {
+					t.BaseURL = route.BaseURL
+				}
+			}
+		}
 		if spec.Model != "" {
 			subCfg.Model = spec.Model
 		}
+		if t.Provider != "" {
+			subCfg.Provider = strings.ToLower(strings.TrimSpace(t.Provider))
+		}
 		if t.Model != "" {
 			subCfg.Model = strings.TrimSpace(t.Model)
+		}
+		if t.BaseURL != "" {
+			subCfg.BaseURL = strings.TrimSpace(t.BaseURL)
 		}
 		if spec.Thinking != "" {
 			subCfg.ThinkingEffort = spec.Thinking
@@ -698,10 +725,12 @@ func (c *Coordinator) dispatchSubagentsDirect(ctx context.Context, goal string, 
 		}
 
 		prov := c.Provider
-		if subCfg.Provider != c.Cfg.Provider || subCfg.Model != c.Cfg.Model {
+		if subCfg.Provider != c.Cfg.Provider || subCfg.Model != c.Cfg.Model || subCfg.BaseURL != c.Cfg.BaseURL {
 			if subCfg.Provider != c.Cfg.Provider {
-				if pr, ok := config.Presets[subCfg.Provider]; ok {
-					subCfg.BaseURL = pr.BaseURL
+				if strings.TrimSpace(t.BaseURL) == "" {
+					if pr, ok := config.Presets[subCfg.Provider]; ok {
+						subCfg.BaseURL = pr.BaseURL
+					}
 				}
 				subCfg.APIKey = config.ResolveProviderAPIKey(subCfg.DataDir, subCfg.Provider)
 			}
@@ -1477,6 +1506,9 @@ func (c *Coordinator) runSubagentNativeLoop(
 			}
 			_ = c.Cost.Record(cfg.Model, sessionID, agentName, *usageEv)
 		}
+		if c.OnBilling != nil {
+			c.OnBilling("subagent", strings.TrimSpace(workerName), cfg.Model, usageEv)
+		}
 		finalText = roundText.String()
 		if len(calls) == 0 {
 			return strings.TrimSpace(finalText), nil
@@ -1775,6 +1807,17 @@ Do not wrap in prose.`, strings.Join(roleNames, "; "), c.Cfg.Mode, goal)
 			},
 		})
 		if err == nil && resp != nil {
+			if c.Cost != nil && (resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0) {
+				_ = c.Cost.Record(c.Cfg.Model, "team-plan", "planTeamTasks", resp.Usage)
+			}
+			if c.OnBilling != nil {
+				var u *synth.Usage
+				if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 {
+					cp := resp.Usage
+					u = &cp
+				}
+				c.OnBilling("team-plan", "coordinator", c.Cfg.Model, u)
+			}
 			if parsed := extractPlanJSON(resp.Content); len(parsed) > 0 {
 				return parsed
 			}
@@ -1821,12 +1864,14 @@ func extractPlanJSON(raw string) []SubagentTask {
 // ---- Synth v8.0 Native Multi-Agent Debate (/debate) ----
 
 type llmDebater struct {
-	id       string
-	name     string
-	stance   string
-	provider synth.Provider
-	model    string
-	board    *Board
+	id        string
+	name      string
+	stance    string
+	provider  synth.Provider
+	model     string
+	board     *Board
+	cost      *synth.CostTracker
+	onBilling func(agent, worker, model string, usage *synth.Usage)
 }
 
 func (d *llmDebater) ID() string   { return d.id }
@@ -1842,6 +1887,17 @@ func (d *llmDebater) ask(ctx context.Context, prompt string) (string, error) {
 	})
 	if err != nil {
 		return "", err
+	}
+	if d.cost != nil && (resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0) {
+		_ = d.cost.Record(d.model, "debate", d.name, resp.Usage)
+	}
+	if d.onBilling != nil {
+		var u *synth.Usage
+		if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 {
+			cp := resp.Usage
+			u = &cp
+		}
+		d.onBilling("debate", d.name, d.model, u)
 	}
 	return strings.TrimSpace(resp.Content), nil
 }
@@ -1876,20 +1932,24 @@ func (c *Coordinator) RunDebate(ctx context.Context, topic string) (string, erro
 	c.Board.StartRun(teamID, "debate", topic)
 
 	pro := &llmDebater{
-		id:       "debater-pro",
-		name:     "architect-pro",
-		stance:   "You are the Proponent Architect in a technical debate. Argue constructively for clean architecture, developer velocity, and pragmatic adoption. Match the user's language.",
-		provider: c.Provider,
-		model:    c.Cfg.Model,
-		board:    c.Board,
+		id:        "debater-pro",
+		name:      "architect-pro",
+		stance:    "You are the Proponent Architect in a technical debate. Argue constructively for clean architecture, developer velocity, and pragmatic adoption. Match the user's language.",
+		provider:  c.Provider,
+		model:     c.Cfg.Model,
+		board:     c.Board,
+		cost:      c.Cost,
+		onBilling: c.OnBilling,
 	}
 	con := &llmDebater{
-		id:       "debater-con",
-		name:     "skeptic-reviewer",
-		stance:   "You are the Skeptic Reviewer in a technical debate. Challenge assumptions, surface hidden complexity, operational/security risks, and propose safer alternatives. Match the user's language.",
-		provider: c.Provider,
-		model:    c.Cfg.Model,
-		board:    c.Board,
+		id:        "debater-con",
+		name:      "skeptic-reviewer",
+		stance:    "You are the Skeptic Reviewer in a technical debate. Challenge assumptions, surface hidden complexity, operational/security risks, and propose safer alternatives. Match the user's language.",
+		provider:  c.Provider,
+		model:     c.Cfg.Model,
+		board:     c.Board,
+		cost:      c.Cost,
+		onBilling: c.OnBilling,
 	}
 
 	c.Board.AddWorker(WorkerState{ID: pro.id, Name: pro.name, Role: "architect", Model: c.Cfg.Model, ReadOnly: true, Task: "正方立论与权衡", Status: StatusQueued})

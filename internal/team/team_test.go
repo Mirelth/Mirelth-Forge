@@ -27,6 +27,13 @@ func TestRolesAndCustomAgentMarkdown(t *testing.T) {
 	projectMD := "---\nname: security-auditor\ndescription: 项目级安全专家\nreadonly: false\nworktree: true\nmodel: deepseek-reasoner\nthinking: high\nmax_turns: 18\n---\n优先审查项目鉴权逻辑。\n"
 	_ = os.WriteFile(filepath.Join(cwd, ".forge", "agents", "sec.md"), []byte(projectMD), 0o644)
 
+	// Project roles require explicit SHA-256 trust even without AGENTS.md.
+	if untrusted := LoadRoles(cwd, home); untrusted["security-auditor"].Source == "project" {
+		t.Fatalf("untrusted project role must not load: %+v", untrusted["security-auditor"])
+	}
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: home}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
 	roles := LoadRoles(cwd, home)
 	for _, builtin := range []string{"explorer", "architect", "coder", "reviewer", "tester"} {
 		if _, ok := roles[builtin]; !ok {

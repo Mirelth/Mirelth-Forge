@@ -346,12 +346,18 @@ type idleBody struct {
 	closed    bool
 	closeOnce sync.Once
 
-	startOnce sync.Once
-	reqCh     chan struct{}
-	resCh     chan idleReadResult
-	ackCh     chan struct{}
-	stopCh    chan struct{}
-	pending   []byte
+	startOnce  sync.Once
+	stopOnce   sync.Once
+	reqCh      chan struct{}
+	resCh      chan idleReadResult
+	ackCh      chan struct{}
+	stopCh     chan struct{}
+	pending    []byte
+	pendingErr error
+}
+
+func (b *idleBody) closeStop() {
+	b.stopOnce.Do(func() { close(b.stopCh) })
 }
 
 func newIdleBody(body io.ReadCloser, d time.Duration) io.ReadCloser {
@@ -411,6 +417,12 @@ func (b *idleBody) startReader() {
 					return
 				}
 				if err != nil {
+					b.mu.Lock()
+					if b.err == nil {
+						b.err = err
+					}
+					b.mu.Unlock()
+					b.closeStop()
 					return
 				}
 			}
@@ -422,16 +434,24 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	terminal := b.err
 	pending := b.pending
+	pendingErr := b.pendingErr
+	if len(pending) > 0 {
+		n := copy(p, pending)
+		b.pending = b.pending[n:]
+		if len(b.pending) == 0 && pendingErr != nil {
+			b.pendingErr = nil
+			if b.err == nil {
+				b.err = pendingErr
+			}
+			b.mu.Unlock()
+			return n, pendingErr
+		}
+		b.mu.Unlock()
+		return n, nil
+	}
 	b.mu.Unlock()
 	if terminal != nil {
 		return 0, terminal
-	}
-	if len(pending) > 0 {
-		n := copy(p, pending)
-		b.mu.Lock()
-		b.pending = b.pending[n:]
-		b.mu.Unlock()
-		return n, nil
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -441,6 +461,12 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	select {
 	case b.reqCh <- struct{}{}:
 	case <-b.stopCh:
+		b.mu.Lock()
+		err := b.err
+		b.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
 		return 0, errStreamClosed
 	}
 
@@ -454,6 +480,19 @@ func (b *idleBody) Read(p []byte) (int, error) {
 			copy(leftover, r.data[n:r.n])
 			b.mu.Lock()
 			b.pending = leftover
+			b.pendingErr = r.err
+			b.mu.Unlock()
+			select {
+			case b.ackCh <- struct{}{}:
+			case <-b.stopCh:
+			}
+			return n, nil
+		}
+		if r.err != nil {
+			b.mu.Lock()
+			if b.err == nil {
+				b.err = r.err
+			}
 			b.mu.Unlock()
 		}
 		// Release the shared buffer before returning; the reader waits for
@@ -515,11 +554,7 @@ func (b *idleBody) Close() error {
 		cancel()
 	}
 	// Wake a reader goroutine waiting on the request/result handshake.
-	select {
-	case <-b.stopCh:
-	default:
-		close(b.stopCh)
-	}
+	b.closeStop()
 	return b.closeBody()
 }
 

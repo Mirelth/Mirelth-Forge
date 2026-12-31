@@ -249,6 +249,10 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 		Provider:           e.Provider,
 		Cost:               e.Cost,
 		Board:              e.TeamBoard,
+		AgentModels:        e.Cfg.AgentModels,
+		OnBilling: func(agent, worker, model string, usage *synth.Usage) {
+			e.recordBilling(context.Background(), agent, worker, model, "", usage, 0, 0, false)
+		},
 		BaseSysPrompt:      BuildSystemPrompt(e.Cfg) + "\n\n" + tools.SubagentConciseSummaryContract,
 		SubagentBasePrompt: subBase,
 		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
@@ -280,6 +284,9 @@ func (e *Engine) applyRoleRoutesToTasks(tasks []team.SubagentTask) []team.Subage
 			if route.Model != "" {
 				out[i].Model = route.Model
 			}
+			if route.BaseURL != "" {
+				out[i].BaseURL = route.BaseURL
+			}
 		}
 	}
 	return out
@@ -287,7 +294,16 @@ func (e *Engine) applyRoleRoutesToTasks(tasks []team.SubagentTask) []team.Subage
 
 // DispatchSubagents dispatches specialized role-based subagents with live Board tracking.
 func (e *Engine) DispatchSubagents(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error) {
-	return e.TeamCoordinator().DispatchSubagents(ctx, "", withExplorerSummaryContracts(e.applyRoleRoutesToTasks(tasks)), false)
+	spanCtx, span := e.startTraceSpan(ctx, "subagent.run", map[string]any{
+		"taskCount": len(tasks),
+	})
+	res, err := e.TeamCoordinator().DispatchSubagents(spanCtx, "", withExplorerSummaryContracts(e.applyRoleRoutesToTasks(tasks)), false)
+	status := "ok"
+	if err != nil {
+		status = "error"
+	}
+	span.Finish(status, err, map[string]any{"resultCount": len(res)})
+	return res, err
 }
 
 // withExplorerSummaryContracts appends the concise read-only summary contract to

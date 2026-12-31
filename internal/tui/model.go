@@ -91,6 +91,14 @@ type HeaderMeta struct {
 	InputTokens    int
 	OutputTokens   int
 	CostUSD        float64
+	MaxCostUSD     float64
+	CacheHitPct    int
+	HasCacheStats  bool
+	Worktree       string
+	SensitiveRoute string
+	Tainted        bool
+	PendingDigest  int
+	MouseOff       bool
 }
 
 type BannerCard struct {
@@ -101,9 +109,10 @@ type BannerCard struct {
 }
 
 type ApprovalState struct {
-	Prompt tools.ApprovalPrompt
-	Reply  chan tools.ApprovalChoice
-	Scroll int
+	Prompt   tools.ApprovalPrompt
+	Reply    chan tools.ApprovalChoice
+	Scroll   int
+	OpenedAt time.Time
 }
 
 type PickerItem struct {
@@ -122,7 +131,8 @@ type PickerState struct {
 	Filter string
 	// Body carries multi-line context rendered between the header and items.
 	// Plan review uses it for the summary/plan text.
-	Body []string
+	Body       []string
+	BodyScroll int
 	// PlanReview marks an ask_user prompt emitted by exit_plan_mode.
 	PlanReview bool
 }
@@ -167,6 +177,10 @@ type Model struct {
 	LastFailedImages        []string
 	LastEsc                 time.Time
 	SearchQuery             string
+	MouseHintShown          bool
+	streamAnsCacheLen       int
+	streamAnsCacheW         int
+	streamAnsCacheLines     []string
 
 	IntroFrame    int
 	IntroActive   bool

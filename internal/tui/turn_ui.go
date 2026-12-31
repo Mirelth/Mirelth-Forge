@@ -461,7 +461,7 @@ func RenderLiveStatusLeft(m *Model, spinner string) string {
 		}
 		segs = append(segs, fmt.Sprintf("\x1b[38;2;64;214;178m%s\x1b[0m", fmt.Sprintf(i18n.T("%d/%d 任务"), done, len(m.Todos))))
 	}
-	segs = append(segs, "\x1b[90m"+i18n.T("Esc 中止")+"\x1b[0m")
+	segs = append(segs, "\x1b[90m"+i18n.T("Enter 纠偏 · Esc 中止本轮")+"\x1b[0m")
 	return strings.Join(segs, " · ")
 }
 

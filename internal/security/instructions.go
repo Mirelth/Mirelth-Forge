@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
@@ -23,6 +24,57 @@ var ProjectInstructionCandidates = []string{
 
 func trustedInstructionsPath(dataDir string) string {
 	return filepath.Join(dataDir, "trusted-instructions.json")
+}
+
+// ProjectAutoLoadFiles returns sorted relative paths of repository auto-loaded
+// instruction, skill, and custom role files that can inject prompt text or
+// behavior into Forge (.agents/skills, .forge/skills, .forge/agents).
+func ProjectAutoLoadFiles(cwd string) []string {
+	if strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var found []string
+	add := func(rel string) {
+		rel = filepath.ToSlash(rel)
+		if rel == "" || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		found = append(found, rel)
+	}
+	for _, rel := range ProjectInstructionFiles(cwd) {
+		add(rel)
+	}
+	for _, skillRoot := range []string{
+		filepath.Join(".agents", "skills"),
+		filepath.Join(".forge", "skills"),
+	} {
+		absRoot := filepath.Join(cwd, skillRoot)
+		_ = filepath.WalkDir(absRoot, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if !strings.EqualFold(filepath.Base(p), "SKILL.md") {
+				return nil
+			}
+			if rel, rerr := filepath.Rel(cwd, p); rerr == nil {
+				add(rel)
+			}
+			return nil
+		})
+	}
+	rolesDir := filepath.Join(cwd, ".forge", "agents")
+	if entries, err := os.ReadDir(rolesDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				continue
+			}
+			add(filepath.Join(".forge", "agents", e.Name()))
+		}
+	}
+	sort.Strings(found)
+	return found
 }
 
 // ProjectInstructionFiles returns the relative paths of existing non-empty
@@ -45,15 +97,16 @@ func ProjectInstructionFiles(cwd string) []string {
 }
 
 // ProjectInstructionsHash returns a deterministic SHA-256 digest covering all
-// present project instruction files and their contents.
+// present project instruction files as well as repo-scoped skills and custom
+// agent role definitions.
 func ProjectInstructionsHash(cwd string) (string, bool) {
-	files := ProjectInstructionFiles(cwd)
+	files := ProjectAutoLoadFiles(cwd)
 	if len(files) == 0 {
 		return "", false
 	}
 	h := sha256.New()
 	for _, rel := range files {
-		raw, err := os.ReadFile(filepath.Join(cwd, rel))
+		raw, err := os.ReadFile(filepath.Join(cwd, filepath.FromSlash(rel)))
 		if err != nil {
 			continue
 		}
@@ -69,8 +122,9 @@ func instructionTrustKey(cwd string) string {
 	return trustKey(cwd)
 }
 
-// ProjectInstructionsTrusted returns true when no project instruction files exist
-// or when their exact SHA-256 hash has been explicitly trusted by the user.
+// ProjectInstructionsTrusted returns true when no project instruction, skill,
+// or custom role files exist, or when their exact combined SHA-256 hash has
+// been explicitly trusted by the user.
 func ProjectInstructionsTrusted(cfg config.Config) bool {
 	hash, exists := ProjectInstructionsHash(cfg.Cwd)
 	if !exists {
@@ -88,6 +142,14 @@ func ProjectInstructionsTrusted(cfg config.Config) bool {
 		return false
 	}
 	return m[instructionTrustKey(cfg.Cwd)] == hash
+}
+
+// ProjectAutoLoadTrusted returns true only when repository auto-loaded skills
+// and roles (.agents/skills, .forge/skills, .forge/agents) are explicitly
+// pinned by SHA-256. If any such file exists and has not been trusted, this
+// returns false even when no AGENTS.md/FORGE.md/CLAUDE.md exists.
+func ProjectAutoLoadTrusted(cfg config.Config) bool {
+	return ProjectInstructionsTrusted(cfg)
 }
 
 // TrustProjectInstructions pins the current SHA-256 digest of repository
@@ -113,12 +175,12 @@ func TrustProjectInstructions(cfg config.Config) bool {
 }
 
 // PendingInstructionsNotice returns a user-facing warning if repository
-// instruction files exist but have not yet been trusted by SHA-256.
+// instruction, skill, or role files exist but have not yet been trusted by SHA-256.
 func PendingInstructionsNotice(cfg config.Config) string {
 	if ProjectInstructionsTrusted(cfg) {
 		return ""
 	}
-	files := ProjectInstructionFiles(cfg.Cwd)
+	files := ProjectAutoLoadFiles(cfg.Cwd)
 	if len(files) == 0 {
 		return ""
 	}

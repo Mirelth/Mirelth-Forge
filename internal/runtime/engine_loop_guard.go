@@ -67,12 +67,14 @@ type promptGuardState struct {
 	obsMaskWatermark int
 	obsMaskCache     map[string]string
 	obsMaskIDs       map[string]string
+	obsMaskedLast    int
 
 	hasMutatingCall        bool
 	readOnlyStreak         int
 	editsCount             int
 	hasVerifyAfterLastEdit bool
 	editCheckpointSent     bool
+	funnelHintSent         bool
 
 	// Wall-clock turn budget tracking. startedAt is captured at turn reset and
 	// now is injectable for deterministic tests.
@@ -180,11 +182,13 @@ func (s *promptGuardState) reset(maxTurns int) {
 	s.obsMaskWatermark = 0
 	s.obsMaskCache = map[string]string{}
 	s.obsMaskIDs = map[string]string{}
+	s.obsMaskedLast = 0
 	s.hasMutatingCall = false
 	s.readOnlyStreak = 0
 	s.editsCount = 0
 	s.hasVerifyAfterLastEdit = false
 	s.editCheckpointSent = false
+	s.funnelHintSent = false
 	s.startedAt = s.nowTime()
 	s.timeBudgetStage = 0
 	s.mu.Unlock()
@@ -245,10 +249,15 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 	s.editsCount = prog.editsCount
 	s.hasVerifyAfterLastEdit = prog.hasVerifyAfterEdit
 
+	s.obsMaskedLast = 0
 	projected := s.projectObsMasked(messages, prog)
 	projected = s.projectToolImages(projected)
 
 	var notes []string
+	if !s.funnelHintSent && prog.editsCount == 0 && blindExploreCount(messages) >= 4 {
+		s.funnelHintSent = true
+		notes = append(notes, "<exploration-funnel>\nDetected 4+ blind read_file/list_dir calls without using structured discovery first. Follow the exploration funnel: repo_map (architecture & high-centrality symbols) -> grep (exact symbol/text lookup) -> batch_read (read targeted files in one call).\n</exploration-funnel>")
+	}
 	if !s.editCheckpointSent && !prog.hasMutatingCall && prog.editsCount == 0 && prog.hasAnyToolCall {
 		timeTrigger := s.maxTurns > 0 && s.rounds*2 >= s.maxTurns
 		streakTrigger := prog.readOnlyStreak >= editCheckpointReadOnlyStreak
@@ -292,6 +301,17 @@ func (s *promptGuardState) prepare(messages []synth.ChatMessage) []synth.ChatMes
 	return out
 }
 
+func (s *promptGuardState) lastObsMaskedCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := s.obsMaskedLast
+	s.obsMaskedLast = 0
+	s.mu.Unlock()
+	return n
+}
+
 // promptGuardProvider is the provider middleware that injects fence/reflection
 // reminders right before each model request.
 type promptGuardProvider struct {
@@ -331,6 +351,24 @@ func (p *promptGuardProvider) CallTools(ctx context.Context, req *synth.ToolCall
 		req = &cp
 	}
 	return p.Provider.CallTools(ctx, req)
+}
+
+func blindExploreCount(messages []synth.ChatMessage) int {
+	blind := 0
+	for _, m := range messages {
+		if strings.ToLower(strings.TrimSpace(m.Role)) != "assistant" {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			switch strings.ToLower(strings.TrimSpace(tc.Name)) {
+			case "repo_map", "grep", "batch_read", "glob":
+				blind = 0
+			case "read_file", "list_dir":
+				blind++
+			}
+		}
+	}
+	return blind
 }
 
 func promptGuardRequestKey(messages []synth.ChatMessage) string {

@@ -115,6 +115,7 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 		s.obsMaskCache = map[string]string{}
 	}
 	var out []synth.ChatMessage
+	maskedCount := 0
 	for i, m := range messages {
 		if strings.ToLower(strings.TrimSpace(m.Role)) != "tool" {
 			continue
@@ -162,7 +163,9 @@ func (s *promptGuardState) projectObsMasked(messages []synth.ChatMessage, prog g
 			copy(out, messages)
 		}
 		out[i].Content = replacement
+		maskedCount++
 	}
+	s.obsMaskedLast = maskedCount
 	if out == nil {
 		return messages
 	}

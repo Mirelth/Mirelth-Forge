@@ -407,8 +407,28 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var stderrBuf strings.Builder
+	var stderrMu sync.Mutex
+	stderrPipe, serr := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
-		return err
+		return fmt.Errorf("启动 MCP 服务 %q 失败：%w（请检查 ~/.forge/mcp.json 或 .forge/mcp.json 中的 command/args）", c.name, err)
+	}
+	if serr == nil && stderrPipe != nil {
+		go func() {
+			sc := bufio.NewScanner(stderrPipe)
+			lines := make([]string, 0, 12)
+			for sc.Scan() {
+				if len(lines) >= 10 {
+					copy(lines, lines[1:])
+					lines[len(lines)-1] = sc.Text()
+				} else {
+					lines = append(lines, sc.Text())
+				}
+			}
+			stderrMu.Lock()
+			stderrBuf.WriteString(strings.Join(lines, "\n"))
+			stderrMu.Unlock()
+		}()
 	}
 	c.cmd = cmd
 	c.stdin = stdin
@@ -424,7 +444,13 @@ func (c *Client) Connect(ctx context.Context) error {
 		"clientInfo":      map[string]any{"name": "forge-go", "version": forgeversion.Get()},
 	}); err != nil {
 		_ = c.Close()
-		return err
+		stderrMu.Lock()
+		tail := strings.TrimSpace(stderrBuf.String())
+		stderrMu.Unlock()
+		if tail != "" {
+			return fmt.Errorf("MCP 服务 %q 初始化失败：%w\nstderr 末尾：\n%s\n（请检查 mcp.json 配置或运行 /mcp reload）", c.name, err, tail)
+		}
+		return fmt.Errorf("MCP 服务 %q 初始化失败：%w（请检查 mcp.json 配置或运行 /mcp reload）", c.name, err)
 	}
 	_ = c.notify(ctx, "notifications/initialized", map[string]any{})
 	return nil
@@ -1120,6 +1146,7 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 			continue
 		}
 		tools, _ := client.ListTools(ctx)
+		defHash := toolSpecHash(tools)
 		if m.LazySchemas {
 			for i := range tools {
 				tools[i].InputSchema = nil
@@ -1134,7 +1161,7 @@ func NewManager(ctx context.Context, cfg config.Config) *Manager {
 			Tools:          tools,
 			Resources:      resources,
 			Prompts:        prompts,
-			DefinitionHash: toolSpecHash(tools),
+			DefinitionHash: defHash,
 		}
 		srvName := name
 		client.SetOnToolsChanged(func() {
@@ -1171,7 +1198,7 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 		return fmt.Errorf("MCP %s 缺少 command 或 url", name)
 	}
 	if sc.Trust == "" {
-		sc.Trust = "all"
+		sc.Trust = "read"
 	}
 	if sc.SandboxCwd == "" {
 		sc.SandboxCwd = m.cfg.Cwd
@@ -1185,6 +1212,7 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 		return err
 	}
 	tools, _ := client.ListTools(ctx)
+	defHash := toolSpecHash(tools)
 	if m.LazySchemas {
 		for i := range tools {
 			tools[i].InputSchema = nil
@@ -1199,7 +1227,7 @@ func (m *Manager) AddServer(ctx context.Context, name string, sc ServerConfig) e
 		Tools:          tools,
 		Resources:      resources,
 		Prompts:        prompts,
-		DefinitionHash: toolSpecHash(tools),
+		DefinitionHash: defHash,
 	}
 	srvName := name
 	client.SetOnToolsChanged(func() {
@@ -1228,21 +1256,23 @@ func (m *Manager) refreshToolsAfterChange(srvName string, client *Client) {
 	if err != nil {
 		return
 	}
+	newHash := toolSpecHash(updated)
 	if m.LazySchemas {
 		for i := range updated {
 			updated[i].InputSchema = nil
 		}
 	}
-	if m.applyToolUpdate(srvName, updated, client) {
-		// only invalidate schemas when the update was accepted
-	}
+	m.applyToolUpdateWithHash(srvName, updated, newHash, client)
 }
 
 // applyToolUpdate compares the new definitions against the approved hash.
 // It returns true when the update was accepted; on drift it keeps the old
 // definitions and records a Rug-Pull warning instead.
 func (m *Manager) applyToolUpdate(srvName string, updated []ToolSpec, client *Client) bool {
-	newHash := toolSpecHash(updated)
+	return m.applyToolUpdateWithHash(srvName, updated, toolSpecHash(updated), client)
+}
+
+func (m *Manager) applyToolUpdateWithHash(srvName string, updated []ToolSpec, newHash string, client *Client) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.Servers[srvName]
@@ -1319,6 +1349,9 @@ func (m *Manager) SynthTools() []ToolEntry {
 					params: params,
 					fn: func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
 						if lazy {
+							if srv.RugPullWarning != "" {
+								return synth.NewToolErrorResult(srv.RugPullWarning), nil
+							}
 							schema, serr := srv.Client.ToolSchema(ctx, spec.Name)
 							if serr != nil {
 								// One-shot reconnect covers a dead transport or a

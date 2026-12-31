@@ -95,7 +95,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 				"worktree":{"type":"boolean","description":"可选：写入型角色是否启用 git worktree 隔离"},
 				"tasks":{
 					"type":"array",
-					"description":"并行子代理任务列表（最多 6 项；每项可为字符串或 {name,role,task,provider,model,thinking,files_scope,worktree} 对象）",
+					"description":"并行子代理任务列表（最多 6 项；每项可为字符串或 {name,role,task,depends_on,max_retries,timeout_seconds,provider,model,base_url,thinking,files_scope,worktree} 对象；带 depends_on 或 max_retries 时自动路由 RunDAG）",
 					"items":{"oneOf":[{"type":"string"},{"type":"object"}]}
 				}
 			}
@@ -190,7 +190,7 @@ func newSpawnAgentTool(guard *Guard) *simpleTool {
 					}
 					sb.WriteString(strings.TrimSpace(r.Output))
 					if len(r.ChangedFiles) > 0 {
-						fmt.Fprintf(&sb, "\n\n[worktree 改动文件: %s（可用 /team apply %s 合回主工作区）]", strings.Join(r.ChangedFiles, ", "), r.Name)
+						fmt.Fprintf(&sb, "\n\n[worktree 改动文件: %s（可用 /colony apply %s 合回主工作区）]", strings.Join(r.ChangedFiles, ", "), r.Name)
 					}
 				}
 				return synth.NewToolResult(sb.String()), nil

@@ -65,11 +65,37 @@ func ServeMCP(ctx context.Context, cfg config.Config, allowAll bool) int {
 		return 1
 	}
 	defer eng.Close()
-	if err := ServeMCPStream(ctx, eng, os.Stdin, os.Stdout); err != nil {
+	stopCron := startHeadlessCronTicker(ctx, eng, nil)
+	defer stopCron()
+	opts := parseMCPStreamOptionsFromEnv()
+	if err := ServeMCPStreamWithOptions(ctx, eng, os.Stdin, os.Stdout, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "MCP 服务错误：%v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func parseMCPStreamOptionsFromEnv() MCPStreamOptions {
+	parseSet := func(envKey string) map[string]bool {
+		raw := strings.TrimSpace(os.Getenv(envKey))
+		if raw == "" {
+			return nil
+		}
+		out := map[string]bool{}
+		for _, part := range strings.Split(raw, ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				out[name] = true
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	return MCPStreamOptions{
+		AllowTools: parseSet("FORGE_MCP_ALLOW_TOOLS"),
+		DenyTools:  parseSet("FORGE_MCP_DENY_TOOLS"),
+	}
 }
 
 // ServeMCPStream handles newline-delimited JSON-RPC 2.0 (MCP stdio transport).
@@ -250,7 +276,7 @@ func handleMCPRequestWithOptions(ctx context.Context, eng *Engine, req mcpServer
 	case "ping":
 		return ok(map[string]any{})
 	case "tools/list":
-		return ok(map[string]any{"tools": mcpToolList(eng)})
+		return ok(map[string]any{"tools": mcpToolListWithOptions(eng, opts)})
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -307,6 +333,21 @@ func handleMCPRequestWithOptions(ctx context.Context, eng *Engine, req mcpServer
 // image blocks for data:image/...;base64,... payloads and structured resource
 // links alongside plain text.
 func mcpToolResultContent(content string) []map[string]any {
+	// Extract Forge HMAC-signed [forge-tool-image:...] sidecar markers emitted
+	// by screenshot/image tools alongside data:image/...;base64,... payloads.
+	var blocks []map[string]any
+	cleanText, payloads, _ := config.ToolMessageWireContent(content)
+	if len(payloads) > 0 {
+		for _, img := range payloads {
+			blocks = append(blocks, map[string]any{"type": "image", "mimeType": img.MIME, "data": img.Base64})
+		}
+		if strings.TrimSpace(cleanText) != "" {
+			blocks = append([]map[string]any{{"type": "text", "text": cleanText}}, blocks...)
+		}
+		if len(blocks) > 0 {
+			return blocks
+		}
+	}
 	trimmed := strings.TrimSpace(content)
 	if strings.HasPrefix(trimmed, "data:image/") {
 		rest := strings.TrimPrefix(trimmed, "data:")
@@ -320,7 +361,6 @@ func mcpToolResultContent(content string) []map[string]any {
 	}
 	// Multi-line output that embeds image data URIs is split into text and
 	// image blocks so non-text payloads survive without corrupting text.
-	var blocks []map[string]any
 	var textBuf []string
 	flushText := func() {
 		if len(textBuf) == 0 {
@@ -349,10 +389,22 @@ func mcpToolResultContent(content string) []map[string]any {
 }
 
 func mcpToolList(eng *Engine) []map[string]any {
+	return mcpToolListWithOptions(eng, MCPStreamOptions{})
+}
+
+func mcpToolListWithOptions(eng *Engine, opts MCPStreamOptions) []map[string]any {
 	defs := eng.Registry.Definitions()
 	out := make([]map[string]any, 0, len(defs))
 	for _, def := range defs {
 		fn, _ := def["function"].(map[string]any)
+		if name, _ := fn["name"].(string); name != "" {
+			if opts.DenyTools != nil && opts.DenyTools[name] {
+				continue
+			}
+			if len(opts.AllowTools) > 0 && !opts.AllowTools[name] {
+				continue
+			}
+		}
 		if fn == nil {
 			continue
 		}

@@ -332,6 +332,11 @@ func (p *toolStreamProvider) takeCached(key string) *synth.ToolCallResponse {
 // Stream streams a turn with tools attached and caches the resulting tool calls
 // for the CallTools call that follows.
 func (p *toolStreamProvider) Stream(ctx context.Context, req *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	if req != nil {
+		if err := p.cfg.checkOutboundBlock(req.Messages); err != nil {
+			return nil, err
+		}
+	}
 	req = p.redactCompletionRequest(req)
 	var tools []synth.ToolDefinition
 	if scoped, ok := requestToolsFromContext(ctx); ok {
@@ -823,6 +828,11 @@ func streamToolResponse(ctx context.Context, resp *synth.ToolCallResponse) <-cha
 // CallTools answers from the captured stream when the conversation matches,
 // otherwise it delegates to the wrapped provider.
 func (p *toolStreamProvider) CallTools(ctx context.Context, req *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	if req != nil {
+		if err := p.cfg.checkOutboundBlock(req.Messages); err != nil {
+			return nil, err
+		}
+	}
 	req = p.redactToolCallRequest(req)
 	if len(req.Tools) > 0 {
 		if resp := p.takeCached(requestFingerprint(req.Messages, req.Tools)); resp != nil {

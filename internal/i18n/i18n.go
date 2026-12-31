@@ -88,18 +88,19 @@ func Detect(dataDir string) Lang {
 }
 
 // DetectSystem is Detect plus the process locale (LC_ALL, LC_MESSAGES, LANG),
-// used by `/language auto` and `forge language auto`.
+// used by `/language auto` and `forge language auto`. Process locale wins over
+// any previously persisted manual choice so `auto` always follows the OS.
 func DetectSystem(dataDir string) Lang {
 	if l := Normalize(os.Getenv("FORGE_LANG")); l != "" {
-		return l
-	}
-	if l := persisted(dataDir); l != "" {
 		return l
 	}
 	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
 		if l := Normalize(os.Getenv(key)); l != "" {
 			return l
 		}
+	}
+	if l := persisted(dataDir); l != "" {
+		return l
 	}
 	return ZH
 }

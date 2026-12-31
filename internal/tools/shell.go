@@ -88,6 +88,30 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 			}
 
 			timeoutSec := clampTimeout(intArg(args, "timeout", defaultForegroundTimeout(cfg)))
+			if guard != nil && guard.ExecCommand != nil {
+				runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+				defer cancel()
+				stdout, stderr, exitCode, err := guard.ExecCommand(runCtx, startCwd, command, time.Duration(timeoutSec)*time.Second, nil)
+				if err != nil {
+					return synth.NewToolErrorResult("执行后端失败：" + err.Error()), nil
+				}
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "[exit %d]\n", exitCode)
+				if strings.TrimSpace(stdout) != "" {
+					sb.WriteString(stdout)
+					if !strings.HasSuffix(stdout, "\n") {
+						sb.WriteByte('\n')
+					}
+				}
+				if strings.TrimSpace(stderr) != "" {
+					sb.WriteString("[stderr] " + stderr)
+				}
+				res := synth.NewToolResult(strings.TrimRight(sb.String(), "\n"))
+				if exitCode != 0 {
+					res.IsError = true
+				}
+				return res, nil
+			}
 			spec := currentShell()
 			wrapped, marker := command, ""
 			if guard != nil {

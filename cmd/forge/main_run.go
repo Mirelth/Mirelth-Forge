@@ -10,7 +10,6 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
-	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
 	"github.com/Mirelth/Mirelth-Forge/internal/ternui"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"github.com/Mirelth/Mirelth-Forge/internal/tui"
@@ -77,20 +76,14 @@ func runPrompt(ctx context.Context, cfg config.Config, opts cliOptions) int {
 	}
 
 	if opts.noTUI {
-		if prompt == "" && cfg.DataDir != "" {
-			telemetry.AskFirstRun(os.Stdin, os.Stdout, cfg.DataDir)
-		}
 		return runtime.RunInteractive(ctx, cfg, prompt, opts.images)
 	}
-	// Try Forge's native Go TSP surface first (like omp) before touching stdin
-	// for telemetry opt-in, so Tern's hello reply is never consumed.
+	// Try Forge's native Go TSP surface first (like omp). Telemetry stays off
+	// by default without blocking first-run startup (manage via `forge telemetry`).
 	if surfaceEnabled(opts) {
 		if ran, code := ternui.RunChat(ctx, cfg, prompt, opts.images, version, opts.openSetup, opts.worktreeBranch); ran {
 			return code
 		}
-	}
-	if prompt == "" && cfg.DataDir != "" {
-		telemetry.AskFirstRun(os.Stdin, os.Stdout, cfg.DataDir)
 	}
 	return tui.Run(ctx, cfg, prompt, opts.images, version, opts.openSetup)
 }

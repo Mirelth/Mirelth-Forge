@@ -303,8 +303,13 @@ func TestProgressResumeBannerActionsAndCompactionCheckpoint(t *testing.T) {
 	engAccept.Close()
 
 	// /resume sessions must not inject a resume hint.
+	savedTree := session.NewTree(cwd)
+	savedTree.Append("user", "prior session", "", 0)
+	if err := savedTree.Save(dataDir); err != nil {
+		t.Fatalf("save prior session: %v", err)
+	}
 	resumeCfg := cfg
-	resumeCfg.ResumeSession = "does-not-exist"
+	resumeCfg.ResumeSession = savedTree.ID
 	engResume := newProgressTestEngine(t, resumeCfg)
 	if _, ok := engResume.ProgressResumeInfo(); ok {
 		t.Fatal("resumed session must not show the fresh-session banner")

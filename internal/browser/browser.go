@@ -631,20 +631,22 @@ func (s *Session) hostPublic(host string) bool {
 		// an explicit loopback opt-in; metadata and private ranges never are.
 		return allowLoopback
 	}
-	s.mu.Lock()
-	if v, ok := s.hostCache[h]; ok {
-		ttl := browserDNSCacheTTL()
-		expiry, hasExpiry := s.hostCacheAt[h]
-		if !hasExpiry || ttl <= 0 || time.Now().Before(expiry) {
-			s.mu.Unlock()
-			return v
+	ttl := browserDNSCacheTTL()
+	if ttl > 0 {
+		s.mu.Lock()
+		if v, ok := s.hostCache[h]; ok {
+			expiry, hasExpiry := s.hostCacheAt[h]
+			if hasExpiry && time.Now().Before(expiry) {
+				s.mu.Unlock()
+				return v
+			}
+			// Expired entry: re-resolve instead of trusting a stale verdict, which
+			// closes the DNS-rebinding window on long-lived sessions.
+			delete(s.hostCache, h)
+			delete(s.hostCacheAt, h)
 		}
-		// Expired entry: re-resolve instead of trusting a stale verdict, which
-		// closes the DNS-rebinding window on long-lived sessions.
-		delete(s.hostCache, h)
-		delete(s.hostCacheAt, h)
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	allowed := false
 	if ip := net.ParseIP(h); ip != nil {
 		allowed = hostIPAllowed(ip, allowLoopback)
@@ -662,15 +664,17 @@ func (s *Session) hostPublic(host string) bool {
 			}
 		}
 	}
-	s.mu.Lock()
-	if s.hostCache != nil {
-		s.hostCache[h] = allowed
-		if s.hostCacheAt == nil {
-			s.hostCacheAt = map[string]time.Time{}
+	if ttl > 0 {
+		s.mu.Lock()
+		if s.hostCache != nil {
+			s.hostCache[h] = allowed
+			if s.hostCacheAt == nil {
+				s.hostCacheAt = map[string]time.Time{}
+			}
+			s.hostCacheAt[h] = time.Now().Add(ttl)
 		}
-		s.hostCacheAt[h] = time.Now().Add(browserDNSCacheTTL())
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	return allowed
 }
 

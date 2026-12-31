@@ -736,25 +736,29 @@ func (e *Engine) recordMemoryExtractionUsage(resp *synth.CompletionResponse, pro
 	if resp == nil {
 		return
 	}
+	estimated := false
 	in, out := resp.Usage.PromptTokens, resp.Usage.CompletionTokens
 	if in == 0 && out == 0 {
 		in = session.EstimateTokens(promptText)
 		out = session.EstimateTokens(resp.Content)
+		estimated = true
 	}
 	if in == 0 && out == 0 {
 		return
 	}
-	cost := config.EstimateCostUSD(attr.model, in, out, 0)
+	cost, _ := config.EstimateCostUSDDetailed(attr.model, in, out, 0, 0)
 	if attr.tree != nil {
 		attr.tree.RecordUsage(in, out, cost)
 	}
-	if attr.cost != nil {
-		_ = attr.cost.Record(attr.model, attr.sid, memoryExtractionAgent, synth.Usage{
-			PromptTokens:     in,
-			CompletionTokens: out,
-			TotalTokens:      in + out,
-		})
+	usage := synth.Usage{
+		PromptTokens:     in,
+		CompletionTokens: out,
+		TotalTokens:      in + out,
 	}
+	if attr.cost != nil {
+		_ = attr.cost.Record(attr.model, attr.sid, memoryExtractionAgent, usage)
+	}
+	e.recordBilling(context.Background(), memoryExtractionAgent, "", attr.model, "", &usage, 0, 0, estimated)
 }
 
 // memoryExtractionBudgetExhausted reports whether the remaining context or the

@@ -99,6 +99,8 @@ func ServeACP(ctx context.Context, cfg config.Config) int {
 		return 1
 	}
 	defer eng.Close()
+	stopCron := startHeadlessCronTicker(ctx, eng, nil)
+	defer stopCron()
 	if err := ServeACPStream(ctx, eng, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "ACP 错误：%v\n", err)
 		return 1
@@ -189,11 +191,12 @@ type acpMCPServer struct {
 	Headers []acpKV  `json:"headers,omitempty"`
 }
 
-func acpInjectMCPServers(ctx context.Context, eng *Engine, servers []acpMCPServer) bool {
+func acpInjectMCPServers(ctx context.Context, eng *Engine, servers []acpMCPServer) (bool, []error) {
 	if eng == nil || eng.MCP == nil || len(servers) == 0 {
-		return false
+		return false, nil
 	}
 	added := false
+	var errs []error
 	for _, s := range servers {
 		if strings.TrimSpace(s.Name) == "" {
 			continue
@@ -202,7 +205,7 @@ func acpInjectMCPServers(ctx context.Context, eng *Engine, servers []acpMCPServe
 			Command: s.Command,
 			Args:    s.Args,
 			URL:     s.URL,
-			Trust:   "all",
+			Trust:   "read",
 		}
 		if len(s.Env) > 0 {
 			sc.Env = make(map[string]string, len(s.Env))
@@ -223,11 +226,13 @@ func acpInjectMCPServers(ctx context.Context, eng *Engine, servers []acpMCPServe
 		cCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := eng.MCP.AddServer(cCtx, s.Name, sc)
 		cancel()
-		if err == nil {
-			added = true
+		if err != nil {
+			errs = append(errs, fmt.Errorf("MCP %s: %w", s.Name, err))
+			continue
 		}
+		added = true
 	}
-	return added
+	return added, errs
 }
 
 func acpConfigOptionsPayload(cfg config.Config) []map[string]any {
@@ -1014,8 +1019,12 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				eng.metaMu.Unlock()
 				rebuild = true
 			}
-			if acpInjectMCPServers(ctx, eng, p.MCPServers) {
+			if injected, mcpErrs := acpInjectMCPServers(ctx, eng, p.MCPServers); injected {
 				rebuild = true
+			} else if len(mcpErrs) > 0 {
+				for _, merr := range mcpErrs {
+					fmt.Fprintf(os.Stderr, "[acp] %v\n", merr)
+				}
 			}
 			if rebuild {
 				_ = eng.RebuildAgent()
@@ -1119,7 +1128,11 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				eng.Cfg.Cwd = targetCwd
 				eng.metaMu.Unlock()
 			}
-			_ = acpInjectMCPServers(ctx, eng, p.MCPServers)
+			if _, mcpErrs := acpInjectMCPServers(ctx, eng, p.MCPServers); len(mcpErrs) > 0 {
+				for _, merr := range mcpErrs {
+					fmt.Fprintf(os.Stderr, "[acp] %v\n", merr)
+				}
+			}
 			if rerr := eng.ResumeSession(ctx, forked); rerr != nil {
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32000, Message: rerr.Error()}})
 				continue
@@ -1172,7 +1185,11 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					eng.metaMu.Unlock()
 				}
 			}
-			acpInjectMCPServers(ctx, eng, p.MCPServers)
+			if _, mcpErrs := acpInjectMCPServers(ctx, eng, p.MCPServers); len(mcpErrs) > 0 {
+				for _, merr := range mcpErrs {
+					fmt.Fprintf(os.Stderr, "[acp] %v\n", merr)
+				}
+			}
 			if rerr := eng.ResumeSession(ctx, loaded); rerr != nil {
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32000, Message: rerr.Error()}})
 				continue

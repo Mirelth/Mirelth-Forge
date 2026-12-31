@@ -40,7 +40,7 @@ func RenderColonyDrawer(snap team.BoardSnapshot, width int) string {
 			}
 			detail = " — " + t
 		}
-		fmt.Fprintf(&sb, "  - %-14s %-10s %s%s", w.Name, w.Role, w.Status, detail)
+		fmt.Fprintf(&sb, "  - %s %s %s%s", PadRight(w.Name, 14), PadRight(w.Role, 10), w.Status, detail)
 	}
 	if n := len(snap.Messages); n > 0 {
 		start := 0

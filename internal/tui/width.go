@@ -32,7 +32,7 @@ func isWideRune(r rune) bool {
 	switch {
 	case r >= 0x1100 && r <= 0x115F: // Hangul Jamo init. consonants
 		return true
-	case r == 0x2329 || r == 0x232A:
+	case r == 0x2329 || r == 0x232A || r == 0x23F1 || r == 0x23F3 || r == 0x26A1 || r == 0x26D4:
 		return true
 	case r >= 0x2E80 && r <= 0x303E: // CJK Radicals..Symbols
 		return true
@@ -160,18 +160,59 @@ func WrapText(text string, width int) []string {
 			}
 			r, size := utf8.DecodeRuneInString(raw[i:])
 			if r == '\t' {
-				r = ' '
+				const tabSpaces = 4
+				for s := 0; s < tabSpaces; s++ {
+					if curW+1 > width && curW > 0 {
+						if activeSGR != "" {
+							cur.WriteString("\x1b[0m")
+						}
+						out = append(out, cur.String())
+						cur.Reset()
+						curW = 0
+						if activeSGR != "" {
+							cur.WriteString(activeSGR)
+						}
+					}
+					cur.WriteByte(' ')
+					curW++
+				}
+				i += size
+				continue
 			}
 			rw := RuneWidth(r)
 			if curW+rw > width && curW > 0 {
-				if activeSGR != "" {
-					cur.WriteString("\x1b[0m")
+				// Soft word-wrap ASCII words when a space break exists on the current line.
+				if r != ' ' && r < 128 {
+					curStr := cur.String()
+					if sp := strings.LastIndexByte(curStr, ' '); sp > 0 {
+						tail := curStr[sp+1:]
+						tailPlain := StripANSI(tail)
+						tailW := DisplayWidth(tailPlain)
+						if tailW > 0 && tailW < width/2 && !strings.ContainsRune(tailPlain, '\n') {
+							head := curStr[:sp]
+							if activeSGR != "" {
+								head += "\x1b[0m"
+							}
+							out = append(out, head)
+							cur.Reset()
+							if activeSGR != "" {
+								cur.WriteString(activeSGR)
+							}
+							cur.WriteString(tail)
+							curW = tailW
+						}
+					}
 				}
-				out = append(out, cur.String())
-				cur.Reset()
-				curW = 0
-				if activeSGR != "" {
-					cur.WriteString(activeSGR)
+				if curW+rw > width && curW > 0 {
+					if activeSGR != "" {
+						cur.WriteString("\x1b[0m")
+					}
+					out = append(out, cur.String())
+					cur.Reset()
+					curW = 0
+					if activeSGR != "" {
+						cur.WriteString(activeSGR)
+					}
 				}
 			}
 			cur.WriteRune(r)

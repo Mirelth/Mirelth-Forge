@@ -33,13 +33,15 @@ func (p *toolStreamProvider) openVertexTools(ctx context.Context, req *synth.Com
 	contents, system := vertexContents(req.Messages)
 	payload := map[string]any{"contents": contents}
 	if cached := vertexCachedContentName("FORGE_VERTEX_CACHED_CONTENT"); cached != "" {
+		// Vertex/Gemini rejects cachedContent combined with systemInstruction or tools (HTTP 400).
 		payload["cachedContent"] = cached
-	}
-	if system != "" {
-		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
-	}
-	if len(tools) > 0 {
-		payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
+	} else {
+		if system != "" {
+			payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
+		}
+		if len(tools) > 0 {
+			payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
+		}
 	}
 	gen := map[string]any{}
 	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {

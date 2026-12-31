@@ -58,6 +58,29 @@ func uriToLocalPath(rawURI string) (string, error) {
 	return filepath.FromSlash(p), nil
 }
 
+type lspResourceOp struct {
+	Kind    string `json:"kind"`
+	URI     string `json:"uri,omitempty"`
+	OldURI  string `json:"oldUri,omitempty"`
+	NewURI  string `json:"newUri,omitempty"`
+	Options *struct {
+		Overwrite      bool `json:"overwrite,omitempty"`
+		IgnoreIfExists bool `json:"ignoreIfExists,omitempty"`
+		Recursive      bool `json:"recursive,omitempty"`
+	} `json:"options,omitempty"`
+}
+
+func collectResourceOps(edit lspWorkspaceEdit) []lspResourceOp {
+	var ops []lspResourceOp
+	for _, raw := range edit.DocumentChanges {
+		var op lspResourceOp
+		if json.Unmarshal(raw, &op) == nil && (op.Kind == "create" || op.Kind == "rename" || op.Kind == "delete") {
+			ops = append(ops, op)
+		}
+	}
+	return ops
+}
+
 func collectWorkspaceChanges(edit lspWorkspaceEdit) map[string][]lspTextEdit {
 	merged := make(map[string][]lspTextEdit, len(edit.Changes)+len(edit.DocumentChanges))
 	for uri, edits := range edit.Changes {
@@ -148,13 +171,118 @@ func applyTextEditsInMemory(original string, edits []lspTextEdit) string {
 }
 
 // ApplyWorkspaceEdit applies an LSP WorkspaceEdit atomically across workspace
-// files. Every target URI must resolve inside cwd; out-of-workspace edits fail
-// closed before any file is written.
+// files, including text edits and create/rename/delete resource operations.
+// Every target URI must resolve inside cwd; out-of-workspace edits fail closed
+// before any file is written.
 func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error) {
 	byURI := collectWorkspaceChanges(edit)
-	if len(byURI) == 0 {
+	resOps := collectResourceOps(edit)
+	if len(byURI) == 0 && len(resOps) == 0 {
 		return nil, 0, nil
 	}
+
+	// Validate resource operations up front so out-of-workspace paths fail
+	// before mutating disk.
+	type preparedOp struct {
+		kind           string
+		abs            string
+		newAbs         string
+		disp           string
+		overwrite      bool
+		ignoreIfExists bool
+		existed        bool
+		origData       []byte
+		origMode       os.FileMode
+	}
+	prepOps := make([]preparedOp, 0, len(resOps))
+	for _, op := range resOps {
+		switch op.Kind {
+		case "create":
+			localPath, err := uriToLocalPath(op.URI)
+			if err != nil {
+				return nil, 0, err
+			}
+			abs, err := security.ResolveWithin(cwd, localPath)
+			if err != nil {
+				return nil, 0, fmt.Errorf("拒绝创建工作区外文件 %s：%w", localPath, err)
+			}
+			po := preparedOp{kind: "create", abs: abs, disp: security.RelativeDisplay(cwd, abs)}
+			if op.Options != nil {
+				po.overwrite = op.Options.Overwrite
+				po.ignoreIfExists = op.Options.IgnoreIfExists
+			}
+			if raw, rerr := os.ReadFile(abs); rerr == nil {
+				po.existed = true
+				po.origData = raw
+				if st, serr := os.Stat(abs); serr == nil {
+					po.origMode = st.Mode().Perm()
+				}
+			}
+			prepOps = append(prepOps, po)
+		case "rename":
+			oldLocal, err := uriToLocalPath(op.OldURI)
+			if err != nil {
+				return nil, 0, err
+			}
+			newLocal, err := uriToLocalPath(op.NewURI)
+			if err != nil {
+				return nil, 0, err
+			}
+			oldAbs, err := security.ResolveWithin(cwd, oldLocal)
+			if err != nil {
+				return nil, 0, fmt.Errorf("拒绝重命名工作区外文件 %s：%w", oldLocal, err)
+			}
+			newAbs, err := security.ResolveWithin(cwd, newLocal)
+			if err != nil {
+				return nil, 0, fmt.Errorf("拒绝重命名至工作区外 %s：%w", newLocal, err)
+			}
+			po := preparedOp{kind: "rename", abs: oldAbs, newAbs: newAbs, disp: security.RelativeDisplay(cwd, newAbs)}
+			if op.Options != nil {
+				po.overwrite = op.Options.Overwrite
+				po.ignoreIfExists = op.Options.IgnoreIfExists
+			}
+			if raw, rerr := os.ReadFile(newAbs); rerr == nil {
+				po.existed = true
+				po.origData = raw
+				if st, serr := os.Stat(newAbs); serr == nil {
+					po.origMode = st.Mode().Perm()
+				}
+			}
+			prepOps = append(prepOps, po)
+		case "delete":
+			localPath, err := uriToLocalPath(op.URI)
+			if err != nil {
+				return nil, 0, err
+			}
+			abs, err := security.ResolveWithin(cwd, localPath)
+			if err != nil {
+				return nil, 0, fmt.Errorf("拒绝删除工作区外文件 %s：%w", localPath, err)
+			}
+			po := preparedOp{kind: "delete", abs: abs, disp: security.RelativeDisplay(cwd, abs)}
+			if raw, rerr := os.ReadFile(abs); rerr == nil {
+				po.existed = true
+				po.origData = raw
+				if st, serr := os.Stat(abs); serr == nil {
+					po.origMode = st.Mode().Perm()
+				}
+			}
+			prepOps = append(prepOps, po)
+		}
+	}
+
+	// Track files created/renamed so text edits targeting them resolve correctly
+	// after resource ops run.
+	createdSet := map[string]bool{}
+	renamedFrom := map[string]string{}
+	for _, po := range prepOps {
+		switch po.kind {
+		case "create":
+			createdSet[po.abs] = true
+		case "rename":
+			renamedFrom[po.newAbs] = po.abs
+		}
+	}
+
 	uris := make([]string, 0, len(byURI))
 	for uri := range byURI {
 		uris = append(uris, uri)
@@ -165,6 +293,7 @@ func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error
 		abs  string
 		disp string
 		out  []byte
+		perm os.FileMode
 		cnt  int
 	}
 	prepared := make([]preparedFile, 0, len(uris))
@@ -178,9 +307,20 @@ func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error
 		if err != nil {
 			return nil, 0, fmt.Errorf("拒绝修改工作区外文件 %s：%w", localPath, err)
 		}
-		raw, err := os.ReadFile(abs)
+		readAbs := abs
+		if src, ok := renamedFrom[abs]; ok {
+			readAbs = src
+		}
+		raw, err := os.ReadFile(readAbs)
+		perm := os.FileMode(0o644)
 		if err != nil {
-			return nil, 0, err
+			if os.IsNotExist(err) && createdSet[abs] {
+				raw = nil
+			} else {
+				return nil, 0, err
+			}
+		} else if st, serr := os.Stat(readAbs); serr == nil {
+			perm = st.Mode().Perm()
 		}
 		format := textutil.DetectTextFormat(raw)
 		if format.Encoding == "latin1" {
@@ -209,9 +349,109 @@ func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error
 			abs:  abs,
 			disp: security.RelativeDisplay(cwd, abs),
 			out:  out,
+			perm: perm,
 			cnt:  len(edits),
 		})
 		totalEdits += len(edits)
+	}
+
+	// Execute resource ops with rollback ledger.
+	appliedOps := 0
+	rollbackOps := func() {
+		for i := appliedOps - 1; i >= 0; i-- {
+			po := prepOps[i]
+			switch po.kind {
+			case "create":
+				if po.existed {
+					perm := po.origMode
+					if perm == 0 {
+						perm = 0o644
+					}
+					_ = os.WriteFile(po.abs, po.origData, perm)
+				} else {
+					_ = os.Remove(po.abs)
+				}
+			case "rename":
+				_ = os.Rename(po.newAbs, po.abs)
+				if po.existed {
+					perm := po.origMode
+					if perm == 0 {
+						perm = 0o644
+					}
+					_ = os.WriteFile(po.newAbs, po.origData, perm)
+				}
+			case "delete":
+				if po.existed {
+					perm := po.origMode
+					if perm == 0 {
+						perm = 0o644
+					}
+					_ = os.MkdirAll(filepath.Dir(po.abs), 0o755)
+					_ = os.WriteFile(po.abs, po.origData, perm)
+				}
+			}
+		}
+	}
+	changed := make([]string, 0, len(prepOps)+len(prepared))
+	seenDisp := map[string]bool{}
+	addChanged := func(d string) {
+		if d != "" && !seenDisp[d] {
+			seenDisp[d] = true
+			changed = append(changed, d)
+		}
+	}
+	for _, po := range prepOps {
+		switch po.kind {
+		case "create":
+			if po.existed && !po.overwrite {
+				if po.ignoreIfExists {
+					continue
+				}
+				rollbackOps()
+				return nil, totalEdits, fmt.Errorf("文件已存在且未允许覆盖：%s", po.disp)
+			}
+			if err := os.MkdirAll(filepath.Dir(po.abs), 0o755); err != nil {
+				rollbackOps()
+				return nil, totalEdits, err
+			}
+			if err := os.WriteFile(po.abs, nil, 0o644); err != nil {
+				rollbackOps()
+				return nil, totalEdits, err
+			}
+			appliedOps++
+			totalEdits++
+			addChanged(po.disp)
+		case "rename":
+			if po.existed && !po.overwrite {
+				if po.ignoreIfExists {
+					continue
+				}
+				rollbackOps()
+				return nil, totalEdits, fmt.Errorf("目标文件已存在且未允许覆盖：%s", po.disp)
+			}
+			if err := os.MkdirAll(filepath.Dir(po.newAbs), 0o755); err != nil {
+				rollbackOps()
+				return nil, totalEdits, err
+			}
+			if err := os.Rename(po.abs, po.newAbs); err != nil {
+				rollbackOps()
+				return nil, totalEdits, err
+			}
+			appliedOps++
+			totalEdits++
+			addChanged(po.disp)
+		case "delete":
+			if !po.existed {
+				continue
+			}
+			if err := os.Remove(po.abs); err != nil {
+				rollbackOps()
+				return nil, totalEdits, err
+			}
+			appliedOps++
+			totalEdits++
+			addChanged(po.disp)
+		}
 	}
 
 	// Snapshot originals so a mid-apply write failure rolls back every file
@@ -239,14 +479,21 @@ func ApplyWorkspaceEdit(cwd string, edit lspWorkspaceEdit) ([]string, int, error
 				_ = os.Remove(pf.abs)
 			}
 		}
+		rollbackOps()
 	}
-	changed := make([]string, 0, len(prepared))
 	for i, pf := range prepared {
-		if err := os.WriteFile(pf.abs, pf.out, 0o644); err != nil {
+		perm := modes[pf.abs]
+		if perm == 0 {
+			perm = pf.perm
+		}
+		if perm == 0 {
+			perm = 0o644
+		}
+		if err := os.WriteFile(pf.abs, pf.out, perm); err != nil {
 			rollback(i - 1)
 			return nil, totalEdits, fmt.Errorf("写入 %s 失败，已回滚本次 WorkspaceEdit：%w", pf.disp, err)
 		}
-		changed = append(changed, pf.disp)
+		addChanged(pf.disp)
 	}
 	return changed, totalEdits, nil
 }
@@ -394,13 +641,19 @@ func CodeActions(ctx context.Context, cwd, target string, startLine, startCol, e
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	client.mu.Lock()
+	cachedDiags := append([]Diagnostic(nil), client.diags[uriKey(uri)]...)
+	client.mu.Unlock()
+	if cachedDiags == nil {
+		cachedDiags = []Diagnostic{}
+	}
 	raw, err := client.request(qCtx, "textDocument/codeAction", map[string]any{
 		"textDocument": map[string]any{"uri": uri},
 		"range": map[string]any{
 			"start": map[string]any{"line": startLine - 1, "character": startCol - 1},
 			"end":   map[string]any{"line": endLine - 1, "character": endCol - 1},
 		},
-		"context": map[string]any{"diagnostics": []any{}},
+		"context": map[string]any{"diagnostics": cachedDiags},
 	})
 	if err != nil {
 		return "", err

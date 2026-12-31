@@ -29,13 +29,15 @@ type chatMessage struct {
 }
 
 type chatTool struct {
-	key    string
-	name   string
-	target string
-	output string
-	status ui.RunState
-	start  time.Time
-	took   time.Duration
+	key      string
+	name     string
+	target   string
+	output   string
+	status   ui.RunState
+	start    time.Time
+	took     time.Duration
+	expanded bool
+	hasState bool
 }
 
 type pendingPermission struct {
@@ -105,6 +107,8 @@ type chatApp struct {
 	lastCtrlC         time.Time
 	seq               int
 	closed            bool
+	renderPending     bool
+	renderTimer       *time.Timer
 	clip              *clipboardDecoder
 	progressResume    *runtime.ProgressResumeInfo
 }
@@ -236,8 +240,14 @@ func runChatSession(
 	// Restore recent messages from resumed session so the surface matches state.
 	app.loadMessagesFromTree()
 	app.refreshProgressResume()
-	if openSetup {
-		app.setNotice("使用 /model <模型名> 或 /mode <build|plan|ask|auto> 配置当前会话；环境变量读取 API Key。", ui.ToneInfo)
+	if openSetup || config.NeedsOnboarding(eng.Cfg) {
+		hint := config.Warning(eng.Cfg)
+		if hint == "" {
+			hint = "运行 `forge --setup --no-surface` 启动交互配置向导，或设置 FORGE_API_KEY / ANTHROPIC_API_KEY；离线体验可用 `--provider demo`。"
+		} else {
+			hint += "（亦可用 `forge --setup --no-surface` 打开向导）"
+		}
+		app.setNotice(hint, ui.ToneWarning)
 	}
 	app.emitStatus(StatusReport{State: StateIdle, Model: eng.Cfg.Model})
 	app.emitResume()
@@ -475,6 +485,24 @@ func (a *chatApp) submitPrompt(prompt string, images []string) {
 
 	go func() {
 		defer turnCancel()
+		scheduleRender := func() {
+			a.mu.Lock()
+			if a.renderPending {
+				a.mu.Unlock()
+				return
+			}
+			a.renderPending = true
+			a.renderTimer = time.AfterFunc(33*time.Millisecond, func() {
+				a.mu.Lock()
+				a.renderPending = false
+				closed := a.closed
+				a.mu.Unlock()
+				if !closed {
+					a.render()
+				}
+			})
+			a.mu.Unlock()
+		}
 		out, err := a.eng.RunTurn(
 			config.WithLiveStream(turnCtx, true),
 			prompt,
@@ -485,7 +513,7 @@ func (a *chatApp) submitPrompt(prompt string, images []string) {
 					a.messages[asstIdx].text += tok
 				}
 				a.mu.Unlock()
-				a.render()
+				scheduleRender()
 			},
 			func(th string) {
 				a.mu.Lock()
@@ -493,17 +521,22 @@ func (a *chatApp) submitPrompt(prompt string, images []string) {
 					a.messages[asstIdx].reasoning += th
 				}
 				a.mu.Unlock()
-				a.render()
+				scheduleRender()
 			},
 			func(kind, detail string) {
 				a.mu.Lock()
 				a.handleToolEventLocked(asstIdx, asstKey, kind, detail)
 				a.mu.Unlock()
-				a.render()
+				scheduleRender()
 			},
 		)
 
 		a.mu.Lock()
+		if a.renderTimer != nil {
+			a.renderTimer.Stop()
+			a.renderTimer = nil
+		}
+		a.renderPending = false
 		a.busy = false
 		a.turnCancel = nil
 		if asstIdx < len(a.messages) && a.messages[asstIdx].key == asstKey {
@@ -512,7 +545,8 @@ func (a *chatApp) submitPrompt(prompt string, images []string) {
 				a.messages[asstIdx].text = out.Answer
 			}
 			if err != nil && !errors.Is(err, context.Canceled) {
-				a.messages[asstIdx].text += "\n\n> 错误：" + err.Error()
+				uerr := runtime.FormatUserError(err, a.eng.Cfg)
+				a.messages[asstIdx].text += "\n\n> 错误：" + uerr.FormatString()
 			}
 		}
 		a.mu.Unlock()

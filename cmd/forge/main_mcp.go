@@ -12,6 +12,10 @@ import (
 
 // runMCP implements `forge mcp serve` and `forge mcp auth`.
 func runMCP(ctx context.Context, cfg config.Config, positional []string, yes bool) int {
+	if len(positional) < 2 {
+		fmt.Fprintln(os.Stderr, "用法：forge mcp serve | forge mcp auth <服务器名称>")
+		return 1
+	}
 	switch positional[1] {
 	case "auth":
 		if len(positional) < 3 {

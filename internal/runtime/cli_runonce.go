@@ -125,7 +125,7 @@ func (st *usageSnapshotState) snapshot(eng *Engine, includePending bool) runOnce
 		payload.OutputTokens += r.CompletionTokens
 		cost := r.CostUSD
 		if cost == 0 && (r.PromptTokens > 0 || r.CompletionTokens > 0) {
-			cost = config.EstimateCostUSD(eng.Cfg.Model, r.PromptTokens, r.CompletionTokens, 0)
+			cost, _ = config.EstimateCostUSDDetailed(eng.Cfg.Model, r.PromptTokens, r.CompletionTokens, 0, 0)
 		}
 		payload.CostUSD += cost
 	}
@@ -296,24 +296,48 @@ func isRunOnceSlashCommand(prompt string) bool {
 	return runOnceSlashAllowlist[strings.ToLower(fields[0])]
 }
 
+func isTTYFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
 func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []string) int {
 	// One-shot runs are always non-interactive (including piped stdin such as
 	// `echo prompt | forge`): keep workspace progress auto-injection/sync off
 	// unless FORGE_PROGRESS_LEDGER=1 explicitly opts in.
 	cfg.Interactive = false
-	printThought := func(delta string) {
-		if delta != "" {
-			fmt.Fprintf(os.Stderr, "[thought] %s", delta)
+	stdoutTTY := isTTYFile(os.Stdout)
+	stderrTTY := isTTYFile(os.Stderr)
+	inThought := false
+	closeThought := func() {
+		if inThought {
+			fmt.Fprintln(os.Stderr)
+			inThought = false
 		}
+	}
+	printThought := func(delta string) {
+		if delta == "" {
+			return
+		}
+		if !inThought {
+			fmt.Fprintf(os.Stderr, "[thought] ")
+			inThought = true
+		}
+		fmt.Fprint(os.Stderr, delta)
 	}
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(req tools.ApprovalPrompt) tools.ApprovalChoice {
+			closeThought()
 			fmt.Fprintf(os.Stderr, i18n.T("[denied] 非交互模式拒绝 %s %s（自动授权请加 --yes）\n"), req.ToolName, req.Detail)
 			return tools.ChoiceNo
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+		uerr := FormatUserError(err, eng.Cfg)
+		fmt.Fprintf(os.Stderr, "[error] %s\n", uerr.FormatString())
 		return 1
 	}
 	defer eng.Close()
@@ -332,12 +356,24 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 	if usagePath != "" {
 		runCtx, tracker = startRunOnceUsageTracker(ctx, usagePath, eng)
 	}
+	// Enable live streaming when stdout is a TTY (unless explicitly disabled).
+	if stdoutTTY {
+		envLive := strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_STREAM_LIVE")))
+		if envLive != "0" && envLive != "false" && envLive != "off" {
+			runCtx = config.WithLiveStream(runCtx, true)
+		}
+	}
 
+	started := time.Now()
 	out, err := eng.RunTurn(runCtx, prompt, images,
-		func(tok string) { fmt.Print(tok) },
+		func(tok string) {
+			closeThought()
+			fmt.Print(tok)
+		},
 		printThought,
 		func(kind, info string) {
 			if kind == "call" {
+				closeThought()
 				fmt.Fprintf(os.Stderr, "[tool] %s\n", info)
 			}
 			if tracker != nil {
@@ -345,6 +381,7 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 			}
 		},
 	)
+	closeThought()
 	fmt.Println()
 	if out != nil {
 		for _, w := range out.Warnings {
@@ -355,8 +392,23 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		tracker.finish(err)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+		uerr := FormatUserError(err, eng.Cfg)
+		fmt.Fprintf(os.Stderr, "[error] %s\n", uerr.FormatString())
 		return 1
+	}
+	if stderrTTY {
+		u := eng.UsageSnapshot()
+		dur := time.Since(started).Round(100 * time.Millisecond)
+		sid := ""
+		if eng.Tree != nil && eng.Tree.ID != "" {
+			sid = " · session " + eng.Tree.ID
+		}
+		costPart := ""
+		if u.CostUSD > 0 {
+			costPart = fmt.Sprintf(" · $%.4f", u.CostUSD)
+		}
+		fmt.Fprintf(os.Stderr, "\n[done] %s · %d in / %d out%s%s\n",
+			dur, u.InputTokens, u.OutputTokens, costPart, sid)
 	}
 	return 0
 }

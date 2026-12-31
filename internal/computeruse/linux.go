@@ -163,6 +163,9 @@ func (b *linuxBackend) FocusWindow(ctx context.Context, id string) error {
 	if err := b.requireInput(); err != nil {
 		return err
 	}
+	if b.input != "xdotool" {
+		return fmt.Errorf("Wayland 输入后端 %s 不支持窗口置前（需要 xdotool/X11）", b.input)
+	}
 	if _, err := runLinuxCmd(ctx, nil, "xdotool", "windowraise", id); err != nil {
 		return err
 	}
@@ -284,17 +287,18 @@ func (b *linuxBackend) Drag(ctx context.Context, fromX, fromY, toX, toY int, but
 		if err := b.Move(ctx, fromX, fromY); err != nil {
 			return err
 		}
-		code := "0xC0"
+		down, up := "0x40", "0x80"
 		if strings.ToLower(strings.TrimSpace(button)) == "right" {
-			code = "0xC1"
+			down, up = "0x41", "0x81"
 		}
-		if _, err := runLinuxCmd(ctx, nil, "ydotool", "mousedown", code); err != nil {
+		if _, err := runLinuxCmd(ctx, nil, "ydotool", "click", down); err != nil {
 			return err
 		}
 		if _, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(toX), "-y", strconv.Itoa(toY)); err != nil {
+			_, _ = runLinuxCmd(ctx, nil, "ydotool", "click", up)
 			return err
 		}
-		_, err := runLinuxCmd(ctx, nil, "ydotool", "mouseup", code)
+		_, err := runLinuxCmd(ctx, nil, "ydotool", "click", up)
 		return err
 	}
 	btn, err := xdotoolButton(button)

@@ -11,8 +11,22 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	memoryEmbedUsageMu      sync.RWMutex
+	memoryEmbedUsageHandler func(model string, promptTokens, totalTokens int)
+)
+
+// SetMemoryEmbedUsageHandler installs a process-wide callback invoked whenever
+// an OpenAIMemoryEmbedder HTTP response includes token usage.
+func SetMemoryEmbedUsageHandler(fn func(model string, promptTokens, totalTokens int)) {
+	memoryEmbedUsageMu.Lock()
+	memoryEmbedUsageHandler = fn
+	memoryEmbedUsageMu.Unlock()
+}
 
 // MemoryEmbedder computes dense vectors for optional hybrid semantic reranking
 // on top of the zero-CGO SQLite FTS5 v3 lexical index.
@@ -27,6 +41,7 @@ type OpenAIMemoryEmbedder struct {
 	Model    string
 	APIKey   string
 	Client   *http.Client
+	OnUsage  func(model string, promptTokens, totalTokens int)
 }
 
 // memoryEmbedderOverride lets tests inject a deterministic embedder into
@@ -118,9 +133,26 @@ func (e *OpenAIMemoryEmbedder) Embed(ctx context.Context, inputs []string) ([][]
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
+		Usage *struct {
+			PromptTokens int `json:"prompt_tokens"`
+			TotalTokens  int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
+	}
+	if parsed.Usage != nil && (parsed.Usage.PromptTokens > 0 || parsed.Usage.TotalTokens > 0) {
+		m := strings.TrimSpace(e.Model)
+		if e.OnUsage != nil {
+			e.OnUsage(m, parsed.Usage.PromptTokens, parsed.Usage.TotalTokens)
+		} else {
+			memoryEmbedUsageMu.RLock()
+			fn := memoryEmbedUsageHandler
+			memoryEmbedUsageMu.RUnlock()
+			if fn != nil {
+				fn(m, parsed.Usage.PromptTokens, parsed.Usage.TotalTokens)
+			}
+		}
 	}
 	if len(parsed.Data) != len(inputs) {
 		return nil, fmt.Errorf("embedding count mismatch: got %d, want %d", len(parsed.Data), len(inputs))

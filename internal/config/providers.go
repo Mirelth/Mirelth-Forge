@@ -147,7 +147,11 @@ func BuildMultimodalProvider(cfg Config) (synth.MultimodalProvider, error) {
 		Temperature: cfg.Temperature,
 		MaxTokens:   cfg.MaxTokens,
 	}
-	return synth.NewMultimodalProvider(llmCfg)
+	mm, err := synth.NewMultimodalProvider(llmCfg)
+	if err != nil || mm == nil {
+		return mm, err
+	}
+	return &presendMultimodalProvider{MultimodalProvider: mm, cfg: cfg}, nil
 }
 
 func Warning(cfg Config) string {
@@ -158,7 +162,11 @@ func Warning(cfg Config) string {
 	if strings.HasPrefix(lower, "http://localhost") || strings.HasPrefix(lower, "http://127.0.0.1") || strings.HasPrefix(lower, "http://[::1]") {
 		return ""
 	}
-	return fmt.Sprintf("未检测到 %s API Key，请设置 FORGE_API_KEY 或 SYNTH_LLM_API_KEY（离线体验可用 --provider demo）。", cfg.Provider)
+	envHint := "FORGE_API_KEY"
+	if pr, ok := Presets[strings.ToLower(cfg.Provider)]; ok && pr.KeyEnv != "" && pr.KeyEnv != "FORGE_API_KEY" {
+		envHint = pr.KeyEnv + " 或 FORGE_API_KEY"
+	}
+	return fmt.Sprintf("未检测到 %s API Key，请设置 %s，或运行 forge --setup 配置（离线体验可用 --provider demo）。", cfg.Provider, envHint)
 }
 
 // forgeDemoProvider wraps upstream synth.DemoProvider so offline demo responses

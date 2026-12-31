@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -142,6 +143,8 @@ type AutonomousOptions struct {
 	VerifyCommands []string
 	MaxNoProgress  int
 	KeepWorktree   bool
+	ApplyDistill   bool
+	DistillVerify  func(ctx context.Context, cand DistillCandidate) (bool, bool, string)
 	Provider       synth.Provider
 	Runner         func(ctx context.Context, cfg config.Config, prompt string, hooks AutonomousHooks) (*TurnOutput, error)
 }
@@ -248,10 +251,76 @@ func autonomousDefaultRunner(hooks AutonomousHooks) func(context.Context, config
 	return nil
 }
 
+func buildAutonomousPrompt(brief BriefContract, briefText string) string {
+	var sb strings.Builder
+	if strings.TrimSpace(brief.Goal) != "" {
+		sb.WriteString("Goal: " + strings.TrimSpace(brief.Goal) + "\n")
+	}
+	if len(brief.CompletionCriteria) > 0 {
+		sb.WriteString("\nCompletion criteria:\n")
+		for _, c := range brief.CompletionCriteria {
+			sb.WriteString("- " + c + "\n")
+		}
+	}
+	if len(brief.RequiredEvidence) > 0 {
+		sb.WriteString("\nRequired evidence:\n")
+		for _, e := range brief.RequiredEvidence {
+			sb.WriteString("- " + e + "\n")
+		}
+	}
+	if len(brief.Clues) > 0 {
+		sb.WriteString("\nKnown clues:\n")
+		for _, c := range brief.Clues {
+			sb.WriteString("- " + c + "\n")
+		}
+	}
+	if len(brief.NonGoals) > 0 {
+		sb.WriteString("\nNon-goals / hard constraints:\n")
+		for _, n := range brief.NonGoals {
+			sb.WriteString("- " + n + "\n")
+		}
+	}
+	if len(brief.VerifyCommands) > 0 {
+		sb.WriteString("\nVerification commands:\n")
+		for _, v := range brief.VerifyCommands {
+			sb.WriteString("- `" + v + "`\n")
+		}
+	}
+	out := strings.TrimSpace(sb.String())
+	if out == "" {
+		return strings.TrimSpace(briefText)
+	}
+	return out
+}
+
 func runAutonomousDefaultRunner(ctx context.Context, cfg config.Config, prompt string, hooks AutonomousHooks, injected synth.Provider, noProgressLimit int) (*TurnOutput, error) {
 	cfg.Interactive = false
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(req tools.ApprovalPrompt) tools.ApprovalChoice {
+			// Independent irreversible-operation stop layer: NEVER auto-approve
+			// even in --autonomous unattended mode.
+			if req.Rule != nil && strings.HasPrefix(req.Rule.Label, "irreversible:") {
+				if hooks.Stop != nil {
+					hooks.Stop("irreversible-operation", fmt.Sprintf("%s: %s", req.ToolName, req.Rule.Label))
+				}
+				return tools.ChoiceNo
+			}
+			args := map[string]any{}
+			if req.ToolName == "bash" && req.Detail != "" {
+				args["command"] = req.Detail
+			}
+			if irrev, reason := security.IrreversibleAction(req.ToolName, args); irrev {
+				if hooks.Stop != nil {
+					hooks.Stop("irreversible-operation", fmt.Sprintf("%s: %s", req.ToolName, reason))
+				}
+				return tools.ChoiceNo
+			}
+			if hit, ok := isIrreversibleCommand(req.Detail); ok {
+				if hooks.Stop != nil {
+					hooks.Stop("irreversible-operation", fmt.Sprintf("%s: %s", req.ToolName, hit))
+				}
+				return tools.ChoiceNo
+			}
 			return tools.ChoiceYes
 		},
 	})
@@ -267,14 +336,41 @@ func runAutonomousDefaultRunner(ctx context.Context, cfg config.Config, prompt s
 	}
 	var mu sync.Mutex
 	noProgress := 0
+	roundMutated := false
 	wasMutating := map[string]bool{}
+	eng.SetOnRoundEnd(func(round int, hadToolCalls bool) {
+		if !hadToolCalls {
+			return
+		}
+		mu.Lock()
+		if roundMutated {
+			noProgress = 0
+		} else {
+			noProgress++
+		}
+		roundMutated = false
+		count := noProgress
+		mu.Unlock()
+		if noProgressLimit > 0 && count >= noProgressLimit && hooks.Stop != nil {
+			hooks.Stop("no-progress", fmt.Sprintf("连续 %d 轮无工作区进展", count))
+		}
+	})
+	defer eng.SetOnRoundEnd(nil)
 	eng.SetOnToolEvent(func(ev ToolEvent) {
 		switch ev.Phase {
 		case "call":
+			mu.Lock()
 			wasMutating[ev.ToolCallID] = autonomousIsMutatingTool(ev.Name)
+			mu.Unlock()
 			detail := ev.Detail
 			if raw, err := json.Marshal(ev.RawInput); err == nil && len(ev.RawInput) > 0 {
 				detail = string(raw)
+			}
+			if irrev, reason := security.IrreversibleAction(ev.Name, ev.RawInput); irrev {
+				if hooks.Stop != nil {
+					hooks.Stop("irreversible-operation", fmt.Sprintf("%s: %s", ev.Name, reason))
+				}
+				return
 			}
 			if detail != "" {
 				if hit, ok := isIrreversibleCommand(detail); ok {
@@ -288,14 +384,13 @@ func runAutonomousDefaultRunner(ctx context.Context, cfg config.Config, prompt s
 				hooks.Decision("tool_call", ev.Name+" "+truncateForLog(detail, 240))
 			}
 		case "result":
-			mutating := wasMutating[ev.ToolCallID]
 			mu.Lock()
+			mutating := wasMutating[ev.ToolCallID]
+			delete(wasMutating, ev.ToolCallID)
 			if mutating && !ev.IsError {
+				roundMutated = true
 				noProgress = 0
-			} else {
-				noProgress++
 			}
-			count := noProgress
 			mu.Unlock()
 			if hooks.Decision != nil {
 				status := "ok"
@@ -303,9 +398,6 @@ func runAutonomousDefaultRunner(ctx context.Context, cfg config.Config, prompt s
 					status = "error"
 				}
 				hooks.Decision("tool_result", fmt.Sprintf("%s %s", ev.Name, status))
-			}
-			if noProgressLimit > 0 && count >= noProgressLimit && hooks.Stop != nil {
-				hooks.Stop("no-progress", fmt.Sprintf("连续 %d 次工具调用无工作区进展", count))
 			}
 		}
 	})
@@ -329,6 +421,11 @@ func appendDecision(path string, entries *[]DecisionLogEntry, kind, detail strin
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if kind == "tool_call" {
+		fmt.Fprintf(os.Stderr, "[autonomous] tool %s\n", truncateForLog(detail, 120))
+	} else if kind == "stop" {
+		fmt.Fprintf(os.Stderr, "[autonomous] STOP %s\n", truncateForLog(detail, 160))
+	}
 	f, ferr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if ferr != nil {
 		return
@@ -368,11 +465,12 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 		return nil, fmt.Errorf("--autonomous 需要 --brief <文件> 或 inline prompt")
 	}
 	brief := ParseBrief(briefText)
-	if strings.TrimSpace(brief.Goal) != "" && strings.TrimSpace(prompt) == "" {
-		prompt = brief.Goal
+	if strings.TrimSpace(prompt) == "" {
+		prompt = buildAutonomousPrompt(brief, briefText)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		prompt = "Complete the brief."
+		fmt.Fprintln(os.Stderr, "[autonomous][warn] Brief 缺少 ## Goal / ## Completion criteria / ## Verify 段落，建议按模板补充后获得更可靠的验收线。")
 	}
 	if !team.IsGitRepo(cfg.Cwd) {
 		return nil, fmt.Errorf("--autonomous 需要 git 仓库工作区（用于隔离 worktree）：%s", cfg.Cwd)
@@ -386,8 +484,9 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 		return nil, err
 	}
 	if wt == nil {
-		return nil, fmt.Errorf("无法创建隔离 worktree（git 仓库尚无提交）")
+		return nil, fmt.Errorf("无法创建隔离 worktree（git 仓库尚无提交；请先执行 git commit）")
 	}
+	fmt.Fprintf(os.Stderr, "[autonomous] start id=%s branch=%s goal=%s\n", runID, wt.Branch, truncateForLog(brief.Goal, 120))
 	if !opts.KeepWorktree {
 		// Worktree is intentionally retained for next-day review/diff; only
 		// callers can opt into cleanup via KeepWorktree=false? Keep default
@@ -475,7 +574,9 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 	}
 	ver := bestOfNVerification{passed: true}
 	if finalStopReason == "" && runErr == nil {
+		fmt.Fprintf(os.Stderr, "[autonomous] verifying (%d cmds)...\n", len(verifyCmds))
 		ver = runBestOfNVerification(runCtx, wt.Path, verifyCmds, 10*time.Minute)
+		fmt.Fprintf(os.Stderr, "[autonomous] verify passed=%v\n", ver.passed)
 	} else {
 		ver.passed = false
 		if finalStopReason != "" {
@@ -486,10 +587,19 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 	}
 	appendDecision(decPath, &decisions, "verify", fmt.Sprintf("passed=%v output=%s", ver.passed, truncateForLog(ver.output, 200)))
 
-	// Failed-trajectory distillation gate: best-effort, never blocks/fails the
-	// autonomous run; failures are recorded in the decision log only.
-	distillCtx, distillCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	distillReport, distillErr := DistillFailedTrajectories(distillCtx, cfg.DataDir, wt.Path, DistillGateOptions{})
+	// Failed-trajectory distillation gate: best-effort, reads this run's
+	// traces from candCfg.DataDir (falling back to cfg.DataDir when the run
+	// itself produced no traces/feedback) and keys any promoted memory to
+	// primary cwd.
+	distillDataDir := candCfg.DataDir
+	if len(collectDistillCandidates(distillDataDir, "")) == 0 && len(collectDistillCandidates(cfg.DataDir, "")) > 0 {
+		distillDataDir = cfg.DataDir
+	}
+	distillCtx, distillCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	distillReport, distillErr := DistillFailedTrajectories(distillCtx, distillDataDir, cfg.Cwd, DistillGateOptions{
+		DryRun: !opts.ApplyDistill,
+		Verify: opts.DistillVerify,
+	})
 	distillCancel()
 	if distillErr != nil {
 		appendDecision(decPath, &decisions, "distill_failed", truncateForLog(distillErr.Error(), 200))
@@ -539,7 +649,7 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 	}
 	costUSD := 0.0
 	if out != nil {
-		_ = out
+		costUSD = out.CostUSD
 	}
 	answer := ""
 	if out != nil {
@@ -575,20 +685,35 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 	} else if !ver.passed {
 		missionStatus = team.MissionReviewFailed
 	}
+	var missionBrief *team.MissionBrief
+	if parsedBrief, perr := team.ParseMissionBrief(briefText); perr == nil {
+		missionBrief = parsedBrief
+	} else {
+		missionBrief = &team.MissionBrief{
+			Goal:               brief.Goal,
+			CompletionCriteria: append([]string(nil), brief.CompletionCriteria...),
+			RequiredEvidence:   append([]string(nil), brief.RequiredEvidence...),
+			KnownClues:         append([]string(nil), brief.Clues...),
+			NonGoals:           append([]string(nil), brief.NonGoals...),
+		}
+	}
 	rec := &team.MissionRecord{
 		ID:           runID,
 		Worker:       "autonomous",
 		Role:         "coder",
 		Goal:         brief.Goal,
 		Task:         string(briefJSON),
+		Brief:        missionBrief,
 		Branch:       wt.Branch,
 		WorktreePath: wt.Path,
 		Status:       missionStatus,
+		CostUSD:      costUSD,
 		TestOutput:   truncateForLog(ver.output, 4000),
 		ChangedFiles: changedFiles,
 		Error:        strings.TrimSpace(finalStopReason + " " + finalStopDetail),
 	}
 	_ = team.NewMissionStore(cfg.DataDir).Save(rec)
+	_, _ = team.GarbageCollectWorktrees(cfg.DataDir, 7*24*time.Hour)
 	checklist := make([]session.ProgressChecklistItem, 0, len(brief.CompletionCriteria))
 	criterionState := session.ProgressStateTodo
 	if ver.passed && status == "completed" {
@@ -598,10 +723,10 @@ func RunAutonomous(ctx context.Context, cfg config.Config, briefPath, prompt str
 		checklist = append(checklist, session.ProgressChecklistItem{State: criterionState, ID: fmt.Sprintf("c%d", i+1), Text: c})
 	}
 	goal := brief.Goal
-	_, _ = session.UpdateProgress(cfg.DataDir, wt.Path, session.ProgressPatch{
+	_, _ = session.UpdateProgress(cfg.DataDir, cfg.Cwd, session.ProgressPatch{
 		ActiveGoal:  &goal,
 		Checklist:   checklist,
-		AddFindings: []string{fmt.Sprintf("autonomous %s status=%s testsPassed=%v", runID, status, ver.passed)},
+		AddFindings: []string{fmt.Sprintf("autonomous %s status=%s testsPassed=%v cost=$%.4f", runID, status, ver.passed, costUSD)},
 		Trail:       fmt.Sprintf("autonomous run %s: %s %s", runID, status, finalStopReason),
 	}, session.ProgressOptions{})
 

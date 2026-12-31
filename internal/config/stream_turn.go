@@ -221,6 +221,9 @@ func (p *toolStreamProvider) StreamTurn(ctx context.Context, req *TurnStreamRequ
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := p.cfg.checkOutboundBlock(req.Messages); err != nil {
+		return nil, err
+	}
 	req = p.redactTurnRequest(req)
 	ctx = withTurnStreamRequest(ctx, req)
 

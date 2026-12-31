@@ -222,8 +222,15 @@ func applySandboxAndExec(spec *sandboxExecSpec) error {
 			return err
 		}
 	case sandboxSpecSeccompOnly:
-		// Inside bwrap: mount/namespace isolation is already in place, only the
-		// syscall deny list is added.
+		// Inside bwrap: mount/namespace isolation is already in place; start
+		// the optional loopback egress proxy before installing seccomp.
+		if spec.EgressProxy {
+			port, err := startEgressProxy(spec)
+			if err != nil {
+				return err
+			}
+			proxyPort = port
+		}
 	default:
 		return fmt.Errorf("当前平台不支持沙箱类型 %q", spec.Kind)
 	}

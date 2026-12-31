@@ -15,6 +15,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
 )
 
 // BestOfNCandidate is one isolated worktree attempt.
@@ -70,6 +71,25 @@ func bestOfNVerifyCommand(cmd string) (string, []string) {
 func defaultBestOfNVerifyCommands(cwd string) []string {
 	if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
 		return []string{"go test ./..."}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "Cargo.toml")); err == nil {
+		return []string{"cargo test"}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "pyproject.toml")); err == nil {
+		return []string{"pytest"}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "pytest.ini")); err == nil {
+		return []string{"pytest"}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "tests")); err == nil {
+		if _, perr := os.Stat(filepath.Join(cwd, "setup.py")); perr == nil {
+			return []string{"python3 -m unittest discover -s tests"}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(cwd, "package.json")); err == nil {
+		if strings.Contains(string(raw), `"test"`) {
+			return []string{"npm test"}
+		}
 	}
 	return nil
 }
@@ -129,6 +149,10 @@ func bestOfNDiffLines(diff string) int {
 // lines, then fewest files), zero extra side effects, then lower cost. Ties
 // keep the lower candidate index for determinism.
 func rankBestOfNCandidates(candidates []BestOfNCandidate) int {
+	return rankBestOfNCandidatesWithVerify(candidates, true)
+}
+
+func rankBestOfNCandidatesWithVerify(candidates []BestOfNCandidate, hadVerify bool) int {
 	passed := make([]int, 0, len(candidates))
 	for i, c := range candidates {
 		if c.Passed {
@@ -140,6 +164,11 @@ func rankBestOfNCandidates(candidates []BestOfNCandidate) int {
 	}
 	sort.SliceStable(passed, func(a, b int) bool {
 		ca, cb := candidates[passed[a]], candidates[passed[b]]
+		// When no automated verification command was available, prefer
+		// candidates that actually made edits over 0-diff no-ops.
+		if !hadVerify && (ca.DiffLines > 0) != (cb.DiffLines > 0) {
+			return ca.DiffLines > cb.DiffLines
+		}
 		if ca.DiffLines != cb.DiffLines {
 			return ca.DiffLines < cb.DiffLines
 		}
@@ -154,14 +183,66 @@ func rankBestOfNCandidates(candidates []BestOfNCandidate) int {
 	return passed[0]
 }
 
+// cleanVerifierBestOfNReranker asks a clean-context verifier model to pick the
+// best passing candidate (minimal change, zero unintended side effects),
+// falling back deterministically to rankBestOfNCandidates on non-LLM providers
+// or invalid responses.
+func cleanVerifierBestOfNReranker(ctx context.Context, cfg config.Config, candidates []BestOfNCandidate) (int, error) {
+	if cfg.Provider == "" || cfg.Provider == "demo" || cfg.Provider == "mock" {
+		return rankBestOfNCandidates(candidates), nil
+	}
+	prov, err := config.BuildProvider(cfg)
+	if err != nil || prov == nil {
+		return rankBestOfNCandidates(candidates), nil
+	}
+	var sb strings.Builder
+	sb.WriteString("You are a clean-context verifier ranking passing candidate patches. Pick the single best candidate preferring minimal surgical change, correctness, and zero unintended side effects. Respond with ONLY the integer candidate index.\n\n")
+	for _, c := range candidates {
+		if !c.Passed {
+			continue
+		}
+		fmt.Fprintf(&sb, "Candidate %d: files=%v diff_lines=%d cost_usd=%.4f\n", c.Index, c.ChangedFiles, c.DiffLines, c.CostUSD)
+		if strings.TrimSpace(c.Answer) != "" {
+			ans := c.Answer
+			if len(ans) > 600 {
+				ans = ans[:600]
+			}
+			sb.WriteString("Summary: " + ans + "\n")
+		}
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp, cerr := prov.Complete(rCtx, &synth.CompletionRequest{
+		Model: cfg.Model,
+		Messages: []synth.ChatMessage{
+			{Role: "system", Content: "Output only the winning candidate index number."},
+			{Role: "user", Content: sb.String()},
+		},
+	})
+	if cerr != nil || resp == nil {
+		return rankBestOfNCandidates(candidates), nil
+	}
+	var picked int
+	if _, serr := fmt.Sscanf(strings.TrimSpace(resp.Content), "%d", &picked); serr != nil {
+		return rankBestOfNCandidates(candidates), nil
+	}
+	if picked < 0 || picked >= len(candidates) || !candidates[picked].Passed {
+		return rankBestOfNCandidates(candidates), nil
+	}
+	return picked, nil
+}
+
 func defaultBestOfNRunner(ctx context.Context, cfg config.Config, prompt string, images []string) (*TurnOutput, error) {
 	cfg.Interactive = false
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
 		Confirm: func(req tools.ApprovalPrompt) tools.ApprovalChoice {
-			if req.ToolName != "" {
-				fmt.Fprintf(os.Stderr, "[denied] best-of-n 非交互拒绝 %s %s（自动授权请加 --yes）\n", req.ToolName, req.Detail)
+			// Best-of-N candidates run inside isolated throwaway git worktrees:
+			// allow routine edits/commands unless explicitly flagged irreversible.
+			if req.RiskLevel == "irreversible" {
+				fmt.Fprintf(os.Stderr, "[best-of-n][stop] 拒绝不可逆操作：%s %s\n", req.ToolName, req.Detail)
+				return tools.ChoiceNo
 			}
-			return tools.ChoiceNo
+			return tools.ChoiceYes
 		},
 	})
 	if err != nil {
@@ -256,6 +337,7 @@ func RunBestOfNOptions(ctx context.Context, cfg config.Config, prompt string, im
 			out, runErr := runner(ctx, candCfg, prompt, images)
 			if out != nil {
 				candidates[i].Answer = out.Answer
+				candidates[i].CostUSD = out.CostUSD
 			}
 			if runErr != nil {
 				candidates[i].Error = runErr.Error()
@@ -269,6 +351,7 @@ func RunBestOfNOptions(ctx context.Context, cfg config.Config, prompt string, im
 			}
 			ver := bestOfNVerification{passed: true}
 			if runErr == nil {
+				fmt.Fprintf(os.Stderr, "[best-of-n] candidate #%d/%d verifying...\n", i+1, count)
 				ver = runBestOfNVerification(ctx, wt.Path, candsVerify, verifyTimeout)
 			}
 			candidates[i].VerifyOut = ver.output
@@ -280,6 +363,8 @@ func RunBestOfNOptions(ctx context.Context, cfg config.Config, prompt string, im
 				}
 			}
 			candidates[i].Passed = runErr == nil && ver.passed
+			fmt.Fprintf(os.Stderr, "[best-of-n] candidate #%d/%d done passed=%v diff=%d lines\n",
+				i+1, count, candidates[i].Passed, candidates[i].DiffLines)
 		}()
 	}
 	wg.Wait()
@@ -294,9 +379,22 @@ func RunBestOfNOptions(ctx context.Context, cfg config.Config, prompt string, im
 	if passedCount == 0 {
 		return result, fmt.Errorf("best-of-n：%d 个候选均未通过确定性验证", count)
 	}
+	hadAnyVerify := explicitVerify
+	if !hadAnyVerify {
+		for _, c := range candidates {
+			if strings.TrimSpace(c.VerifyOut) != "" {
+				hadAnyVerify = true
+				break
+			}
+		}
+	}
 	selected := -1
-	if opts.Reranker != nil && passedCount > 1 {
-		selected, err = opts.Reranker(ctx, cfg, candidates)
+	reranker := opts.Reranker
+	if reranker == nil && passedCount > 1 && hadAnyVerify {
+		reranker = cleanVerifierBestOfNReranker
+	}
+	if reranker != nil && passedCount > 1 {
+		selected, err = reranker(ctx, cfg, candidates)
 		if err != nil {
 			return result, fmt.Errorf("best-of-n 重排失败：%w", err)
 		}
@@ -304,7 +402,7 @@ func RunBestOfNOptions(ctx context.Context, cfg config.Config, prompt string, im
 			return result, fmt.Errorf("best-of-n 重排返回无效候选 %d", selected)
 		}
 	} else {
-		selected = rankBestOfNCandidates(candidates)
+		selected = rankBestOfNCandidatesWithVerify(candidates, hadAnyVerify)
 	}
 	if selected < 0 {
 		return result, fmt.Errorf("best-of-n：没有可合入的通过候选")

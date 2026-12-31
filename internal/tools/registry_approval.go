@@ -200,7 +200,7 @@ func auditTarget(name string, args map[string]any) string {
 	switch name {
 	case "bash":
 		raw, _ = strArg(args, "command")
-	case "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "apply_patch", "diagnostics", "lsp_definition", "lsp_references", "lsp_hover", "lsp_symbols", "lsp_workspace_symbol", "lsp_rename", "lsp_code_action":
+	case "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "apply_patch", "diagnostics", "lsp_definition", "lsp_references", "lsp_hover", "lsp_symbols", "lsp_workspace_symbol", "lsp_call_hierarchy", "lsp_implementation", "lsp_type_definition", "lsp_prepare_rename", "lsp_rename", "lsp_code_action":
 		raw, _ = strArg(args, "path")
 	case "glob", "grep":
 		pat, _ := strArg(args, "pattern")
@@ -429,6 +429,19 @@ func BuildDiffPreview(cwd, toolName string, args map[string]any) (detail string,
 		direction, _ := strArg(args, "direction")
 		detail := fmt.Sprintf("%s ×%d", direction, intArg(args, "amount", 3))
 		return detail, "滚轮滚动 " + detail
+	case "lsp_rename":
+		p, _ := strArg(args, "path")
+		newName, _ := strArg(args, "new_name")
+		detail := fmt.Sprintf("%s:%d:%d → %s", p, intArg(args, "line", 1), intArg(args, "character", 1), newName)
+		return detail, "LSP 重命名符号：" + detail
+	case "lsp_code_action":
+		p, _ := strArg(args, "path")
+		idx := intArg(args, "apply_index", 0)
+		if idx > 0 {
+			detail := fmt.Sprintf("%s (apply_index=%d)", p, idx)
+			return detail, "应用 LSP code action：" + detail
+		}
+		return p, ""
 	default:
 		p, _ := strArg(args, "path")
 		if p == "" {

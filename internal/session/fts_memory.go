@@ -447,13 +447,14 @@ func (m *MemoryIndex) AddWithOptions(cwd string, c MemoryCandidate) (MemoryRecor
 			); err != nil {
 				return rec, false, err
 			}
+			prevContent := old.Content
 			old.ID = conflictID
 			old.Content = merged
 			old.Tags = tags
 			old.Importance = imp
 			old.ExpiresAt = expires
 			old.CreatedAt = createdAt
-			m.replaceMarkdownMemory(cwd, sc, old.Content, merged)
+			m.replaceMarkdownMemory(cwd, sc, prevContent, merged)
 			return old, true, nil
 		}
 		if _, err := m.db.Exec(

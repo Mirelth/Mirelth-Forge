@@ -206,15 +206,16 @@ func (t *dagTracker) update(name string, fn func(n *DAGNodeState)) {
 	}
 }
 
-// GarbageCollectWorktrees removes expired worktree directories under
+// GarbageCollectWorktrees removes expired leaf worktree directories under
 // <dataDir>/worktrees that are not referenced by an active mission record.
+// Container directories (such as autonomous/ or best-of-n/) are walked
+// recursively so an active nested worktree can never be wiped with its parent.
 func GarbageCollectWorktrees(dataDir string, olderThan time.Duration) ([]string, error) {
 	if olderThan <= 0 {
 		return nil, nil
 	}
 	base := filepath.Join(dataDir, "worktrees")
-	entries, err := os.ReadDir(base)
-	if err != nil {
+	if _, err := os.Stat(base); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
@@ -240,37 +241,79 @@ func GarbageCollectWorktrees(dataDir string, olderThan time.Duration) ([]string,
 			}
 		}
 	}
-	if repoRoot == "" {
+	isWorktreeLeaf := func(dir string) bool {
+		_, err := os.Stat(filepath.Join(dir, ".git"))
+		return err == nil
+	}
+	var removed []string
+	var walkDir func(dir string, isRoot bool) (hasActive bool, empty bool)
+	walkDir = func(dir string, isRoot bool) (bool, bool) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false, false
+		}
+		hasSubDir := false
 		for _, e := range entries {
-			p := filepath.Join(base, e.Name())
-			if root, rerr := RepoRoot(p); rerr == nil {
-				repoRoot = root
+			if e.IsDir() {
+				hasSubDir = true
 				break
 			}
 		}
-	}
-	var removed []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		p := filepath.Join(base, e.Name())
-		if active[filepath.Clean(p)] {
-			continue
-		}
-		info, ierr := e.Info()
-		if ierr != nil || info.ModTime().After(cutoff) {
-			continue
-		}
-		if repoRoot != "" {
-			if _, gerr := runGit(repoRoot, "worktree", "remove", "--force", p); gerr != nil {
-				_ = os.RemoveAll(p)
+		if !isRoot && (isWorktreeLeaf(dir) || !hasSubDir) {
+			clean := filepath.Clean(dir)
+			if active[clean] {
+				return true, false
 			}
-		} else {
-			_ = os.RemoveAll(p)
+			info, ierr := os.Stat(dir)
+			if ierr != nil || info.ModTime().After(cutoff) {
+				return true, false
+			}
+			root := repoRoot
+			if root == "" {
+				if r, rerr := RepoRoot(dir); rerr == nil {
+					root = r
+				}
+			}
+			if root != "" {
+				if _, gerr := runGit(root, "worktree", "remove", "--force", dir); gerr != nil {
+					_ = os.RemoveAll(dir)
+				}
+			} else {
+				_ = os.RemoveAll(dir)
+			}
+			removed = append(removed, dir)
+			return false, true
 		}
-		removed = append(removed, p)
+		anyActive := false
+		remaining := 0
+		for _, e := range entries {
+			if !e.IsDir() {
+				remaining++
+				continue
+			}
+			child := filepath.Join(dir, e.Name())
+			if active[filepath.Clean(child)] {
+				anyActive = true
+				remaining++
+				continue
+			}
+			childActive, childEmpty := walkDir(child, false)
+			if childActive {
+				anyActive = true
+			}
+			if !childEmpty {
+				remaining++
+			}
+		}
+		if !isRoot && !anyActive && remaining == 0 {
+			if info, ierr := os.Stat(dir); ierr == nil && !info.ModTime().After(cutoff) {
+				_ = os.Remove(dir)
+				return false, true
+			}
+		}
+		return anyActive, remaining == 0
 	}
+	walkDir(base, true)
 	if repoRoot != "" && len(removed) > 0 {
 		_, _ = runGit(repoRoot, "worktree", "prune")
 	}

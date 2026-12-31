@@ -267,6 +267,8 @@ func runSeccompFilter(t *testing.T, program []seccompInstruction, in seccompInpu
 			default:
 				t.Fatalf("unexpected load offset %d", ins.K)
 			}
+		case bpfJA:
+			pc += int(ins.K)
 		case bpfJEQ:
 			if a == ins.K {
 				pc += int(ins.Jt)

@@ -320,7 +320,7 @@ func IrreversibleAction(name string, args map[string]any) (bool, string) {
 		{regexp.MustCompile(`\bterraform\s+(destroy|apply\s+-auto-approve)\b`), "terraform-destroy"},
 		{regexp.MustCompile(`\b(npm|pnpm|yarn|cargo|pip|poetry|gem|twine|gh)\s+(publish|release\s+create|release\s+delete)\b`), "release-publish"},
 		{regexp.MustCompile(`\bdocker\s+push\b`), "docker-push"},
-		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|\s(-d|--data|--data-raw|--data-binary)\b)`), "external-write-api"},
+		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|(-d|--data|--data-raw|--data-binary)\b)`), "external-write-api"},
 		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-F|--form|--form-string|--post-data|--post-file)\b`), "external-write-api"},
 	}
 	for _, r := range rules {
@@ -338,9 +338,69 @@ func (r ApprovalRule) effectiveEffect() RuleEffect {
 	return EffectAllow
 }
 
+// patchTargetPaths extracts every unique target path referenced by unified
+// diff headers (+++ / ---) so apply_patch cannot bypass path-specific deny/ask
+// rules via args["patch"] when args["path"] is absent.
+func patchTargetPaths(patch string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+		var rest string
+		switch {
+		case strings.HasPrefix(line, "+++ "):
+			rest = strings.TrimPrefix(line, "+++ ")
+		case strings.HasPrefix(line, "--- "):
+			rest = strings.TrimPrefix(line, "--- ")
+		default:
+			continue
+		}
+		if idx := strings.IndexByte(rest, '\t'); idx >= 0 {
+			rest = rest[:idx]
+		}
+		p := strings.TrimSpace(rest)
+		p = strings.TrimPrefix(p, "a/")
+		p = strings.TrimPrefix(p, "b/")
+		if p == "" || p == "/dev/null" {
+			continue
+		}
+		p = strings.ReplaceAll(p, "\\", "/")
+		p = strings.TrimPrefix(p, "./")
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // Evaluate applies 3-state rules with precedence Deny > Ask > Allow before mode defaults.
 func (p *Policy) Evaluate(name string, args map[string]any, readOnly bool) (Decision, *ApprovalRule) {
-	sub := subjectFor(name, args)
+	if name == "apply_patch" {
+		if patch, _ := args["patch"].(string); strings.TrimSpace(patch) != "" {
+			if paths := patchTargetPaths(patch); len(paths) > 0 {
+				var askDec Decision
+				var askRule *ApprovalRule
+				for _, target := range paths {
+					subArgs := map[string]any{"path": target}
+					dec, rule := p.evaluateSubject(name, subArgs, target, readOnly)
+					if dec == DecisionDeny {
+						return dec, rule
+					}
+					if dec == DecisionAsk && askRule == nil {
+						askDec, askRule = dec, rule
+					}
+				}
+				if askDec == DecisionAsk {
+					return DecisionAsk, askRule
+				}
+				return DecisionAllow, nil
+			}
+		}
+	}
+	return p.evaluateSubject(name, args, subjectFor(name, args), readOnly)
+}
+
+func (p *Policy) evaluateSubject(name string, args map[string]any, sub string, readOnly bool) (Decision, *ApprovalRule) {
 	hasShellOps := name == "bash" && (AnalyzeCommand(sub, "linux").HasOperators || AnalyzeCommand(sub, "windows").HasOperators)
 	outside := writeTools[name] && outsideWorkspace(sub)
 

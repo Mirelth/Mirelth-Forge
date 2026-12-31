@@ -37,7 +37,13 @@ func TestWaylandInputBackendSelectionAndKeySpec(t *testing.T) {
 		t.Fatalf("ydotool key spec = %q", spec)
 	}
 	spec = ydotoolKeySpec(KeyCombo{Mods: []string{"meta"}, Key: "Return"})
-	if spec != "KEY_LEFTMETA+KEY_RETURN" {
-		t.Fatalf("ydotool key spec meta/return = %q", spec)
+	if spec != "KEY_LEFTMETA+KEY_ENTER" {
+		t.Fatalf("ydotool key spec meta/return = %q, want KEY_LEFTMETA+KEY_ENTER", spec)
+	}
+	if got := ydotoolKeySpec(KeyCombo{Key: "esc"}); got != "KEY_ESC" {
+		t.Fatalf("ydotool esc = %q, want KEY_ESC", got)
+	}
+	if got := ydotoolKeySpec(KeyCombo{Key: "backspace"}); got != "KEY_BACKSPACE" {
+		t.Fatalf("ydotool backspace = %q, want KEY_BACKSPACE", got)
 	}
 }

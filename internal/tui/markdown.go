@@ -78,7 +78,7 @@ func RenderMarkdownAnnotated(md string, width int) []transcriptLine {
 					})
 				} else {
 					border := fmt.Sprintf("\x1b[90m┌─ \x1b[36m%s\x1b[90m %s\x1b[0m",
-						label, strings.Repeat("─", max(4, width-len(label)-6)))
+						label, strings.Repeat("─", max(4, width-DisplayWidth(label)-6)))
 					addPlain(TruncateVisual(border, width))
 				}
 			} else {
@@ -198,14 +198,18 @@ func renderMarkdownTable(rows [][]string, maxWidth int) []string {
 	if cols == 0 {
 		return nil
 	}
+	styledRows := make([][]string, len(rows))
 	widths := make([]int, cols)
-	for _, r := range rows {
+	for rIdx, r := range rows {
+		styledRows[rIdx] = make([]string, cols)
 		for c := 0; c < cols; c++ {
 			cell := ""
 			if c < len(r) {
 				cell = r[c]
 			}
-			if w := DisplayWidth(cell); w > widths[c] {
+			sc := styleInline(cell)
+			styledRows[rIdx][c] = sc
+			if w := DisplayWidth(StripANSI(sc)); w > widths[c] {
 				widths[c] = w
 			}
 		}
@@ -244,20 +248,16 @@ func renderMarkdownTable(rows [][]string, maxWidth int) []string {
 
 	var out []string
 	out = append(out, buildBorder("┌", "┬", "┐"))
-	for rIdx, r := range rows {
+	for rIdx, r := range styledRows {
 		var row strings.Builder
 		row.WriteString("\x1b[90m│\x1b[0m")
 		for c := 0; c < cols; c++ {
-			cell := ""
-			if c < len(r) {
-				cell = r[c]
-			}
-			vis := TruncateVisual(cell, widths[c])
-			pad := max(0, widths[c]-DisplayWidth(vis))
+			vis := TruncateVisual(r[c], widths[c])
+			pad := max(0, widths[c]-DisplayWidth(StripANSI(vis)))
 			if rIdx == 0 {
 				row.WriteString(" \x1b[1;36m" + vis + "\x1b[0m" + strings.Repeat(" ", pad) + " \x1b[90m│\x1b[0m")
 			} else {
-				row.WriteString(" " + styleInline(vis) + strings.Repeat(" ", pad) + " \x1b[90m│\x1b[0m")
+				row.WriteString(" " + vis + strings.Repeat(" ", pad) + " \x1b[90m│\x1b[0m")
 			}
 		}
 		out = append(out, TruncateVisual(row.String(), maxWidth))

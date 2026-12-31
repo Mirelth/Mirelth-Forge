@@ -89,6 +89,10 @@ var toolSearchAliases = map[string][]string{
 	"lsp_hover":            {"hover", "悬停", "类型"},
 	"lsp_symbols":          {"symbols", "symbol", "符号"},
 	"lsp_workspace_symbol": {"workspace", "symbol", "search", "全局符号", "符号搜索"},
+	"lsp_call_hierarchy":   {"call", "hierarchy", "caller", "callee", "调用链", "调用层次"},
+	"lsp_implementation":   {"implementation", "impl", "实现"},
+	"lsp_type_definition":  {"type", "definition", "类型定义"},
+	"lsp_prepare_rename":   {"prepare", "rename", "重命名检查"},
 	"lsp_rename":           {"rename", "refactor", "重命名", "重构"},
 	"lsp_code_action":      {"code", "action", "fix", "import", "自动修复", "代码操作"},
 	"diagnostics":          {"diagnostics", "diagnostic", "诊断", "检查"},
@@ -638,7 +642,7 @@ func newToolSearchTool(reg *synth.ToolRegistry, guard *Guard) *simpleTool {
 			if query == "" {
 				return synth.NewToolErrorResult("缺少 query 参数"), nil
 			}
-			limit := intArg(args, "limit", 8)
+			limit := intArg(args, "limit", 12)
 			if limit < 1 {
 				limit = 1
 			} else if limit > 20 {

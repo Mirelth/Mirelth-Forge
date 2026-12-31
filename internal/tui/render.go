@@ -41,32 +41,71 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	compBase := -1
 	approvalActionRow := -1
 	todoRowOffset := -1
+	maxInputRows := min(6, max(1, h/4))
+	// Estimate lines needed for input + rules + footer + banners before sizing modals.
+	fixedChrome := maxInputRows + 3 // top rule + bottom rule + footer
+	if len(m.Todos) > 0 {
+		fixedChrome++
+	}
+	if len(m.QueuedPrompts) > 0 {
+		fixedChrome++
+	}
+	if len(m.PendingImages) > 0 {
+		fixedChrome++
+	}
+	if m.Streaming {
+		fixedChrome++
+	}
+	modalBudget := max(4, h-fixedChrome-2)
+
 	if m.Modal != nil {
 		var aLines []string
-		aLines, approvalHS = renderApprovalBoxAnnotated(m, w, max(6, h/2))
+		aLines, approvalHS = renderApprovalBoxAnnotated(m, w, min(max(6, h/2), modalBudget))
 		approvalActionRow = len(bottomLines) + len(aLines) - 1
 		bottomLines = append(bottomLines, aLines...)
 	} else if m.Setup != nil {
-		bottomLines = append(bottomLines, renderSetupModal(m.Setup, w)...)
+		sLines := renderSetupModal(m.Setup, w)
+		if len(sLines) > modalBudget && modalBudget >= 4 {
+			// Keep header + focused rows + footer visible on very short terminals.
+			head := sLines[:1]
+			tail := sLines[len(sLines)-1:]
+			midBudget := max(1, modalBudget-2)
+			mid := sLines[1 : len(sLines)-1]
+			if len(mid) > midBudget {
+				mid = mid[len(mid)-midBudget:]
+			}
+			sLines = append(append(head, mid...), tail...)
+		}
+		bottomLines = append(bottomLines, sLines...)
 	} else if m.Picker != nil {
 		pickerBase = len(bottomLines)
 		var pLines []string
 		pLines, pickerRows = renderPickerModalAnnotated(m.Picker, w)
+		if len(pLines) > modalBudget && modalBudget >= 4 {
+			pLines = append(pLines[:modalBudget-1], pLines[len(pLines)-1])
+		}
 		bottomLines = append(bottomLines, pLines...)
 	} else if m.CompOpen && len(m.CompItems) > 0 {
 		compBase = len(bottomLines)
 		var cLines []string
 		cLines, compRows = renderCompletionPopupAnnotated(m, w)
+		if len(cLines) > modalBudget && modalBudget >= 3 {
+			cLines = cLines[:modalBudget]
+		}
 		bottomLines = append(bottomLines, cLines...)
 	} else if m.Team != nil && len(m.Team.Workers) > 0 && (m.Team.Status == team.StatusRunning || m.ShowTeamPanel) {
-		bottomLines = append(bottomLines, renderTeamPanel(*m.Team, m.SpinnerIdx, w)...)
+		tLines := renderTeamPanel(*m.Team, m.SpinnerIdx, w)
 		if len(m.Team.Messages) > 0 {
 			if drawer := RenderColonyDrawer(*m.Team, w); drawer != "" {
 				if idx := strings.Index(drawer, "  Messages:"); idx >= 0 {
-					bottomLines = append(bottomLines, strings.Split(drawer[idx:], "\n")...)
+					tLines = append(tLines, strings.Split(drawer[idx:], "\n")...)
 				}
 			}
 		}
+		if len(tLines) > modalBudget && modalBudget >= 3 {
+			tLines = tLines[:modalBudget]
+		}
+		bottomLines = append(bottomLines, tLines...)
 	}
 	if len(m.Todos) > 0 {
 		todoRowOffset = len(bottomLines)
@@ -171,18 +210,57 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	}
 	costPart := ""
 	if meta.CostUSD > 0 {
-		costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;210;160m$%.4f\x1b[0m", meta.CostUSD)
+		costColor := "\x1b[38;2;140;210;160m"
+		if meta.MaxCostUSD > 0 {
+			pct := (meta.CostUSD / meta.MaxCostUSD) * 100
+			if pct >= 100 {
+				costColor = "\x1b[38;2;255;110;110m"
+			} else if pct >= 80 {
+				costColor = "\x1b[38;2;255;180;70m"
+			}
+			costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m %s$%.4f/$%.2f (%.0f%%)\x1b[0m", costColor, meta.CostUSD, meta.MaxCostUSD, pct)
+		} else {
+			costPart = fmt.Sprintf(" \x1b[90m·\x1b[0m %s$%.4f\x1b[0m", costColor, meta.CostUSD)
+		}
+	}
+	cachePart := ""
+	if meta.HasCacheStats {
+		cachePart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;140;148;164mcache %d%%\x1b[0m", meta.CacheHitPct)
+	}
+	safetyBadges := ""
+	if meta.SensitiveRoute != "" {
+		safetyBadges += fmt.Sprintf(" \x1b[1;38;2;64;214;178m[%s]\x1b[0m", meta.SensitiveRoute)
+	}
+	if meta.Tainted {
+		safetyBadges += " \x1b[1;38;2;235;130;255m[TAINTED]\x1b[0m"
+	}
+	digestPart := ""
+	if meta.PendingDigest > 0 {
+		digestPart = fmt.Sprintf(" \x1b[90m·\x1b[0m \x1b[38;2;255;180;70mDigest(%d)\x1b[0m", meta.PendingDigest)
 	}
 
-	// Two-tier chrome: OMP-style embedded top divider carries mode/model/thinking/ctx/cost,
-	// freeing the bottom footer for airy left hints/streaming timers + sandbox badge.
+	// Two-tier chrome: OMP-style embedded top divider carries mode/model/safety/thinking/ctx/cache/cost.
+	// On narrow terminals, progressively shed thinking/cost/cache/digest before truncating mode/model/safety.
 	rule := "\x1b[38;2;68;74;86m" + strings.Repeat("─", w) + "\x1b[0m"
-	ruleLeft := fmt.Sprintf("\x1b[38;2;68;74;86m─\x1b[0m %s▸▸ %s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;120;185;255m%s\x1b[0m ", modeColor, meta.Mode, meta.Model)
+	ruleLeft := fmt.Sprintf("\x1b[38;2;68;74;86m─\x1b[0m %s▸▸ %s\x1b[0m \x1b[90m·\x1b[0m \x1b[38;2;120;185;255m%s\x1b[0m%s ", modeColor, meta.Mode, meta.Model, safetyBadges)
 	var ruleRight string
 	if m.CompactStatus {
-		ruleRight = fmt.Sprintf(" %s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage)
+		ruleRight = fmt.Sprintf(" %s%s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage, digestPart)
 	} else {
-		ruleRight = fmt.Sprintf(" \x1b[38;2;140;148;164m%s · %s%s \x1b[38;2;68;74;86m─\x1b[0m", thinking, ctxUsage, costPart)
+		tiers := []string{
+			fmt.Sprintf(" \x1b[38;2;140;148;164m%s · %s%s%s%s \x1b[38;2;68;74;86m─\x1b[0m", thinking, ctxUsage, cachePart, costPart, digestPart),
+			fmt.Sprintf(" \x1b[38;2;140;148;164m%s%s%s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage, cachePart, costPart),
+			fmt.Sprintf(" \x1b[38;2;140;148;164m%s%s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage, digestPart),
+			fmt.Sprintf(" %s \x1b[38;2;68;74;86m─\x1b[0m", ctxUsage),
+		}
+		lw := DisplayWidth(StripANSI(ruleLeft))
+		ruleRight = tiers[len(tiers)-1]
+		for _, cand := range tiers {
+			if lw+DisplayWidth(StripANSI(cand))+2 <= w {
+				ruleRight = cand
+				break
+			}
+		}
 	}
 	topRuleIdx := len(bottomLines)
 	bottomLines = append(bottomLines, joinRuleLeftRight(ruleLeft, ruleRight, w))
@@ -195,7 +273,6 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	availInputW := max(8, w-prefixW-1)
 	rawLines := m.Input.Lines()
 	curLine, curCol := m.Input.CursorLineCol()
-	maxInputRows := 6
 	startLine := 0
 	if len(rawLines) > maxInputRows {
 		if curLine >= maxInputRows {
@@ -209,7 +286,12 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	cursorRelCol := 0
 	cursorLineOffsetFromEnd := 0
 
-	if m.Input.Len() == 0 && !m.Streaming && m.Setup == nil && m.Modal == nil {
+	if m.Input.Len() == 0 && m.Streaming && m.Setup == nil && m.Modal == nil {
+		placeholder := i18n.T("推理中… 直接输入按 Enter 实时纠偏（运行中命令将被中断）· /queue 排队 · Esc 中止本轮")
+		inputLine := promptPrefixStyled + "\x1b[38;2;104;112;128m" + TruncateVisual(placeholder, availInputW) + "\x1b[0m"
+		bottomLines = append(bottomLines, TruncateVisual(inputLine, w))
+		cursorLineOffsetFromEnd = 0
+	} else if m.Input.Len() == 0 && !m.Streaming && m.Setup == nil && m.Modal == nil {
 		placeholder := fmt.Sprintf(i18n.T("%s 模式：输入问题、@文件 或 /setup 配置环境（Shift+Tab 切换 · Shift+Enter 换行 · Ctrl+V 贴图）"), strings.ToUpper(string(meta.Mode)))
 		switch meta.Mode {
 		case config.ModePlan:
@@ -258,7 +340,13 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 	// The status bar always states the isolation level actually in effect, so a
 	// degraded host (jobobject-only / unsupported) is never shown as sandboxed.
 	sandboxBadge := security.SandboxStatusLabel()
-	rightStatus := fmt.Sprintf("\x1b[38;2;140;148;164msb:%s\x1b[0m ", sandboxBadge)
+	mouseCue := ""
+	if meta.MouseOff {
+		mouseCue = "\x1b[38;2;255;180;70m[MOUSE:OFF]\x1b[0m \x1b[90m·\x1b[0m "
+	} else if w >= 72 {
+		mouseCue = "\x1b[90mAlt+M 划选 · \x1b[0m"
+	}
+	rightStatus := fmt.Sprintf("%s\x1b[38;2;140;148;164msb:%s\x1b[0m ", mouseCue, sandboxBadge)
 
 	footer := joinLeftRight(leftStatus, rightStatus, w)
 	bottomLines = append(bottomLines, footer)
@@ -286,8 +374,12 @@ func Render(m *Model, meta HeaderMeta) (string, int, int) {
 			m.ScrollOffset = max(0, total-targetEnd)
 		}
 		m.PendingScrollEntryIdx = -1
-	} else if m.ScrollOffset > 0 && m.lastBodyTotal > 0 && total > m.lastBodyTotal {
-		m.ScrollOffset += total - m.lastBodyTotal
+	} else if m.ScrollOffset > 0 && m.lastBodyTotal > 0 {
+		if total > m.lastBodyTotal {
+			m.ScrollOffset += total - m.lastBodyTotal
+		} else if total < m.lastBodyTotal {
+			m.ScrollOffset = max(0, m.ScrollOffset-(m.lastBodyTotal-total))
+		}
 	}
 	m.lastBodyTotal = total
 
@@ -702,6 +794,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 			}
 		case RoleError:
 			errLines := WrapText("\x1b[31m  ✗ "+e.Body+"\x1b[0m", contentW)
+			placedRetry := false
 			for i, l := range errLines {
 				if i == len(errLines)-1 && e.Retryable && contentW >= 24 {
 					btn := i18n.T("[重试]")
@@ -718,10 +811,23 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 								Kind:     HitRetryTurn,
 							}},
 						})
+						placedRetry = true
 						continue
 					}
 				}
 				entryLines = append(entryLines, transcriptLine{Text: l})
+			}
+			if e.Retryable && !placedRetry {
+				btn := i18n.T("[重试]")
+				btnW := DisplayWidth(btn)
+				entryLines = append(entryLines, transcriptLine{
+					Text: "    \x1b[38;2;120;175;255m" + btn + "\x1b[0m",
+					Hotspots: []lineHotspot{{
+						ColStart: 5,
+						ColEnd:   4 + btnW,
+						Kind:     HitRetryTurn,
+					}},
+				})
 			}
 		}
 		e.cachedTLines = entryLines
@@ -740,7 +846,15 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 			emitLiveSummary()
 			tLines := strings.Split(strings.TrimRight(m.StreamThought, "\n"), "\n")
 			if !m.ShowThoughts {
-				addText(fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m"), len(tLines)))
+				lines = append(lines, transcriptLine{
+					Text: fmt.Sprintf(i18n.T("\x1b[90m  └ ▸ 正在思考（%d 行，Ctrl+T 展开）\x1b[0m"), len(tLines)),
+					Hotspots: []lineHotspot{{
+						ColStart: 1,
+						ColEnd:   max(1, contentW),
+						Kind:     HitToggleThought,
+						EntryIdx: -1,
+					}},
+				})
 			} else {
 				for _, l := range WrapText(m.StreamThought, max(10, contentW-6)) {
 					addText("\x1b[90m    │ " + l + "\x1b[0m")
@@ -748,7 +862,20 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 			}
 		}
 		if m.StreamAnswer != "" {
-			lines = append(lines, RenderMarkdownAnnotated(m.StreamAnswer, contentW)...)
+			if m.streamAnsCacheLen != len(m.StreamAnswer) || m.streamAnsCacheW != contentW || len(m.streamAnsCacheLines) == 0 {
+				rendered := RenderMarkdownAnnotated(m.StreamAnswer, contentW)
+				m.streamAnsCacheLines = make([]string, len(rendered))
+				for i, rl := range rendered {
+					m.streamAnsCacheLines[i] = rl.Text
+				}
+				m.streamAnsCacheLen = len(m.StreamAnswer)
+				m.streamAnsCacheW = contentW
+				lines = append(lines, rendered...)
+			} else {
+				for _, cached := range m.streamAnsCacheLines {
+					addText(cached)
+				}
+			}
 		} else {
 			addText(" " + RenderLiveStatusLeft(m, sp))
 		}
@@ -964,8 +1091,34 @@ func renderPickerModalAnnotated(p *PickerState, w int) ([]string, []pickerItemRo
 	header := fmt.Sprintf("\x1b[38;2;92;156;255;1m┌─ %s \x1b[0m\x1b[90m(%s)\x1b[0m", p.Title, p.Hint)
 	out = append(out, TruncateVisual(header, w))
 	if len(p.Body) > 0 {
+		bodyW := max(16, w-4)
+		var wrapped []string
 		for _, line := range p.Body {
-			out = append(out, TruncateVisual("\x1b[90m│ \x1b[0m"+line, w))
+			wl := WrapText(line, bodyW)
+			if len(wl) == 0 {
+				wrapped = append(wrapped, "")
+			} else {
+				wrapped = append(wrapped, wl...)
+			}
+		}
+		const maxBodyView = 12
+		if len(wrapped) > maxBodyView {
+			maxScroll := len(wrapped) - maxBodyView
+			if p.BodyScroll < 0 {
+				p.BodyScroll = 0
+			}
+			if p.BodyScroll > maxScroll {
+				p.BodyScroll = maxScroll
+			}
+			end := p.BodyScroll + maxBodyView
+			for _, line := range wrapped[p.BodyScroll:end] {
+				out = append(out, TruncateVisual("\x1b[90m│ \x1b[0m"+line, w))
+			}
+			out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[90m│ (计划 %d-%d / 共 %d 行，PgUp/PgDn 滚动)\x1b[0m"), p.BodyScroll+1, end, len(wrapped)), w))
+		} else {
+			for _, line := range wrapped {
+				out = append(out, TruncateVisual("\x1b[90m│ \x1b[0m"+line, w))
+			}
 		}
 		out = append(out, i18n.T("\x1b[90m│\x1b[0m"))
 	}
@@ -1101,8 +1254,8 @@ func renderTeamPanel(snap team.BoardSnapshot, spinnerIdx int, w int) []string {
 		if detail == "" {
 			detail = wk.Task
 		}
-		line := fmt.Sprintf("%s \x1b[1;37m%-13s\x1b[0m \x1b[38;2;255;162;54m[%-10s]\x1b[0m \x1b[90m%-12s %-6s\x1b[0m %s",
-			icon, wk.Name, roleBadge, wk.Model, durStr, detail)
+		line := fmt.Sprintf("%s \x1b[1;37m%s\x1b[0m \x1b[38;2;255;162;54m[%s]\x1b[0m \x1b[90m%s %s\x1b[0m %s",
+			icon, PadRight(wk.Name, 13), PadRight(roleBadge, 10), PadRight(wk.Model, 12), PadRight(durStr, 6), detail)
 		if narrow {
 			line = fmt.Sprintf("%s \x1b[1;37m%s\x1b[0m %s", icon, TruncateVisual(wk.Name, max(8, innerW-16)), detail)
 		}
@@ -1132,12 +1285,41 @@ func renderApprovalBox(m *Model, w int, maxRows int) []string {
 func renderApprovalBoxAnnotated(m *Model, w int, maxRows int) ([]string, []lineHotspot) {
 	req := m.Modal.Prompt
 	innerW := max(20, w-4)
+	isIrrev := req.RiskLevel == "irreversible"
+	isTaint := req.RiskLevel == "tainted"
+	suppressRemember := req.SuppressRemember || req.Rule == nil
+
+	borderColor := "\x1b[33m"
+	headerColor := "\x1b[33;1m"
+	headerText := fmt.Sprintf(i18n.T("┌─ ⚠ 需要授权：%s %s "), req.ToolName, req.Detail)
+	if isIrrev {
+		borderColor = "\x1b[31m"
+		headerColor = "\x1b[31;1m"
+		headerText = fmt.Sprintf(i18n.T("┌─ ⛔ 不可逆高危操作（请按 y 确认，Enter 不默认放行）：%s %s "), req.ToolName, req.Detail)
+	} else if isTaint {
+		borderColor = "\x1b[35m"
+		headerColor = "\x1b[35;1m"
+		headerText = fmt.Sprintf(i18n.T("┌─ ⚠ 污点安全升级：%s %s "), req.ToolName, req.Detail)
+	}
 	var out []string
-	out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[33;1m┌─ ⚠ 需要授权：%s %s \x1b[0m"), req.ToolName, req.Detail), w))
+	out = append(out, TruncateVisual(headerColor+headerText+"\x1b[0m", w))
 
 	if req.Preview != "" {
-		previewLines := splitOutputLines(req.Preview)
+		rawLines := splitOutputLines(req.Preview)
 		previewIsDiff := LooksLikeDiffPreview(req.Preview)
+		var previewLines []string
+		if previewIsDiff {
+			previewLines = rawLines
+		} else {
+			for _, rl := range rawLines {
+				wrapped := WrapText(rl, innerW)
+				if len(wrapped) == 0 {
+					previewLines = append(previewLines, "")
+				} else {
+					previewLines = append(previewLines, wrapped...)
+				}
+			}
+		}
 		avail := max(3, maxRows-3)
 		start := m.Modal.Scroll
 		if start > max(0, len(previewLines)-avail) {
@@ -1147,23 +1329,25 @@ func renderApprovalBoxAnnotated(m *Model, w int, maxRows int) ([]string, []lineH
 		end := min(len(previewLines), start+avail)
 		for _, pl := range previewLines[start:end] {
 			if previewIsDiff {
-				out = append(out, TruncateVisual("\x1b[33m│ \x1b[0m"+RenderDiffLine(pl, innerW), w))
+				out = append(out, TruncateVisual(borderColor+"│ \x1b[0m"+RenderDiffLine(pl, innerW), w))
 				continue
 			}
-			out = append(out, TruncateVisual("\x1b[33m│ \x1b[0m"+TruncateVisual(pl, innerW), w))
+			out = append(out, TruncateVisual(borderColor+"│ \x1b[0m"+pl, w))
 		}
 		if len(previewLines) > avail {
-			out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("\x1b[33m│ \x1b[90m(显示 %d-%d / 共 %d 行，↑/↓ 滚动预览)\x1b[0m"), start+1, end, len(previewLines)), w))
+			out = append(out, TruncateVisual(fmt.Sprintf(i18n.T("%s│ \x1b[90m(显示 %d-%d / 共 %d 行，↑/↓ 或 PgUp/PgDn 滚动预览)\x1b[0m"), borderColor, start+1, end, len(previewLines)), w))
 		}
 	}
 
-	ruleHint := i18n.T("a 本次不记忆")
-	saveHint := ""
-	if req.Rule != nil {
+	var actions string
+	var ruleHint string
+	if suppressRemember {
+		actions = fmt.Sprintf(i18n.T("%s└─ [y] 仅本次允许  [n] 拒绝  [Esc] 取消\x1b[0m"), borderColor)
+	} else {
 		ruleHint = fmt.Sprintf(i18n.T("a 本会话允许 %s"), req.Rule.Label)
-		saveHint = i18n.T("  [s] 持久化")
+		saveHint := i18n.T("  [s] 持久化")
+		actions = fmt.Sprintf(i18n.T("%s└─ [y] 允许  [n] 拒绝  [%s]%s  [Esc] 取消\x1b[0m"), borderColor, ruleHint, saveHint)
 	}
-	actions := fmt.Sprintf(i18n.T("\x1b[33m└─ [y] 允许  [n] 拒绝  [%s]%s  [Esc] 取消\x1b[0m"), ruleHint, saveHint)
 	plainAct := StripANSI(actions)
 	var hs []lineHotspot
 	addAct := func(tok, key string) {
@@ -1177,8 +1361,8 @@ func renderApprovalBoxAnnotated(m *Model, w int, maxRows int) ([]string, []lineH
 	}
 	addAct("[y]", "y")
 	addAct("[n]", "n")
-	addAct("["+ruleHint+"]", "a")
-	if req.Rule != nil {
+	if !suppressRemember {
+		addAct("["+ruleHint+"]", "a")
 		addAct("[s]", "s")
 	}
 	addAct("[Esc]", "esc")

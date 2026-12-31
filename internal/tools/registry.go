@@ -27,13 +27,45 @@ const (
 )
 
 type ApprovalPrompt struct {
-	ToolName string
-	Detail   string
-	Preview  string // colored unified diff or command
-	Rule     *security.ApprovalRule
+	ToolName         string
+	Detail           string
+	Preview          string // colored unified diff or command
+	Rule             *security.ApprovalRule
+	RiskLevel        string // "" normal | "tainted" | "irreversible"
+	SuppressRemember bool   // hide/ignore [a]/[s] remember/persist options
 }
 
 type ConfirmFunc func(req ApprovalPrompt) ApprovalChoice
+
+type toolDecisionRecord struct {
+	Decision string
+	Tainted  bool
+}
+
+// RecordToolDecision remembers the latest approval decision and taint state
+// for a tool name so layered trace spans report real per-call metadata.
+func (g *Guard) RecordToolDecision(tool, decision string, tainted bool) {
+	if g == nil || tool == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.lastToolDecisions == nil {
+		g.lastToolDecisions = map[string]toolDecisionRecord{}
+	}
+	g.lastToolDecisions[tool] = toolDecisionRecord{Decision: decision, Tainted: tainted}
+	g.mu.Unlock()
+}
+
+// LastToolDecision returns the latest approval decision and taint state for tool.
+func (g *Guard) LastToolDecision(tool string) (string, bool) {
+	if g == nil || tool == "" {
+		return "", false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rec := g.lastToolDecisions[tool]
+	return rec.Decision, rec.Tainted
+}
 
 // TurnTrajectoryMetrics captures fine-grained tool execution efficiency and
 // security telemetry for the current turn (used by Eval and Observability).
@@ -88,6 +120,8 @@ type Guard struct {
 	computerAuthorized  bool
 	toolRegistry        *synth.ToolRegistry
 	computerDenied      bool
+	lastToolDecisions   map[string]toolDecisionRecord
+	ExecCommand         func(ctx context.Context, cwd, command string, timeout time.Duration, env map[string]string) (stdout, stderr string, exitCode int, err error)
 	goalBlocked         bool
 	goalBlockReason     string
 	cmdObs              []CommandObservation

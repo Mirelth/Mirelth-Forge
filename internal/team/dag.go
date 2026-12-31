@@ -3,6 +3,7 @@ package team
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,9 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 	}
 	dagID := strings.TrimSpace(opts.DAGID)
 	if dagID == "" {
+		dagID = strings.TrimSpace(os.Getenv("FORGE_RESUME_DAG_ID"))
+	}
+	if dagID == "" {
 		dagID = strings.TrimSpace(opts.MissionID)
 	}
 	if dagID == "" {
@@ -183,11 +187,29 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 				state.Nodes[i].CompletionTokens = pn.CompletionTokens
 				state.Nodes[i].CostUSD = pn.CostUSD
 				state.Nodes[i].Turns = pn.Turns
+				var wtHandle *WorktreeHandle
+				var patchText string
+				if pn.WorktreePath != "" {
+					if info, serr := os.Stat(pn.WorktreePath); serr == nil && info.IsDir() {
+						repoRoot, _ := RepoRoot(c.Cfg.Cwd)
+						if repoRoot == "" {
+							repoRoot, _ = RepoRoot(pn.WorktreePath)
+						}
+						wtHandle = &WorktreeHandle{
+							RepoRoot: repoRoot,
+							Path:     pn.WorktreePath,
+							Branch:   pn.Branch,
+							ID:       sanitizeWorktreeID(state.Nodes[i].Name),
+						}
+						_, patchText = wtHandle.CaptureChanges()
+					}
+				}
 				results[i] = SubagentResult{
 					ID: fmt.Sprintf("dag-%d-%s", i+1, state.Nodes[i].Name), Name: state.Nodes[i].Name,
 					Role: state.Nodes[i].Role, Model: c.Cfg.Model,
 					Output: pn.Output, ChangedFiles: append([]string(nil), pn.ChangedFiles...),
 					Branch: pn.Branch, WorktreePath: pn.WorktreePath, MissionID: pn.MissionID,
+					PatchText: patchText, worktree: wtHandle,
 					PromptTokens: pn.PromptTokens, CompletionTokens: pn.CompletionTokens,
 					TotalTokens: pn.Tokens, CostUSD: pn.CostUSD, Turns: pn.Turns,
 				}

@@ -20,7 +20,7 @@ func TestDistillCLIDryRunApplyAndJSON(t *testing.T) {
 	t.Setenv("FORGE_DISTILL_VERIFY", "true")
 
 	// Default dry-run: gate verdict printed but memory untouched.
-	code, out := captureStdout(t, func() int { return runDistill(nil, dataDir, cwd, false, false) })
+	code, out := captureStdout(t, func() int { return runDistill(nil, dataDir, cwd, false, 2, false) })
 	if code != 0 || !strings.Contains(out, "晋升 1") || !strings.Contains(out, "dry-run") {
 		t.Fatalf("dry-run code=%d out=\n%s", code, out)
 	}
@@ -37,7 +37,7 @@ func TestDistillCLIDryRunApplyAndJSON(t *testing.T) {
 		}
 	}
 
-	code, out = captureStdout(t, func() int { return runDistill([]string{"--apply", "--json"}, dataDir, cwd, false, false) })
+	code, out = captureStdout(t, func() int { return runDistill([]string{"--apply", "--json"}, dataDir, cwd, false, 2, false) })
 	if code != 0 || !strings.Contains(out, `"promoted"`) || !strings.Contains(out, "gofmt") {
 		t.Fatalf("apply json code=%d out=\n%s", code, out)
 	}

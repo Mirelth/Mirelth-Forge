@@ -48,13 +48,15 @@ func (p *toolStreamProvider) geminiNativeCallBudget(ctx context.Context, msgs []
 	contents, system := geminiContents(msgs)
 	payload := map[string]any{"contents": contents}
 	if cached := vertexCachedContentName("FORGE_GEMINI_CACHED_CONTENT"); cached != "" {
+		// Gemini rejects cachedContent combined with systemInstruction or tools (HTTP 400).
 		payload["cachedContent"] = cached
-	}
-	if system != "" {
-		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
-	}
-	if len(tools) > 0 {
-		payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
+	} else {
+		if system != "" {
+			payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
+		}
+		if len(tools) > 0 {
+			payload["tools"] = []map[string]any{{"functionDeclarations": vertexToolDeclarations(tools)}}
+		}
 	}
 	gen := map[string]any{}
 	if maxTokens > 0 {

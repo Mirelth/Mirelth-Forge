@@ -571,6 +571,9 @@ func TestWebSearchParserSkillsAndTrustGatedHooks(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cwd, ".forge", "skills", "review", "SKILL.md"), []byte("---\nname: review\ndescription: project review\n---\nproject instructions"), 0o644)
 	_ = os.WriteFile(filepath.Join(cwd, ".forge", "skills", "review", "refs", "checklist.txt"), []byte("check-1\ncheck-2"), 0o644)
 
+	if !security.TrustProjectInstructions(config.Config{Cwd: cwd, DataDir: home}) {
+		t.Fatal("TrustProjectInstructions failed")
+	}
 	skills := LoadSkills(cwd, home)
 	var review *SkillSpec
 	for i := range skills {

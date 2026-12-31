@@ -225,7 +225,7 @@ func (p *toolStreamProvider) openOpenAITools(ctx context.Context, req *synth.Com
 			if chunk.Usage != nil {
 				u := chunk.Usage.toSynthUsage()
 				if u != nil {
-					tel.recordUsage(u.PromptTokens, u.CompletionTokens, chunk.Usage.cacheReadTokens(), chunk.Usage.cacheMissTokens(), 0)
+					tel.recordUsage(u.PromptTokens, u.CompletionTokens, chunk.Usage.cacheReadTokens(), 0, chunk.Usage.cacheMissTokens())
 				}
 			}
 			if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Type != "" || chunk.Error.Code != "") {

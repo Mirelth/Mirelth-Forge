@@ -66,9 +66,74 @@ type turnToolObservation struct {
 type turnHandoffState struct {
 	mu           sync.Mutex
 	observations []turnToolObservation
+	toolCalls    []session.ToolCall
+	toolResults  []session.ToolResult
+	usage        session.NodeUsage
+	hasUsage     bool
 	currentCalls int
 	handoffs     int
 	narration    string
+}
+
+const maxPersistedToolResultRunes = 4000
+
+func extractOutputRef(content string) string {
+	idx := strings.Index(content, "out_")
+	if idx < 0 {
+		return ""
+	}
+	end := idx + 4
+	for end < len(content) {
+		c := content[end]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
+			end++
+			continue
+		}
+		break
+	}
+	if end <= idx+4 {
+		return ""
+	}
+	return content[idx:end]
+}
+
+func (s *turnHandoffState) recordRoundUsage(inTok, outTok, cacheRead, cacheCreate int, costUSD float64) {
+	if s == nil {
+		return
+	}
+	if inTok == 0 && outTok == 0 && cacheRead == 0 && cacheCreate == 0 && costUSD == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.hasUsage = true
+	s.usage.InputTokens += inTok
+	s.usage.OutputTokens += outTok
+	s.usage.CacheReadTokens += cacheRead
+	s.usage.CacheCreationTokens += cacheCreate
+	s.usage.CostUSD += costUSD
+	s.mu.Unlock()
+}
+
+func (s *turnHandoffState) snapshotTrajectory() ([]session.ToolCall, []session.ToolResult, *session.NodeUsage) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var calls []session.ToolCall
+	if len(s.toolCalls) > 0 {
+		calls = append([]session.ToolCall(nil), s.toolCalls...)
+	}
+	var results []session.ToolResult
+	if len(s.toolResults) > 0 {
+		results = append([]session.ToolResult(nil), s.toolResults...)
+	}
+	var usage *session.NodeUsage
+	if s.hasUsage {
+		u := s.usage
+		usage = &u
+	}
+	return calls, results, usage
 }
 
 func newTurnHandoffState() *turnHandoffState {
@@ -124,8 +189,18 @@ func (s *turnHandoffState) observeToolResult(ev synth.StreamEvent) {
 // recordToolExecution records a tool call and its typed result directly from
 // the native agent loop without inspecting unexported event payloads via reflect.
 func (s *turnHandoffState) recordToolExecution(id, name, args, result string, isErr bool) {
+	s.recordToolExecutionDetailed(id, name, args, result, isErr, 0, 0)
+}
+
+func (s *turnHandoffState) recordToolExecutionDetailed(id, name, args, result string, isErr bool, startedAtMs, durationMs int64) {
 	if s == nil {
 		return
+	}
+	preview, truncated := textutil.TruncateRunes(result, maxPersistedToolResultRunes)
+	outputRef := extractOutputRef(result)
+	errCode := ""
+	if isErr {
+		errCode = "tool_error"
 	}
 	s.mu.Lock()
 	s.currentCalls++
@@ -136,6 +211,22 @@ func (s *turnHandoffState) recordToolExecution(id, name, args, result string, is
 		Result:    result,
 		IsError:   isErr,
 		Completed: true,
+	})
+	s.toolCalls = append(s.toolCalls, session.ToolCall{
+		ID:        id,
+		Name:      name,
+		Arguments: args,
+		StartedAt: startedAtMs,
+	})
+	s.toolResults = append(s.toolResults, session.ToolResult{
+		CallID:     id,
+		Name:       name,
+		Content:    preview,
+		OutputRef:  outputRef,
+		Truncated:  truncated,
+		IsError:    isErr,
+		ErrorCode:  errCode,
+		DurationMs: durationMs,
 	})
 	s.mu.Unlock()
 }

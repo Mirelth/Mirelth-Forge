@@ -31,9 +31,15 @@ func probeSetupConnection(cfg config.Config) (string, error) {
 			continue
 		}
 		if key := strings.TrimSpace(cfg.APIKey); key != "" {
-			if prov == "anthropic" {
+			switch prov {
+			case "anthropic":
 				req.Header.Set("x-api-key", key)
-			} else {
+				req.Header.Set("anthropic-version", "2023-06-01")
+			case "gemini":
+				req.Header.Set("x-goog-api-key", key)
+			case "azure", "azure-openai":
+				req.Header.Set("api-key", key)
+			default:
 				req.Header.Set("Authorization", "Bearer "+key)
 			}
 		}
@@ -86,6 +92,8 @@ type SetupState struct {
 	ErrMsg         string
 	TestMsg        string
 	TestOK         bool
+	Testing        bool
+	AsyncTest      func(config.Config)
 	IsOnboarding   bool
 }
 
@@ -176,6 +184,15 @@ func (s *SetupState) HandleKey(k KeyEvent, dataDir string) (bool, bool) {
 	isInlineText := s.Focus == setupFieldBaseURL || s.Focus == setupFieldAPIKey || s.Focus == setupFieldModel
 	runTest := func() {
 		s.ErrMsg = ""
+		if s.Testing {
+			return
+		}
+		if s.AsyncTest != nil {
+			s.Testing = true
+			s.TestMsg = i18n.T("正在测试连接…")
+			s.AsyncTest(s.BuildConfig(config.Config{}))
+			return
+		}
 		msg, err := testSetupConnection(s.BuildConfig(config.Config{}))
 		if err != nil {
 			s.TestOK = false
@@ -427,6 +444,14 @@ func (s *SetupState) Validate() string {
 		if strings.TrimSpace(s.Model) == "" {
 			return i18n.T("模型名称不能为空")
 		}
+		lowURL := strings.ToLower(strings.TrimSpace(s.BaseURL))
+		isLocal := prov == "ollama" ||
+			strings.HasPrefix(lowURL, "http://localhost") ||
+			strings.HasPrefix(lowURL, "http://127.0.0.1") ||
+			strings.HasPrefix(lowURL, "http://[::1]")
+		if !isLocal && strings.TrimSpace(s.APIKey) == "" {
+			return i18n.T("远程服务商需要填写 API Key（本地模型请选择 ollama 或填写 localhost 地址）")
+		}
 	}
 	if _, ok := config.ParseContextLength(s.ContextInput); !ok {
 		return i18n.T("上下文长度格式无效（示例：32k / 64k / 128k / 200k / 1M）")
@@ -488,8 +513,8 @@ func thinkingDesc(level config.ThinkingEffort) string {
 }
 
 func renderSetupModal(s *SetupState, w int) []string {
-	cardW := min(max(54, w-6), 84)
-	innerW := cardW - 4
+	cardW := min(max(20, w-2), 84)
+	innerW := max(16, cardW-4)
 	border := "\x1b[38;2;79;146;255m"
 	dim := "\x1b[90m"
 	reset := "\x1b[0m"
@@ -601,7 +626,9 @@ func renderSetupModal(s *SetupState, w int) []string {
 		testBtn = i18n.T("\x1b[48;2;255;162;54;30;1m  ⚡ 测试连接 (Enter)  \x1b[0m")
 	}
 	testHint := i18n.T("保存前验证 API Key 与地址")
-	if s.TestMsg != "" {
+	if s.Testing {
+		testHint = "\x1b[33m" + i18n.T("正在测试连接…") + reset
+	} else if s.TestMsg != "" {
 		if s.TestOK {
 			testHint = "\x1b[32m✓ " + s.TestMsg + reset
 		} else {

@@ -73,6 +73,7 @@ func run(args []string) int {
 	if done {
 		return exitCode
 	}
+	i18n.Init(cliDataDir(opts.ov))
 	markHeadlessMode(opts)
 	ov := opts.ov
 	// The sandbox egress allowlist is process-wide: the TUI badge, the tool
@@ -134,7 +135,14 @@ func run(args []string) int {
 	}
 
 	if len(opts.positional) > 0 && opts.positional[0] == "permissions" {
-		return runPermissions(opts.positional[1:], cliDataDir(ov))
+		permArgs := opts.positional[1:]
+		if opts.importJSON {
+			permArgs = append(permArgs, "--json")
+		}
+		if opts.minCount > 0 {
+			permArgs = append(permArgs, "--min-count", fmt.Sprintf("%d", opts.minCount))
+		}
+		return runPermissions(permArgs, cliDataDir(ov))
 	}
 
 	if len(opts.positional) > 0 && opts.positional[0] == "distill" {
@@ -142,7 +150,27 @@ func run(args []string) int {
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
-		return runDistill(opts.positional[1:], cliDataDir(ov), cwd, opts.distillApply, opts.importJSON)
+		apply := opts.distillApply
+		if opts.importDryRun {
+			apply = false
+		}
+		return runDistill(opts.positional[1:], cliDataDir(ov), cwd, apply, opts.distillMinEvidence, opts.importJSON)
+	}
+
+	if len(opts.positional) > 0 && opts.positional[0] == "digest" {
+		digestArgs := opts.positional[1:]
+		if opts.digestNote != "" {
+			digestArgs = append(digestArgs, "--note", opts.digestNote)
+		}
+		return runDigest(digestArgs, cliDataDir(ov), opts.importJSON)
+	}
+
+	if len(opts.positional) > 0 && opts.positional[0] == "gc" {
+		gcArgs := opts.positional[1:]
+		if opts.gcOlderThan != "" {
+			gcArgs = append(gcArgs, "--older-than", opts.gcOlderThan)
+		}
+		return runGC(gcArgs, cliDataDir(ov), opts.importJSON)
 	}
 
 	if ov.Cwd != "" {
@@ -157,10 +185,13 @@ func run(args []string) int {
 	}
 
 	cfg := config.Load(ov)
-	i18n.Init(cfg.DataDir)
 	maybeWarnContainerSandbox(os.Stderr, opts, &cfg, security.DetectContainer())
 
-	if len(opts.positional) >= 2 && opts.positional[0] == "mcp" {
+	if len(opts.positional) > 0 && opts.positional[0] == "doctor" {
+		return runDoctor(ctx, cfg)
+	}
+
+	if len(opts.positional) > 0 && opts.positional[0] == "mcp" {
 		return runMCP(ctx, cfg, opts.positional, ov.Yes)
 	}
 

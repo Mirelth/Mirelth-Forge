@@ -34,10 +34,26 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
   /deny <规则> [--block] [--save] 撤销授权规则，或新增拒绝黑名单规则
   /goal <目标> / /goal clear   设置会话目标；goal(check) 用独立评估器判定是否真正完成
   /progress [show|edit|done|archive] 查看/编辑/完成归档跨会话工作区进度账本（edit 在行模式调用 $VISUAL/$EDITOR）
-  /queue <文本>              排队一条追问，本轮结束后自动发送
-  /statusline compact|full   切换状态栏密度（compact 隐藏费用/思考强度）
-  /theme mono|color          切换单色/彩色主题
-  /hotkeys                   查看快捷键
+  /todo                       打开交互式任务步骤清单面板 [TUI]
+  /copy                       复制最新一条助手回复到剪贴板 [TUI]
+  /find [关键词]               在当前对话中搜索并跳转高亮 [TUI]
+  /retry                      重试最近失败的请求 [TUI]
+  /commands                   查看 .forge/commands/*.md 自定义模板命令
+  /tasks [output|kill]        查看、读取日志或终止后台 shell 任务
+  /compact [重点]              语义压缩早期对话，释放上下文窗口
+  /cost                       查看本会话 Token 用量、上下文占比与估算费用
+  /digest [list|approve|rollback] 查看、批准或回滚 Morning Digest 待审队列
+  /permissions [suggest]      提炼最小权限 Allow 规则建议
+  /distill [--apply]          失败轨迹蒸馏门禁（默认 dry-run）
+  /gc [--older-than 7d]       清理过期 worktree、mission 与 DAG
+  /doctor                     本地环境体检（配置/沙箱/Git/MCP/LSP/Digest）
+  /audit [条数]                查看最近工具调用安全审计日志
+  /feedback <good|bad> [备注]  记录人工评估反馈并脱敏导出为评测用例草稿
+  /instructions-trust         按 SHA-256 信任项目 AGENTS.md/CLAUDE.md
+  /queue <文本>               排队一条追问，本轮结束后自动发送 [TUI]
+  /statusline compact|full    切换状态栏密度（compact 隐藏费用/思考强度） [TUI]
+  /theme mono|color           切换单色/彩色主题 [TUI]
+  /hotkeys                    查看快捷键 [TUI]
   /memory [add|global|clear|auto] 查看或管理跨会话持久记忆；auto on|off 切换自动提取
   /at <关键词>                 模糊补全工作区文件（对话中可直接输入 @路径 自动展开）
   /image <图片路径>            挂载多模态图片到下一条消息（也支持 @shot.png）
@@ -67,8 +83,9 @@ const InteractiveHelp = `Forge · Powered by Mirelth-Synth v8.0 交互命令：
 
 func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string, initialImages []string) int {
 	eng, err := NewEngine(ctx, cfg, EngineOptions{
-		Confirm: PromptInteractiveConfirm(os.Stdin, os.Stderr),
-		AskUser: tools.PromptAskUser(os.Stdin, os.Stderr),
+		Confirm:           PromptInteractiveConfirm(os.Stdin, os.Stderr),
+		AskUser:           tools.PromptAskUser(os.Stdin, os.Stderr),
+		AllowUnconfigured: true,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, i18n.T("启动失败：%v\n"), err)
@@ -77,51 +94,79 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 	defer eng.Close()
 	eng.SetProgressEditLauncher(launchProgressEditor)
 
-	fmt.Printf(i18n.T("\x1b[1mForge · Powered by Mirelth-Synth %s\x1b[0m · %s / %s · 模式: \x1b[36m%s\x1b[0m · 会话: %s\n"),
-		synth.Version, eng.Cfg.Provider, eng.Cfg.Model, eng.Cfg.Mode, eng.Tree.ID)
+	useColor := isTTYFile(os.Stdout) && strings.TrimSpace(os.Getenv("NO_COLOR")) == ""
+	colorize := func(code, s string) string {
+		if !useColor {
+			return s
+		}
+		return code + s + "\x1b[0m"
+	}
+
+	fmt.Printf(i18n.T("%s · %s / %s · 模式: %s · 会话: %s\n"),
+		colorize("\x1b[1m", "Forge · Powered by Mirelth-Synth "+synth.Version),
+		eng.Cfg.Provider, eng.Cfg.Model, colorize("\x1b[36m", string(eng.Cfg.Mode)), eng.Tree.ID)
 	fmt.Printf(i18n.T("工作目录: %s（输入 /help 查看全部命令，支持 @文件 模糊引用）\n"), eng.Cfg.Cwd)
 	if w := config.Warning(eng.Cfg); w != "" {
-		fmt.Fprintf(os.Stderr, "\x1b[33m[warn] %s\x1b[0m\n", w)
+		fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[33m", "[warn] "+w))
 	}
 	if notice := mcpext.PendingProjectNotice(eng.Cfg); notice != "" {
-		fmt.Fprintf(os.Stderr, i18n.T("\x1b[33m[mcp] %s（可用 /mcp-trust 信任）\x1b[0m\n"), notice)
+		fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[33m", fmt.Sprintf(i18n.T("[mcp] %s（可用 /mcp-trust 信任）"), notice)))
 	}
 	if wnotice := security.PendingWASMNotice(eng.Cfg.DataDir, filepath.Join(eng.Cfg.Cwd, ".forge", "wasm")); wnotice != "" {
-		fmt.Fprintf(os.Stderr, "\x1b[33m[wasm] %s\x1b[0m\n", wnotice)
+		fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[33m", "[wasm] "+wnotice))
 	}
 
 	pendingImages := append([]string(nil), initialImages...)
 	runInput := func(text string) bool {
+		inThought := false
+		closeThought := func() {
+			if inThought {
+				fmt.Fprintln(os.Stderr)
+				inThought = false
+			}
+		}
 		out, err := eng.RunTurn(config.WithLiveStream(ctx, true), text, pendingImages,
-			func(tok string) { fmt.Print(tok) },
-			func(th string) { fmt.Fprintf(os.Stderr, "\x1b[90m[thought] %s\x1b[0m", th) },
+			func(tok string) {
+				closeThought()
+				fmt.Print(tok)
+			},
+			func(th string) {
+				if th == "" {
+					return
+				}
+				if !inThought {
+					fmt.Fprintf(os.Stderr, "%s", colorize("\x1b[90m", "[thought] "))
+					inThought = true
+				}
+				fmt.Fprintf(os.Stderr, "%s", colorize("\x1b[90m", th))
+			},
 			func(kind, info string) {
 				if kind == "call" {
-					fmt.Fprintf(os.Stderr, "\n\x1b[36m[tool] %s\x1b[0m\n", info)
+					closeThought()
+					fmt.Fprintf(os.Stderr, "\n%s\n", colorize("\x1b[36m", "[tool] "+info))
 				}
 			},
 		)
+		closeThought()
 		pendingImages = nil
 		fmt.Println()
 		if out != nil {
 			for _, w := range out.Warnings {
-				fmt.Fprintf(os.Stderr, "\x1b[33m[ref] %s\x1b[0m\n", w)
+				fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[33m", "[ref] "+w))
 			}
 			if out.SnapshotID > 0 {
-				fmt.Fprintf(os.Stderr, i18n.T("\x1b[90m✓ 已建快照 #%d（/undo %d 可回滚文件与对话）\x1b[0m\n"), out.SnapshotID, out.SnapshotID)
+				fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[90m", fmt.Sprintf(i18n.T("✓ 已建快照 #%d（/undo %d 可回滚文件与对话）"), out.SnapshotID, out.SnapshotID)))
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "\x1b[31m[error] %v\x1b[0m\n", err)
+			uerr := FormatUserError(err, eng.Cfg)
+			fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[31m", "[error] "+uerr.FormatString()))
 			return false
 		}
 		return true
 	}
 
 	lastTurnOK := true
-	// runIdle consumes finished background tasks and due cron prompts at a
-	// prompt boundary. It only runs on a terminal: piped runs keep the
-	// notifications queued and RunTurn injects them into the next turn.
 	runIdle := func() {
 		if !InteractiveStdin() || !CanRunIdleTurn(eng, lastTurnOK, len(pendingImages)) {
 			return
@@ -131,7 +176,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 			return lastTurnOK
 		}, func(text string) {
 			if text != "" {
-				fmt.Fprintf(os.Stderr, "\x1b[90m%s\x1b[0m\n", text)
+				fmt.Fprintf(os.Stderr, "%s\n", colorize("\x1b[90m", text))
 			}
 		})
 	}
@@ -142,15 +187,28 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var multiBuf []string
 	for {
-		// The REPL is synchronous here, so the idle check never preempts a
-		// user who is still typing.
 		runIdle()
-		fmt.Printf("\n\x1b[36mforge[%s|%s]>\x1b[0m ", eng.Cfg.Mode, eng.Tree.CurrentBranch)
+		if len(multiBuf) > 0 {
+			fmt.Printf("%s ", colorize("\x1b[90m", "...>"))
+		} else {
+			fmt.Printf("\n%s ", colorize("\x1b[36m", fmt.Sprintf("forge[%s|%s]>", eng.Cfg.Mode, eng.Tree.CurrentBranch)))
+		}
 		if !sc.Scan() {
 			break
 		}
-		line := strings.TrimSpace(sc.Text())
+		rawLine := sc.Text()
+		if strings.HasSuffix(rawLine, "\\") {
+			multiBuf = append(multiBuf, strings.TrimSuffix(rawLine, "\\"))
+			continue
+		}
+		if len(multiBuf) > 0 {
+			multiBuf = append(multiBuf, rawLine)
+			rawLine = strings.Join(multiBuf, "\n")
+			multiBuf = nil
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
@@ -163,7 +221,7 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 		}
 		if strings.HasPrefix(line, "/") {
 			if cmdSpec, expanded, ok := ExpandCustomCommand(eng.Cfg.Cwd, eng.Cfg.DataDir, line); ok {
-				fmt.Printf("\x1b[90m[command /%s (%s)]\x1b[0m\n", cmdSpec.Name, cmdSpec.Source)
+				fmt.Printf("%s\n", colorize("\x1b[90m", fmt.Sprintf("[command /%s (%s)]", cmdSpec.Name, cmdSpec.Source)))
 				lastTurnOK = runInput(expanded)
 				continue
 			}
@@ -177,6 +235,13 @@ func RunInteractive(ctx context.Context, cfg config.Config, initialPrompt string
 			continue
 		}
 		lastTurnOK = runInput(line)
+	}
+	if sc.Err() != nil {
+		fmt.Fprintf(os.Stderr, "[error] %v\n", sc.Err())
+		return 1
+	}
+	if !lastTurnOK {
+		return 1
 	}
 	return 0
 }

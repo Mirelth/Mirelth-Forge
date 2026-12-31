@@ -145,6 +145,20 @@ func TestCatalogsAreCompleteAndConsistent(t *testing.T) {
 	}
 }
 
+func TestDetectSystemFollowsProcessLocaleOverPersisted(t *testing.T) {
+	dir := t.TempDir()
+	if err := Persist(dir, ZH); err != nil {
+		t.Fatalf("Persist: %v", err)
+	}
+	t.Setenv("FORGE_LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "en_US.UTF-8")
+	if got := DetectSystem(dir); got != EN {
+		t.Fatalf("DetectSystem should prefer OS locale over persisted choice, got %q want %q", got, EN)
+	}
+}
+
 // TestSourcesAreCovered is the guard that keeps the catalogs honest: every
 // Chinese literal in the localized surface must have a catalog entry. Adding a
 // string without a translation fails the build instead of silently shipping

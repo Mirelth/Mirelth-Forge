@@ -480,6 +480,9 @@ type Config struct {
 	// PreSendRedact scrubs API keys/tokens from outbound model messages before
 	// they leave the process (optional, FORGE_PRE_SEND_REDACT=1).
 	PreSendRedact bool `json:"preSendRedact,omitempty"`
+	// PreSendBlock refuses to send outbound cloud requests containing detected
+	// secrets (optional, FORGE_PRE_SEND_BLOCK=1).
+	PreSendBlock bool `json:"preSendBlock,omitempty"`
 	// ZDREndpoint routes sensitive/tainted context to a zero-data-retention
 	// OpenAI-compatible endpoint. SensitiveRoute overrides it with a full route.
 	ZDREndpoint    string       `json:"zdrEndpoint,omitempty"`
@@ -653,6 +656,7 @@ type fileConfig struct {
 	EscalationProvider      string                `json:"escalationProvider,omitempty"`
 	FallbackChain           []ModelRoute          `json:"fallbackChain,omitempty"`
 	PreSendRedact           bool                  `json:"preSendRedact,omitempty"`
+	PreSendBlock            bool                  `json:"preSendBlock,omitempty"`
 	ZDREndpoint             string                `json:"zdrEndpoint,omitempty"`
 	SensitiveRoute          ModelRoute            `json:"sensitiveRoute,omitempty"`
 	Temperature             *float64              `json:"temperature"`
@@ -943,6 +947,102 @@ func NormalizeComputerConfirm(v string) string {
 	}
 }
 
+// detectEnvProvider selects a provider automatically when the user has not
+// chosen one explicitly and exactly one well-known provider API key env var
+// is set. Returning "" keeps the historical default ("openai").
+func detectEnvProvider() string {
+	candidates := []struct {
+		provider string
+		env      string
+	}{
+		{"anthropic", "ANTHROPIC_API_KEY"},
+		{"deepseek", "DEEPSEEK_API_KEY"},
+		{"gemini", "GEMINI_API_KEY"},
+		{"qwen", "DASHSCOPE_API_KEY"},
+		{"glm", "ZHIPU_API_KEY"},
+		{"openrouter", "OPENROUTER_API_KEY"},
+		{"mistral", "MISTRAL_API_KEY"},
+		{"cohere", "COHERE_API_KEY"},
+		{"azure", "AZURE_OPENAI_API_KEY"},
+	}
+	found := ""
+	for _, c := range candidates {
+		if strings.TrimSpace(os.Getenv(c.env)) != "" {
+			if found != "" {
+				// Multiple provider keys present: avoid guessing.
+				return ""
+			}
+			found = c.provider
+		}
+	}
+	return found
+}
+
+// DetectProviderSuggestion maps common aliases or typos (e.g. "claude" ->
+// "anthropic") onto the closest known built-in provider preset.
+func DetectProviderSuggestion(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return ""
+	}
+	aliases := map[string]string{
+		"claude":    "anthropic",
+		"gpt":       "openai",
+		"chatgpt":   "openai",
+		"google":    "gemini",
+		"zhipu":     "glm",
+		"dashscope": "qwen",
+		"ali":       "qwen",
+		"azureai":   "azure",
+		"aws":       "bedrock",
+		"local":     "ollama",
+	}
+	if s, ok := aliases[low]; ok {
+		return s
+	}
+	best, bestDist := "", 3
+	for _, p := range ProviderOrder {
+		if d := levenshteinDist(low, strings.ToLower(p)); d > 0 && d < bestDist {
+			best, bestDist = p, d
+		}
+	}
+	return best
+}
+
+func levenshteinDist(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i, ca := range ra {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i + 1
+		for j, cb := range rb {
+			cost := 0
+			if ca != cb {
+				cost = 1
+			}
+			m := prev[j] + cost
+			if prev[j+1]+1 < m {
+				m = prev[j+1] + 1
+			}
+			if cur[j]+1 < m {
+				m = cur[j] + 1
+			}
+			cur[j+1] = m
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
+}
+
 func Load(ov Overrides) Config {
 	dataDir := firstNonEmpty(ov.DataDir, DefaultDataDir())
 
@@ -964,7 +1064,14 @@ func Load(ov Overrides) Config {
 		skillSettings.Disabled = normalizeSkillNames(ov.DisabledSkills)
 	}
 
-	provider := strings.ToLower(firstNonEmpty(ov.Provider, os.Getenv("FORGE_PROVIDER"), fc.Provider, "openai"))
+	explicitProvider := firstNonEmpty(ov.Provider, os.Getenv("FORGE_PROVIDER"), fc.Provider)
+	detectedProvider := ""
+	if explicitProvider == "" &&
+		firstNonEmpty(ov.BaseURL, os.Getenv("FORGE_BASE_URL"), os.Getenv("SYNTH_LLM_BASE_URL"), fc.BaseURL) == "" &&
+		firstNonEmpty(ov.APIKey, os.Getenv("FORGE_API_KEY"), os.Getenv("SYNTH_LLM_API_KEY"), os.Getenv("OPENAI_API_KEY")) == "" {
+		detectedProvider = detectEnvProvider()
+	}
+	provider := strings.ToLower(firstNonEmpty(explicitProvider, detectedProvider, "openai"))
 	preset, ok := Presets[provider]
 	if !ok {
 		preset = Presets["openai"]
@@ -1312,6 +1419,10 @@ func Load(ov Overrides) Config {
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PRE_SEND_REDACT"))); raw == "1" || raw == "true" || raw == "on" || raw == "yes" {
 		preSendRedact = true
 	}
+	preSendBlock := fc.PreSendBlock
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_PRE_SEND_BLOCK"))); raw == "1" || raw == "true" || raw == "on" || raw == "yes" {
+		preSendBlock = true
+	}
 	zdrEndpoint := strings.TrimSpace(fc.ZDREndpoint)
 	if v := strings.TrimSpace(os.Getenv("FORGE_ZDR_ENDPOINT")); v != "" {
 		zdrEndpoint = v
@@ -1439,6 +1550,7 @@ func Load(ov Overrides) Config {
 		EscalationProvider:      escalationProvider,
 		FallbackChain:           fallbackChain,
 		PreSendRedact:           preSendRedact,
+		PreSendBlock:            preSendBlock,
 		ZDREndpoint:             zdrEndpoint,
 		SensitiveRoute:          sensitiveRoute,
 		MaxTokens:               maxTokens,
@@ -1604,6 +1716,7 @@ func SaveNonSensitive(cfg Config) error {
 		EscalationProvider:      cfg.EscalationProvider,
 		FallbackChain:           cfg.FallbackChain,
 		PreSendRedact:           cfg.PreSendRedact,
+		PreSendBlock:            cfg.PreSendBlock,
 		ZDREndpoint:             cfg.ZDREndpoint,
 		SensitiveRoute:          cfg.SensitiveRoute,
 		MaxTokens:               cfg.MaxTokens,

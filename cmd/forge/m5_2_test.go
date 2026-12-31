@@ -17,12 +17,12 @@ func TestPermissionsSuggestCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "audit.jsonl"), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out := captureStdout(t, func() int { return runPermissions([]string{"suggest"}, dir) })
-	if code != 0 || !strings.Contains(out, "pkg/**") || strings.Contains(out, "rm -rf") || strings.Contains(out, "bash") {
+	code, out := captureStdout(t, func() int { return runPermissions([]string{"suggest", "--min-count", "2"}, dir) })
+	if code != 0 || !strings.Contains(out, "allow:read_file:read_file") || strings.Contains(out, "rm -rf") || strings.Contains(out, "bash") {
 		t.Fatalf("code=%d out=\n%s", code, out)
 	}
 	code, out = captureStdout(t, func() int { return runPermissions([]string{"suggest", "--json", "--min-count", "2"}, dir) })
-	if code != 0 || !strings.Contains(out, `"suggestions"`) || !strings.Contains(out, `"pkg/**"`) {
+	if code != 0 || !strings.Contains(out, `"suggestions"`) || !strings.Contains(out, `"read_file"`) {
 		t.Fatalf("json code=%d out=\n%s", code, out)
 	}
 	if code, _ := captureStdout(t, func() int { return runPermissions([]string{"bogus"}, dir) }); code != 2 {

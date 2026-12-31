@@ -154,6 +154,87 @@ func recordLSPChangedFiles(guard *Guard, cwd, result string) {
 	}
 }
 
+func newLSPCallHierarchyTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_call_hierarchy",
+		desc:     "Inspect incoming callers or outgoing callees for a symbol via persistent LSP (1-based line, character).",
+		readOnly: true,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"},"direction":{"type":"string","enum":["incoming","outgoing"],"description":"incoming (callers) or outgoing (callees)"}},"required":["path","line","character"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if strings.TrimSpace(target) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			dir, _ := strArg(args, "direction")
+			out, err := lsp.CallHierarchy(ctx, cwd, target, intArg(args, "line", 1), intArg(args, "character", 1), dir)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
+func newLSPImplementationTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_implementation",
+		desc:     "Jump to concrete implementations of an interface/trait/method via persistent LSP (1-based line, character).",
+		readOnly: true,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"}},"required":["path","line","character"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if strings.TrimSpace(target) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			out, err := lsp.Implementation(ctx, cwd, target, intArg(args, "line", 1), intArg(args, "character", 1))
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
+func newLSPTypeDefinitionTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_type_definition",
+		desc:     "Jump to the type definition of a symbol via persistent LSP (1-based line, character).",
+		readOnly: true,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"}},"required":["path","line","character"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if strings.TrimSpace(target) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			out, err := lsp.TypeDefinition(ctx, cwd, target, intArg(args, "line", 1), intArg(args, "character", 1))
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
+func newLSPPrepareRenameTool(cwd string) *simpleTool {
+	return &simpleTool{
+		name:     "lsp_prepare_rename",
+		desc:     "Check whether a symbol at 1-based line/character can be safely renamed via persistent LSP before calling lsp_rename.",
+		readOnly: true,
+		params:   json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","description":"1-based 行号"},"character":{"type":"integer","description":"1-based 列号"}},"required":["path","line","character"]}`),
+		fn: func(ctx context.Context, args map[string]any) (*synth.ToolResult, error) {
+			target, _ := strArg(args, "path")
+			if strings.TrimSpace(target) == "" {
+				return synth.NewToolErrorResult("缺少 path 参数"), nil
+			}
+			out, err := lsp.PrepareRename(ctx, cwd, target, intArg(args, "line", 1), intArg(args, "character", 1))
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(out), nil
+		},
+	}
+}
+
 func newLSPRenameTool(cwd string, guards ...*Guard) *simpleTool {
 	guard := firstGuard(guards)
 	return &simpleTool{

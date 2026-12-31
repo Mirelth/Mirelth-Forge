@@ -5,10 +5,13 @@ import (
 )
 
 func TestBuiltinClangdAndJdtls(t *testing.T) {
-	for _, file := range []string{"a.c", "a.h", "a.cpp", "a.hpp", "a.cc"} {
+	if spec, ok := SpecFor("a.c"); !ok || spec.Command != "clangd" || len(spec.Args) == 0 || spec.LanguageID != "c" {
+		t.Fatalf("SpecFor(a.c) = %+v ok=%v, want clangd/c", spec, ok)
+	}
+	for _, file := range []string{"a.h", "a.cpp", "a.hpp", "a.cc"} {
 		spec, ok := SpecFor(file)
 		if !ok || spec.Command != "clangd" || len(spec.Args) == 0 || spec.LanguageID != "cpp" {
-			t.Fatalf("SpecFor(%s) = %+v ok=%v, want clangd", file, spec, ok)
+			t.Fatalf("SpecFor(%s) = %+v ok=%v, want clangd/cpp", file, spec, ok)
 		}
 	}
 	spec, ok := SpecFor("Main.java")

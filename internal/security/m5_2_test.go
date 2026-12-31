@@ -28,10 +28,10 @@ func TestSuggestAllowRulesFromAudit(t *testing.T) {
 	for _, r := range rules {
 		byTool[r.Rule.Tool] = r
 	}
-	if r := byTool["read_file"]; r.Rule.Pattern != "internal/runtime/**" || r.Approvals != 3 || r.Rule.Label != "read_file:internal/runtime/**" {
+	if r := byTool["read_file"]; r.Rule.Pattern != "read_file" || r.Approvals != 3 || r.Rule.Label != "read_file:read_file" {
 		t.Fatalf("read_file suggestion = %+v", r)
 	}
-	if r := byTool["web_fetch"]; r.Rule.Pattern != "https://docs.example.com/**" || r.Approvals != 2 {
+	if r := byTool["web_fetch"]; r.Rule.Pattern != "docs.example.com" || r.Approvals != 2 {
 		t.Fatalf("web_fetch suggestion = %+v", r)
 	}
 	if _, ok := byTool["bash"]; ok {

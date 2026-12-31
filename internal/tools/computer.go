@@ -520,9 +520,17 @@ func parseComputerRegion(args map[string]any) (*computeruse.Rect, error) {
 	if len(obj) == 0 {
 		return nil, nil
 	}
+	x := 0
+	if _, hasX := obj["x"]; hasX {
+		x = intArg(obj, "x", 0)
+	}
+	y := 0
+	if _, hasY := obj["y"]; hasY {
+		y = intArg(obj, "y", 0)
+	}
 	r := &computeruse.Rect{
-		X:      intArg(obj, "x", -1),
-		Y:      intArg(obj, "y", -1),
+		X:      x,
+		Y:      y,
 		Width:  intArg(obj, "width", 0),
 		Height: intArg(obj, "height", 0),
 	}
