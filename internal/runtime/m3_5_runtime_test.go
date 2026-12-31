@@ -53,7 +53,7 @@ func TestNativeLoopSteerQueuedBeforeRoundZeroIsDelivered(t *testing.T) {
 		hits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), `"stream":true`) {
-			if captured.Load() == nil {
+			if strings.Contains(string(raw), "STEER_QUEUED_BEFORE_ROUND_0") {
 				captured.Store(string(raw))
 			}
 			w.Header().Set("Content-Type", "text/event-stream")

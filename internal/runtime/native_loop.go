@@ -193,8 +193,10 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.Cost != nil && e.Cost.CheckBudget() {
 			return e.budgetExceededError(round, *toolCalls)
 		}
-		if frame := e.takeSteeringFrame(); frame != "" {
-			messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+		if round > 0 {
+			if frame := e.takeSteeringFrame(); frame != "" {
+				messages = append(messages, synth.ChatMessage{Role: "user", Content: frame})
+			}
 		}
 		toolDefs := e.currentToolDefinitions()
 		roundStart := time.Now()
@@ -344,6 +346,17 @@ func (e *Engine) runNativeLoopAttempt(
 
 		roundText := roundContent.String()
 		if len(calls) == 0 {
+			// A steering instruction queued before/during round 0 must not be
+			// dropped when the model happens to answer without a tool call.
+			if frame := e.takeSteeringFrame(); frame != "" {
+				messages = append(messages,
+					synth.ChatMessage{Role: "assistant", Content: roundText},
+					synth.ChatMessage{Role: "user", Content: frame},
+				)
+				finalBuf.Reset()
+				answerBuf.Reset()
+				continue
+			}
 			e.checkpointProgressFromTurnHandoff(handoff)
 			*completeText = strings.TrimSpace(roundText)
 			return nil
