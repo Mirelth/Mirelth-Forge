@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,17 +19,18 @@ import (
 
 // SubagentTask describes a single specialized subagent assignment.
 type SubagentTask struct {
-	Name       string                `json:"name,omitempty"`
-	Role       string                `json:"role,omitempty"`
-	Task       string                `json:"task"`
-	DependsOn  []string              `json:"depends_on,omitempty"`
-	MaxRetries int                   `json:"max_retries,omitempty"`
-	ResumeID   string                `json:"resume_id,omitempty"`
-	Provider   string                `json:"provider,omitempty"`
-	Model      string                `json:"model,omitempty"`
-	Thinking   config.ThinkingEffort `json:"thinking,omitempty"`
-	FilesScope []string              `json:"files_scope,omitempty"`
-	Worktree   *bool                 `json:"worktree,omitempty"`
+	Name           string                `json:"name,omitempty"`
+	Role           string                `json:"role,omitempty"`
+	Task           string                `json:"task"`
+	DependsOn      []string              `json:"depends_on,omitempty"`
+	MaxRetries     int                   `json:"max_retries,omitempty"`
+	ResumeID       string                `json:"resume_id,omitempty"`
+	Provider       string                `json:"provider,omitempty"`
+	Model          string                `json:"model,omitempty"`
+	Thinking       config.ThinkingEffort `json:"thinking,omitempty"`
+	FilesScope     []string              `json:"files_scope,omitempty"`
+	Worktree       *bool                 `json:"worktree,omitempty"`
+	TimeoutSeconds int                   `json:"timeout_seconds,omitempty"`
 }
 
 // ToolBuilder creates the guarded toolset for a subagent operating in targetCwd.
@@ -63,14 +65,41 @@ type Coordinator struct {
 	// concurrently inside one subagent round.
 	ParallelReadOnly func(tool synth.Tool, raw json.RawMessage) bool
 
-	mergeMu     sync.Mutex
+	// WorkerTimeout bounds a single subagent run (default 3m). A task-level
+	// TimeoutSeconds overrides it; FORGE_WORKER_TIMEOUT_SEC supplies a default.
+	WorkerTimeout time.Duration
+	// SubagentBasePrompt is the isolated base system prompt for subagents.
+	// When non-empty it replaces BaseSysPrompt, preventing the main TUI prompt
+	// from leaking into subagent conversations.
+	SubagentBasePrompt string
+
+	// MergeMu optionally overrides the package-level merge lock shared by all
+	// coordinators; nil uses sharedMergeMu.
+	MergeMu     *sync.Mutex
 	missionOnce sync.Once
 	// forceReadOnly is set on the short-lived coordinator used for reviewer
 	// dispatches so a user role override cannot turn review into a write task.
 	forceReadOnly bool
+
+	inboxMu          sync.Mutex
+	coordinatorInbox []BoardMessage
+	inboxTracking    bool
+	inboxPollerStop  chan struct{}
+	inboxPollerDone  chan struct{}
 }
 
 var maxSubagentParallelTools = 8
+
+// sharedMergeMu serializes main-worktree merges across every Coordinator
+// instance (TeamCoordinator builds a fresh Coordinator per call).
+var sharedMergeMu sync.Mutex
+
+func (c *Coordinator) mergeLock() *sync.Mutex {
+	if c != nil && c.MergeMu != nil {
+		return c.MergeMu
+	}
+	return &sharedMergeMu
+}
 
 // TurnStreamRequest carries one model round for the subagent native loop.
 type TurnStreamRequest struct {
@@ -308,33 +337,186 @@ func subagentNativeLoopEnabled() bool {
 	return true
 }
 
+// SubagentUsage is the real per-worker token/cost/turn accounting collected
+// from provider stream events (not estimated from prompt text).
+type SubagentUsage struct {
+	PromptTokens     int     `json:"prompt_tokens,omitempty"`
+	CompletionTokens int     `json:"completion_tokens,omitempty"`
+	TotalTokens      int     `json:"total_tokens,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
+	Turns            int     `json:"turns,omitempty"`
+}
+
+var (
+	synthPricingOnce sync.Once
+	synthPricingMap  map[string]synth.ModelPricing
+)
+
+func workerPricingMap() map[string]synth.ModelPricing {
+	synthPricingOnce.Do(func() {
+		synthPricingMap = config.SynthPricingMap()
+	})
+	return synthPricingMap
+}
+
+// workerTimeout resolves the effective timeout for one subagent task:
+// task timeout_seconds > Coordinator.WorkerTimeout > FORGE_WORKER_TIMEOUT_SEC > 3m.
+func (c *Coordinator) workerTimeout(task SubagentTask) time.Duration {
+	if task.TimeoutSeconds > 0 {
+		return time.Duration(task.TimeoutSeconds) * time.Second
+	}
+	if c != nil && c.WorkerTimeout > 0 {
+		return c.WorkerTimeout
+	}
+	if raw := strings.TrimSpace(os.Getenv("FORGE_WORKER_TIMEOUT_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 3 * time.Minute
+}
+
+func (u *SubagentUsage) normalize(model string) {
+	if u == nil {
+		return
+	}
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	}
+	if u.CostUSD == 0 && u.TotalTokens > 0 {
+		u.CostUSD = synth.EstimateCost(model, synth.Usage{
+			PromptTokens:     u.PromptTokens,
+			CompletionTokens: u.CompletionTokens,
+			TotalTokens:      u.TotalTokens,
+		}, workerPricingMap())
+	}
+}
+
+func applyUsageToResult(dst *SubagentResult, u SubagentUsage) {
+	if dst == nil {
+		return
+	}
+	u.normalize(dst.Model)
+	dst.PromptTokens = u.PromptTokens
+	dst.CompletionTokens = u.CompletionTokens
+	dst.TotalTokens = u.TotalTokens
+	dst.CostUSD = u.CostUSD
+	dst.Turns = u.Turns
+}
+
+func (c *Coordinator) applyUsageToWorker(id string, u SubagentUsage, model string) {
+	if c == nil || c.Board == nil {
+		return
+	}
+	u.normalize(model)
+	c.Board.UpdateWorker(id, func(w *WorkerState) {
+		w.PromptTokens = u.PromptTokens
+		w.CompletionTokens = u.CompletionTokens
+		w.TotalTokens = u.TotalTokens
+		w.CostUSD = u.CostUSD
+		w.Turns = u.Turns
+	})
+}
+
+func (c *Coordinator) applyUsageToMission(rec *MissionRecord, u SubagentUsage, model string) {
+	if c == nil || rec == nil {
+		return
+	}
+	u.normalize(model)
+	c.saveMission(rec, func(m *MissionRecord) {
+		m.PromptTokens = u.PromptTokens
+		m.CompletionTokens = u.CompletionTokens
+		m.TotalTokens = u.TotalTokens
+		m.CostUSD = u.CostUSD
+		m.Turns = u.Turns
+	})
+}
+
+// teamRosterText discloses the current Colony roster and the team_message
+// protocol to every subagent so peer/coordinator messaging is discoverable.
+func (c *Coordinator) teamRosterText() string {
+	if c == nil || c.Board == nil {
+		return ""
+	}
+	snap := c.Board.Snapshot()
+	if len(snap.Workers) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<team-roster>\n")
+	sb.WriteString("- coordinator: 协调者（轮询收件箱，接收汇报/请求；用 team_message to=coordinator 发送）\n")
+	for _, w := range snap.Workers {
+		fmt.Fprintf(&sb, "- %s (id=%s, role=%s", w.Name, w.ID, w.Role)
+		if w.ReadOnly {
+			sb.WriteString(", read-only")
+		}
+		sb.WriteString(")\n")
+	}
+	sb.WriteString("Use the team_message tool (to=coordinator or a teammate name/ID, content=...) to ask questions, share findings, or report blockers. Messages are delivered to the recipient's inbox and surfaced automatically.\n</team-roster>")
+	return sb.String()
+}
+
 // SubagentResult holds the outcome of a single dispatched subagent.
 type SubagentResult struct {
-	ID           string
-	Name         string
-	Role         string
-	Model        string
-	Output       string
-	ChangedFiles []string
-	PatchText    string
-	Branch       string
-	WorktreePath string
-	MissionID    string
-	ResumeID     string
-	ReviewStatus string
-	ReviewOutput string
-	TestOutput   string
-	MergeStatus  string
-	MergeError   string
-	PatchApplied bool
-	Err          error
+	ID               string
+	Name             string
+	Role             string
+	Model            string
+	Output           string
+	ChangedFiles     []string
+	PatchText        string
+	Branch           string
+	WorktreePath     string
+	MissionID        string
+	ResumeID         string
+	ReviewStatus     string
+	ReviewOutput     string
+	TestOutput       string
+	MergeStatus      string
+	MergeError       string
+	PatchApplied     bool
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	CostUSD          float64
+	Turns            int
+	Err              error
 
 	worktree *WorktreeHandle
 }
 
+// TokenUsage returns the normalized total token count for reporting/budgets.
+func (r SubagentResult) TokenUsage() int {
+	if r.TotalTokens > 0 {
+		return r.TotalTokens
+	}
+	return r.PromptTokens + r.CompletionTokens
+}
+
 // DispatchSubagents runs up to 6 specialized subagents with bounded concurrency (max 4),
 // isolated git worktrees for writable roles when enabled, and live Board tracking.
+// Tasks carrying depends_on or max_retries are automatically routed to RunDAG.
 func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks []SubagentTask, reuseBoard bool) ([]SubagentResult, error) {
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	if ShouldRouteToDAG(tasks) {
+		return c.RunDAG(ctx, goal, tasks, DAGOptions{MaxConcurrency: 4, ReuseBoard: reuseBoard})
+	}
+	return c.dispatchSubagentsDirect(ctx, goal, tasks, reuseBoard)
+}
+
+// ShouldRouteToDAG reports whether tasks require dependency/retry scheduling.
+func ShouldRouteToDAG(tasks []SubagentTask) bool {
+	for _, t := range tasks {
+		if len(t.DependsOn) > 0 || t.MaxRetries > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Coordinator) dispatchSubagentsDirect(ctx context.Context, goal string, tasks []SubagentTask, reuseBoard bool) ([]SubagentResult, error) {
 	if len(tasks) == 0 {
 		return nil, nil
 	}
@@ -567,6 +749,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 	}
 
 	results := make([]SubagentResult, len(preps))
+	rosterText := c.teamRosterText()
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 
@@ -695,9 +878,16 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				_ = reg.Register(newTeamMessageTool(c.Board, item.name))
 			}
 
+			basePrompt := c.BaseSysPrompt
+			if strings.TrimSpace(c.SubagentBasePrompt) != "" {
+				basePrompt = c.SubagentBasePrompt
+			}
 			sysPrompt := item.spec.SystemPrompt
-			if c.BaseSysPrompt != "" {
-				sysPrompt = c.BaseSysPrompt + "\n\n<subagent-role name=\"" + item.spec.Name + "\">\n" + item.spec.SystemPrompt + "\n</subagent-role>"
+			if basePrompt != "" {
+				sysPrompt = basePrompt + "\n\n<subagent-role name=\"" + item.spec.Name + "\">\n" + item.spec.SystemPrompt + "\n</subagent-role>"
+			}
+			if rosterText != "" {
+				sysPrompt += "\n\n" + rosterText
 			}
 			if len(item.task.FilesScope) > 0 {
 				sysPrompt += "\n\nFocus strictly on files/directories: " + strings.Join(item.task.FilesScope, ", ")
@@ -708,7 +898,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				maxTurns = 14
 			}
 
-			runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+			runCtx, cancel := context.WithTimeout(ctx, c.workerTimeout(item.task))
 			defer cancel()
 
 			sessionID := strings.TrimSpace(item.task.ResumeID)
@@ -742,8 +932,9 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 
 			var finalOut string
 			var runErr error
+			usage := SubagentUsage{}
 			if subagentNativeLoopEnabled() {
-				finalOut, runErr = c.runSubagentNativeLoop(runCtx, item.provider, item.cfg, sessionID, item.id, item.name, sysPrompt, item.task.Task, reg, maxTurns, onToken, onTool)
+				finalOut, runErr = c.runSubagentNativeLoop(runCtx, item.provider, item.cfg, sessionID, item.id, item.name, sysPrompt, item.task.Task, reg, maxTurns, onToken, onTool, &usage)
 			} else {
 				scopedDefs := config.ToolDefinitionsFromRegistry(reg.Definitions())
 				scopedProvider := config.ScopedToolProvider(item.provider, scopedDefs)
@@ -757,10 +948,15 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				if c.Cost != nil {
 					agentOpts = append(agentOpts, synth.WithCostTracker(c.Cost))
 				}
+				costBase := 0
+				if c.Cost != nil {
+					costBase = len(c.Cost.Records())
+				}
 				agent, aerr := synth.NewAgent(item.name, sysPrompt, scopedProvider, agentOpts...)
 				if aerr != nil {
 					runErr = aerr
 				} else {
+					usage.Turns = 1
 					for ev, evErr := range agent.EventsSeq(runCtx, synth.Message{Role: "user", Content: item.task.Task}) {
 						if evErr != nil {
 							runErr = evErr
@@ -783,7 +979,23 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 					}
 					finalOut = strings.TrimSpace(ans.String())
 				}
+				if c.Cost != nil {
+					recs := c.Cost.Records()
+					if costBase > len(recs) {
+						costBase = len(recs)
+					}
+					for _, rec := range recs[costBase:] {
+						if rec.SessionID != sessionID && rec.AgentName != item.name {
+							continue
+						}
+						usage.PromptTokens += rec.PromptTokens
+						usage.CompletionTokens += rec.CompletionTokens
+						usage.TotalTokens += rec.TotalTokens
+						usage.CostUSD += rec.CostUSD
+					}
+				}
 			}
+			usage.normalize(item.cfg.Model)
 			if runErr != nil {
 				if cerr := runCtx.Err(); cerr != nil {
 					runErr = cerr
@@ -802,8 +1014,11 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				}
 				if mission != nil {
 					c.saveMissionCheckpoint(mission, wt, strings.TrimSpace(ans.String()), runErr)
+					c.applyUsageToMission(mission, usage, item.cfg.Model)
 				}
 				c.finishWorkerError(item.id, item.name, item.spec.Name, item.cfg.Model, start, runErr, &results[item.idx])
+				applyUsageToResult(&results[item.idx], usage)
+				c.applyUsageToWorker(item.id, usage, item.cfg.Model)
 				results[item.idx].Branch = branchOf(wt)
 				results[item.idx].WorktreePath = worktreePathOf(wt)
 				results[item.idx].ChangedFiles = changedFiles
@@ -838,6 +1053,7 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 						m.Branch = wt.Branch
 					}
 				})
+				c.applyUsageToMission(mission, usage, item.cfg.Model)
 			}
 			c.Board.UpdateWorker(item.id, func(w *WorkerState) {
 				w.Status = StatusCompleted
@@ -847,6 +1063,11 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 				w.FullOutput = finalOut
 				w.ChangedFiles = changedFiles
 				w.PatchText = patchText
+				w.PromptTokens = usage.PromptTokens
+				w.CompletionTokens = usage.CompletionTokens
+				w.TotalTokens = usage.TotalTokens
+				w.CostUSD = usage.CostUSD
+				w.Turns = usage.Turns
 				if mission != nil {
 					w.MissionState = mission.Status
 					w.ReviewStatus = ReviewPending
@@ -872,19 +1093,24 @@ func (c *Coordinator) DispatchSubagents(ctx context.Context, goal string, tasks 
 			c.Board.Post(item.name, "coordinator", "report", reportMsg)
 
 			results[item.idx] = SubagentResult{
-				ID:           item.id,
-				Name:         item.name,
-				Role:         item.spec.Name,
-				Model:        item.cfg.Model,
-				Output:       finalOut,
-				ChangedFiles: changedFiles,
-				PatchText:    patchText,
-				Branch:       branchOf(wt),
-				WorktreePath: worktreePathOf(wt),
-				MissionID:    missionIDIf(mission),
-				ResumeID:     resumeIDIf(mission),
-				ReviewStatus: ReviewPending,
-				worktree:     wt,
+				ID:               item.id,
+				Name:             item.name,
+				Role:             item.spec.Name,
+				Model:            item.cfg.Model,
+				Output:           finalOut,
+				ChangedFiles:     changedFiles,
+				PatchText:        patchText,
+				Branch:           branchOf(wt),
+				WorktreePath:     worktreePathOf(wt),
+				MissionID:        missionIDIf(mission),
+				ResumeID:         resumeIDIf(mission),
+				ReviewStatus:     ReviewPending,
+				PromptTokens:     usage.PromptTokens,
+				CompletionTokens: usage.CompletionTokens,
+				TotalTokens:      usage.TotalTokens,
+				CostUSD:          usage.CostUSD,
+				Turns:            usage.Turns,
+				worktree:         wt,
 			}
 		}(p)
 	}
@@ -1160,6 +1386,7 @@ func (c *Coordinator) runSubagentNativeLoop(
 	maxTurns int,
 	onToken func(string),
 	onTool func(phase, name, detail string),
+	usage *SubagentUsage,
 ) (string, error) {
 	if maxTurns <= 0 {
 		maxTurns = 14
@@ -1195,7 +1422,7 @@ func (c *Coordinator) runSubagentNativeLoop(
 		}
 		var roundText strings.Builder
 		var calls []synth.FunctionCall
-		var usage *synth.Usage
+		var usageEv *synth.Usage
 		var roundErr error
 		for ev := range ch {
 			if ev.Error != "" {
@@ -1213,7 +1440,7 @@ func (c *Coordinator) runSubagentNativeLoop(
 			}
 			if ev.Usage != nil && (ev.Usage.PromptTokens > 0 || ev.Usage.CompletionTokens > 0 || ev.Usage.TotalTokens > 0) {
 				u := *ev.Usage
-				usage = &u
+				usageEv = &u
 			}
 		}
 		if roundErr != nil {
@@ -1227,8 +1454,28 @@ func (c *Coordinator) runSubagentNativeLoop(
 		if err := ctx.Err(); err != nil {
 			return strings.TrimSpace(roundText.String()), err
 		}
-		if c.Cost != nil && usage != nil {
-			_ = c.Cost.Record(cfg.Model, sessionID, "forge", *usage)
+		if usage != nil {
+			u := synth.Usage{}
+			if usageEv != nil {
+				u = *usageEv
+			}
+			if u.TotalTokens == 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
+				u.TotalTokens = u.PromptTokens + u.CompletionTokens
+			}
+			usage.PromptTokens += u.PromptTokens
+			usage.CompletionTokens += u.CompletionTokens
+			usage.TotalTokens += u.TotalTokens
+			usage.Turns++
+			if u.TotalTokens > 0 || u.PromptTokens > 0 || u.CompletionTokens > 0 {
+				usage.CostUSD += synth.EstimateCost(cfg.Model, u, workerPricingMap())
+			}
+		}
+		if c.Cost != nil && usageEv != nil {
+			agentName := strings.TrimSpace(workerName)
+			if agentName == "" {
+				agentName = sessionID
+			}
+			_ = c.Cost.Record(cfg.Model, sessionID, agentName, *usageEv)
 		}
 		finalText = roundText.String()
 		if len(calls) == 0 {
@@ -1430,73 +1677,30 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 	teamID := fmt.Sprintf("team-%d", time.Now().UnixMilli()%1000000)
 	c.Board.StartRun(teamID, "team", goal)
 	c.Board.Post("coordinator", "all", "system", "开始规划 Colony 蚁群分工："+goal)
+	stopInbox := c.beginInboxTracking(ctx)
 
 	// Stage 1: Plan tasks (LLM-driven JSON plan with safe deterministic fallback)
 	planned := c.planTeamTasks(ctx, goal)
 
-	// Stage 2: Execute workers (use DAG scheduler when depends_on edges exist)
-	hasDeps := false
-	for _, t := range planned {
-		if len(t.DependsOn) > 0 || t.MaxRetries > 0 {
-			hasDeps = true
-			break
-		}
-	}
+	// Stage 2: Execute workers (use DAG scheduler when depends_on/retry edges exist)
+	hasDeps := ShouldRouteToDAG(planned)
 	var workerResults []SubagentResult
 	var err error
 	if hasDeps {
 		workerResults, err = c.RunDAG(ctx, goal, planned, DAGOptions{MaxConcurrency: 4, ReuseBoard: true})
 	} else {
-		workerResults, err = c.DispatchSubagents(ctx, goal, planned, true)
+		workerResults, err = c.dispatchSubagentsDirect(ctx, goal, planned, true)
 	}
 	if err != nil {
+		stopInbox()
 		c.Board.FinishRun(StatusFailed)
 		return "", err
 	}
+	// Writable workers are already reviewed and gated by AutoGate inside their
+	// dispatch; no duplicate final cross-review stage is run here.
+	stopInbox()
 
-	// Stage 3: Cross-review stage if not already reviewed
-	hasReviewer := false
-	for _, r := range workerResults {
-		if r.Role == "reviewer" {
-			hasReviewer = true
-			break
-		}
-	}
-	var reviewResults []SubagentResult
-	if !hasReviewer && ctx.Err() == nil {
-		var reviewCtx strings.Builder
-		reviewCtx.WriteString("请作为团队 Reviewer 交叉审查以下成员的产出与代码改动，指出遗漏风险或确认可交付：\n\n目标：" + goal + "\n\n")
-		for _, r := range workerResults {
-			fmt.Fprintf(&reviewCtx, "### %s (%s)\n", r.Name, r.Role)
-			if r.Err != nil {
-				fmt.Fprintf(&reviewCtx, "[错误] %v\n\n", r.Err)
-				continue
-			}
-			out := r.Output
-			if trunc, ok := textutil.TruncateRunes(out, 1400); ok {
-				out = trunc + "…"
-			}
-			reviewCtx.WriteString(out + "\n")
-			if len(r.ChangedFiles) > 0 {
-				fmt.Fprintf(&reviewCtx, "改动文件：%s\n", strings.Join(r.ChangedFiles, ", "))
-			}
-			if r.PatchText != "" {
-				diffSnippet := r.PatchText
-				if trunc, ok := textutil.TruncateRunes(diffSnippet, 1800); ok {
-					diffSnippet = trunc + "\n…(diff truncated)"
-				}
-				reviewCtx.WriteString("```diff\n" + diffSnippet + "\n```\n")
-			}
-			reviewCtx.WriteString("\n")
-		}
-		reviewResults, _ = c.DispatchSubagents(ctx, goal, []SubagentTask{{
-			Name: "reviewer-final",
-			Role: "reviewer",
-			Task: reviewCtx.String(),
-		}}, true)
-	}
-
-	allResults := append(workerResults, reviewResults...)
+	allResults := workerResults
 	finalStatus := StatusCompleted
 	for _, r := range allResults {
 		if r.Err != nil {
@@ -1506,7 +1710,7 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 	}
 	c.Board.FinishRun(finalStatus)
 
-	// Stage 4: Synthesize final structured team report
+	// Stage 3: Synthesize final structured team report
 	var report strings.Builder
 	fmt.Fprintf(&report, "## Colony 蚁群交付报告\n\n**目标**：%s\n\n", goal)
 	for _, r := range allResults {
@@ -1515,6 +1719,9 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 			badge = "✗"
 		}
 		fmt.Fprintf(&report, "### %s %s (`%s` · `%s`)\n", badge, r.Name, r.Role, r.Model)
+		if r.Turns > 0 || r.TokenUsage() > 0 || r.CostUSD > 0 {
+			fmt.Fprintf(&report, "- 用量：turns=%d tokens=%d cost=$%.4f\n", r.Turns, r.TokenUsage(), r.CostUSD)
+		}
 		if r.Err != nil {
 			fmt.Fprintf(&report, "- 执行失败：%v\n", r.Err)
 			if r.WorktreePath != "" || r.MissionID != "" {
@@ -1528,6 +1735,13 @@ func (c *Coordinator) RunTeam(ctx context.Context, goal string) (string, error) 
 				strings.Join(r.ChangedFiles, "`, `"), r.Name)
 		}
 		report.WriteString(r.Output + "\n\n")
+	}
+	if inbox := c.LastCoordinatorInbox(); len(inbox) > 0 {
+		report.WriteString("## 协调者收件箱\n\n")
+		for _, m := range inbox {
+			fmt.Fprintf(&report, "- [%s → coordinator] %s\n", m.From, m.Content)
+		}
+		report.WriteString("\n")
 	}
 	report.WriteString("> 提示：输入 `/colony board` 可随时回看成员耗时与共享消息板。")
 	return strings.TrimSpace(report.String()), nil

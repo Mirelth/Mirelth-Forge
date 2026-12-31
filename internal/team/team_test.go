@@ -132,20 +132,24 @@ func TestCoordinatorTeamAndDebateWithDemoProvider(t *testing.T) {
 		Board:    board,
 	}
 
-	// 1. Multi-role RunTeam (plan -> explorer + architect -> automatic reviewer -> final report)
+	// 1. Multi-role RunTeam (plan -> explorer + architect -> final report).
+	// Writable workers are gated inside dispatch; no duplicate reviewer-final stage.
 	report, err := coord.RunTeam(ctx, "评估缓存架构设计")
 	if err != nil {
 		t.Fatalf("RunTeam failed: %v", err)
 	}
-	if !strings.Contains(report, "explorer-1") || !strings.Contains(report, "architect-1") || !strings.Contains(report, "reviewer-final") {
-		t.Fatalf("expected explorer + architect + reviewer-final in report:\n%s", report)
+	if !strings.Contains(report, "explorer-1") || !strings.Contains(report, "architect-1") {
+		t.Fatalf("expected explorer + architect in report:\n%s", report)
+	}
+	if strings.Contains(report, "reviewer-final") {
+		t.Fatalf("RunTeam must not add a duplicate Stage 3 reviewer:\n%s", report)
 	}
 	snap := board.Snapshot()
-	if snap.Status != StatusCompleted || len(snap.Workers) != 3 || len(snap.Messages) == 0 || updates.Load() == 0 {
+	if snap.Status != StatusCompleted || len(snap.Workers) != 2 || len(snap.Messages) == 0 || updates.Load() == 0 {
 		t.Fatalf("unexpected board snapshot: %+v updates=%d", snap, updates.Load())
 	}
 	rendered := RenderBoard(snap)
-	if !strings.Contains(rendered, "Colony 蚁群") || !strings.Contains(rendered, "reviewer-final") {
+	if !strings.Contains(rendered, "Colony 蚁群") || !strings.Contains(rendered, "architect-1") {
 		t.Fatalf("unexpected rendered board:\n%s", rendered)
 	}
 

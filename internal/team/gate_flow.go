@@ -296,9 +296,10 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		return nil
 	}
 
-	c.mergeMu.Lock()
+	mergeMu := c.mergeLock()
+	mergeMu.Lock()
 	mergeErr := MergeGate(ctx, wt, gateOpts)
-	c.mergeMu.Unlock()
+	mergeMu.Unlock()
 	if mergeErr != nil {
 		msg := fmt.Sprintf("合并门禁未通过：%v；分支 %s 与 worktree %s 已保留", mergeErr, wt.Branch, wt.Path)
 		c.saveMission(rec, func(m *MissionRecord) {
@@ -370,12 +371,13 @@ func (c *Coordinator) callReviewer(ctx context.Context, goal string, r *Subagent
 	// Reviewer dispatch is strictly read-only and never gated, even if the
 	// project overrides the built-in reviewer role with writable settings.
 	rc := &Coordinator{
-		Cfg:           c.Cfg,
-		Provider:      c.Provider,
-		Board:         c.Board,
-		BuildTools:    c.BuildTools,
-		BaseSysPrompt: c.BaseSysPrompt,
-		forceReadOnly: true,
+		Cfg:                c.Cfg,
+		Provider:           c.Provider,
+		Board:              c.Board,
+		BuildTools:         c.BuildTools,
+		BaseSysPrompt:      c.BaseSysPrompt,
+		SubagentBasePrompt: c.SubagentBasePrompt,
+		forceReadOnly:      true,
 	}
 	res, err := rc.DispatchSubagents(ctx, "独立审查 "+r.Branch, []SubagentTask{{
 		Name: "review-" + sanitizeWorktreeID(r.Name),

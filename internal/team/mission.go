@@ -199,30 +199,35 @@ func (b *MissionBrief) RenderMarkdown() string {
 
 // MissionRecord is the lightweight persistent state file for one team worker.
 type MissionRecord struct {
-	ID              string        `json:"id"`
-	TeamID          string        `json:"teamId,omitempty"`
-	Worker          string        `json:"worker"`
-	WorkerID        string        `json:"workerId,omitempty"`
-	Role            string        `json:"role"`
-	Goal            string        `json:"goal,omitempty"`
-	Task            string        `json:"task,omitempty"`
-	Brief           *MissionBrief `json:"brief,omitempty"`
-	Branch          string        `json:"branch"`
-	WorktreePath    string        `json:"worktreePath"`
-	BaseRef         string        `json:"baseRef,omitempty"`
-	Status          string        `json:"status"`
-	ReviewStatus    string        `json:"reviewStatus,omitempty"`
-	ReviewOutput    string        `json:"reviewOutput,omitempty"`
-	TestOutput      string        `json:"testOutput,omitempty"`
-	ChangedFiles    []string      `json:"changedFiles,omitempty"`
-	MergeError      string        `json:"mergeError,omitempty"`
-	Error           string        `json:"error,omitempty"`
-	ResumeID        string        `json:"resumeId,omitempty"`
-	CheckpointState string        `json:"checkpointState,omitempty"`
-	Attempts        int           `json:"attempts,omitempty"`
-	PartialOutput   string        `json:"partialOutput,omitempty"`
-	CreatedAt       time.Time     `json:"createdAt"`
-	UpdatedAt       time.Time     `json:"updatedAt"`
+	ID               string        `json:"id"`
+	TeamID           string        `json:"teamId,omitempty"`
+	Worker           string        `json:"worker"`
+	WorkerID         string        `json:"workerId,omitempty"`
+	Role             string        `json:"role"`
+	Goal             string        `json:"goal,omitempty"`
+	Task             string        `json:"task,omitempty"`
+	Brief            *MissionBrief `json:"brief,omitempty"`
+	Branch           string        `json:"branch"`
+	WorktreePath     string        `json:"worktreePath"`
+	BaseRef          string        `json:"baseRef,omitempty"`
+	Status           string        `json:"status"`
+	ReviewStatus     string        `json:"reviewStatus,omitempty"`
+	ReviewOutput     string        `json:"reviewOutput,omitempty"`
+	TestOutput       string        `json:"testOutput,omitempty"`
+	ChangedFiles     []string      `json:"changedFiles,omitempty"`
+	MergeError       string        `json:"mergeError,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	ResumeID         string        `json:"resumeId,omitempty"`
+	CheckpointState  string        `json:"checkpointState,omitempty"`
+	Attempts         int           `json:"attempts,omitempty"`
+	PartialOutput    string        `json:"partialOutput,omitempty"`
+	PromptTokens     int           `json:"promptTokens,omitempty"`
+	CompletionTokens int           `json:"completionTokens,omitempty"`
+	TotalTokens      int           `json:"totalTokens,omitempty"`
+	CostUSD          float64       `json:"costUsd,omitempty"`
+	Turns            int           `json:"turns,omitempty"`
+	CreatedAt        time.Time     `json:"createdAt"`
+	UpdatedAt        time.Time     `json:"updatedAt"`
 }
 
 // Retryable reports whether the mission stopped with a preserved checkpoint
