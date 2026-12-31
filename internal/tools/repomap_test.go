@@ -997,7 +997,13 @@ func TestP21RepoMapScan10kFilesUnder500ms(t *testing.T) {
 		t.Fatalf("query did not locate symbol in 10k-file repo:\n%s", res.Content)
 	}
 	t.Logf("repo_map 10k-file scan took %v", elapsed)
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("repo_map 10k-file scan took %v, want < 500ms", elapsed)
+	limit := 500 * time.Millisecond
+	if raceDetectorEnabled {
+		// The race detector adds instrumentation overhead; keep the assertion
+		// meaningful without making -race flaky.
+		limit = 2 * time.Second
+	}
+	if elapsed >= limit {
+		t.Fatalf("repo_map 10k-file scan took %v, want < %v", elapsed, limit)
 	}
 }
