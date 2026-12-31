@@ -28,8 +28,8 @@ func TestSubagentBasePromptUsesExploreAndWorkerPacks(t *testing.T) {
 	if strings.Contains(base, "Anti-Prompt-Injection") {
 		t.Fatalf("subagent prompt must be isolated from main base prompt:\n%s", base)
 	}
-	if coord.BaseSysPrompt != base {
-		t.Fatal("BaseSysPrompt and SubagentBasePrompt should share the isolated subagent prompt")
+	if !strings.Contains(coord.BaseSysPrompt, "Mirelth") && !strings.Contains(coord.BaseSysPrompt, "Anti-Prompt-Injection") {
+		t.Fatal("BaseSysPrompt should retain the main engine prompt for coordinator planning")
 	}
 }
 

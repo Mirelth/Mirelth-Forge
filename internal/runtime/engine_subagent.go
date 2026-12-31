@@ -249,7 +249,7 @@ func (e *Engine) TeamCoordinator() *team.Coordinator {
 		Provider:           e.Provider,
 		Cost:               e.Cost,
 		Board:              e.TeamBoard,
-		BaseSysPrompt:      subBase,
+		BaseSysPrompt:      BuildSystemPrompt(e.Cfg) + "\n\n" + tools.SubagentConciseSummaryContract,
 		SubagentBasePrompt: subBase,
 		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
 			return tools.ScopedSubagentTools(&e.Cfg, e.Guard, targetCwd, readOnly)
