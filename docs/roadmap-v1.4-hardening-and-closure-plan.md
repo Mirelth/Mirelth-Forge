@@ -17,13 +17,13 @@
 
 ## 实施状态快照（2026-12-31，最终 main）
 
-> 核对范围：最终 `main`（HEAD `3c30f12`，已合并 `legion/charlie` + `legion/delta` + `legion/echo` 全部最新提交及 `legion/echo` 的 roadmap 文档提交）。勾选只认“已在 main 提交的代码 + 单测/离线证据”；模板、合成示例与离线脚本不得当作真实模型成绩。
+> 核对范围：最终 `main`（HEAD `096d2ad`，已合并 `legion/charlie` + `legion/delta` + `legion/echo` 全部最新提交及 `legion/echo` 的 roadmap 文档提交；包含 `a4c0dbb` computeruse Wayland linux build tag、`fce2c9e` team Windows taskkill 修复）。勾选只认“已在 main 提交的代码 + 单测/离线证据”；模板、合成示例与离线脚本不得当作真实模型成绩。
 
 ### 离线已完成与验证证据
 
 - **47 包勾选汇总**：`[x]` **41 项**（H0-1～H0-18 全部 18 项；M2-1～M2-7 全部 7 项；M3-1/M3-2/M3-4/M3-5/M3-6/M3-7 6 项；M4-1～M4-6 全部 6 项；M5-1/M5-2/M5-3/M5-4 4 项）；`[ ]` **6 项**（M1-1～M1-4、M3-3、M5-5），逐项原因见 8.4。
-- **最终 main 验证（HEAD `3c30f12`，Delta 执行）**：`CGO_ENABLED=0 go build ./...`、`CGO_ENABLED=0 go vet ./...`、`go test ./... -count=1`、race 重点包测试、`env -u FORGE_BIN python3 scripts/eval_l0_gate.py --full` **全部通过**；`3c30f12` 为最终修复提交（round-0 排队 steering 不改写工具结果帧顺序），其前后提交均在上述验证范围内。
-- **本轮新增并已合入 main 的条目**：M3-5（`cbd622c`+`ec81c9a`）、M3-6（`ce21265`）、M4-5（`89bf45c`+`f0692be`）、M4-6（`ec8a974` 七技能 + `6bb304d` 蒸馏闭环）、M5-1（`026e10f`+`9d26161`）、M5-2（`026e10f`+`f5ce477`）、M5-4（`10d199e`+`6a52de4` Wayland）。
+- **最终 main 验证（HEAD `096d2ad`，Delta 执行）**：`CGO_ENABLED=0 go build ./...`、`CGO_ENABLED=0 go vet ./...`、`go test ./... -count=1`、race 重点包测试、`env -u FORGE_BIN python3 scripts/eval_l0_gate.py --full` **全部通过**；后续修复包含 `3c30f12`（round-0 排队 steering 不改写工具结果帧顺序）、`a4c0dbb`（computeruse Wayland linux build tag）、`fce2c9e`（team Windows taskkill 修复）、`096d2ad`（M4-6 forge distill CLI + autonomous 收尾接线）。**交叉构建验证通过**：linux amd64/arm64、darwin amd64/arm64、windows amd64 全部 `CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> go build ./...` 通过。
+- **本轮新增并已合入 main 的条目**：M3-5（`cbd622c`+`ec81c9a`）、M3-6（`ce21265`）、M4-5（`89bf45c`+`f0692be`）、M4-6（`ec8a974` 七技能 + `6bb304d` 蒸馏闭环 + `096d2ad` forge distill CLI/autonomous 接线）、M5-1（`026e10f`+`9d26161`）、M5-2（`026e10f`+`f5ce477`）、M5-4（`10d199e`+`6a52de4` Wayland）。
 
 ### 8.1 Exit Criteria 核对
 
@@ -308,7 +308,7 @@ python3 scripts/compare_harbor_harnesses.py --dry-run --suite all --model openai
 | 39 | `M4-3` | Batch 4 / `v1.4.0` | 风险分级审查（Tier 0/1/2）与 HITL Morning Digest | `[x]` | `fa7137d`（legion/charlie）：Tier 0/1/2 审查路由、全 diff reviewer prompt、持久化 Morning Digest + 单测 |
 | 40 | `M4-4` | Batch 4 / `v1.4.0` | 持久化 Cron 与 DAG 状态机 + 过期 worktree/mission GC | `[x]` | `f170412`（legion/charlie）：Cron/DAG 持久化续跑与 GC + 模拟重启单测 |
 | 41 | `M4-5` | Batch 4 / `v1.4.0` | Context / Skills / Memory 三层纯化与向量持久化 | `[x]` | `89bf45c`、`f0692be`（main）：Embedding 向量/查询缓存持久化、真实 BM25+衰减混合融合、跨作用域 `ApplySupersedes`、瞬态/过期源检查；按需记忆召回不再每轮注入 8 KiB、`<user-instructions>` 移入 Anthropic 缓存前缀 + 单测 |
-| 42 | `M4-6` | Batch 4 / `v1.4.0` | 失败轨迹蒸馏闭环 + 7 个工作流内置技能与触发/redteam 门禁 | `[x]` | `ec8a974`（main，七技能+扩展 frontmatter+触发/redteam 门禁）+ `6bb304d`（main，失败轨迹蒸馏门禁：候选→冻结回归集正增益/安全零退化校验→晋升或降权）+ 单测 |
+| 42 | `M4-6` | Batch 4 / `v1.4.0` | 失败轨迹蒸馏闭环 + 7 个工作流内置技能与触发/redteam 门禁 | `[x]` | `ec8a974`（main，七技能+扩展 frontmatter+触发/redteam 门禁）+ `6bb304d`（main，失败轨迹蒸馏门禁：候选→冻结回归集正增益/安全零退化校验→晋升或降权）+ `096d2ad`（main，`forge distill` CLI 与 autonomous 收尾接线）+ 单测 |
 | 43 | `M5-1` | Batch 5 / `v1.5` | 送模型前敏感数据拦截/脱敏与机密/ZDR 分级路由 | `[x]` | `026e10f`、`9d26161`（main）：扩充 `secretRedactRules`/高熵密钥检测；pre-send 脱敏拦截层；敏感/污点上下文自动路由 ZDR 端点或本地 Ollama + 单测 |
 | 44 | `M5-2` | Batch 5 / `v1.5` | 低风险自动授权挖掘（`forge permissions suggest`） | `[x]` | `026e10f`（audit 读取/聚合/SuggestAllowRules）+ `f5ce477`（`forge permissions suggest` CLI）+ 单测（低风险候选模板、不放行高危命令） |
 | 45 | `M5-3` | Batch 5 / `v1.5` | 远程 `ExecutionBackend`、MCP Server 异步取消与 A2A 接口 | `[x]` | `d87399f`（legion/delta）：异步 MCP stream 取消/策略/图像、`ExecutionBackend` 抽象、A2A card/task 端点 + 并发/适配单测 |
