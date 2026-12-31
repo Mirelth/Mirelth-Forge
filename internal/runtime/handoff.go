@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
@@ -646,6 +649,41 @@ func buildHandoffFactsBody(observations []turnToolObservation, narration string,
 	return body
 }
 
+// handoffGitStatusFiles lists workspace changes (including untracked files)
+// from `git status --porcelain`, bounded by a short timeout, so a handoff never
+// loses files modified outside tool-call argument parsing.
+func handoffGitStatusFiles(cwd string) []string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", cwd, "-c", "core.quotePath=false", "status", "--porcelain", "-uall", "--", ".")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var files []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		rest := strings.TrimSpace(line[3:])
+		if idx := strings.Index(rest, " -> "); idx >= 0 {
+			rest = rest[idx+4:]
+		}
+		rest = strings.Trim(rest, `"`)
+		rest = filepath.ToSlash(rest)
+		if rest != "" && !seen[rest] {
+			seen[rest] = true
+			files = append(files, rest)
+		}
+	}
+	return files
+}
+
 // buildTurnHandoffSummary produces the deterministic structured checkpoint
 // (original goal, modified files, confirmed facts, remaining steps) used to
 // continue remaining turns in a clean context. Each section is budgeted before
@@ -699,57 +737,66 @@ func (e *Engine) buildTurnHandoffSummary(goal string, hs *turnHandoffState, hand
 		stepsBody = "- 继续完成原始目标。"
 	}
 
-	var head strings.Builder
-	head.WriteString(handoffSummaryTag)
-	head.WriteString("\n")
-	head.WriteString(title)
-	head.WriteString("\n\n")
-	head.WriteString("## 原始目标\n")
-	head.WriteString(goalBody)
-	head.WriteString("\n\n")
-	head.WriteString("## 已修改文件清单\n")
-	head.WriteString(filesBody)
-	head.WriteString("\n\n")
-	head.WriteString("## 已确认事实\n")
-	prefix := head.String()
-	suffix := "\n\n## 剩余步骤\n" + stepsBody + "\n" + handoffSummaryCloseTag
-
 	bundle := e.BuildTurnHandoffBundle(goal, hs, handoffIndex)
-	verifiedPrefix := ""
-	if len(bundle.VerifiedChecks) > 0 {
-		var vb []string
-		for _, cmd := range bundle.VerifiedChecks {
-			vb = append(vb, "- 已验证命令: "+cmd)
-		}
-		verifiedPrefix = strings.Join(vb, "\n") + "\n"
+	// Merge workspace changes reported by git status (including untracked files)
+	// with the paths parsed from tool-call arguments.
+	seenGit := make(map[string]bool, len(files))
+	for _, f := range files {
+		seenGit[normalizeGuardPath(f, cwd)] = true
 	}
-	factsBudget := handoffSummaryMaxBytes - len(prefix) - len(suffix) - handoffSummarySafetyBytes
+	for _, f := range handoffGitStatusFiles(cwd) {
+		if !seenGit[normalizeGuardPath(f, cwd)] {
+			seenGit[normalizeGuardPath(f, cwd)] = true
+			files = append(files, f)
+		}
+	}
+	if len(files) > 0 {
+		filesBody = handoffRedact(handoffFilesBody(files, mutatingSuccess, unresolvedMutations, handoffFilesMaxBytes))
+	}
+
+	verified := make([]string, 0, len(bundle.VerifiedChecks))
+	for _, cmd := range bundle.VerifiedChecks {
+		verified = append(verified, "已验证命令: "+cmd)
+	}
+	// Build the markdown through the shared HandoffBundle.RenderMarkdown path
+	// so checkpoint summaries and JSON bundles never drift.
+	renderOne := func(factsBody string) string {
+		rb := bundle
+		rb.Goal = strings.TrimSpace(strings.TrimPrefix(goalBody, "- "))
+		rb.ChangedFiles = []string{filesBody}
+		rb.VerifiedChecks = verified
+		rb.Facts = []string{factsBody}
+		rb.Unresolved = []string{stepsBody}
+		return rb.RenderMarkdown()
+	}
+	factsBudget := handoffSummaryMaxBytes - len(handoffSummaryTag) - 2 - len(title) - 2 - len(handoffSummaryCloseTag) - 1 - handoffSummarySafetyBytes
 	if factsBudget < handoffSummaryMinFacts {
 		factsBudget = handoffSummaryMinFacts
 	}
-	remFactsBudget := factsBudget - len(verifiedPrefix)
-	if remFactsBudget < 0 {
-		remFactsBudget = 0
-		verifiedPrefix = handoffTruncateBytes(verifiedPrefix, factsBudget)
-	}
-	factsBody := verifiedPrefix + buildHandoffFactsBody(observations, narration, remFactsBudget)
-	summary := prefix + factsBody + suffix
+	factsBody := buildHandoffFactsBody(observations, narration, factsBudget)
+	summary := handoffSummaryTag + "\n" + title + "\n\n" + renderOne(factsBody) + "\n" + handoffSummaryCloseTag
 	if len(summary) > handoffSummaryMaxBytes {
-		// Last-resort guard: only the facts body is shrunk so all four sections
-		// and the closing tag always survive.
-		allowed := handoffSummaryMaxBytes - len(prefix) - len(suffix)
-		if allowed < 0 {
-			allowed = 0
+		over := len(summary) - handoffSummaryMaxBytes
+		shrunk := factsBudget - over - 32
+		if shrunk < 32 {
+			shrunk = 32
 		}
-		trimmedBudget := factsBudget - (len(summary) - handoffSummaryMaxBytes) - 16
-		if trimmedBudget < 0 {
-			trimmedBudget = 0
-		}
-		factsBody = buildHandoffFactsBody(observations, narration, trimmedBudget)
-		if len(factsBody) > allowed {
-			factsBody = handoffTruncateBytes(factsBody, allowed)
-		}
-		summary = prefix + factsBody + suffix
+		factsBody = buildHandoffFactsBody(observations, narration, shrunk)
+		summary = handoffSummaryTag + "\n" + title + "\n\n" + renderOne(factsBody) + "\n" + handoffSummaryCloseTag
+	}
+	if len(summary) > handoffSummaryMaxBytes {
+		// Keep VerifiedChecks and all section headings; trim only the trailing
+		// facts/steps bodies if a pathological goal/check list still overflows.
+		rb := bundle
+		rb.Goal = handoffTruncateBytes(strings.TrimSpace(strings.TrimPrefix(goalBody, "- ")), 600)
+		rb.ChangedFiles = []string{handoffTruncateBytes(filesBody, 600)}
+		rb.VerifiedChecks = verified
+		rb.Facts = []string{handoffTruncateBytes(factsBody, 256)}
+		rb.Unresolved = []string{handoffTruncateBytes(stepsBody, 600)}
+		summary = handoffSummaryTag + "\n" + title + "\n\n" + rb.RenderMarkdown() + "\n" + handoffSummaryCloseTag
+	}
+	if len(summary) > handoffSummaryMaxBytes {
+		summary = handoffTruncateBytes(summary, handoffSummaryMaxBytes-len(handoffSummaryCloseTag)) + "\n" + handoffSummaryCloseTag
 	}
 	return summary
 }
@@ -818,22 +865,45 @@ func (e *Engine) BuildTurnHandoffBundle(goal string, hs *turnHandoffState, hando
 }
 
 // RenderMarkdown renders the structured bundle as concise Markdown sections.
+// Items may carry preformatted bullet lines (multi-line bodies); lines already
+// starting with "- " are kept as-is so budgets/omission notes stay intact.
 func (b HandoffBundle) RenderMarkdown() string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "## 目标（handoff #%d）\n- %s\n", b.HandoffIndex, b.Goal)
+	writeLines := func(item string) {
+		item = strings.TrimRight(item, "\n")
+		for _, line := range strings.Split(item, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, "- ") {
+				line = "- " + line
+			}
+			sb.WriteString(line)
+			sb.WriteByte('\n')
+		}
+	}
+	sb.WriteString("## 原始目标\n")
+	if strings.TrimSpace(b.Goal) != "" {
+		writeLines(b.Goal)
+		if b.HandoffIndex > 0 {
+			fmt.Fprintf(&sb, "- （handoff #%d）\n", b.HandoffIndex)
+		}
+	} else {
+		sb.WriteString("- 继续完成当前任务\n")
+	}
 	writeList := func(title string, items []string) {
 		if len(items) == 0 {
 			return
 		}
 		fmt.Fprintf(&sb, "\n## %s\n", title)
 		for _, item := range items {
-			fmt.Fprintf(&sb, "- %s\n", item)
+			writeLines(item)
 		}
 	}
-	writeList("已修改文件", b.ChangedFiles)
+	writeList("已修改文件清单", b.ChangedFiles)
 	writeList("已验证命令", b.VerifiedChecks)
 	writeList("已确认事实", b.Facts)
-	writeList("未完成步骤", b.Unresolved)
+	writeList("剩余步骤", b.Unresolved)
 	return strings.TrimRight(sb.String(), "\n")
 }
 

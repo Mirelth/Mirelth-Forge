@@ -15,6 +15,8 @@ var lspServerCommands = []string{
 	"typescript-language-server",
 	"pyright-langserver",
 	"rust-analyzer",
+	"clangd",
+	"jdtls",
 }
 
 // lspBackendAvailable reports whether at least one supported language server

@@ -47,6 +47,9 @@ func (p *toolStreamProvider) geminiNativeCall(ctx context.Context, msgs []synth.
 func (p *toolStreamProvider) geminiNativeCallBudget(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int, budget *streamBudget) (*synth.ToolCallResponse, error) {
 	contents, system := geminiContents(msgs)
 	payload := map[string]any{"contents": contents}
+	if cached := vertexCachedContentName("FORGE_GEMINI_CACHED_CONTENT"); cached != "" {
+		payload["cachedContent"] = cached
+	}
 	if system != "" {
 		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
 	}

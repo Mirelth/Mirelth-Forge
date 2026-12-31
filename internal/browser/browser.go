@@ -262,6 +262,7 @@ type Session struct {
 	cdp         cdpConn
 	mu          sync.Mutex
 	hostCache   map[string]bool
+	hostCacheAt map[string]time.Time
 	lastURL     string
 
 	diagMu        sync.Mutex
@@ -632,8 +633,16 @@ func (s *Session) hostPublic(host string) bool {
 	}
 	s.mu.Lock()
 	if v, ok := s.hostCache[h]; ok {
-		s.mu.Unlock()
-		return v
+		ttl := browserDNSCacheTTL()
+		expiry, hasExpiry := s.hostCacheAt[h]
+		if !hasExpiry || ttl <= 0 || time.Now().Before(expiry) {
+			s.mu.Unlock()
+			return v
+		}
+		// Expired entry: re-resolve instead of trusting a stale verdict, which
+		// closes the DNS-rebinding window on long-lived sessions.
+		delete(s.hostCache, h)
+		delete(s.hostCacheAt, h)
 	}
 	s.mu.Unlock()
 	allowed := false
@@ -656,9 +665,31 @@ func (s *Session) hostPublic(host string) bool {
 	s.mu.Lock()
 	if s.hostCache != nil {
 		s.hostCache[h] = allowed
+		if s.hostCacheAt == nil {
+			s.hostCacheAt = map[string]time.Time{}
+		}
+		s.hostCacheAt[h] = time.Now().Add(browserDNSCacheTTL())
 	}
 	s.mu.Unlock()
 	return allowed
+}
+
+// browserDNSCacheTTL caps how long a host allow/deny verdict is cached before
+// the host must be resolved again. FORGE_BROWSER_DNS_TTL_SEC overrides it.
+func browserDNSCacheTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("FORGE_BROWSER_DNS_TTL_SEC")); raw != "" {
+		var sec int
+		if _, err := fmt.Sscanf(raw, "%d", &sec); err == nil {
+			if sec <= 0 {
+				return 0
+			}
+			if sec > 3600 {
+				sec = 3600
+			}
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return 30 * time.Second
 }
 
 // hostIPAllowed accepts public unicast addresses always, loopback only when the
@@ -687,6 +718,7 @@ func (s *Session) SetAllowLoopback(allow bool) {
 	if s.hostCache != nil {
 		s.hostCache = map[string]bool{}
 	}
+	s.hostCacheAt = nil
 	s.mu.Unlock()
 }
 

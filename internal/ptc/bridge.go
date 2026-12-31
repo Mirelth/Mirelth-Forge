@@ -95,6 +95,28 @@ func (b *bridge) installTools() {
 		}
 		return b.vm.NewArray(out...)
 	})
+	if sp, ok := b.exec.(ToolSchemaProvider); ok {
+		_ = obj.Set("describe", func(call goja.FunctionCall) goja.Value {
+			name := strings.TrimSpace(call.Argument(0).String())
+			if name == "" {
+				panic(b.vm.NewTypeError("tools.describe 需要工具名"))
+			}
+			schema := sp.ToolSchema(name)
+			if schema == nil {
+				return goja.Null()
+			}
+			return b.vm.ToValue(schema)
+		})
+		_ = obj.Set("signatures", func(goja.FunctionCall) goja.Value {
+			out := b.vm.NewObject()
+			for _, n := range names {
+				if schema := sp.ToolSchema(n); schema != nil {
+					_ = out.Set(n, b.vm.ToValue(schema))
+				}
+			}
+			return out
+		})
+	}
 	_ = b.vm.Set("tools", obj)
 }
 
@@ -198,6 +220,19 @@ func (b *bridge) invoke(name string, args map[string]any, opts callOpts) goja.Va
 		}
 		return b.vm.ToValue(fmt.Sprintf("[结果已缓存到 %q：%d 字节，使用 load(%q) 读取]", key, n, key))
 	}
+	// Structured JSON returns: object/array payloads (notably mcp__* and
+	// structured built-ins) become real JS values so scripts can index fields
+	// directly instead of regex-parsing prose. Plain text stays a string.
+	trimmed := strings.TrimSpace(content)
+	if inner, ok := unwrapUntrustedPayload(trimmed); ok {
+		trimmed = inner
+	}
+	if len(trimmed) > 1 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var parsed any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			return b.vm.ToValue(parsed)
+		}
+	}
 	return b.vm.ToValue(content)
 }
 
@@ -216,6 +251,32 @@ func (b *bridge) truncateResult(name, content string) string {
 	}
 	b.truncated.Store(true)
 	return trunc + fmt.Sprintf("\n…(单次工具结果过大已截断，原始 %d 字节；可用 tools.%s(args, {store: \"key\"}) 缓存全文)", len(content), name)
+}
+
+// unwrapUntrustedPayload strips security's <untrusted-data ...>...</untrusted-data>
+// envelope from MCP/resource outputs so structured JSON can be parsed into a JS
+// value. The taint decision already happened in Guard before the bridge ran.
+func unwrapUntrustedPayload(s string) (string, bool) {
+	if !strings.HasPrefix(s, "<untrusted-data") || !strings.HasSuffix(s, "</untrusted-data>") {
+		return "", false
+	}
+	open := strings.IndexByte(s, '>')
+	close := strings.LastIndex(s, "</untrusted-data>")
+	if open < 0 || close <= open {
+		return "", false
+	}
+	inner := strings.TrimSpace(s[open+1 : close])
+	lines := strings.Split(inner, "\n")
+	i := 0
+	for i < len(lines) {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || (strings.HasPrefix(line, "[SECURITY NOTICE") && strings.HasSuffix(line, "]")) {
+			i++
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(strings.Join(lines[i:], "\n")), true
 }
 
 func (b *bridge) toolError(name, msg string) *goja.Object {

@@ -68,9 +68,10 @@ func newWatchdog(vm *goja.Runtime, lim Limits, ctx, parent context.Context, acti
 }
 
 func (w *watchdog) start() {
-	// Take the baseline after a GC so garbage from VM setup is not charged to
-	// the script.
-	runtime.GC()
+	// Record the current heap as the baseline without forcing a process-wide GC
+	// on every run_code call. Forced GCs serialized the whole process and
+	// dominated the cost of short PTC scripts; sampling still bounds growth
+	// relative to this baseline.
 	w.baseline = heapAlloc()
 	go w.loop()
 }

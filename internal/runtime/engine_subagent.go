@@ -414,6 +414,7 @@ func (e *Engine) NewAGUIMux() *http.ServeMux {
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, mode))
 	})
 	mux.HandleFunc("/agui", e.serveAGUI)
+	e.registerA2ARoutes(mux)
 	return mux
 }
 
@@ -426,13 +427,15 @@ func isLoopbackOrigin(raw string) bool {
 	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
-// NewAGUIMuxWithAuth wraps /agui with optional Bearer token verification and
-// loopback-only browser Origin enforcement while keeping /healthz open.
+// NewAGUIMuxWithAuth wraps /agui and the A2A routes with optional Bearer token
+// verification and Origin/CORS enforcement while keeping /healthz open.
 func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 	base := e.NewAGUIMux()
-	mux := http.NewServeMux()
-	mux.Handle("/healthz", base)
-	mux.Handle("/agui", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			base.ServeHTTP(w, r)
+			return
+		}
 		origin := r.Header.Get("Origin")
 		if !aguiOriginAllowed(origin) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
@@ -444,7 +447,7 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -459,7 +462,6 @@ func (e *Engine) NewAGUIMuxWithAuth(token string) http.Handler {
 				return
 			}
 		}
-		e.serveAGUI(w, r)
-	}))
-	return mux
+		base.ServeHTTP(w, r)
+	})
 }

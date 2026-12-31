@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -190,8 +191,13 @@ func vertexContents(msgs []synth.ChatMessage) ([]vertexContent, string) {
 }
 
 func vertexToolDeclarations(tools []synth.ToolDefinition) []map[string]any {
-	out := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
+	sorted := make([]synth.ToolDefinition, len(tools))
+	copy(sorted, tools)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].Function.Name < sorted[j].Function.Name
+	})
+	out := make([]map[string]any, 0, len(sorted))
+	for _, t := range sorted {
 		fn := map[string]any{"name": t.Function.Name}
 		if t.Function.Description != "" {
 			fn["description"] = t.Function.Description
@@ -219,6 +225,15 @@ func vertexBlockedError(reason string) string {
 	return "vertex: response blocked by safety filter (" + strings.ToUpper(strings.TrimSpace(reason)) + ")"
 }
 
+func vertexCachedContentName(env string) string {
+	for _, key := range []string{env, "FORGE_VERTEX_CACHED_CONTENT"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (p *vertexProvider) call(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int) (*synth.CompletionResponse, []synth.FunctionCall, error) {
 	endpoint, err := p.endpoint()
 	if err != nil {
@@ -226,6 +241,9 @@ func (p *vertexProvider) call(ctx context.Context, msgs []synth.ChatMessage, too
 	}
 	contents, system := vertexContents(msgs)
 	payload := map[string]any{"contents": contents}
+	if cached := vertexCachedContentName("FORGE_VERTEX_CACHED_CONTENT"); cached != "" {
+		payload["cachedContent"] = cached
+	}
 	if system != "" {
 		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": system}}}
 	}

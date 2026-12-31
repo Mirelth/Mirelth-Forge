@@ -401,6 +401,9 @@ func RegisterAll(
 		wrapped := &guardedTool{inner: wt, readOnly: readOnly, guard: guard}
 		_ = reg.Register(wrapped)
 	}
+	if guard != nil {
+		guard.SetToolRegistry(reg)
+	}
 	return reg, nil
 }
 

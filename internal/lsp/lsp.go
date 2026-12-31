@@ -57,10 +57,184 @@ var servers = map[string]ServerSpec{
 		LanguageID:  "rust",
 		InstallHint: "rustup component add rust-analyzer",
 	},
+	"c": {
+		Command:     "clangd",
+		Args:        []string{"--stdio"},
+		LanguageID:  "c",
+		InstallHint: "apt install clangd / brew install llvm（或安装 clangd 并加入 PATH）",
+	},
+	"cpp": {
+		Command:     "clangd",
+		Args:        []string{"--stdio"},
+		LanguageID:  "cpp",
+		InstallHint: "apt install clangd / brew install llvm（或安装 clangd 并加入 PATH）",
+	},
+	"java": {
+		Command:     "jdtls",
+		Args:        nil,
+		LanguageID:  "java",
+		InstallHint: "下载 Eclipse JDT LS 并将 jdtls 加入 PATH",
+	},
+}
+
+var (
+	customServersMu sync.RWMutex
+	customServers   = map[string]ServerSpec{}
+	envServerExts   = map[string]bool{}
+	lastEnvRaw      = "\x00"
+)
+
+// RegisterServerSpec registers a custom LSP server for the given extensions
+// (e.g. []string{".foo", ".bar"}). Custom entries take precedence over
+// built-in specs.
+func RegisterServerSpec(exts []string, spec ServerSpec) {
+	if strings.TrimSpace(spec.Command) == "" {
+		return
+	}
+	customServersMu.Lock()
+	defer customServersMu.Unlock()
+	for _, ext := range exts {
+		e := normalizeExt(ext)
+		if e == "" {
+			continue
+		}
+		customServers[e] = spec
+	}
+}
+
+// ResetCustomServers clears custom server registrations (tests/provider switches).
+func ResetCustomServers() {
+	customServersMu.Lock()
+	customServers = map[string]ServerSpec{}
+	envServerExts = map[string]bool{}
+	lastEnvRaw = "\x00"
+	customServersMu.Unlock()
+}
+
+func normalizeExt(ext string) string {
+	e := strings.ToLower(strings.TrimSpace(ext))
+	if e == "" {
+		return ""
+	}
+	if !strings.HasPrefix(e, ".") {
+		e = "." + e
+	}
+	return e
+}
+
+// CustomServerEntry is one JSON entry accepted by FORGE_LSP_SERVERS /
+// FORGE_LSP_CONFIG or LoadCustomServersFile.
+type CustomServerEntry struct {
+	Command     string   `json:"command"`
+	Args        []string `json:"args,omitempty"`
+	LanguageID  string   `json:"languageId,omitempty"`
+	InstallHint string   `json:"installHint,omitempty"`
+	Extensions  []string `json:"extensions"`
+}
+
+// LoadCustomServersJSON parses a JSON array (or {"servers": [...]}) and
+// registers every entry.
+func LoadCustomServersJSON(raw []byte) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil
+	}
+	var entries []CustomServerEntry
+	if strings.HasPrefix(trimmed, "{") {
+		var wrapper struct {
+			Servers []CustomServerEntry `json:"servers"`
+		}
+		if err := json.Unmarshal(raw, &wrapper); err != nil {
+			return fmt.Errorf("解析自定义 LSP 配置失败：%w", err)
+		}
+		entries = wrapper.Servers
+	} else if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("解析自定义 LSP 配置失败：%w", err)
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Command) == "" || len(entry.Extensions) == 0 {
+			return fmt.Errorf("自定义 LSP 配置项缺少 command 或 extensions")
+		}
+		RegisterServerSpec(entry.Extensions, ServerSpec{
+			Command:     strings.TrimSpace(entry.Command),
+			Args:        entry.Args,
+			LanguageID:  entry.LanguageID,
+			InstallHint: entry.InstallHint,
+		})
+	}
+	return nil
+}
+
+// LoadCustomServersFile loads a custom LSP registry JSON file.
+func LoadCustomServersFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return LoadCustomServersJSON(raw)
+}
+
+func applyEnvCustomServers() {
+	raw := strings.TrimSpace(os.Getenv("FORGE_LSP_SERVERS"))
+	if raw == "" {
+		if path := strings.TrimSpace(os.Getenv("FORGE_LSP_CONFIG")); path != "" {
+			if data, err := os.ReadFile(path); err == nil {
+				raw = strings.TrimSpace(string(data))
+			}
+		}
+	}
+	customServersMu.Lock()
+	if raw == lastEnvRaw {
+		customServersMu.Unlock()
+		return
+	}
+	for ext := range envServerExts {
+		delete(customServers, ext)
+	}
+	envServerExts = map[string]bool{}
+	lastEnvRaw = raw
+	customServersMu.Unlock()
+	if raw == "" {
+		return
+	}
+	var entries []CustomServerEntry
+	if strings.HasPrefix(raw, "{") {
+		var wrapper struct {
+			Servers []CustomServerEntry `json:"servers"`
+		}
+		if json.Unmarshal([]byte(raw), &wrapper) == nil {
+			entries = wrapper.Servers
+		}
+	} else {
+		_ = json.Unmarshal([]byte(raw), &entries)
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Command) == "" {
+			continue
+		}
+		customServersMu.Lock()
+		for _, ext := range entry.Extensions {
+			e := normalizeExt(ext)
+			if e == "" {
+				continue
+			}
+			customServers[e] = ServerSpec{Command: strings.TrimSpace(entry.Command), Args: entry.Args, LanguageID: entry.LanguageID, InstallHint: entry.InstallHint}
+			envServerExts[e] = true
+		}
+		customServersMu.Unlock()
+	}
 }
 
 func SpecFor(file string) (ServerSpec, bool) {
-	switch strings.ToLower(filepath.Ext(file)) {
+	applyEnvCustomServers()
+	ext := strings.ToLower(filepath.Ext(file))
+	customServersMu.RLock()
+	if spec, ok := customServers[ext]; ok {
+		customServersMu.RUnlock()
+		return spec, true
+	}
+	customServersMu.RUnlock()
+	switch ext {
 	case ".ts", ".tsx", ".mts", ".cts":
 		return servers["ts"], true
 	case ".js", ".jsx", ".mjs", ".cjs":
@@ -71,13 +245,17 @@ func SpecFor(file string) (ServerSpec, bool) {
 		return servers["go"], true
 	case ".rs":
 		return servers["rs"], true
+	case ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx":
+		return servers["cpp"], true
+	case ".java":
+		return servers["java"], true
 	default:
 		return ServerSpec{}, false
 	}
 }
 
 func SupportedExtensions() []string {
-	return []string{".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs"}
+	return []string{".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".java"}
 }
 
 type Diagnostic struct {

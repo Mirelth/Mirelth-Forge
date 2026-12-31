@@ -43,6 +43,13 @@ type ToolResult struct {
 // Executor runs a Forge tool on behalf of a sandboxed script. Implementations
 // must enforce their own policy (Guard); the PTC runtime never touches the
 // file system itself.
+// ToolSchemaProvider is an optional Executor extension that exposes tool
+// descriptions and JSON parameter schemas to scripts via tools.describe(name)
+// and tools.signatures().
+type ToolSchemaProvider interface {
+	ToolSchema(name string) map[string]any
+}
+
 type Executor interface {
 	// Names lists the tool names exposed as tools.<name>.
 	Names() []string
