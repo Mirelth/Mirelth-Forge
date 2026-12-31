@@ -281,6 +281,8 @@ func TestConsolidateDropsDuplicatesAndExpired(t *testing.T) {
 }
 
 func TestApplySupersedesKeepsOtherScopes(t *testing.T) {
+	// Cross-scope supersedes are allowed, but a non-preference candidate must
+	// still be unable to retire a preference stored in another scope.
 	dataDir, cwd := t.TempDir(), t.TempDir()
 	idx, err := OpenMemoryIndex(dataDir)
 	if err != nil {
@@ -288,7 +290,7 @@ func TestApplySupersedesKeepsOtherScopes(t *testing.T) {
 	}
 	defer idx.Close()
 	global := "用户偏好使用 tabs 缩进"
-	if _, _, err := idx.AddWithOptions("", MemoryCandidate{Content: global, Scope: "global", Domain: "preference"}); err != nil {
+	if _, _, err := idx.AddWithOptions("", MemoryCandidate{Content: global, Scope: "global", Domain: "preference", Tags: "preference"}); err != nil {
 		t.Fatalf("global seed: %v", err)
 	}
 	n, err := idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "project", Content: "本项目使用空格缩进"}, []string{global})
@@ -296,7 +298,7 @@ func TestApplySupersedesKeepsOtherScopes(t *testing.T) {
 		t.Fatalf("ApplySupersedes: %v", err)
 	}
 	if n != 0 {
-		t.Fatalf("deleted %d global rows from a project candidate", n)
+		t.Fatalf("non-preference candidate deleted %d global preference rows", n)
 	}
 	recs, err := idx.Search(cwd, "", 10)
 	if err != nil {

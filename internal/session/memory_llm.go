@@ -288,7 +288,17 @@ func finalizeLLMItem(item llmMemoryItem, userInput string) (MemoryCandidate, boo
 		content = redacted
 	}
 	low := strings.ToLower(content)
-	if isTransientMemory(low) {
+	// A model can paraphrase a one-off instruction into durable-looking text;
+	// check the original user message and quoted evidence as well before
+	// accepting the rewritten content. Expiry markers use the same source set.
+	transientSource := low
+	if evidence != "" {
+		transientSource += "\n" + strings.ToLower(evidence)
+	}
+	if strings.TrimSpace(userInput) != "" {
+		transientSource += "\n" + strings.ToLower(userInput)
+	}
+	if isTransientMemory(transientSource) {
 		return MemoryCandidate{}, false
 	}
 	if utf8.RuneCountInString(content) > memoryExtractionMaxContentRune {
@@ -346,7 +356,7 @@ func finalizeLLMItem(item llmMemoryItem, userInput string) (MemoryCandidate, boo
 		Domain:     memoryCategoryDomains[category],
 		Tags:       mergeMemoryTags("", strings.Join(tags, ",")),
 		Importance: importance,
-		ExpiresAt:  memoryExpiry(low),
+		ExpiresAt:  memoryExpiry(transientSource),
 		Evidence:   evidence,
 		Supersedes: supersedes,
 	}, true
