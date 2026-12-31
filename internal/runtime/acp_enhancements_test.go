@@ -709,6 +709,7 @@ func TestACPSessionLoadReplaysHistory(t *testing.T) {
 		}
 	}
 	var replayed []struct{ tag, text, toolCallID, status, rawOutput string }
+	sawCommandsUpdate := false
 	waitResponse := func(id float64) map[string]any {
 		for {
 			select {
@@ -723,6 +724,10 @@ func TestACPSessionLoadReplaysHistory(t *testing.T) {
 					}
 					upd, _ := params["update"].(map[string]any)
 					tag, _ := upd["sessionUpdate"].(string)
+					if tag == "available_commands_update" {
+						sawCommandsUpdate = true
+						continue
+					}
 					entry := struct{ tag, text, toolCallID, status, rawOutput string }{tag: tag}
 					if content, ok := upd["content"].(map[string]any); ok {
 						entry.text, _ = content["text"].(string)
@@ -751,6 +756,9 @@ func TestACPSessionLoadReplaysHistory(t *testing.T) {
 	loadRes := waitResponse(2)
 	if loadRes["error"] != nil {
 		t.Fatalf("session/load failed: %+v", loadRes["error"])
+	}
+	if !sawCommandsUpdate {
+		t.Fatal("session/load must send available_commands_update")
 	}
 
 	want := []struct{ tag, text string }{

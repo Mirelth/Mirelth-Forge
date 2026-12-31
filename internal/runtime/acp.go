@@ -533,6 +533,8 @@ func acpReplaySessionUpdates(sid string, t *session.Tree, send func(string, map[
 }
 
 func acpModeSwitch(eng *Engine, next config.Mode) {
+	eng.metaMu.Lock()
+	defer eng.metaMu.Unlock()
 	prevMode := eng.Cfg.Mode
 	eng.Cfg.Mode = next
 	if eng.Cfg.Mode == config.ModeAuto {
@@ -905,10 +907,13 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		if !busy {
 			return false
 		}
-		sendJSON(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{
-			Code:    -32001,
-			Message: "cannot handle " + method + " while a prompt turn is active",
-		}})
+		// JSON-RPC 2.0: never send a response (with id:null) to a notification.
+		if id != nil {
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{
+				Code:    -32001,
+				Message: "cannot handle " + method + " while a prompt turn is active",
+			}})
+		}
 		return true
 	}
 
@@ -991,6 +996,11 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 						"steering": map[string]any{
 							"supported": true,
 						},
+						"forge": map[string]any{
+							"commands": true,
+							"status":   true,
+							"colony":   true,
+						},
 					},
 				},
 			})
@@ -1033,13 +1043,18 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			activeSessionID = eng.Tree.ID
 			sid := activeSessionID
 			stateMu.Unlock()
+			sendSessionUpdate(sid, map[string]any{
+				"sessionUpdate":     "available_commands_update",
+				"availableCommands": acpAvailableCommands(eng),
+			})
+			cfgSnap := acpCfgSnapshot(eng)
 			sendJSON(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      frame.ID,
 				Result: map[string]any{
 					"sessionId":     sid,
-					"modes":         acpModesPayload(eng.Cfg.Mode),
-					"configOptions": acpConfigOptionsPayload(eng.Cfg),
+					"modes":         acpModesPayload(cfgSnap.Mode),
+					"configOptions": acpConfigOptionsPayload(cfgSnap),
 				},
 			})
 		case "session/list":
@@ -1140,13 +1155,18 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			stateMu.Lock()
 			activeSessionID = forked.ID
 			stateMu.Unlock()
+			sendSessionUpdate(forked.ID, map[string]any{
+				"sessionUpdate":     "available_commands_update",
+				"availableCommands": acpAvailableCommands(eng),
+			})
+			cfgSnap := acpCfgSnapshot(eng)
 			sendJSON(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      frame.ID,
 				Result: map[string]any{
 					"sessionId":     forked.ID,
-					"modes":         acpModesPayload(eng.Cfg.Mode),
-					"configOptions": acpConfigOptionsPayload(eng.Cfg),
+					"modes":         acpModesPayload(cfgSnap.Mode),
+					"configOptions": acpConfigOptionsPayload(cfgSnap),
 				},
 			})
 		case "session/load":
@@ -1202,13 +1222,18 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			// through the same path), so replay the loaded history on the
 			// loaded sessionId before answering.
 			acpReplaySessionUpdates(loaded.ID, loaded, sendSessionUpdate)
+			sendSessionUpdate(loaded.ID, map[string]any{
+				"sessionUpdate":     "available_commands_update",
+				"availableCommands": acpAvailableCommands(eng),
+			})
+			cfgSnap := acpCfgSnapshot(eng)
 			sendJSON(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      frame.ID,
 				Result: map[string]any{
 					"sessionId":     loaded.ID,
-					"modes":         acpModesPayload(eng.Cfg.Mode),
-					"configOptions": acpConfigOptionsPayload(eng.Cfg),
+					"modes":         acpModesPayload(cfgSnap.Mode),
+					"configOptions": acpConfigOptionsPayload(cfgSnap),
 				},
 			})
 		case "session/set_mode":
@@ -1236,7 +1261,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			})
 			sendSessionUpdate(sid, map[string]any{
 				"sessionUpdate": "config_option_update",
-				"configOptions": acpConfigOptionsPayload(eng.Cfg),
+				"configOptions": acpConfigOptionsPayload(acpCfgSnapshot(eng)),
 			})
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{}})
 		case "session/set_config_option":
@@ -1288,7 +1313,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32602, Message: "unknown configId: " + p.ConfigID}})
 				continue
 			}
-			opts := acpConfigOptionsPayload(eng.Cfg)
+			opts := acpConfigOptionsPayload(acpCfgSnapshot(eng))
 			sendSessionUpdate(sid, map[string]any{
 				"sessionUpdate": "config_option_update",
 				"configOptions": opts,
@@ -1317,7 +1342,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			}
 			sendSessionUpdate(sid, map[string]any{
 				"sessionUpdate": "config_option_update",
-				"configOptions": acpConfigOptionsPayload(eng.Cfg),
+				"configOptions": acpConfigOptionsPayload(acpCfgSnapshot(eng)),
 			})
 			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{}})
 		case "_session/steering":
@@ -1394,9 +1419,16 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			activeTurnCancel = turnCancel
 			activeTurnAbort = abortCh
 			sid := activeSessionID
-			if p.SessionID != "" {
-				sid = p.SessionID
-				activeSessionID = sid
+			if want := strings.TrimSpace(p.SessionID); want != "" && want != sid {
+				activeTurnCancel = nil
+				activeTurnAbort = nil
+				turnCancel()
+				stateMu.Unlock()
+				for _, fp := range cleanupImgs {
+					_ = os.Remove(fp)
+				}
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32002, Message: "unknown session: " + want}})
+				continue
 			}
 			activeTurnWG.Add(1)
 			stateMu.Unlock()
@@ -1498,6 +1530,205 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					},
 				})
 			}()
+		case "_forge/command":
+			// Forge extension: execute a slash command without starting a model
+			// turn. Runs in the same single-flight slot as session/prompt so
+			// long-running commands (e.g. /colony <goal>, /compact) stay
+			// cancellable through session/cancel and cannot race other mutating
+			// requests.
+			if rejectIfBusy(frame.ID, "_forge/command") {
+				continue
+			}
+			if frame.ID == nil {
+				continue
+			}
+			var p struct {
+				SessionID string `json:"sessionId"`
+				Command   string `json:"command"`
+			}
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &p)
+			}
+			cmd := strings.TrimSpace(p.Command)
+			if cmd == "" {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32602, Message: "missing command"}})
+				continue
+			}
+			if !strings.HasPrefix(cmd, "/") {
+				cmd = "/" + cmd
+			}
+			stateMu.Lock()
+			sid := activeSessionID
+			if want := strings.TrimSpace(p.SessionID); want != "" && want != sid {
+				stateMu.Unlock()
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32002, Message: "unknown session: " + want}})
+				continue
+			}
+			turnCtx, turnCancel := context.WithCancel(ctx)
+			abortCh := make(chan struct{})
+			activeTurnSeq++
+			turnSeq := activeTurnSeq
+			activeTurnCancel = turnCancel
+			activeTurnAbort = abortCh
+			activeTurnWG.Add(1)
+			stateMu.Unlock()
+
+			reqID := frame.ID
+			go func() {
+				defer activeTurnWG.Done()
+				releaseTurnSlot := func() {
+					stateMu.Lock()
+					if activeTurnSeq == turnSeq {
+						activeTurnCancel = nil
+						if activeTurnAbort == abortCh {
+							close(abortCh)
+						}
+						activeTurnAbort = nil
+					}
+					stateMu.Unlock()
+				}
+				var finishOnce sync.Once
+				finish := func() {
+					finishOnce.Do(func() {
+						turnCancel()
+						releaseTurnSlot()
+					})
+				}
+				defer finish()
+
+				modeBefore := acpCfgSnapshot(eng).Mode
+				// Stream Colony progress as session updates while a /colony goal
+				// runs, and keep those lines in the final command output.
+				var streamed strings.Builder
+				emitChunk := func(line string) {
+					if line == "" {
+						return
+					}
+					streamed.WriteString(line)
+					sendSessionUpdate(sid, map[string]any{
+						"sessionUpdate": "_forge_command_output",
+						"command":       cmd,
+						"chunk":         line,
+					})
+				}
+				var colonyTickerStop chan struct{}
+				var colonyTickerWG sync.WaitGroup
+				if acpColonyRunGoal(cmd) {
+					emitChunk("[colony] 启动蚁群协作…\n")
+					baseline := eng.TeamBoard.Snapshot()
+					seenWorkers := map[string]string{}
+					for _, w := range baseline.Workers {
+						key := w.ID
+						if key == "" {
+							key = w.Name
+						}
+						seenWorkers[key] = string(w.Status)
+					}
+					seenMessages := map[string]bool{}
+					for _, m := range baseline.Messages {
+						seenMessages[m.Timestamp.UTC().Format(time.RFC3339Nano)+"|"+m.From+"|"+m.To+"|"+m.Content] = true
+					}
+					colonyTickerStop = make(chan struct{})
+					colonyTickerWG.Add(1)
+					go func() {
+						defer colonyTickerWG.Done()
+						t := time.NewTicker(300 * time.Millisecond)
+						defer t.Stop()
+						for {
+							select {
+							case <-colonyTickerStop:
+								return
+							case <-turnCtx.Done():
+								return
+							case <-t.C:
+								lines := acpColonyStreamDelta(seenWorkers, seenMessages, eng.TeamBoard.Snapshot())
+								if len(lines) > 0 {
+									emitChunk(strings.Join(lines, "\n") + "\n")
+								}
+							}
+						}
+					}()
+				}
+				out, quit := ExecuteSlash(turnCtx, eng, cmd, nil)
+				if colonyTickerStop != nil {
+					close(colonyTickerStop)
+					colonyTickerWG.Wait()
+				}
+				if s := strings.TrimRight(streamed.String(), "\n"); s != "" {
+					if strings.TrimSpace(out) == "" {
+						out = s
+					} else {
+						out = s + "\n\n" + out
+					}
+				}
+				cancelled := turnCtx.Err() != nil
+				cfgNow := acpCfgSnapshot(eng)
+				configOptions := acpConfigOptionsPayload(cfgNow)
+				if cfgNow.Mode != modeBefore {
+					sendSessionUpdate(sid, map[string]any{
+						"sessionUpdate": "current_mode_update",
+						"currentModeId": string(cfgNow.Mode),
+					})
+				}
+				sendSessionUpdate(sid, map[string]any{
+					"sessionUpdate": "config_option_update",
+					"configOptions": configOptions,
+				})
+				resp := rpcResponse{JSONRPC: "2.0", ID: reqID, Result: map[string]any{
+					"output":    out,
+					"quit":      quit,
+					"cancelled": cancelled,
+				}}
+				b, merr := json.Marshal(resp)
+				if merr != nil {
+					finish()
+					return
+				}
+				writeMu.Lock()
+				releaseTurnSlot()
+				_, _ = w.Write(append(b, '\n'))
+				writeMu.Unlock()
+			}()
+		case "_forge/commands":
+			if frame.ID == nil {
+				continue
+			}
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &p)
+			}
+			stateMu.Lock()
+			sid := activeSessionID
+			stateMu.Unlock()
+			if want := strings.TrimSpace(p.SessionID); want != "" && want != sid {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32002, Message: "unknown session: " + want}})
+				continue
+			}
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: map[string]any{
+				"commands": acpAvailableCommands(eng),
+			}})
+		case "_forge/status":
+			if frame.ID == nil {
+				continue
+			}
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &p)
+			}
+			stateMu.Lock()
+			sid := activeSessionID
+			stateMu.Unlock()
+			if want := strings.TrimSpace(p.SessionID); want != "" && want != sid {
+				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32002, Message: "unknown session: " + want}})
+				continue
+			}
+			res := acpForgeStatus(eng)
+			res["sessionId"] = sid
+			sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Result: res})
 		default:
 			if frame.ID != nil {
 				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + frame.Method}})

@@ -53,12 +53,12 @@ func TestM43ReviewPromptKeepsFullDiffAndConfidence(t *testing.T) {
 	if strings.Contains(got, "diff truncated") {
 		t.Fatal("review prompt still advertises truncation")
 	}
-	for _, out := range []string{"CONFIDENCE: 0.4\nVERDICT: PASS", "confidence: 50%\nVERDICT: PASS", "低置信度\nVERDICT: PASS"} {
+	for _, out := range []string{"CONFIDENCE: 0.4\nVERDICT: PASS", "confidence: 50%\nVERDICT: PASS", "低置信度\nVERDICT: PASS", "VERDICT: PASS"} {
 		if !ReviewConfidenceLow(out) {
 			t.Errorf("expected low confidence for %q", out)
 		}
 	}
-	for _, out := range []string{"CONFIDENCE: 0.9\nVERDICT: PASS", "VERDICT: PASS"} {
+	for _, out := range []string{"CONFIDENCE: 0.9\nVERDICT: PASS", "CONFIDENCE: 0.7\nVERDICT: PASS"} {
 		if ReviewConfidenceLow(out) {
 			t.Errorf("unexpected low confidence for %q", out)
 		}

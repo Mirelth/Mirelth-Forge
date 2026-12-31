@@ -625,7 +625,10 @@ func (e *Engine) executeNativeToolRoundWithTiming(ctx context.Context, reg *synt
 			batchCancel()
 		}
 		for idx := i; idx < j; idx++ {
-			if interrupted && interruptibleTool(calls[idx].Name) {
+			// A tool that already completed successfully before the steering
+			// interrupt keeps its result; only failed/unfinished calls are
+			// rewritten as interrupted.
+			if interrupted && interruptibleTool(calls[idx].Name) && (results[idx] == nil || results[idx].IsError) {
 				results[idx] = markInterrupted(results[idx])
 			}
 			e.emitNativeToolResult(calls[idx], results[idx], onTool)

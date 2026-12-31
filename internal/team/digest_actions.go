@@ -57,6 +57,11 @@ func ApproveDigestEntry(ctx context.Context, store *DigestStore, id string, opts
 	if strings.TrimSpace(target.RepoRoot) == "" || strings.TrimSpace(target.WorktreePath) == "" || strings.TrimSpace(target.Branch) == "" {
 		return nil, fmt.Errorf("digest entry %q missing repo/worktree/branch", id)
 	}
+	// Atomically claim the entry before doing any git work so a second
+	// concurrent approval cannot merge the same branch twice.
+	if _, cerr := store.Transition(id, []string{DigestPending}, DigestApproved, "approving"); cerr != nil {
+		return nil, cerr
+	}
 	sharedMergeMu.Lock()
 	headBefore, _ := runGit(target.RepoRoot, "rev-parse", "HEAD")
 	wt := &WorktreeHandle{
@@ -69,28 +74,23 @@ func ApproveDigestEntry(ctx context.Context, store *DigestStore, id string, opts
 	headAfter, _ := runGit(target.RepoRoot, "rev-parse", "HEAD")
 	sharedMergeMu.Unlock()
 	if mergeErr != nil {
-		_, _ = store.Update(id, DigestPending, "approve failed: "+mergeErr.Error())
+		_, _ = store.Transition(id, []string{DigestApproved}, DigestPending, "approve failed: "+mergeErr.Error())
 		return nil, mergeErr
 	}
 	syncDigestMissionStatus(store, target, MissionMerged)
 	_ = wt.CleanupWorktree(true)
+	merged, terr := store.Transition(id, []string{DigestApproved}, DigestMerged, "approved")
+	if terr != nil {
+		return nil, terr
+	}
 	if strings.TrimSpace(headAfter) != "" && strings.TrimSpace(headAfter) != strings.TrimSpace(headBefore) {
-		if entries, lerr := store.List(); lerr == nil {
-			for i := range entries {
-				if entries[i].ID == id {
-					entries[i].Status = DigestMerged
-					entries[i].MergeCommit = strings.TrimSpace(headAfter)
-					entries[i].DecisionNote = "approved"
-					if _, uerr := store.Add(entries[i]); uerr != nil {
-						return nil, uerr
-					}
-					cp := entries[i]
-					return &cp, nil
-				}
-			}
+		merged.MergeCommit = strings.TrimSpace(headAfter)
+		if _, uerr := store.Add(*merged); uerr != nil {
+			return nil, uerr
 		}
 	}
-	return store.Update(id, DigestMerged, "approved")
+	cp := *merged
+	return &cp, nil
 }
 
 // RollbackDigestEntry rejects a pending entry, or reverts its merge commit
@@ -118,7 +118,7 @@ func RollbackDigestEntry(ctx context.Context, store *DigestStore, id, note strin
 		if note == "" {
 			note = "rejected from morning digest"
 		}
-		updated, uerr := store.Update(id, DigestRejected, note)
+		updated, uerr := store.Transition(id, []string{DigestPending}, DigestRejected, note)
 		if uerr == nil {
 			syncDigestMissionStatus(store, target, MissionReviewFailed)
 			if strings.TrimSpace(target.RepoRoot) != "" && strings.TrimSpace(target.WorktreePath) != "" {
@@ -134,20 +134,24 @@ func RollbackDigestEntry(ctx context.Context, store *DigestStore, id, note strin
 		return updated, uerr
 	}
 	if target.Status == DigestMerged && strings.TrimSpace(target.MergeCommit) != "" && strings.TrimSpace(target.RepoRoot) != "" {
+		if note == "" {
+			note = "reverted merge commit " + target.MergeCommit
+		}
+		// Claim the rollback atomically so two concurrent rollbacks cannot
+		// revert the same commit twice.
+		claimed, cerr := store.Transition(id, []string{DigestMerged}, DigestRolledBack, note)
+		if cerr != nil {
+			return nil, cerr
+		}
 		sharedMergeMu.Lock()
 		_, err := runGit(target.RepoRoot, "revert", "--no-edit", target.MergeCommit)
 		sharedMergeMu.Unlock()
 		if err != nil {
+			_, _ = store.Transition(id, []string{DigestRolledBack}, DigestMerged, "rollback failed: "+err.Error())
 			return nil, fmt.Errorf("revert %s failed: %w", target.MergeCommit, err)
 		}
-		if note == "" {
-			note = "reverted merge commit " + target.MergeCommit
-		}
-		updated, uerr := store.Update(id, DigestRolledBack, note)
-		if uerr == nil {
-			syncDigestMissionStatus(store, target, MissionFailed)
-		}
-		return updated, uerr
+		syncDigestMissionStatus(store, target, MissionFailed)
+		return claimed, nil
 	}
 	return nil, fmt.Errorf("digest entry %q status=%s cannot be rolled back", id, target.Status)
 }

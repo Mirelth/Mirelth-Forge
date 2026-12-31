@@ -44,6 +44,7 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 			fmt.Fprintf(&sc.out, i18n.T("无效的 Agent 预设：%s（支持 %s）"), sc.argStr, strings.Join(config.AgentPresets, " / "))
 			return true, false
 		}
+		sc.eng.metaMu.Lock()
 		sc.eng.Cfg.PromptAgent = preset
 		switch preset {
 		case config.AgentExplore:
@@ -51,6 +52,7 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 		default:
 			sc.eng.Cfg.Mode = config.ModeBuild
 		}
+		sc.eng.metaMu.Unlock()
 		_ = sc.eng.RebuildAgent()
 		if err := config.SaveNonSensitive(sc.eng.Cfg); err != nil {
 			fmt.Fprintf(&sc.out, i18n.T("✓ 已切换 Agent 预设为 %s（模式 %s）；保存配置失败：%v"), preset, sc.eng.Cfg.Mode, err)

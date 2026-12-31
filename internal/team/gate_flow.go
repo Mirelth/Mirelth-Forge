@@ -78,6 +78,44 @@ func worktreePathOf(h *WorktreeHandle) string {
 	return h.Path
 }
 
+func (c *Coordinator) digestStore() *DigestStore {
+	c.digestOnce.Do(func() {
+		if c.digest == nil {
+			c.digest = NewDigestStore(c.Cfg.DataDir)
+		}
+	})
+	return c.digest
+}
+
+// refreshReviewPatch refreshes the reviewed/risk-classified diff from git so
+// the reviewer and the risk tier see the live branch contents rather than a
+// snapshot captured before self-test or later worktree edits.
+func refreshReviewPatch(r *SubagentResult, wt *WorktreeHandle) {
+	if r == nil || wt == nil || wt.Path == "" || wt.RepoRoot == "" {
+		return
+	}
+	target, err := currentBranch(wt.RepoRoot)
+	if err != nil {
+		return
+	}
+	diff, derr := runGit(wt.Path, "diff", target)
+	if derr != nil || strings.TrimSpace(diff) == "" {
+		return
+	}
+	r.PatchText = diff
+	if names, nerr := runGit(wt.Path, "diff", "--name-only", target); nerr == nil {
+		var files []string
+		for _, line := range strings.Split(strings.TrimRight(names, "\r\n"), "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				files = append(files, p)
+			}
+		}
+		if len(files) > 0 {
+			r.ChangedFiles = files
+		}
+	}
+}
+
 func (c *Coordinator) missionStore() *MissionStore {
 	c.missionOnce.Do(func() {
 		if c.Missions == nil {
@@ -189,6 +227,7 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		m.ChangedFiles = append([]string(nil), r.ChangedFiles...)
 	})
 
+	refreshReviewPatch(r, wt)
 	reviewOut, reviewErr := c.callReviewer(ctx, goal, r, testOut, testErr)
 	verdict := ParseReviewVerdict(reviewOut)
 	if reviewErr != nil {
@@ -256,6 +295,14 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		return fmt.Errorf("%s", msg)
 	}
 
+	// Serialize risk classification, digest routing and the merge with every
+	// other merge on the repo, and recompute the patch from the live worktree
+	// under the lock so classification never uses a stale snapshot.
+	mergeMu := c.mergeLock()
+	mergeMu.Lock()
+	defer mergeMu.Unlock()
+	refreshReviewPatch(r, wt)
+
 	// Risk-based routing: Tier 2 (security/auth/migrations/CI/tests/large
 	// diff) or a low-confidence reviewer never auto-merges; it is queued in
 	// the persistent Morning Digest for next-day human approval.
@@ -284,7 +331,7 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 			TestOutput:   testOut,
 			Status:       DigestPending,
 		}
-		if _, derr := NewDigestStore(c.Cfg.DataDir).Add(entry); derr != nil {
+		if _, derr := c.digestStore().Add(entry); derr != nil {
 			msg := fmt.Sprintf("写入 Morning Digest 失败：%v；分支 %s 已保留", derr, wt.Branch)
 			c.saveMission(rec, func(m *MissionRecord) {
 				m.Status = MissionMergeBlocked
@@ -302,7 +349,7 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		})
 		r.MergeStatus = MissionAwaitingHuman
 		r.MergeError = ""
-		list, _ := NewDigestStore(c.Cfg.DataDir).Pending()
+		list, _ := c.digestStore().Pending()
 		if c.Board != nil {
 			c.Board.UpdateWorker(r.ID, func(w *WorkerState) {
 				w.MissionState = MissionAwaitingHuman
@@ -314,10 +361,7 @@ func (c *Coordinator) processGateResult(ctx context.Context, teamID, goal string
 		return nil
 	}
 
-	mergeMu := c.mergeLock()
-	mergeMu.Lock()
 	mergeErr := MergeGate(ctx, wt, gateOpts)
-	mergeMu.Unlock()
 	if mergeErr != nil {
 		msg := fmt.Sprintf("合并门禁未通过：%v；分支 %s 与 worktree %s 已保留", mergeErr, wt.Branch, wt.Path)
 		c.saveMission(rec, func(m *MissionRecord) {

@@ -637,7 +637,7 @@ func TestWritableSubagentFailureSavesCheckpointAndRetryResumesInPlace(t *testing
 		AutoGate:   true,
 		Gate:       GateOptions{VerifyCommands: []string{"git diff --check"}, Timeout: time.Minute},
 		Reviewer: func(context.Context, string) (string, error) {
-			return "改动符合要求。\nVERDICT: PASS", nil
+			return "CONFIDENCE: 0.95\n改动符合要求。\nVERDICT: PASS", nil
 		},
 	}
 
@@ -1095,7 +1095,7 @@ func TestRetryWorkerRecoversStaleRunningMission(t *testing.T) {
 		Missions: store,
 		Gate:     GateOptions{VerifyCommands: []string{"git diff --check"}, Timeout: time.Minute},
 		Reviewer: func(context.Context, string) (string, error) {
-			return "VERDICT: PASS", nil
+			return "CONFIDENCE: 0.95\nVERDICT: PASS", nil
 		},
 	}
 	res, rerr := coord.RetryWorker(context.Background(), "coder-crashed")

@@ -81,6 +81,8 @@ type Coordinator struct {
 	// coordinators; nil uses sharedMergeMu.
 	MergeMu     *sync.Mutex
 	missionOnce sync.Once
+	digestOnce  sync.Once
+	digest      *DigestStore
 	// forceReadOnly is set on the short-lived coordinator used for reviewer
 	// dispatches so a user role override cannot turn review into a write task.
 	forceReadOnly bool

@@ -149,7 +149,9 @@ var confidenceRe = regexp.MustCompile(`(?i)(?:confidence|置信度)\s*[:=]\s*([0
 
 // ReviewConfidenceLow reports whether the reviewer expressed low confidence
 // (explicit phrase or a numeric confidence below LowConfidence). Absence of a
-// confidence marker is treated as confident.
+// confidence marker is treated as LOW confidence (route to human review),
+// because the review prompt requires an explicit CONFIDENCE line and omitting
+// it must not auto-merge.
 func ReviewConfidenceLow(output string) bool {
 	low := strings.ToLower(output)
 	if strings.Contains(low, "low confidence") || strings.Contains(output, "低置信度") || strings.Contains(low, "confidence: low") {
@@ -157,11 +159,11 @@ func ReviewConfidenceLow(output string) bool {
 	}
 	m := confidenceRe.FindStringSubmatch(output)
 	if len(m) < 2 {
-		return false
+		return true
 	}
 	v, err := strconv.ParseFloat(m[1], 64)
 	if err != nil {
-		return false
+		return true
 	}
 	if len(m) > 2 && m[2] == "%" {
 		v /= 100
@@ -208,10 +210,20 @@ type digestFile struct {
 }
 
 // DigestStore persists the Morning Digest queue atomically at
-// <dataDir>/team/morning-digest.json.
+// <dataDir>/team/morning-digest.json. Every instance pointing at the same path
+// shares one package-level lock so concurrent Coordinators (TeamCoordinator
+// builds fresh ones) cannot lose read-modify-write updates.
 type DigestStore struct {
 	mu   sync.Mutex
 	Path string
+}
+
+var digestPathLocks sync.Map // cleaned path -> *sync.Mutex
+
+func (s *DigestStore) lock() *sync.Mutex {
+	key := filepath.Clean(s.Path)
+	m, _ := digestPathLocks.LoadOrStore(key, &sync.Mutex{})
+	return m.(*sync.Mutex)
 }
 
 // NewDigestStore returns a store rooted at dataDir.
@@ -269,8 +281,9 @@ func (s *DigestStore) save(entries []DigestEntry) error {
 
 // Add inserts or updates an entry by ID (pending by default).
 func (s *DigestStore) Add(entry DigestEntry) (*DigestEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	mu := s.lock()
+	mu.Lock()
+	defer mu.Unlock()
 	if strings.TrimSpace(entry.ID) == "" {
 		entry.ID = fmt.Sprintf("digest-%d", time.Now().UnixNano())
 	}
@@ -311,8 +324,9 @@ func (s *DigestStore) Add(entry DigestEntry) (*DigestEntry, error) {
 
 // List returns every digest entry ordered by creation time.
 func (s *DigestStore) List() ([]DigestEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	mu := s.lock()
+	mu.Lock()
+	defer mu.Unlock()
 	entries, err := s.load()
 	if err != nil {
 		return nil, err
@@ -338,6 +352,9 @@ func (s *DigestStore) Pending() ([]DigestEntry, error) {
 
 // Update transitions an entry's status with an optional note.
 func (s *DigestStore) Update(id, status, note string) (*DigestEntry, error) {
+	mu := s.lock()
+	mu.Lock()
+	defer mu.Unlock()
 	entries, err := s.load()
 	if err != nil {
 		return nil, err
@@ -345,6 +362,45 @@ func (s *DigestStore) Update(id, status, note string) (*DigestEntry, error) {
 	for i := range entries {
 		if entries[i].ID != id {
 			continue
+		}
+		entries[i].Status = status
+		if note != "" {
+			entries[i].DecisionNote = note
+		}
+		entries[i].UpdatedAt = time.Now().UTC()
+		if err := s.save(entries); err != nil {
+			return nil, err
+		}
+		cp := entries[i]
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("digest entry %q not found", id)
+}
+
+// Transition atomically updates an entry's status only when its current status
+// is one of fromStatuses. It is the compare-and-swap used by human approval and
+// rollback so two concurrent decisions cannot both win.
+func (s *DigestStore) Transition(id string, fromStatuses []string, status, note string) (*DigestEntry, error) {
+	mu := s.lock()
+	mu.Lock()
+	defer mu.Unlock()
+	entries, err := s.load()
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		if entries[i].ID != id {
+			continue
+		}
+		allowed := false
+		for _, from := range fromStatuses {
+			if entries[i].Status == from {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("digest entry %q status=%s, want one of %v", id, entries[i].Status, fromStatuses)
 		}
 		entries[i].Status = status
 		if note != "" {

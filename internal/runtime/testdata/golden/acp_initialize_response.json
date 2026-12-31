@@ -3,6 +3,11 @@
   "jsonrpc": "2.0",
   "result": {
     "_meta": {
+      "forge": {
+        "colony": true,
+        "commands": true,
+        "status": true
+      },
       "steering": {
         "supported": true
       }

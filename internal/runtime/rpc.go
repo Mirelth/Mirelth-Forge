@@ -99,9 +99,13 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		pendingClientReqs      = map[string]chan rpcFrame{}
 		activeTurnCancel       context.CancelFunc
 		activeTurnAbort        chan struct{}
+		activeTurnSeq          int
 		readerClosed           bool
 		activeTurnWG           sync.WaitGroup
 	)
+	quitCh := make(chan struct{})
+	var quitOnce sync.Once
+	requestQuit := func() { quitOnce.Do(func() { close(quitCh) }) }
 	eofCh := make(chan struct{})
 
 	closePendingClientReqs := func(cancelActive bool) {
@@ -219,13 +223,48 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 
 	var pendingImages []string
 	var imgMu sync.Mutex
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
+	lineCh := make(chan string)
+	scanDone := make(chan error, 1)
+	go func() {
+		defer close(lineCh)
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			select {
+			case lineCh <- sc.Text():
+			case <-quitCh:
+				scanDone <- sc.Err()
+				return
+			case <-ctx.Done():
+				scanDone <- sc.Err()
+				return
+			}
+		}
+		scanDone <- sc.Err()
+	}()
+	for {
+		var text string
+		select {
+		case <-quitCh:
+			closePendingClientReqs(true)
+			activeTurnWG.Wait()
+			return nil
+		case <-ctx.Done():
+			closePendingClientReqs(true)
+			activeTurnWG.Wait()
+			return nil
+		case line, ok := <-lineCh:
+			if !ok {
+				closePendingClientReqs(true)
+				activeTurnWG.Wait()
+				return <-scanDone
+			}
+			text = line
+		}
 		if ctx.Err() != nil {
 			break
 		}
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(text)
 		if line == "" {
 			continue
 		}
@@ -369,6 +408,8 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			}
 			turnCtx, turnCancel := context.WithCancel(ctx)
 			abortCh := make(chan struct{})
+			activeTurnSeq++
+			turnSeq := activeTurnSeq
 			activeTurnCancel = turnCancel
 			activeTurnAbort = abortCh
 			activeTurnWG.Add(1)
@@ -382,10 +423,12 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					finishOnce.Do(func() {
 						turnCancel()
 						stateMu.Lock()
-						activeTurnCancel = nil
-						if activeTurnAbort == abortCh {
-							close(abortCh)
-							activeTurnAbort = nil
+						if activeTurnSeq == turnSeq {
+							activeTurnCancel = nil
+							if activeTurnAbort == abortCh {
+								close(abortCh)
+								activeTurnAbort = nil
+							}
 						}
 						stateMu.Unlock()
 					})
@@ -426,51 +469,129 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			}()
 		case "slash":
 			stateMu.Lock()
-			busy := activeTurnCancel != nil
-			stateMu.Unlock()
-			if busy {
-				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot run slash while a prompt turn is in progress"}})
+			if activeTurnCancel != nil {
+				stateMu.Unlock()
+				if frame.ID != nil {
+					sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot run slash while a prompt turn is in progress"}})
+				}
 				continue
 			}
 			var p struct {
 				Command string `json:"command"`
 			}
 			_ = json.Unmarshal(frame.Params, &p)
-			imgMu.Lock()
-			out, quit := ExecuteSlash(ctx, eng, p.Command, &pendingImages)
-			imgMu.Unlock()
-			sendJSON(rpcResponse{
-				JSONRPC: "2.0",
-				ID:      frame.ID,
-				Result:  map[string]any{"output": out, "quit": quit},
-			})
-			if quit {
-				closePendingClientReqs(true)
-				activeTurnWG.Wait()
-				return nil
-			}
+			turnCtx, turnCancel := context.WithCancel(ctx)
+			abortCh := make(chan struct{})
+			activeTurnSeq++
+			turnSeq := activeTurnSeq
+			activeTurnCancel = turnCancel
+			activeTurnAbort = abortCh
+			activeTurnWG.Add(1)
+			stateMu.Unlock()
+
+			reqID := frame.ID
+			go func() {
+				defer activeTurnWG.Done()
+				releaseTurnSlot := func() {
+					stateMu.Lock()
+					if activeTurnSeq == turnSeq {
+						activeTurnCancel = nil
+						if activeTurnAbort == abortCh {
+							close(abortCh)
+							activeTurnAbort = nil
+						}
+					}
+					stateMu.Unlock()
+				}
+				var finishOnce sync.Once
+				finish := func() {
+					finishOnce.Do(func() {
+						turnCancel()
+						releaseTurnSlot()
+					})
+				}
+				defer finish()
+				imgMu.Lock()
+				out, quit := ExecuteSlash(turnCtx, eng, p.Command, &pendingImages)
+				imgMu.Unlock()
+				b, merr := json.Marshal(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      reqID,
+					Result:  map[string]any{"output": out, "quit": quit},
+				})
+				if merr != nil {
+					finish()
+					return
+				}
+				writeMu.Lock()
+				releaseTurnSlot()
+				_, _ = w.Write(append(b, '\n'))
+				writeMu.Unlock()
+				if quit {
+					requestQuit()
+				}
+			}()
 		case "compact":
 			stateMu.Lock()
-			busy := activeTurnCancel != nil
-			stateMu.Unlock()
-			if busy {
-				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot compact while a prompt turn is in progress"}})
+			if activeTurnCancel != nil {
+				stateMu.Unlock()
+				if frame.ID != nil {
+					sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32001, Message: "cannot compact while a prompt turn is in progress"}})
+				}
 				continue
 			}
 			var p struct {
 				Focus string `json:"focus"`
 			}
 			_ = json.Unmarshal(frame.Params, &p)
-			summary, n, saved, err := eng.Compact(ctx, p.Focus)
-			if err != nil {
-				sendJSON(rpcResponse{JSONRPC: "2.0", ID: frame.ID, Error: &rpcError{Code: -32000, Message: err.Error()}})
-				continue
-			}
-			sendJSON(rpcResponse{
-				JSONRPC: "2.0",
-				ID:      frame.ID,
-				Result:  map[string]any{"summary": summary, "compactedNodes": n, "savedTokens": saved},
-			})
+			turnCtx, turnCancel := context.WithCancel(ctx)
+			abortCh := make(chan struct{})
+			activeTurnSeq++
+			turnSeq := activeTurnSeq
+			activeTurnCancel = turnCancel
+			activeTurnAbort = abortCh
+			activeTurnWG.Add(1)
+			stateMu.Unlock()
+
+			reqID := frame.ID
+			go func() {
+				defer activeTurnWG.Done()
+				releaseTurnSlot := func() {
+					stateMu.Lock()
+					if activeTurnSeq == turnSeq {
+						activeTurnCancel = nil
+						if activeTurnAbort == abortCh {
+							close(abortCh)
+							activeTurnAbort = nil
+						}
+					}
+					stateMu.Unlock()
+				}
+				var finishOnce sync.Once
+				finish := func() {
+					finishOnce.Do(func() {
+						turnCancel()
+						releaseTurnSlot()
+					})
+				}
+				defer finish()
+				summary, n, saved, err := eng.Compact(turnCtx, p.Focus)
+				resp := rpcResponse{JSONRPC: "2.0", ID: reqID}
+				if err != nil {
+					resp.Error = &rpcError{Code: -32000, Message: err.Error()}
+				} else {
+					resp.Result = map[string]any{"summary": summary, "compactedNodes": n, "savedTokens": saved}
+				}
+				b, merr := json.Marshal(resp)
+				if merr != nil {
+					finish()
+					return
+				}
+				writeMu.Lock()
+				releaseTurnSlot()
+				_, _ = w.Write(append(b, '\n'))
+				writeMu.Unlock()
+			}()
 		case "shutdown":
 			closePendingClientReqs(true)
 			activeTurnWG.Wait()
@@ -483,5 +604,5 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 	}
 	closePendingClientReqs(true)
 	activeTurnWG.Wait()
-	return sc.Err()
+	return nil
 }

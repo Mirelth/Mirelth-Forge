@@ -235,18 +235,19 @@ func ParseStrictNormalizedVerdict(output string) string {
 }
 
 // branchTouchesProtectedConfig reports whether the committed branch changes the
-// repository-level gate config relative to target.
-func branchTouchesProtectedConfig(h *WorktreeHandle, target string) bool {
+// repository-level gate config relative to target. A git failure is returned as
+// an error so the gate fails closed instead of assuming the branch is clean.
+func branchTouchesProtectedConfig(h *WorktreeHandle, target string) (bool, error) {
 	out, err := runGit(h.Path, "diff", "--name-only", target+"...HEAD")
 	if err != nil {
-		return false
+		return true, fmt.Errorf("检查受保护配置失败（%v）：%w", err, err)
 	}
 	for _, name := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
 		if protectedGateConfigPath(name) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // caseInsensitiveFS reports platforms where the default filesystem is
@@ -299,10 +300,10 @@ func pathBase(name string) string {
 // branchTamperedTests returns a human-readable list of test tampering detected
 // on the branch: modified/deleted test files, newly added skip markers, or
 // focused-only markers.
-func branchTamperedTests(h *WorktreeHandle, target string) []string {
+func branchTamperedTests(h *WorktreeHandle, target string) ([]string, error) {
 	out, err := runGit(h.Path, "diff", "--name-status", target+"...HEAD")
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("检查测试改动失败：%w", err)
 	}
 	var issues []string
 	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
@@ -319,22 +320,23 @@ func branchTamperedTests(h *WorktreeHandle, target string) []string {
 		}
 	}
 	diff, derr := runGit(h.Path, "diff", "-U0", target+"...HEAD", "--", "*_test.go", "test_*.py", "*_test.py", "*.test.*", "*.spec.*")
-	if derr == nil {
-		weakenRe := []string{"t.skip(", "pytest.mark.skip", "it.skip(", "test.skip(", "describe.skip(", "xit(", "xdescribe(", ".only("}
-		for _, line := range strings.Split(diff, "\n") {
-			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
-				continue
-			}
-			low := strings.ToLower(strings.TrimSpace(line[1:]))
-			for _, marker := range weakenRe {
-				if strings.Contains(low, marker) {
-					issues = append(issues, "weakened test: "+strings.TrimSpace(line[1:]))
-					break
-				}
+	if derr != nil {
+		return nil, fmt.Errorf("检查测试弱化标记失败：%w", derr)
+	}
+	weakenRe := []string{"t.skip(", "pytest.mark.skip", "it.skip(", "test.skip(", "describe.skip(", "xit(", "xdescribe(", ".only("}
+	for _, line := range strings.Split(diff, "\n") {
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(line[1:]))
+		for _, marker := range weakenRe {
+			if strings.Contains(low, marker) {
+				issues = append(issues, "weakened test: "+strings.TrimSpace(line[1:]))
+				break
 			}
 		}
 	}
-	return issues
+	return issues, nil
 }
 
 func currentBranch(repoRoot string) (string, error) {
@@ -370,11 +372,19 @@ func MergeGate(ctx context.Context, h *WorktreeHandle, opts GateOptions) error {
 	if err := h.CommitAll("forge: " + h.ID + " worktree changes"); err != nil {
 		return fmt.Errorf("提交 worktree 改动失败：%w", err)
 	}
-	if branchTouchesProtectedConfig(h, target) {
+	touchesProtected, protectErr := branchTouchesProtectedConfig(h, target)
+	if protectErr != nil {
+		return fmt.Errorf("合并门禁无法确认受保护配置未被修改（fail-closed）：%w", protectErr)
+	}
+	if touchesProtected {
 		return fmt.Errorf("分支 %s 修改了受保护的 %s；门禁验证配置只能来自主仓库根，已拒绝合并", h.Branch, ProtectedGateConfig)
 	}
 	if !opts.AllowTestEdits {
-		if tampered := branchTamperedTests(h, target); len(tampered) > 0 {
+		tampered, tamperErr := branchTamperedTests(h, target)
+		if tamperErr != nil {
+			return fmt.Errorf("合并门禁无法确认测试未被篡改（fail-closed）：%w", tamperErr)
+		}
+		if len(tampered) > 0 {
 			return fmt.Errorf("分支 %s 改动了受保护的测试（疑似改绿测试）：%s；如为授权 tester 任务请显式设置 AllowTestEdits", h.Branch, summarizeFileList(tampered, 6))
 		}
 	}
