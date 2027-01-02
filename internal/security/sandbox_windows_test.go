@@ -128,7 +128,7 @@ func TestWindowsNativePlanUsesStrongestLevel(t *testing.T) {
 
 func TestWindowsEnsureWriteACLIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	sid, err := windowsSandboxSID()
+	sid, err := windowsSandboxSIDFor(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestWindowsSandboxConcurrentCommands(t *testing.T) {
 		}
 	}
 	acl := daclString(t, inside)
-	sid, err := windowsSandboxSID()
+	sid, err := windowsSandboxSIDFor(inside)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,5 +560,49 @@ func TestWindowsMSYSLauncherDetection(t *testing.T) {
 	realLauncher := filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
 	if _, err := os.Stat(realLauncher); err == nil && !windowsIsMSYSExecutable(realLauncher) {
 		t.Fatalf("real Git launcher not detected as MSYS: %s", realLauncher)
+	}
+}
+
+func TestWindowsPerWorkspaceSIDAndEnvSanitize(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	sidA1, err := windowsSandboxSIDFor(dirA)
+	if err != nil {
+		t.Fatalf("windowsSandboxSIDFor(A): %v", err)
+	}
+	sidA2, err := windowsSandboxSIDFor(strings.ToUpper(dirA))
+	if err != nil {
+		t.Fatalf("windowsSandboxSIDFor(upper A): %v", err)
+	}
+	sidB, err := windowsSandboxSIDFor(dirB)
+	if err != nil {
+		t.Fatalf("windowsSandboxSIDFor(B): %v", err)
+	}
+	if !sidA1.Equals(sidA2) {
+		t.Fatalf("same workspace with different casing must yield identical SID: %s vs %s", sidA1, sidA2)
+	}
+	if sidA1.Equals(sidB) {
+		t.Fatalf("distinct workspaces must yield distinct restricted-token SIDs: %s", sidA1)
+	}
+	nameA, err := windowsAppContainerNameFor(dirA)
+	if err != nil {
+		t.Fatalf("windowsAppContainerNameFor(A): %v", err)
+	}
+	nameB, err := windowsAppContainerNameFor(dirB)
+	if err != nil {
+		t.Fatalf("windowsAppContainerNameFor(B): %v", err)
+	}
+	if nameA == nameB || len(nameA) > 64 || len(nameB) > 64 {
+		t.Fatalf("AppContainer names must differ and fit 64 chars: %q vs %q", nameA, nameB)
+	}
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost/db")
+	t.Setenv("MY_CUSTOM_TOKEN", "tok-secret")
+	env := windowsSandboxEnv(dirA)
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "DATABASE_URL") || strings.Contains(joined, "MY_CUSTOM_TOKEN") {
+		t.Fatalf("windowsSandboxEnv leaked sensitive host vars: %s", joined)
+	}
+	if !strings.Contains(joined, "TEMP="+dirA) {
+		t.Fatalf("windowsSandboxEnv missing TEMP override: %s", joined)
 	}
 }

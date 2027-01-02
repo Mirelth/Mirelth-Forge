@@ -2,7 +2,7 @@
 
 **基于 [Mirelth-Synth v8.0](https://github.com/Mirelth/Mirelth-Synth) 构建的零 CGO 单二进制终端 AI 编程助手**
 
-> 当前发布版本：`v1.1.1`（`forge --version`）；下文 v1.2 / v1.3 追平条目为已合入 `main`、尚未发版的能力（见 [CHANGELOG](CHANGELOG.md) 的 v1.3.0 草稿）。
+> 当前发布版本：`v1.2.0`（`forge --version`）；下文 v1.2 / v1.3 追平条目已包含在 v1.2.0 中，v1.3.0 草稿与真实评测基线待后续专项发版（见 [CHANGELOG](CHANGELOG.md)）。
 
 Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
 

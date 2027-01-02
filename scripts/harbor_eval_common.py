@@ -61,7 +61,10 @@ def harbor_env(extra: dict[str, str] | None = None, repo_root: Path | None = Non
 
 
 def format_command(cmd: Iterable[str]) -> str:
-    return shlex.join([str(part) for part in cmd])
+    parts = [str(part) for part in cmd]
+    if os.name == "nt":
+        return subprocess.list2cmdline(parts)
+    return shlex.join(parts)
 
 
 def resolve_harbor_agent(agent: str) -> str:

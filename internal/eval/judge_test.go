@@ -10,7 +10,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type stubJudgeProvider struct {
@@ -252,12 +252,13 @@ func TestLLMJudgeScoreWithEvidenceIncludesDiffAndVerify(t *testing.T) {
 	score, err := j.ScoreWithEvidence(context.Background(), EvalCase{ID: "c1", Title: "t1", Prompt: "fix"}, &runtime.TurnOutput{Answer: "done", ToolCalls: 1}, JudgeEvidence{
 		WorkspaceDiff: "--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-old\n+new\n",
 		VerifyPassed:  true,
+		VerifyError:   "should not leak",
 	})
 	if err != nil || score == nil || score.Correctness != 5 {
 		t.Fatalf("unexpected score=%+v err=%v", score, err)
 	}
-	if !strings.Contains(prov.lastPrompt, "Automated Verification: PASS") {
-		t.Fatalf("prompt missing verification status:\n%s", prov.lastPrompt)
+	if strings.Contains(prov.lastPrompt, "Automated Verification") || strings.Contains(prov.lastPrompt, "should not leak") {
+		t.Fatalf("judge prompt leaked automated verification verdict:\n%s", prov.lastPrompt)
 	}
 	if !strings.Contains(prov.lastPrompt, "--- a/main.go") || !strings.Contains(prov.lastPrompt, "+new") {
 		t.Fatalf("prompt missing workspace diff:\n%s", prov.lastPrompt)

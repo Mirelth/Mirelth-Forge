@@ -1,6 +1,7 @@
 package ternui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -46,7 +48,7 @@ func (a *chatApp) handleKey(k tern.Key) bool {
 			return true
 		case k.Is("enter"):
 			if irrev {
-				a.setNotice("不可逆高危操作不能按 Enter 默认放行，请显式按 y 确认或按 n/Esc 拒绝", ui.ToneWarning)
+				a.setNotice(i18n.T("不可逆高危操作不能按 Enter 默认放行，请显式按 y 确认或按 n/Esc 拒绝"), ui.ToneWarning)
 				return true
 			}
 			a.resolvePermission(tools.ChoiceYes)
@@ -82,13 +84,13 @@ func (a *chatApp) handleKey(k tern.Key) bool {
 		a.mu.Unlock()
 		if busy && cancel != nil {
 			cancel()
-			a.setNotice("已请求中止当前回合", ui.ToneWarning)
+			a.setNotice(i18n.T("已请求中止当前回合"), ui.ToneWarning)
 			return true
 		}
 		if !last.IsZero() && now.Sub(last) < 1500*time.Millisecond {
 			return false
 		}
-		a.setNotice("再按一次 Ctrl+C 或 Ctrl+D 退出", ui.ToneMuted)
+		a.setNotice(i18n.T("再按一次 Ctrl+C 或 Ctrl+D 退出"), ui.ToneMuted)
 		return true
 	case k.Is("ctrl+p"):
 		a.toggleBuildPlan()
@@ -118,7 +120,7 @@ func (a *chatApp) handleKey(k tern.Key) bool {
 		if hasAsk {
 			a.resolveAsk(askUserReply{
 				resp: tools.AskUserResponse{SelectedIndex: -1},
-				err:  errors.New("用户取消了提问"),
+				err:  errors.New(i18n.T("用户取消了提问")),
 			})
 			return true
 		}
@@ -154,12 +156,18 @@ func (a *chatApp) handleKey(k tern.Key) bool {
 		a.mu.Unlock()
 	case k.Is("tab"):
 		a.mu.Lock()
-		if ghost := completionGhost(string(a.draft), a.completionCwd()); ghost != "" {
-			r := []rune(ghost)
-			a.draft = append(a.draft[:a.cursor], append(r, a.draft[a.cursor:]...)...)
-			a.cursor += len(r)
-		}
+		draft := string(a.draft)
+		cwd := a.completionCwd()
 		a.mu.Unlock()
+		if ghost := a.cachedCompletionGhost(draft, cwd); ghost != "" {
+			a.mu.Lock()
+			if string(a.draft) == draft {
+				r := []rune(ghost)
+				a.draft = append(a.draft[:a.cursor], append(r, a.draft[a.cursor:]...)...)
+				a.cursor += len(r)
+			}
+			a.mu.Unlock()
+		}
 	case k.Name == "paste" || k.Text != "" && !k.Ctrl && !k.Alt && !k.Meta:
 		a.mu.Lock()
 		r := []rune(k.Text)
@@ -180,19 +188,19 @@ func (a *chatApp) toggleBuildPlan() {
 
 func (a *chatApp) switchMode(next config.Mode) {
 	if !next.IsValid() {
-		a.setNotice("无效模式，支持 build / plan / ask / auto", ui.ToneWarning)
+		a.setNotice(i18n.T("无效模式，支持 build / plan / ask / auto"), ui.ToneWarning)
 		return
 	}
-	a.eng.Cfg.Mode = next
-	if next == config.ModeAuto && a.eng.Guard != nil && a.eng.Guard.Policy != nil {
-		a.eng.Guard.Policy.SetMode(config.ApprovalNever)
-		a.eng.Cfg.Approval = config.ApprovalNever
-	} else if a.eng.Guard != nil && a.eng.Guard.Policy != nil && a.eng.Cfg.Approval == config.ApprovalNever {
-		a.eng.Guard.Policy.SetMode(config.ApprovalWrites)
-		a.eng.Cfg.Approval = config.ApprovalWrites
+	a.mu.Lock()
+	busy := a.busy
+	a.mu.Unlock()
+	if busy {
+		a.setNotice(i18n.T("回合进行中，无法切换模式"), ui.ToneWarning)
+		return
 	}
+	a.eng.SwitchMode(next)
 	_ = a.eng.RebuildAgent()
-	a.setNotice(fmt.Sprintf("已切换至 %s 模式", next), ui.ToneInfo)
+	a.setNotice(i18n.T("已切换至 %s 模式", next), ui.ToneInfo)
 	a.render()
 }
 
@@ -212,10 +220,10 @@ func (a *chatApp) handleSubmit(raw string) {
 		// Live mid-turn steering (interrupt cancellable running tool if active).
 		if a.eng.HasCancellableTool() {
 			a.eng.InterruptToolAndSteer(text)
-			a.setNotice("⚡ 已中断当前命令并注入纠偏指令", ui.ToneWarning)
+			a.setNotice(i18n.T("⚡ 已中断当前命令并注入纠偏指令"), ui.ToneWarning)
 		} else {
 			a.eng.Steer(text)
-			a.setNotice("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）", ui.ToneInfo)
+			a.setNotice(i18n.T("⚡ 已注入实时纠偏指令（将在当前工具完成后生效）"), ui.ToneInfo)
 		}
 		a.render()
 		return
@@ -235,7 +243,7 @@ func (a *chatApp) handleSlash(line string) {
 		if arg == "" {
 			a.cycleThinkingEffort()
 		} else if level, ok := config.ParseThinkingEffort(strings.ToLower(arg)); !ok {
-			a.setNotice("无效思考强度，支持 off / low / medium / high", ui.ToneWarning)
+			a.setNotice(i18n.T("无效思考强度，支持 off / low / medium / high"), ui.ToneWarning)
 		} else {
 			a.setThinkingEffort(level)
 		}
@@ -247,7 +255,7 @@ func (a *chatApp) handleSlash(line string) {
 		a.agents = nil
 		a.showTree = false
 		a.mu.Unlock()
-		a.setNotice("已清空屏幕显示（会话历史已保留；如需新建空会话请用 /new）", ui.ToneInfo)
+		a.setNotice(i18n.T("已清空屏幕显示（会话历史已保留；如需新建空会话请用 /new）"), ui.ToneInfo)
 	case "/new":
 		a.eng.Tree = session.NewTree(a.eng.Cfg.Cwd)
 		_ = a.eng.RebuildAgent()
@@ -258,7 +266,7 @@ func (a *chatApp) handleSlash(line string) {
 		a.showTree = false
 		a.mu.Unlock()
 		a.emitResume()
-		a.setNotice("已新建空会话", ui.ToneInfo)
+		a.setNotice(i18n.T("已新建空会话"), ui.ToneInfo)
 	case "/mode":
 		if arg == "" {
 			a.toggleBuildPlan()
@@ -266,12 +274,19 @@ func (a *chatApp) handleSlash(line string) {
 			a.switchMode(config.Mode(strings.ToLower(arg)))
 		}
 	case "/model":
+		a.mu.Lock()
+		busy := a.busy
+		a.mu.Unlock()
+		if busy {
+			a.setNotice(i18n.T("回合进行中，无法切换模型"), ui.ToneWarning)
+			return
+		}
 		if arg == "" {
-			a.setNotice("当前模型: "+a.eng.Cfg.Model+"（用法: /model <模型名>）", ui.ToneInfo)
+			a.setNotice(i18n.T("当前模型: %s（用法: /model <模型名>）", a.eng.Cfg.Model), ui.ToneInfo)
 		} else if err := a.eng.SetProviderAndModel("", arg); err != nil {
-			a.setNotice("切换模型失败: "+err.Error(), ui.ToneError)
+			a.setNotice(i18n.T("切换模型失败: ")+err.Error(), ui.ToneError)
 		} else {
-			a.setNotice("已切换模型至 "+a.eng.Cfg.Model, ui.ToneSuccess)
+			a.setNotice(i18n.T("已切换模型至 %s", a.eng.Cfg.Model), ui.ToneSuccess)
 			a.emitStatus(StatusReport{State: StateIdle, Model: a.eng.Cfg.Model})
 		}
 	case "/tree":
@@ -284,24 +299,24 @@ func (a *chatApp) handleSlash(line string) {
 			name = fmt.Sprintf("branch-%d", time.Now().Unix()%10000)
 		}
 		if err := a.eng.Tree.Fork(name, ""); err != nil {
-			a.setNotice("创建分支失败: "+err.Error(), ui.ToneError)
+			a.setNotice(i18n.T("创建分支失败: ")+err.Error(), ui.ToneError)
 		} else {
 			_ = a.eng.Tree.Save(a.eng.Cfg.DataDir)
-			a.setNotice("已创建并切换分支: "+name, ui.ToneSuccess)
+			a.setNotice(i18n.T("已创建并切换分支: ")+name, ui.ToneSuccess)
 			a.emitResume()
 		}
 	case "/checkout":
 		if arg == "" {
-			a.setNotice("用法: /checkout <分支名或节点ID>", ui.ToneWarning)
+			a.setNotice(i18n.T("用法: /checkout <分支名或节点ID>"), ui.ToneWarning)
 		} else if err := a.eng.Tree.Checkout(arg); err != nil {
-			a.setNotice("切换失败: "+err.Error(), ui.ToneError)
+			a.setNotice(i18n.T("切换失败: ")+err.Error(), ui.ToneError)
 		} else {
 			a.loadMessagesFromTree()
-			a.setNotice("已切换至 "+arg, ui.ToneSuccess)
+			a.setNotice(i18n.T("已切换至 ")+arg, ui.ToneSuccess)
 			a.emitResume()
 		}
 	case "/help":
-		a.setNotice("命令: /mode [build|plan|ask|auto] · /model <名> · /thinking [off|low|medium|high] · /compact · /cost · /diff · /undo · /colony · /digest · /permissions · /doctor · /progress · /tree · /fork · /checkout · /clear · /new · /exit · Ctrl+P 切模式 · Ctrl+T 展开思考", ui.ToneInfo)
+		a.setNotice(i18n.T("命令: /mode [build|plan|ask|auto] · /model <名> · /thinking [off|low|medium|high] · /compact · /cost · /diff · /undo · /colony · /digest · /permissions · /doctor · /progress · /tree · /fork · /checkout · /clear · /new · /exit · Ctrl+P 切模式 · Ctrl+T 展开思考"), ui.ToneInfo)
 	case "/progress":
 		a.handleProgressCommand(arg)
 		return
@@ -315,13 +330,13 @@ func (a *chatApp) handleSlash(line string) {
 			return
 		}
 		if out != "" {
-			if strings.Contains(out, "未知命令") || strings.Contains(out, "Unknown command") {
-				a.setNotice(out+"（输入 /help 查看可用命令）", ui.ToneWarning)
+			if strings.Contains(out, i18n.T("未知命令")) || strings.Contains(out, "Unknown command") {
+				a.setNotice(out+i18n.T("（输入 /help 查看可用命令）"), ui.ToneWarning)
 			} else {
 				a.setNotice(out, ui.ToneInfo)
 			}
 		} else {
-			a.setNotice("未知命令: "+cmd+"（输入 /help 查看可用命令）", ui.ToneWarning)
+			a.setNotice(i18n.T("未知命令: ")+cmd+i18n.T("（输入 /help 查看可用命令）"), ui.ToneWarning)
 		}
 	}
 	a.render()
@@ -349,9 +364,16 @@ func (a *chatApp) setThinkingEffort(level config.ThinkingEffort) {
 	if a.eng == nil {
 		return
 	}
+	a.mu.Lock()
+	busy := a.busy
+	a.mu.Unlock()
+	if busy {
+		a.setNotice(i18n.T("回合进行中，无法切换思考强度"), ui.ToneWarning)
+		return
+	}
 	a.eng.Cfg.ThinkingEffort = level
 	_ = a.eng.RebuildAgent()
-	a.setNotice("已切换思考强度至 "+string(level), ui.ToneInfo)
+	a.setNotice(i18n.T("已切换思考强度至 %s", string(level)), ui.ToneInfo)
 	a.render()
 }
 
@@ -406,7 +428,7 @@ func (a *chatApp) handleClipboard(pkt tern.Clipboard) {
 	if len(item.Data) > 0 && strings.HasPrefix(strings.ToLower(item.MIME), "image/") {
 		tmpPath, err := writeTempAttachment(item.Data, item.MIME)
 		if err != nil {
-			a.setNotice("保存粘贴图片失败: "+err.Error(), ui.ToneError)
+			a.setNotice(i18n.T("保存粘贴图片失败: ")+err.Error(), ui.ToneError)
 			a.render()
 			return
 		}
@@ -472,32 +494,57 @@ func (a *chatApp) handleHold(key string, on bool) {
 	voiceCmd := strings.TrimSpace(os.Getenv("FORGE_VOICE_CMD"))
 	if on {
 		if voiceCmd == "" {
-			a.setNotice("按住 Space（可设置 FORGE_VOICE_CMD 接入语音转写）", ui.ToneMuted)
+			a.setNotice(i18n.T("按住 Space（可设置 FORGE_VOICE_CMD 接入语音转写）"), ui.ToneMuted)
 			a.render()
 			return
 		}
-		a.setNotice("按住 Space 录音中…（松开结束）", ui.ToneAccent)
+		a.setNotice(i18n.T("按住 Space 录音中…（松开结束）"), ui.ToneAccent)
 		a.render()
 		return
 	}
-	if voiceCmd != "" {
-		cmd := voiceCommand(a.ctx, goruntime.GOOS, voiceCmd)
+	if voiceCmd == "" {
+		a.setNotice("", ui.ToneMuted)
+		a.render()
+		return
+	}
+	a.mu.Lock()
+	if a.voiceBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.voiceBusy = true
+	a.mu.Unlock()
+	a.setNotice(i18n.T("语音识别中…"), ui.ToneMuted)
+	a.render()
+	go func() {
+		defer func() {
+			a.mu.Lock()
+			a.voiceBusy = false
+			a.mu.Unlock()
+		}()
+		base := a.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		vctx, cancel := context.WithTimeout(base, 15*time.Second)
+		defer cancel()
+		cmd := voiceCommand(vctx, goruntime.GOOS, voiceCmd)
 		out, err := cmd.Output()
 		if err != nil {
-			a.setNotice("语音命令执行失败: "+err.Error(), ui.ToneError)
+			a.setNotice(i18n.T("语音命令执行失败: ")+err.Error(), ui.ToneError)
 		} else if txt := strings.TrimSpace(string(out)); txt != "" {
 			a.mu.Lock()
-			a.pushUndoLocked()
-			r := []rune(txt)
-			a.draft = append(a.draft[:a.cursor], append(r, a.draft[a.cursor:]...)...)
-			a.cursor += len(r)
+			if !a.closed {
+				a.pushUndoLocked()
+				r := []rune(txt)
+				a.draft = append(a.draft[:a.cursor], append(r, a.draft[a.cursor:]...)...)
+				a.cursor += len(r)
+			}
 			a.mu.Unlock()
-			a.setNotice("已插入语音转写文本", ui.ToneSuccess)
+			a.setNotice(i18n.T("已插入语音转写文本"), ui.ToneSuccess)
 		} else {
 			a.setNotice("", ui.ToneMuted)
 		}
-	} else {
-		a.setNotice("", ui.ToneMuted)
-	}
-	a.render()
+		a.render()
+	}()
 }

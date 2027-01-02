@@ -17,7 +17,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -34,60 +34,7 @@ var (
 )
 
 func IsBlockedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-		a, b, c := ip[0], ip[1], ip[2]
-		if a == 0 || a == 127 || a == 10 {
-			return true
-		}
-		if a == 169 && b == 254 {
-			return true
-		}
-		if a == 172 && b >= 16 && b <= 31 {
-			return true
-		}
-		if a == 192 && b == 168 {
-			return true
-		}
-		if a == 100 && b >= 64 && b <= 127 {
-			return true
-		}
-		if a == 192 && b == 0 && c == 0 {
-			return true
-		}
-		if a == 198 && (b == 18 || b == 19) {
-			return true
-		}
-		if a >= 224 {
-			return true
-		}
-		return false
-	}
-	if len(ip) == net.IPv6len {
-		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
-			return true
-		}
-		// ULA fc00::/7
-		if ip[0]&0xfe == 0xfc {
-			return true
-		}
-		// IPv4-translated ::ffff:0:a.b.c.d
-		if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 &&
-			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
-			ip[8] == 0xff && ip[9] == 0xff && ip[10] == 0 && ip[11] == 0 {
-			return IsBlockedIP(net.IP(ip[12:16]))
-		}
-		// NAT64 64:ff9b::/96
-		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b &&
-			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
-			ip[8] == 0 && ip[9] == 0 && ip[10] == 0 && ip[11] == 0 {
-			return IsBlockedIP(net.IP(ip[12:16]))
-		}
-	}
-	return false
+	return security.IsBlockedSSRFIP(ip)
 }
 
 func looseIPv4(host string) (net.IP, bool) {

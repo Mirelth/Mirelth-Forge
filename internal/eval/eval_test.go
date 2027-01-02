@@ -15,7 +15,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func TestBuiltinEvalSuiteOfflineDemo(t *testing.T) {

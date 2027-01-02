@@ -8,6 +8,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/eval"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/stencil-hq/tern/sdk/go/tern"
 	"github.com/stencil-hq/tern/sdk/go/tern/ui"
 )
@@ -99,22 +100,22 @@ func runEvalSession(
 		if len(results) > 0 {
 			passRate = float64(passed) * 100 / float64(len(results))
 		}
-		statusLabel := "运行中…"
+		statusLabel := i18n.T("运行中…")
 		if done {
-			statusLabel = "已完成"
+			statusLabel = i18n.T("已完成")
 		}
 		items := []ui.Stat{
-			{Label: ui.T("进度"), Value: ui.T(fmt.Sprintf("%d/%d", len(results), totalCases))},
-			{Label: ui.T("通过率"), Value: ui.T(fmt.Sprintf("%.1f%%", passRate)), Tone: ui.ToneAccent},
+			{Label: ui.T(i18n.T("进度")), Value: ui.T(fmt.Sprintf("%d/%d", len(results), totalCases))},
+			{Label: ui.T(i18n.T("通过率")), Value: ui.T(fmt.Sprintf("%.1f%%", passRate)), Tone: ui.ToneAccent},
 			{Label: ui.T("Tokens"), Value: ui.T(fmt.Sprintf("%d", tokens))},
-			{Label: ui.T("费用"), Value: ui.T(fmt.Sprintf("$%.4f", cost))},
+			{Label: ui.T(i18n.T("费用")), Value: ui.T(fmt.Sprintf("$%.4f", cost))},
 		}
 		// Multi-run aggregation lands only when the suite finishes; its
 		// Pass@1 mean, Pass@k and Pass^k join the stats strip then.
 		if done && rep.MultiRun != nil {
 			m := rep.MultiRun
 			items = append(items,
-				ui.Stat{Label: ui.T("Pass@1 均值"), Value: ui.T(fmt.Sprintf("%.1f%%", m.PassAt1Mean))},
+				ui.Stat{Label: ui.T(i18n.T("Pass@1 均值")), Value: ui.T(fmt.Sprintf("%.1f%%", m.PassAt1Mean))},
 				ui.Stat{Label: ui.T(fmt.Sprintf("Pass@%d", m.Runs)), Value: ui.T(fmt.Sprintf("%.1f%%", m.PassAtK)), Tone: ui.ToneAccent},
 				ui.Stat{Label: ui.T(fmt.Sprintf("Pass^%d", m.Runs)), Value: ui.T(fmt.Sprintf("%.1f%%", m.PassAllK))},
 			)
@@ -139,22 +140,22 @@ func runEvalSession(
 						},
 					},
 					Cols: []ui.Column{
-						{ID: "id", Head: ui.T("用例"), Grow: 1, Priority: 5, Mono: true},
-						{ID: "status", Head: ui.T("结果"), Priority: 4},
-						{ID: "calls", Head: ui.T("工具调用"), Align: ui.AlignEnd, Mono: true, Priority: 3},
+						{ID: "id", Head: ui.T(i18n.T("用例")), Grow: 1, Priority: 5, Mono: true},
+						{ID: "status", Head: ui.T(i18n.T("结果")), Priority: 4},
+						{ID: "calls", Head: ui.T(i18n.T("工具调用")), Align: ui.AlignEnd, Mono: true, Priority: 3},
 						{ID: "tokens", Head: ui.T("Tokens"), Align: ui.AlignEnd, Mono: true, Priority: 2},
-						{ID: "ms", Head: ui.T("耗时"), Align: ui.AlignEnd, Mono: true, Priority: 1},
+						{ID: "ms", Head: ui.T(i18n.T("耗时")), Align: ui.AlignEnd, Mono: true, Priority: 1},
 					},
 					Rows:       rows,
 					Selectable: true,
 					Selected:   selected,
-					Empty:      ui.T("等待评测用例结果…"),
+					Empty:      ui.T(i18n.T("等待评测用例结果…")),
 				},
 			),
 			Dock: ui.Nodes(ui.Status{
 				Children: ui.Nodes(
 					ui.Seg{Icon: ui.IconName("app-forge"), Text: suiteName},
-					ui.Seg{Side: ui.SideRight, Text: "esc/q/enter 结束并输出报告"},
+					ui.Seg{Side: ui.SideRight, Text: i18n.T("esc/q/enter 结束并输出报告")},
 				),
 			}),
 		}
@@ -266,14 +267,14 @@ func buildCompareView(cmp eval.CompareResult, baseRep, curRep eval.SuiteReport) 
 	rows := make([]ui.TableRow, 0, len(curRep.Results))
 	for _, r := range curRep.Results {
 		_, inBase := basePass[r.ID]
-		status, tone := "不变", ui.ToneMuted
+		status, tone := i18n.T("不变"), ui.ToneMuted
 		switch {
 		case regr[r.ID]:
-			status, tone = "回归", ui.ToneError
+			status, tone = i18n.T("回归"), ui.ToneError
 		case impr[r.ID]:
-			status, tone = "改善", ui.ToneSuccess
+			status, tone = i18n.T("改善"), ui.ToneSuccess
 		case !inBase:
-			status, tone = "新增", ui.ToneAccent
+			status, tone = i18n.T("新增"), ui.ToneAccent
 		}
 		baseLabel, baseTone := "—", ui.ToneMuted
 		if inBase {
@@ -312,38 +313,38 @@ func buildCompareView(cmp eval.CompareResult, baseRep, curRep eval.SuiteReport) 
 			ui.Row{
 				Gap: ui.GapSM,
 				Children: ui.Nodes(
-					ui.Text{Spans: []ui.Span{{T: "Forge Eval 对比", S: "title"}}},
+					ui.Text{Spans: []ui.Span{{T: i18n.T("Forge Eval 对比"), S: "title"}}},
 					ui.Text{Common: ui.Common{Tone: ui.ToneMuted, Grow: 1}, Text: fmt.Sprintf("%s → %s", cmp.BaselineName, cmp.CurrentName)},
 				),
 			},
 			ui.Stats{
 				Items: []ui.Stat{
-					{Label: ui.T("通过率变化"), Value: ui.T(fmt.Sprintf("%+.1f%%", cmp.PassRateDelta))},
-					{Label: ui.T("Pass@1 变化"), Value: ui.T(fmt.Sprintf("%+.1f%%", cmp.PassAt1Delta))},
-					{Label: ui.T("费用变化"), Value: ui.T(fmt.Sprintf("$%+.4f", cmp.CostDeltaUSD))},
-					{Label: ui.T("耗时变化"), Value: ui.T(fmt.Sprintf("%+dms", cmp.LatencyDeltaMs))},
-					{Label: ui.T("回归"), Value: ui.T(fmt.Sprintf("%d", len(cmp.Regressions))), Tone: regrTone},
-					{Label: ui.T("改善"), Value: ui.T(fmt.Sprintf("%d", len(cmp.Improvements))), Tone: imprTone},
+					{Label: ui.T(i18n.T("通过率变化")), Value: ui.T(fmt.Sprintf("%+.1f%%", cmp.PassRateDelta))},
+					{Label: ui.T(i18n.T("Pass@1 变化")), Value: ui.T(fmt.Sprintf("%+.1f%%", cmp.PassAt1Delta))},
+					{Label: ui.T(i18n.T("费用变化")), Value: ui.T(fmt.Sprintf("$%+.4f", cmp.CostDeltaUSD))},
+					{Label: ui.T(i18n.T("耗时变化")), Value: ui.T(fmt.Sprintf("%+dms", cmp.LatencyDeltaMs))},
+					{Label: ui.T(i18n.T("回归")), Value: ui.T(fmt.Sprintf("%d", len(cmp.Regressions))), Tone: regrTone},
+					{Label: ui.T(i18n.T("改善")), Value: ui.T(fmt.Sprintf("%d", len(cmp.Improvements))), Tone: imprTone},
 				},
 			},
 			ui.Table{
 				Common: ui.Common{Key: "compare"},
 				Cols: []ui.Column{
-					{ID: "id", Head: ui.T("用例"), Grow: 1, Priority: 5, Mono: true},
+					{ID: "id", Head: ui.T(i18n.T("用例")), Grow: 1, Priority: 5, Mono: true},
 					{ID: "base", Head: ui.T("Baseline"), Priority: 4},
 					{ID: "cur", Head: ui.T("Current"), Priority: 4},
-					{ID: "delta", Head: ui.T("变化"), Priority: 4},
+					{ID: "delta", Head: ui.T(i18n.T("变化")), Priority: 4},
 					{ID: "tokens", Head: ui.T("Tokens"), Align: ui.AlignEnd, Mono: true, Priority: 2},
-					{ID: "ms", Head: ui.T("耗时"), Align: ui.AlignEnd, Mono: true, Priority: 1},
+					{ID: "ms", Head: ui.T(i18n.T("耗时")), Align: ui.AlignEnd, Mono: true, Priority: 1},
 				},
 				Rows:  rows,
-				Empty: ui.T("两次报告均无用例结果。"),
+				Empty: ui.T(i18n.T("两次报告均无用例结果。")),
 			},
 		),
 		Dock: ui.Nodes(ui.Status{
 			Children: ui.Nodes(
 				ui.Seg{Icon: ui.IconName("app-forge"), Text: "eval-compare"},
-				ui.Seg{Side: ui.SideRight, Text: "esc/q/enter 退出"},
+				ui.Seg{Side: ui.SideRight, Text: i18n.T("esc/q/enter 退出")},
 			),
 		}),
 	}

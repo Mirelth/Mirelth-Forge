@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -54,15 +55,24 @@ func TestH07MergeGateBlocksTestTampering(t *testing.T) {
 func TestH07RunShellCommandTimeoutKillsProcessGroup(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
+	command := "sleep 30 & echo $! > child.pid; wait"
+	if runtime.GOOS == "windows" {
+		// cmd.exe has no sleep/background &; a long ping keeps the child tree
+		// alive long enough for the timeout path to kill it.
+		command = "ping -n 30 127.0.0.1 >nul"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := runShellCommand(ctx, dir, "sleep 30 & echo $! > child.pid; wait")
+	_, err := runShellCommand(ctx, dir, command)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+	if runtime.GOOS == "windows" {
+		return
 	}
 	raw, rerr := os.ReadFile(pidFile)
 	if rerr == nil {

@@ -862,7 +862,15 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 			}
 		}
 		if m.StreamAnswer != "" {
-			if m.streamAnsCacheLen != len(m.StreamAnswer) || m.streamAnsCacheW != contentW || len(m.streamAnsCacheLines) == 0 {
+			needRender := m.streamAnsCacheLen != len(m.StreamAnswer) || m.streamAnsCacheW != contentW || len(m.streamAnsCacheLines) == 0
+			// Throttle full markdown re-parses during streaming: reuse the last
+			// rendered lines for up to 50ms while the answer only grows, so a
+			// long stream stays O(N) instead of re-parsing on every delta.
+			if needRender && len(m.streamAnsCacheLines) > 0 && m.streamAnsCacheW == contentW &&
+				len(m.StreamAnswer) > m.streamAnsCacheLen && time.Since(m.streamAnsCacheAt) < 50*time.Millisecond {
+				needRender = false
+			}
+			if needRender {
 				rendered := RenderMarkdownAnnotated(m.StreamAnswer, contentW)
 				m.streamAnsCacheLines = make([]string, len(rendered))
 				for i, rl := range rendered {
@@ -870,6 +878,7 @@ func buildTranscriptLines(m *Model, meta HeaderMeta, contentW int) ([]transcript
 				}
 				m.streamAnsCacheLen = len(m.StreamAnswer)
 				m.streamAnsCacheW = contentW
+				m.streamAnsCacheAt = time.Now()
 				lines = append(lines, rendered...)
 			} else {
 				for _, cached := range m.streamAnsCacheLines {

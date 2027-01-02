@@ -260,11 +260,9 @@ func (c *Coordinator) RunDAG(ctx context.Context, goal string, tasks []SubagentT
 					node.Branch = res.Branch
 					node.WorktreePath = res.WorktreePath
 					node.MissionID = res.MissionID
-					node.Tokens = res.TokenUsage()
-					node.PromptTokens = res.PromptTokens
-					node.CompletionTokens = res.CompletionTokens
-					node.CostUSD = res.CostUSD
-					node.Turns = res.Turns
+					// Token/cost/turn fields are set by the normal completion path
+					// below (including the estimate when the provider reported no
+					// usage); do not overwrite them with possibly-zero result values.
 				})
 			}()
 

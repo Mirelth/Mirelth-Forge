@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func newMemoryReadTool(dataDir, cwd string) *simpleTool {

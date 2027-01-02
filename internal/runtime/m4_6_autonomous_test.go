@@ -21,7 +21,7 @@ func TestAutonomousRecordsDistillationGatePhone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataDir, "feedback.jsonl"), []byte(feedback), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FORGE_DISTILL_VERIFY", "true")
+	t.Setenv("FORGE_DISTILL_VERIFY", "go version")
 	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: root, DataDir: dataDir, Mode: config.ModeBuild, Yes: true})
 	runner := func(_ context.Context, cfg config.Config, _ string, _ AutonomousHooks) (*TurnOutput, error) {
 		_ = os.WriteFile(filepath.Join(cfg.Cwd, "impl.txt"), []byte("good\n"), 0o644)

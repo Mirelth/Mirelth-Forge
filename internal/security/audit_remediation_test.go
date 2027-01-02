@@ -134,9 +134,23 @@ func TestAuditEgressProxyOnBwrapAndSeatbelt(t *testing.T) {
 	if !sb.EgressProxy {
 		t.Fatalf("Seatbelt plan should enable EgressProxy when allowlist set: %+v", sb)
 	}
+	if sb.File == "sandbox-exec" || len(sb.Args) < 2 || sb.Args[0] != sandboxWrapperArg {
+		t.Fatalf("Seatbelt plan with egress allowlist must launch via wrapper to start proxy outside Seatbelt: %+v", sb)
+	}
+	if sb.Label() != "seatbelt+egress" {
+		t.Fatalf("Seatbelt egress label=%q, want seatbelt+egress", sb.Label())
+	}
+	spec, err := decodeSandboxExecSpec(sb.Args[1])
+	if err != nil || spec.Kind != sandboxSpecSeatbelt || !spec.EgressProxy || spec.SeatbeltProfile == "" {
+		t.Fatalf("Seatbelt wrapper spec invalid: spec=%+v err=%v", spec, err)
+	}
 	profile := SeatbeltProfile(opts)
 	if contains(profile, "(allow network*)") {
 		t.Fatalf("Seatbelt profile must restrict to loopback proxy, got:\n%s", profile)
+	}
+	sbOffline := planSandboxForKind(SandboxSeatbelt, "echo hi", SandboxOptions{Cwd: opts.Cwd, DataDir: opts.DataDir})
+	if sbOffline.Label() != "seatbelt+net-off" {
+		t.Fatalf("Seatbelt offline label=%q, want seatbelt+net-off", sbOffline.Label())
 	}
 	bw := planSandboxForKind(SandboxBubblewrap, "echo hi", opts)
 	if !bw.EgressProxy {
@@ -180,6 +194,7 @@ func TestApplyPatchApprovalCoversCodexStyleHeaders(t *testing.T) {
 func TestSensitiveReadDenyPathsDoNotExemptHomeCwd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	dirs, files := SensitiveReadDenyPaths(home, filepath.Join(home, ".forge"))
 	wantDir := filepath.Join(home, ".ssh")
 	foundDir := false

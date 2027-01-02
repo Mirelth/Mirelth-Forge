@@ -320,7 +320,7 @@ func IrreversibleAction(name string, args map[string]any) (bool, string) {
 		reason string
 	}{
 		{regexp.MustCompile(`(^|[;&|()\s])(rm\s+(-[a-z]*[rf][a-z]*\s+)+|rm\s+(-[a-z]*\s+)*--(recursive|force))|(^|[;&|()\s])rm\s+(-[a-z]*\s+)*--recursive`), "rm-recursive"},
-		{regexp.MustCompile(`\bgit\s+push\b[^;&|]*(--force\b|--force-with-lease\b|\s-f(\s|$))`), "git-force-push"},
+		{regexp.MustCompile(`\bgit\s+push\b[^;&|]*(--force\b|--force-with-lease\b|\s-f(\s|$)|\s\+[a-z0-9._/-]+)`), "git-force-push"},
 		{regexp.MustCompile(`\bgit\s+reset\s+--hard\b`), "git-reset-hard"},
 		{regexp.MustCompile(`\bgit\s+clean\s+(-[a-z]*f[a-z]*|-f)`), "git-clean"},
 		{regexp.MustCompile(`\b(drop\s+(table|database|schema|index)|truncate\s+table)\b`), "sql-drop"},
@@ -329,11 +329,12 @@ func IrreversibleAction(name string, args map[string]any) (bool, string) {
 		{regexp.MustCompile(`\bterraform\s+(destroy|apply\s+-auto-approve)\b`), "terraform-destroy"},
 		{regexp.MustCompile(`\b(npm|pnpm|yarn|cargo|pip|poetry|gem|twine|gh)\s+(publish|release\s+create|release\s+delete)\b`), "release-publish"},
 		{regexp.MustCompile(`\bdocker\s+push\b`), "docker-push"},
-		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|(-d|--data|--data-raw|--data-binary)\b)`), "external-write-api"},
+		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-x\s+(post|put|patch|delete)\b|--request\s+(post|put|patch|delete)\b|(-d|--data|--data-raw|--data-binary|-t|--upload-file)\b)`), "external-write-api"},
 		{regexp.MustCompile(`\b(curl|wget)\b[^;&|]*\s(-F|--form|--form-string|--post-data|--post-file)\b`), "external-write-api"},
 		{regexp.MustCompile(`\bfind\b[^;&|]*\s-delete\b`), "find-delete"},
 		{regexp.MustCompile(`\b(shred|wipefs)\b|\bmkfs(\.[a-z0-9]+)?\b`), "disk-destroy"},
 		{regexp.MustCompile(`\bdd\b[^;&|]*\bof=/dev/`), "raw-disk-write"},
+		{regexp.MustCompile(`(?i)\bremove-item\b[^;&|]*-recurse\b|\b(rmdir|rd)\b[^;&|]*/s\b|\bdel\b[^;&|]*/f\b[^;&|]*/s\b|\bdel\b[^;&|]*/s\b[^;&|]*/f\b`), "windows-rm-recursive"},
 		{regexp.MustCompile(`(?i)\b(python[0-9.]*|node|perl|ruby|php)\b[^\n]*\b(shutil\.rmtree|os\.(remove|unlink|rmdir|removedirs)|fs\s*\)?\s*\.\s*(rm|rmSync|rmdir|rmdirSync|unlink|unlinkSync)|file\.delete|fileutils\.rm_rf|unlink\s*\()`), "interpreter-delete"},
 	}
 	for _, candidate := range candidates {

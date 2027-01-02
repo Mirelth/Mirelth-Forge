@@ -185,13 +185,94 @@ func (s *Store) copyRoot() string {
 	return filepath.Join(s.dataDir, "checkpoints", s.sessionID)
 }
 
+func sanitizeSessionKey(id string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(id) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
+
+func (s *Store) sessionKey() string {
+	return sanitizeSessionKey(s.sessionID)
+}
+
+func (s *Store) gitRefPrefix() string {
+	return "refs/forge/checkpoints/" + s.sessionKey()
+}
+
+func (s *Store) gitIndexPath(forgeDir string, id int) string {
+	return filepath.Join(forgeDir, fmt.Sprintf("ck-%s-%d.index", s.sessionKey(), id))
+}
+
+func writeFileAtomicMode(dest string, data []byte, perm os.FileMode) error {
+	if perm == 0 {
+		perm = 0o644
+	}
+	if info, err := os.Lstat(dest); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝写入符号链接：%s", dest)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("目标不是常规文件：%s", dest)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".forge-snap-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func (s *Store) scanExistingIDs() (int, int) {
 	maxID := 0
 	count := 0
 	if s.gitDir != "" {
-		if out, err := runGit(s.cwd, nil, "for-each-ref", "--format=%(refname)", "refs/forge/checkpoints"); err == nil {
+		if out, err := runGit(s.cwd, nil, "for-each-ref", "--format=%(refname)", s.gitRefPrefix()); err == nil {
 			for _, line := range strings.Split(out, "\n") {
 				parts := strings.Split(strings.TrimSpace(line), "/")
+				if len(parts) == 0 {
+					continue
+				}
 				if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && n > 0 {
 					count++
 					if n > maxID {
@@ -261,7 +342,7 @@ func (s *Store) createGit(label string, now int64) (*Snapshot, error) {
 	}
 	id := s.nextID
 	s.nextID++
-	tmpIndex := filepath.Join(forgeDir, fmt.Sprintf("tmp-index-%d", id))
+	tmpIndex := filepath.Join(forgeDir, fmt.Sprintf("tmp-index-%s-%d", s.sessionKey(), id))
 	defer os.Remove(tmpIndex)
 
 	env := map[string]string{"GIT_INDEX_FILE": tmpIndex}
@@ -300,13 +381,13 @@ func (s *Store) createGit(label string, now int64) (*Snapshot, error) {
 		return nil, err
 	}
 	commit = strings.TrimSpace(commit)
-	if _, err := runGit(s.cwd, nil, "update-ref", fmt.Sprintf("refs/forge/checkpoints/%d", id), commit); err != nil {
+	if _, err := runGit(s.cwd, nil, "update-ref", fmt.Sprintf("%s/%d", s.gitRefPrefix(), id), commit); err != nil {
 		s.nextID = id
 		return nil, err
 	}
 	realIndex := filepath.Join(s.gitDir, "index")
 	if data, err := os.ReadFile(realIndex); err == nil {
-		_ = os.WriteFile(filepath.Join(forgeDir, fmt.Sprintf("ck-%d.index", id)), data, 0o600)
+		_ = writeFileAtomicMode(s.gitIndexPath(forgeDir, id), data, 0o600)
 	}
 	s.createIgnoredSidecar(id)
 	return &Snapshot{ID: id, CreatedAt: now, Label: label, Kind: "git"}, nil
@@ -387,7 +468,11 @@ func (s *Store) createIgnoredSidecar(id int) {
 		}
 		dest := filepath.Join(target, filepath.FromSlash(rel))
 		_ = os.MkdirAll(filepath.Dir(dest), 0o700)
-		if err := os.WriteFile(dest, data, 0o600); err == nil {
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		if err := os.WriteFile(dest, data, perm); err == nil {
 			copied++
 		} else {
 			skipped = append(skipped, rel)
@@ -429,7 +514,11 @@ func (s *Store) createCopy(label string, now int64) (*Snapshot, error) {
 		}
 		dest := filepath.Join(target, filepath.FromSlash(rel))
 		_ = os.MkdirAll(filepath.Dir(dest), 0o700)
-		if err := os.WriteFile(dest, data, 0o600); err != nil {
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		if err := os.WriteFile(dest, data, perm); err != nil {
 			skipped = append(skipped, rel)
 			continue
 		}
@@ -444,7 +533,7 @@ func (s *Store) List() []Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gitDir != "" {
-		out, err := runGit(s.cwd, nil, "for-each-ref", "--sort=refname", "--format=%(refname)\t%(creatordate:unix)\t%(subject)", "refs/forge/checkpoints")
+		out, err := runGit(s.cwd, nil, "for-each-ref", "--sort=refname", "--format=%(refname)\t%(creatordate:unix)\t%(subject)", s.gitRefPrefix())
 		if err != nil {
 			return nil
 		}
@@ -519,14 +608,22 @@ func (s *Store) Restore(id int) (string, error) {
 
 func (s *Store) restoreGit(id int) (string, error) {
 	forgeDir := filepath.Join(s.gitDir, "forge")
-	tmpIndex := filepath.Join(forgeDir, fmt.Sprintf("tmp-restore-%d", id))
+	tmpIndex := filepath.Join(forgeDir, fmt.Sprintf("tmp-restore-%s-%d", s.sessionKey(), id))
 	defer os.Remove(tmpIndex)
 	env := map[string]string{"GIT_INDEX_FILE": tmpIndex}
 
-	ref := fmt.Sprintf("refs/forge/checkpoints/%d", id)
+	ref := fmt.Sprintf("%s/%d", s.gitRefPrefix(), id)
 	treeOut, err := runGit(s.cwd, nil, "rev-parse", ref+"^{tree}")
+	usedLegacyRef := false
 	if err != nil {
-		return "", fmt.Errorf("未找到快照 #%d：%w", id, err)
+		// Backward-compatible fallback for pre-namespaced checkpoints.
+		legacyRef := fmt.Sprintf("refs/forge/checkpoints/%d", id)
+		if legacyOut, lerr := runGit(s.cwd, nil, "rev-parse", legacyRef+"^{tree}"); lerr == nil {
+			treeOut = legacyOut
+			usedLegacyRef = true
+		} else {
+			return "", fmt.Errorf("未找到快照 #%d：%w", id, err)
+		}
 	}
 	tree := strings.TrimSpace(treeOut)
 	if _, err := runGit(s.cwd, env, "read-tree", tree); err != nil {
@@ -572,8 +669,12 @@ func (s *Store) restoreGit(id int) (string, error) {
 			}
 		}
 	}
-	if savedIdx, err := os.ReadFile(filepath.Join(forgeDir, fmt.Sprintf("ck-%d.index", id))); err == nil {
-		_ = os.WriteFile(filepath.Join(s.gitDir, "index"), savedIdx, 0o644)
+	idxPath := s.gitIndexPath(forgeDir, id)
+	if usedLegacyRef {
+		idxPath = filepath.Join(forgeDir, fmt.Sprintf("ck-%d.index", id))
+	}
+	if savedIdx, err := os.ReadFile(idxPath); err == nil {
+		_ = writeFileAtomicMode(filepath.Join(s.gitDir, "index"), savedIdx, 0o600)
 	}
 
 	ignoredRestored, ignoredRemoved := s.restoreIgnoredSidecar(sidecarDir, keep, manifest, manifestSet)
@@ -623,12 +724,15 @@ func (s *Store) restoreIgnoredSidecar(sidecarDir string, keep map[string]bool, m
 		if info, err := os.Lstat(dest); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
 			continue
 		}
+		srcInfo, ierr := os.Lstat(abs)
+		if ierr != nil || !srcInfo.Mode().IsRegular() {
+			continue
+		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			continue
 		}
-		_ = os.MkdirAll(filepath.Dir(dest), 0o755)
-		if os.WriteFile(dest, data, 0o644) == nil {
+		if writeFileAtomicMode(dest, data, srcInfo.Mode().Perm()) == nil {
 			restored++
 		}
 	}
@@ -679,12 +783,15 @@ func (s *Store) restoreCopy(id int) (string, error) {
 		if err != nil {
 			continue
 		}
+		srcInfo, ierr := os.Lstat(abs)
+		if ierr != nil || !srcInfo.Mode().IsRegular() {
+			continue
+		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			continue
 		}
-		_ = os.MkdirAll(filepath.Dir(dest), 0o755)
-		if os.WriteFile(dest, data, 0o644) == nil {
+		if writeFileAtomicMode(dest, data, srcInfo.Mode().Perm()) == nil {
 			restored++
 		}
 	}

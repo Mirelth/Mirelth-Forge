@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/ptc"
-	"github.com/dop251/goja"
+	"github.com/Mirelth/Mirelth-Forge/js"
 )
 
 const (

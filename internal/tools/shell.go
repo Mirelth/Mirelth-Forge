@@ -16,7 +16,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // defaultForegroundTimeout is the foreground bash deadline when the caller did
@@ -95,18 +95,15 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				if err != nil {
 					return synth.NewToolErrorResult("执行后端失败：" + err.Error()), nil
 				}
-				var sb strings.Builder
-				fmt.Fprintf(&sb, "[exit %d]\n", exitCode)
+				var bodyParts []string
 				if strings.TrimSpace(stdout) != "" {
-					sb.WriteString(stdout)
-					if !strings.HasSuffix(stdout, "\n") {
-						sb.WriteByte('\n')
-					}
+					bodyParts = append(bodyParts, strings.TrimRight(stdout, "\n"))
 				}
 				if strings.TrimSpace(stderr) != "" {
-					sb.WriteString("[stderr] " + stderr)
+					bodyParts = append(bodyParts, "[stderr] "+strings.TrimRight(stderr, "\n"))
 				}
-				res := synth.NewToolResult(strings.TrimRight(sb.String(), "\n"))
+				out := fmt.Sprintf("[exit %d]\n%s", exitCode, formatBashBody(guard, strings.Join(bodyParts, "\n")))
+				res := synth.NewToolResult(out)
 				if exitCode != 0 {
 					res.IsError = true
 				}
@@ -122,8 +119,16 @@ func newBashTool(cfg *config.Config, guard *Guard) *simpleTool {
 				extraWritable = []string{markerDir}
 			}
 			if guard != nil && guard.Tasks != nil {
-				res, err := runForegroundBash(ctx, guard, cfg, wrapped, netAllowed, timeoutSec, extraWritable)
-				collectPersistentShellCwd(marker, cfg.Cwd, guard)
+				res, handoffID, err := runForegroundBash(ctx, guard, cfg, wrapped, netAllowed, timeoutSec, extraWritable)
+				if handoffID != "" {
+					// Preserve marker dir until the backgrounded command finishes so its final cwd is collected.
+					go func() {
+						guard.Tasks.waitDone(handoffID)
+						collectPersistentShellCwd(marker, cfg.Cwd, guard)
+					}()
+				} else {
+					collectPersistentShellCwd(marker, cfg.Cwd, guard)
+				}
 				return res, err
 			}
 
@@ -216,10 +221,10 @@ func runForegroundBash(
 	netAllowed bool,
 	timeoutSec int,
 	extraWritable []string,
-) (*synth.ToolResult, error) {
+) (*synth.ToolResult, string, error) {
 	res, err := guard.Tasks.RunForegroundWithOptions(ctx, cfg, command, netAllowed, time.Duration(timeoutSec)*time.Second, guard.OnShellOutput, extraWritable)
 	if err != nil {
-		return synth.NewToolErrorResult("执行命令失败：" + err.Error()), nil
+		return synth.NewToolErrorResult("执行命令失败：" + err.Error()), "", nil
 	}
 	body := strings.TrimSpace(res.Output)
 	if body == "" {
@@ -238,9 +243,9 @@ func runForegroundBash(
 		return synth.NewToolResult(fmt.Sprintf(
 			"[前台超时 %ds，命令仍在运行，已移交后台任务 %s]\n%s\n\n使用 task_output(id=%q, timeout_ms=60000) 阻塞等待任务结束（默认等待 60s，最长 180s）并查看后续输出，kill_task(id=%q) 终止任务。%s",
 			timeoutSec, res.Info.ID, handoffBody, res.Info.ID, res.Info.ID, logLine,
-		)), nil
+		)), res.Info.ID, nil
 	case res.Canceled:
-		return &synth.ToolResult{Content: "[已取消]\n" + handoffBody, IsError: true}, nil
+		return &synth.ToolResult{Content: "[已取消]\n" + handoffBody, IsError: true}, "", nil
 	}
 	noteLine := ""
 	if res.Info.Note != "" {
@@ -253,9 +258,9 @@ func runForegroundBash(
 		}
 	}
 	if res.Info.ExitCode != 0 || res.Info.Status == BGStatusKilled {
-		return &synth.ToolResult{Content: out, IsError: true}, nil
+		return &synth.ToolResult{Content: out, IsError: true}, "", nil
 	}
-	return synth.NewToolResult(out), nil
+	return synth.NewToolResult(out), "", nil
 }
 
 func runStreamingCmd(cmd *exec.Cmd, stdoutBuf, stderrBuf *bytes.Buffer, onLine func(string)) error {

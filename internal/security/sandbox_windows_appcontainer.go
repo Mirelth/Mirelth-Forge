@@ -60,22 +60,33 @@ func windowsHResultFailed(r1 uintptr) bool {
 	return int32(uint32(r1)) < 0
 }
 
-// windowsAppContainerName derives the stable, per-user profile name. It stays
-// under the 64-character limit AppContainer names are subject to.
+// windowsAppContainerName derives the default profile name (no workspace key).
+// Prefer windowsAppContainerNameFor(cwd) for per-workspace isolation.
 func windowsAppContainerName() (string, error) {
+	return windowsAppContainerNameFor("")
+}
+
+// windowsAppContainerNameFor derives a stable, per-user + per-workspace profile
+// name under the 64-character Windows limit (prefix 18 + 16 hex = 34 chars).
+func windowsAppContainerNameFor(cwd string) (string, error) {
 	userSID, err := windowsCurrentUserSID()
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte("Mirelth.Forge.AppContainer|" + userSID.String()))
+	key := "Mirelth.Forge.AppContainer|" + userSID.String() + "|" + windowsNormalizeWorkspaceKey(cwd)
+	sum := sha256.Sum256([]byte(key))
 	return appContainerProfilePrefix + hex.EncodeToString(sum[:8]), nil
 }
 
-// windowsAppContainerSID creates the profile when missing (idempotent) and
-// returns a Go-owned copy of its SID. The SID is stable across processes, which
-// is what lets ACL grants written by one invocation apply to the next.
+// windowsAppContainerSID creates/returns the default profile SID.
 func windowsAppContainerSID() (*windows.SID, error) {
-	name, err := windowsAppContainerName()
+	return windowsAppContainerSIDFor("")
+}
+
+// windowsAppContainerSIDFor creates the workspace-scoped profile when missing
+// (idempotent) and returns a Go-owned copy of its SID.
+func windowsAppContainerSIDFor(cwd string) (*windows.SID, error) {
+	name, err := windowsAppContainerNameFor(cwd)
 	if err != nil {
 		return nil, err
 	}

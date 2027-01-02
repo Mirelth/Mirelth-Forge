@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func newToolSearchEngine(t *testing.T, deferTools bool) *Engine {

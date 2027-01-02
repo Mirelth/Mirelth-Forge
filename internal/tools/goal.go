@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // GoalBudget is the explicit resource budget parsed from the goal text, e.g.

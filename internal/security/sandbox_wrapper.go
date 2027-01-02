@@ -37,11 +37,18 @@ type sandboxExecSpec struct {
 	EgressProxy bool `json:"egressProxy,omitempty"`
 	// EgressAllow is the proxy allowlist (host[:port], "*.domain" wildcards).
 	EgressAllow []string `json:"egressAllow,omitempty"`
+	// SeatbeltProfile carries the macOS Seatbelt profile when the wrapper
+	// starts the egress proxy outside Seatbelt and then execs sandbox-exec.
+	SeatbeltProfile string `json:"seatbeltProfile,omitempty"`
 }
 
 // sandboxSpecSeccompOnly is the wrapper kind used inside bwrap: namespaces and
 // bind mounts already confine the command, only the syscall filter is added.
 const sandboxSpecSeccompOnly = "seccomp"
+
+// sandboxSpecSeatbelt launches the loopback egress proxy outside Seatbelt,
+// injects proxy environment variables, and execs sandbox-exec with the profile.
+const sandboxSpecSeatbelt = "seatbelt"
 
 func encodeSandboxExecSpec(spec sandboxExecSpec) (string, error) {
 	raw, err := json.Marshal(spec)

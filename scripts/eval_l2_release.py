@@ -263,6 +263,8 @@ def validate_atif_trajectory(path: Path | str) -> dict[str, Any]:
         result["errors"].append(
             f"{result['synthetic_calls']} synthetic forge-log-* tool call(s) present"
         )
+    if result["tool_calls"] == 0:
+        result["errors"].append("no tool_calls recorded (empty trajectory)")
     result["valid"] = not result["errors"]
     return result
 

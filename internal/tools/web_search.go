@@ -12,11 +12,12 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -167,9 +168,32 @@ func guardedSearchRequest(ctx context.Context, sr searchRequest) ([]byte, error)
 	if err := checkDNS(u.Hostname(), privateOriginAllowed); err != nil {
 		return nil, err
 	}
+	initialOrigin := normalizedOrigin(u)
+	var redirected atomic.Bool
+	dialContext := func(dctx context.Context, network, addr string) (net.Conn, error) {
+		if privateOriginAllowed && !redirected.Load() {
+			host, port, serr := net.SplitHostPort(addr)
+			if serr == nil {
+				probe := &url.URL{Scheme: u.Scheme, Host: net.JoinHostPort(host, port)}
+				if normalizedOrigin(probe) == initialOrigin {
+					dialer := &net.Dialer{Timeout: 5 * time.Second}
+					return dialer.DialContext(dctx, network, addr)
+				}
+			}
+		}
+		return SafeDialContext(dctx, network, addr)
+	}
+	tr := &http.Transport{
+		DialContext:     dialContext,
+		MaxIdleConns:    4,
+		IdleConnTimeout: 15 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: searchTimeout,
+		Timeout:   searchTimeout,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			redirected.Store(true)
 			if len(via) >= webMaxRedirects {
 				return fmt.Errorf("重定向次数过多")
 			}

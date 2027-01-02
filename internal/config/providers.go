@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type providerFactory func(synth.Config) (synth.Provider, error)

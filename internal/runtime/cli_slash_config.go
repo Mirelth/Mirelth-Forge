@@ -52,6 +52,7 @@ func slashConfigCommands(sc *slashContext) (bool, bool) {
 		default:
 			sc.eng.Cfg.Mode = config.ModeBuild
 		}
+		sc.eng.storeCfg(sc.eng.Cfg)
 		sc.eng.metaMu.Unlock()
 		_ = sc.eng.RebuildAgent()
 		if err := config.SaveNonSensitive(sc.eng.Cfg); err != nil {

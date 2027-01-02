@@ -24,7 +24,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // PromptVersion tracks the versioned modular system prompt for eval regression tracking.
@@ -102,6 +102,102 @@ type Engine struct {
 	toolCancelMu          sync.Mutex
 	toolCancel            context.CancelFunc
 	toolSteerInterrupted  atomic.Bool
+	preAutoApproval       config.ApprovalMode
+	preAutoSet            bool
+	headlessNotify        func(string)
+}
+
+// cfgSnapshot returns a race-free copy of the engine's current config under
+// metaMu so both ApplyConfig/SwitchMode updates and direct struct mutations in
+// tests/callers are always observed consistently.
+func (e *Engine) cfgSnapshot() config.Config {
+	if e == nil {
+		return config.Config{}
+	}
+	e.metaMu.RLock()
+	cp := e.Cfg
+	e.metaMu.RUnlock()
+	return cp
+}
+
+// storeCfg is retained for callers that hold metaMu after updating e.Cfg.
+func (e *Engine) storeCfg(_ config.Config) {}
+
+// SetHeadlessNotifier registers a callback used by startHeadlessCronTicker to
+// deliver due cron and background task notifications to a live headless client.
+func (e *Engine) SetHeadlessNotifier(fn func(string)) {
+	if e == nil {
+		return
+	}
+	e.metaMu.Lock()
+	e.headlessNotify = fn
+	e.metaMu.Unlock()
+}
+
+func (e *Engine) headlessNotifier() func(string) {
+	if e == nil {
+		return nil
+	}
+	e.metaMu.RLock()
+	fn := e.headlessNotify
+	e.metaMu.RUnlock()
+	return fn
+}
+
+// SwitchMode updates e.Cfg.Mode and the live approval policy atomically.
+// Leaving ModeAuto restores the approval mode that was active before entering
+// ModeAuto (clamped by any managed policy floor) rather than hardcoding
+// ApprovalWrites.
+func (e *Engine) SwitchMode(next config.Mode) {
+	if e == nil {
+		return
+	}
+	e.metaMu.Lock()
+	defer e.metaMu.Unlock()
+	prevMode := e.Cfg.Mode
+	curApproval := e.Cfg.Approval
+	if e.Guard != nil && e.Guard.Policy != nil {
+		curApproval = e.Guard.Policy.Mode()
+	}
+	e.Cfg.Mode = next
+	if next == config.ModeAuto {
+		if prevMode != config.ModeAuto {
+			e.preAutoApproval = curApproval
+			e.preAutoSet = true
+		}
+		target := config.ApprovalNever
+		if e.Cfg.Managed != nil && (e.Cfg.Managed.Present || e.Cfg.Managed.FailClosed) {
+			target = config.StricterApproval(target, e.Cfg.Managed.ApprovalFloor)
+			if e.Cfg.Managed.FailClosed {
+				target = config.ApprovalAll
+			}
+		}
+		if e.Guard != nil && e.Guard.Policy != nil {
+			e.Guard.Policy.SetMode(target)
+			e.Cfg.Approval = e.Guard.Policy.Mode()
+		} else {
+			e.Cfg.Approval = target
+		}
+	} else if prevMode == config.ModeAuto {
+		restore := config.ApprovalWrites
+		if e.preAutoSet {
+			restore = e.preAutoApproval
+			e.preAutoSet = false
+		}
+		if e.Cfg.Managed != nil && (e.Cfg.Managed.Present || e.Cfg.Managed.FailClosed) {
+			restore = config.StricterApproval(restore, e.Cfg.Managed.ApprovalFloor)
+			if e.Cfg.Managed.FailClosed {
+				restore = config.ApprovalAll
+			}
+		}
+		if e.Guard != nil && e.Guard.Policy != nil {
+			e.Guard.Policy.SetMode(restore)
+			e.Cfg.Approval = e.Guard.Policy.Mode()
+		} else {
+			e.Cfg.Approval = restore
+		}
+	}
+	e.storeCfg(e.Cfg)
 }
 
 // UsageStats reports live token usage, native prompt cache hits, estimated context window utilization, and USD cost.
@@ -440,6 +536,7 @@ func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Eng
 		Audit:      security.NewAuditLogger(cfg.DataDir),
 		Trace:      NewTraceRecorder(cfg.DataDir),
 	}
+	eng.storeCfg(eng.Cfg)
 	eng.bindReasoningBridge(provider)
 	session.SetMemoryEmbedUsageHandler(func(model string, promptTokens, totalTokens int) {
 		if eng.Cost == nil && eng.Billing == nil {
@@ -627,14 +724,15 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 	if _, ok := config.ParseThinkingEffort(string(next.ThinkingEffort)); !ok {
 		next.ThinkingEffort = config.ThinkingMedium
 	}
+	curCfg := e.cfgSnapshot()
 	if next.Cwd == "" {
-		next.Cwd = e.Cfg.Cwd
+		next.Cwd = curCfg.Cwd
 	}
 	if next.DataDir == "" {
-		next.DataDir = e.Cfg.DataDir
+		next.DataDir = curCfg.DataDir
 	}
 	if next.MemoryPath == "" {
-		next.MemoryPath = e.Cfg.MemoryPath
+		next.MemoryPath = curCfg.MemoryPath
 	}
 
 	// Managed policy is revalidated at runtime: /model, /provider and /setup all
@@ -647,7 +745,7 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 	}
 	if managed != nil && (managed.Present || managed.FailClosed) {
 		if !managed.ModelAllowed(next.Model) {
-			return fmt.Errorf("managed policy 禁止使用模型 %q；当前模型 %q 保持不变", next.Model, e.Cfg.Model)
+			return fmt.Errorf("managed policy 禁止使用模型 %q；当前模型 %q 保持不变", next.Model, curCfg.Model)
 		}
 		next.Approval = config.StricterApproval(next.Approval, managed.ApprovalFloor)
 		if managed.ForceSandbox || managed.FailClosed {
@@ -671,6 +769,7 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 	mm, _ := config.BuildMultimodalProvider(next)
 	e.metaMu.Lock()
 	e.Cfg = next
+	e.storeCfg(next)
 	e.Provider = p
 	e.Multimodal = mm
 	e.metaMu.Unlock()
@@ -679,12 +778,12 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 		return err
 	}
 	if saveConfig {
-		if err := config.SaveNonSensitive(e.Cfg); err != nil {
+		if err := config.SaveNonSensitive(next); err != nil {
 			return err
 		}
 	}
-	if saveCredential && strings.TrimSpace(e.Cfg.APIKey) != "" && e.Cfg.Provider != "demo" && e.Cfg.Provider != "mock" {
-		if err := config.SaveCredential(e.Cfg.DataDir, e.Cfg.Provider, e.Cfg.APIKey); err != nil {
+	if saveCredential && strings.TrimSpace(next.APIKey) != "" && next.Provider != "demo" && next.Provider != "mock" {
+		if err := config.SaveCredential(next.DataDir, next.Provider, next.APIKey); err != nil {
 			return err
 		}
 	}
@@ -694,7 +793,7 @@ func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool
 // SetProviderAndModel switches the active provider and/or model and refreshes
 // both the text and multimodal Synth providers along with the agent.
 func (e *Engine) SetProviderAndModel(provider, model string) error {
-	next := e.Cfg
+	next := e.cfgSnapshot()
 	if provider != "" {
 		nextProv := strings.ToLower(strings.TrimSpace(provider))
 		if nextProv != next.Provider {

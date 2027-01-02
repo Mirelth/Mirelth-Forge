@@ -11,6 +11,9 @@ import (
 	"unicode/utf16"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
+	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	"github.com/stencil-hq/tern/sdk/go/tern"
@@ -25,6 +28,17 @@ func (a *chatApp) render() {
 }
 
 func (a *chatApp) view() tern.View {
+	a.mu.Lock()
+	draftStr := string(a.draft)
+	cwd := a.completionCwd()
+	dataDir := ""
+	if a.eng != nil {
+		dataDir = a.eng.Cfg.DataDir
+	}
+	a.mu.Unlock()
+	ghost := a.cachedCompletionGhost(draftStr, cwd)
+	pendingDigest := a.pendingDigestCount(dataDir)
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -83,7 +97,7 @@ func (a *chatApp) view() tern.View {
 							},
 							ui.Text{
 								Common: ui.Common{Key: "text", Role: "omp.welcome.tip-text"},
-								Text:   "输入问题或 /help 开始；Ctrl+P 切换 Plan/Build，Ctrl+T 展开思考",
+								Text:   i18n.T("输入问题或 /help 开始；Ctrl+P 切换 Plan/Build，Ctrl+T 展开思考"),
 								Wrap:   ui.WrapWord,
 							},
 						),
@@ -99,9 +113,9 @@ func (a *chatApp) view() tern.View {
 						},
 						Variant: ui.SuggestChips,
 						Items: []ui.Suggestion{
-							{ID: "解释当前项目结构", Text: "解释当前项目结构"},
-							{ID: "检查 git 改动与风险", Text: "检查 git 改动与风险"},
-							{ID: "运行测试并定位失败", Text: "运行测试并定位失败"},
+							{ID: i18n.T("解释当前项目结构"), Text: i18n.T("解释当前项目结构")},
+							{ID: i18n.T("检查 git 改动与风险"), Text: i18n.T("检查 git 改动与风险")},
+							{ID: i18n.T("运行测试并定位失败"), Text: i18n.T("运行测试并定位失败")},
 						},
 					},
 				),
@@ -126,7 +140,7 @@ func (a *chatApp) view() tern.View {
 		if strings.TrimSpace(m.reasoning) != "" {
 			open := a.showThinking
 			lines := len(strings.Split(strings.TrimRight(m.reasoning, "\n"), "\n"))
-			title := ui.T(fmt.Sprintf("思考过程（%d 行）", lines))
+			title := ui.T(i18n.T("思考过程（%d 行）", lines))
 			body = append(body, ui.Trace{
 				CommonWithoutTitle: ui.CommonWithoutTitle{
 					Key: m.key + "-th",
@@ -208,15 +222,15 @@ func (a *chatApp) view() tern.View {
 				},
 			},
 			Name:    p.ToolName,
-			Title:   ui.T("需要授权 · " + p.ToolName),
+			Title:   ui.T(i18n.T("需要授权 · ") + p.ToolName),
 			Target:  ui.T(p.Detail),
 			Status:  ui.Asking,
 			Confirm: ui.ConfirmCard,
 			Ask: &ui.ToolAsk{
-				Text:   "允许执行此操作？（y 允许 / a 始终允许 / n 拒绝）",
-				Allow:  "允许一次",
-				Always: ui.AlwaysSays("始终允许"),
-				Deny:   "拒绝",
+				Text:   i18n.T("允许执行此操作？（y 允许 / a 始终允许 / n 拒绝）"),
+				Allow:  i18n.T("允许一次"),
+				Always: ui.AlwaysSays(i18n.T("始终允许")),
+				Deny:   i18n.T("拒绝"),
 			},
 			Children: ui.Nodes(ui.Text{Text: p.Preview}),
 		})
@@ -243,7 +257,7 @@ func (a *chatApp) view() tern.View {
 			Mode:   ui.ChecklistHUD,
 			Phases: []ui.Phase{{
 				ID:    "p1",
-				Title: ui.T("任务清单"),
+				Title: ui.T(i18n.T("任务清单")),
 				Items: items,
 			}},
 		})
@@ -315,7 +329,7 @@ func (a *chatApp) view() tern.View {
 				ID:      "q1",
 				Prompt:  q.Question,
 				Choices: choices,
-				Other:   &ui.Other{Placeholder: "输入自定义回答…"},
+				Other:   &ui.Other{Placeholder: i18n.T("输入自定义回答…")},
 			}},
 		})
 	}
@@ -346,11 +360,11 @@ func (a *chatApp) view() tern.View {
 	}
 
 	cursor := len(utf16.Encode(a.draft[:a.cursor]))
-	placeholder := "输入问题、@文件 或 /命令（Enter 发送，Ctrl+P 切模式，Ctrl+D 退出）"
+	placeholder := i18n.T("输入问题、@文件 或 /命令（Enter 发送，Ctrl+P 切模式，Ctrl+D 退出）")
 	if a.busy {
-		placeholder = "思考中… 输入内容按 Enter 可实时纠偏（Ctrl+C 中止）"
+		placeholder = i18n.T("思考中… 输入内容按 Enter 可实时纠偏（Ctrl+C 中止）")
 	} else if a.ask != nil {
-		placeholder = "输入自定义回答后按 Enter（Esc 取消）"
+		placeholder = i18n.T("输入自定义回答后按 Enter（Esc 取消）")
 	}
 	var edProps map[string]any
 	if a.holdEnabled {
@@ -385,9 +399,9 @@ func (a *chatApp) view() tern.View {
 			Text:   string(a.draft),
 			Cursor: &cursor,
 			// Ghost is the dim completion of the draft's last /command or
-			// @file token; Tab accepts it. The scan is bounded to one cwd
-			// directory level, so it stays cheap inside the render lock.
-			Ghost:       completionGhost(string(a.draft), a.completionCwd()),
+			// @file token; Tab accepts it. It is computed outside a.mu with a
+			// short TTL cache so rendering never scans a directory under lock.
+			Ghost:       ghost,
 			Sendable:    true,
 			Placeholder: ui.T(placeholder),
 			Prompt:      []ui.Span{{T: "❯ ", S: "accent"}},
@@ -448,14 +462,31 @@ func (a *chatApp) view() tern.View {
 				Levels: []ui.EffortLevel{ui.EffortOff, ui.EffortLow, ui.EffortMedium, ui.EffortHigh},
 			}),
 		},
+		ui.Seg{Common: ui.Common{Key: "seg-sandbox"}, Text: "sb:" + security.SandboxStatusLabel()},
 	)
+	if route := a.eng.SensitiveRouteBadge(); route != "" {
+		segs = append(segs, ui.Seg{Common: ui.Common{Key: "seg-route"}, Text: "[" + route + "]"})
+	}
+	if a.eng.IsTainted() {
+		segs = append(segs, ui.Seg{Common: ui.Common{Key: "seg-tainted"}, Text: "[TAINTED]"})
+	}
 	if !a.hostShowsCheckout {
 		segs = append(segs, ui.Seg{Icon: ui.IconBranch, Text: branch})
 	}
 	if wt := strings.TrimSpace(a.worktreeBranch); wt != "" {
 		segs = append(segs, ui.Seg{Text: wt})
 	}
-	segs = append(segs, ui.Seg{Side: ui.SideRight, Text: fmt.Sprintf("%d%% ctx · $%.4f", st.ContextPct, st.CostUSD)})
+	right := fmt.Sprintf("%d%% ctx · $%.4f", st.ContextPct, st.CostUSD)
+	if maxCost := a.eng.Cfg.MaxCostUSD; maxCost > 0 {
+		right = fmt.Sprintf("%d%% ctx · $%.4f/$%.2f (%.0f%%)", st.ContextPct, st.CostUSD, maxCost, st.CostUSD/maxCost*100)
+	}
+	if badge := ternCacheBadge(st); badge != "" {
+		right += " · " + badge
+	}
+	if pendingDigest > 0 {
+		right += fmt.Sprintf(" · Digest(%d)", pendingDigest)
+	}
+	segs = append(segs, ui.Seg{Side: ui.SideRight, Text: right})
 	bar := ui.Status{
 		Common:   ui.Common{Key: "bar"},
 		Children: segs,
@@ -482,10 +513,15 @@ func (a *chatApp) view() tern.View {
 					a.pickerQuery = ""
 					a.mu.Unlock()
 					if modelID != "" {
-						if err := a.eng.SetProviderAndModel("", modelID); err != nil {
-							a.setNotice("切换模型失败: "+err.Error(), ui.ToneError)
+						a.mu.Lock()
+						busy := a.busy
+						a.mu.Unlock()
+						if busy {
+							a.setNotice(i18n.T("回合进行中，无法切换模型"), ui.ToneWarning)
+						} else if err := a.eng.SetProviderAndModel("", modelID); err != nil {
+							a.setNotice(i18n.T("切换模型失败: ")+err.Error(), ui.ToneError)
 						} else {
-							a.setNotice("已切换模型至 "+a.eng.Cfg.Model, ui.ToneSuccess)
+							a.setNotice(i18n.T("已切换模型至 %s", a.eng.Cfg.Model), ui.ToneSuccess)
 							a.emitStatus(StatusReport{State: StateIdle, Model: a.eng.Cfg.Model})
 						}
 					}
@@ -493,9 +529,9 @@ func (a *chatApp) view() tern.View {
 				},
 			},
 			Anchor:      ui.AnchorComposer,
-			Title:       ui.T("切换模型"),
+			Title:       ui.T(i18n.T("切换模型")),
 			Query:       &q,
-			Placeholder: "输入关键词筛选模型…",
+			Placeholder: i18n.T("输入关键词筛选模型…"),
 			Selected:    a.eng.Cfg.Model,
 			Items:       items,
 		})
@@ -512,13 +548,13 @@ func (a *chatApp) view() tern.View {
 				},
 			},
 			Anchor:   ui.AnchorComposer,
-			Title:    ui.T("切换模式"),
+			Title:    ui.T(i18n.T("切换模式")),
 			Selected: string(a.eng.Cfg.Mode),
 			Items: []ui.PickerItem{
-				{ID: string(config.ModeBuild), Label: ui.T("build"), Detail: ui.T("默认编码模式，允许编辑与执行")},
-				{ID: string(config.ModePlan), Label: ui.T("plan"), Detail: ui.T("只读规划模式，先设计后修改")},
-				{ID: string(config.ModeAsk), Label: ui.T("ask"), Detail: ui.T("问答模式，不修改工作区")},
-				{ID: string(config.ModeAuto), Label: ui.T("auto"), Detail: ui.T("自动批准模式，无需逐项确认")},
+				{ID: string(config.ModeBuild), Label: ui.T("build"), Detail: ui.T(i18n.T("默认编码模式，允许编辑与执行"))},
+				{ID: string(config.ModePlan), Label: ui.T("plan"), Detail: ui.T(i18n.T("只读规划模式，先设计后修改"))},
+				{ID: string(config.ModeAsk), Label: ui.T("ask"), Detail: ui.T(i18n.T("问答模式，不修改工作区"))},
+				{ID: string(config.ModeAuto), Label: ui.T("auto"), Detail: ui.T(i18n.T("自动批准模式，无需逐项确认"))},
 			},
 		})
 	}
@@ -582,10 +618,10 @@ func (a *chatApp) modelPickerItems(query string) []ui.PickerItem {
 		})
 	}
 	if current != "" {
-		add(current, provider+" · 当前")
+		add(current, provider+i18n.T(" · 当前"))
 	}
 	for _, m := range config.LocalCatalogModels(provider, current) {
-		add(m.ID, m.Provider+" · 本地")
+		add(m.ID, m.Provider+i18n.T(" · 本地"))
 	}
 	for _, m := range config.SearchCatalog(query, provider, 40) {
 		add(m.ID, m.Provider)
@@ -594,7 +630,8 @@ func (a *chatApp) modelPickerItems(query string) []ui.PickerItem {
 }
 
 // completionCwd is the directory @file completion scans: the engine's working
-// directory, falling back to the process directory.
+// directory, falling back to the process directory. Callers hold a.mu or pass
+// a snapshot (view reads it under a short lock before computing the ghost).
 func (a *chatApp) completionCwd() string {
 	if a.eng != nil && strings.TrimSpace(a.eng.Cfg.Cwd) != "" {
 		return a.eng.Cfg.Cwd
@@ -604,6 +641,69 @@ func (a *chatApp) completionCwd() string {
 		return ""
 	}
 	return wd
+}
+
+// cachedCompletionGhost memoizes completionGhost for a short TTL so repeated
+// renders for the same draft do not rescan the directory. It never holds a.mu.
+func (a *chatApp) cachedCompletionGhost(draft, cwd string) string {
+	key := draft + "\x00" + cwd
+	now := time.Now()
+	a.ghostMu.Lock()
+	if a.ghostKey == key && now.Before(a.ghostExp) {
+		val := a.ghostVal
+		a.ghostMu.Unlock()
+		return val
+	}
+	a.ghostMu.Unlock()
+	val := completionGhost(draft, cwd)
+	a.ghostMu.Lock()
+	a.ghostKey, a.ghostVal, a.ghostExp = key, val, now.Add(500*time.Millisecond)
+	a.ghostMu.Unlock()
+	return val
+}
+
+// pendingDigestCount returns the number of pending Morning Digest entries with
+// a short TTL cache so rendering does not hit disk under a.mu.
+func (a *chatApp) pendingDigestCount(dataDir string) int {
+	if strings.TrimSpace(dataDir) == "" {
+		return 0
+	}
+	now := time.Now()
+	a.digestMu.Lock()
+	if now.Before(a.digestExp) {
+		val := a.digestVal
+		a.digestMu.Unlock()
+		return val
+	}
+	a.digestMu.Unlock()
+	count := 0
+	if entries, err := team.NewDigestStore(dataDir).List(); err == nil {
+		for _, e := range entries {
+			if e.Status == team.DigestPending {
+				count++
+			}
+		}
+	}
+	a.digestMu.Lock()
+	a.digestVal, a.digestExp = count, now.Add(2*time.Second)
+	a.digestMu.Unlock()
+	return count
+}
+
+// ternCacheBadge renders the prompt-cache hit badge, warning when a large
+// prompt gets a low cache hit rate.
+func ternCacheBadge(st runtime.UsageStats) string {
+	if st.InputTokens <= 0 {
+		return ""
+	}
+	pct := min(100, max(0, st.CacheReadTokens)*100/st.InputTokens)
+	if st.InputTokens >= 8000 && pct < 30 {
+		return fmt.Sprintf("cache %d%% ⚠", pct)
+	}
+	if st.CacheReadTokens > 0 {
+		return fmt.Sprintf("cache %d%%", pct)
+	}
+	return ""
 }
 
 // slashCommands are the chat dock commands completion offers.

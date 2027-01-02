@@ -16,7 +16,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
 	"github.com/Mirelth/Mirelth-Forge/internal/media"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // User-attached images for a vision+tools model are persisted as sidecar

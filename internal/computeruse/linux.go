@@ -49,10 +49,10 @@ func (b *linuxBackend) Available() bool {
 
 func (b *linuxBackend) ScreenSize(ctx context.Context) (int, int, float64, error) {
 	if b.input != "xdotool" {
-		if b.input == "ydotool" {
-			if out, err := runLinuxCmd(ctx, nil, "ydotool", "mousemove", "--absolute", "-x", "0", "-y", "0"); err == nil {
-				_ = out
-			}
+		// Query without moving the pointer: ydotool has no read-only size
+		// query, so try xrandr under XWayland and otherwise report unknown.
+		if w, h, ok := linuxXRandRScreenSize(ctx); ok {
+			return w, h, 1, nil
 		}
 		return 0, 0, 1, nil
 	}
@@ -70,6 +70,27 @@ func (b *linuxBackend) ScreenSize(ctx context.Context) (int, int, float64, error
 		return 0, 0, 1, nil
 	}
 	return w, h, 1, nil
+}
+
+var xrandrCurrentRe = regexp.MustCompile(`current\s+(\d+)\s*x\s*(\d+)`)
+
+// linuxXRandRScreenSize reads the XRandR current mode without moving the mouse
+// or mutating any Wayland state. ok is false when xrandr is unavailable.
+func linuxXRandRScreenSize(ctx context.Context) (int, int, bool) {
+	out, err := runLinuxCmd(ctx, nil, "xrandr", "--current")
+	if err != nil {
+		return 0, 0, false
+	}
+	m := xrandrCurrentRe.FindStringSubmatch(out)
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	w, err1 := strconv.Atoi(m[1])
+	h, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
 }
 
 var xrandrMonitorRe = regexp.MustCompile(`^\s*(\d+):\s+(\S+)\s+(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)`)

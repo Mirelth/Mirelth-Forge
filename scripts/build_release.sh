@@ -135,7 +135,7 @@ if [ "$DRY_RUN" = "1" ]; then
     BIN="forge"
     [ "$GOOS" = "windows" ] && BIN="forge.exe"
     echo "  $target -> $(archive_name "$GOOS" "$GOARCH") (contains $BIN)"
-    echo "    CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath -buildvcs=true -ldflags \"-s -w -X main.version=$VERSION\" -o $OUT/forge-$VERSION-$GOOS-$GOARCH/$BIN ./cmd/forge"
+    echo "    CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -trimpath -buildvcs=true -gcflags=\"all=-l\" -ldflags \"-s -w -funcalign=1 -X main.version=$VERSION\" -o $OUT/forge-$VERSION-$GOOS-$GOARCH/$BIN ./cmd/forge"
   done
   echo "checksums: $OUT/SHA256SUMS.txt (6 entries, \"<sha256>  <archive>\")"
   exit 0
@@ -193,7 +193,7 @@ for target in "${TARGETS[@]}"; do
   (
     cd "$ROOT"
     CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-      go build -trimpath -buildvcs=true -ldflags "-s -w -X main.version=$VERSION" \
+      go build -trimpath -buildvcs=true -gcflags="all=-l" -ldflags "-s -w -funcalign=1 -X main.version=$VERSION" \
       -o "$STAGE/$BIN" ./cmd/forge
   )
   cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/CHANGELOG.md" "$STAGE/"

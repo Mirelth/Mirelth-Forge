@@ -115,3 +115,20 @@ func TestApplyManagedIgnoresEmptyRules(t *testing.T) {
 		t.Fatalf("nil apply must only clear managed state: managed=%+v user=%+v", pol.ManagedRules(), pol.List())
 	}
 }
+
+func TestApplyManagedUnknownEffectFailsClosedToDeny(t *testing.T) {
+	pol := &Policy{mode: config.ApprovalNever}
+	pol.ApplyManaged(&config.ManagedPolicy{
+		Present: true,
+		Rules: []config.ManagedRule{
+			{Tool: "bash", Pattern: "curl **", Effect: "bogus"},
+			{Tool: "bash", Pattern: "wget **", Effect: ""},
+		},
+	})
+	for _, cmd := range []string{"curl https://example.com", "wget https://example.com"} {
+		dec, rule := pol.Evaluate("bash", bashArgs(cmd), false)
+		if dec != DecisionDeny || rule == nil || rule.Effect != EffectDeny {
+			t.Fatalf("%q: unknown/empty managed effect must fail closed to deny, got dec=%v rule=%+v", cmd, dec, rule)
+		}
+	}
+}

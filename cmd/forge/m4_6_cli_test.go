@@ -17,7 +17,7 @@ func TestDistillCLIDryRunApplyAndJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataDir, "feedback.jsonl"), []byte(feedback), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FORGE_DISTILL_VERIFY", "true")
+	t.Setenv("FORGE_DISTILL_VERIFY", "go version")
 
 	// Default dry-run: gate verdict printed but memory untouched.
 	code, out := captureStdout(t, func() int { return runDistill(nil, dataDir, cwd, false, 2, false) })

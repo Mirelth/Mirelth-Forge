@@ -10,7 +10,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func newProxyGuard(t *testing.T, root string, mode config.Mode, approval config.ApprovalMode) (*config.Config, *Guard, *synth.ToolRegistry) {

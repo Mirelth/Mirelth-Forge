@@ -18,10 +18,64 @@ func withinReal(realCwd, realTarget string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// ResolveWithin restricts target inside cwd, rejecting ../, absolute escapes, and symlinks/junctions pointing outside cwd.
+func hasNTFSADS(target string) bool {
+	rest := target
+	if len(rest) >= 2 && ((rest[0] >= 'A' && rest[0] <= 'Z') || (rest[0] >= 'a' && rest[0] <= 'z')) && rest[1] == ':' {
+		rest = rest[2:]
+	}
+	return strings.ContainsRune(rest, ':')
+}
+
+// resolveLinks resolves both POSIX symlinks and Windows directory junctions
+// across every path component (Go's filepath.EvalSymlinks does not reliably
+// resolve Windows junctions, so os.Readlink is used explicitly).
+func resolveLinks(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := resolveLinkChain(abs, 0)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(resolved); err == nil {
+		return real, nil
+	}
+	return resolved, nil
+}
+
+func resolveLinkChain(p string, depth int) (string, error) {
+	if depth > 32 {
+		return "", fmt.Errorf("符号链接/junction 层级过深：%s", p)
+	}
+	if target, err := os.Readlink(p); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(p), target)
+		}
+		return resolveLinkChain(filepath.Clean(target), depth+1)
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p, nil
+	}
+	resolvedParent, err := resolveLinkChain(parent, depth)
+	if err != nil {
+		return "", err
+	}
+	if resolvedParent == parent {
+		return p, nil
+	}
+	return filepath.Join(resolvedParent, filepath.Base(p)), nil
+}
+
+// ResolveWithin restricts target inside cwd, rejecting ../, absolute escapes,
+// NTFS ADS streams, and symlinks/junctions pointing outside cwd.
 func ResolveWithin(cwd, target string) (string, error) {
 	if strings.TrimSpace(target) == "" {
 		return "", fmt.Errorf("路径不能为空")
+	}
+	if hasNTFSADS(target) {
+		return "", fmt.Errorf("路径包含非法冒号或 NTFS ADS 备用数据流，已拒绝：%s", target)
 	}
 	isAbs := filepath.IsAbs(target)
 	var abs string
@@ -36,7 +90,7 @@ func ResolveWithin(cwd, target string) (string, error) {
 		return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
 	}
 
-	realCwd, err := filepath.EvalSymlinks(cwd)
+	realCwd, err := resolveLinks(cwd)
 	if err != nil {
 		return "", fmt.Errorf("无法解析工作目录真实路径，已拒绝：%w", err)
 	}
@@ -58,7 +112,11 @@ func ResolveWithin(cwd, target string) (string, error) {
 		return abs, nil
 	}
 
-	if realTarget, err := filepath.EvalSymlinks(abs); err == nil {
+	if _, lerr := os.Lstat(abs); lerr == nil {
+		realTarget, err := resolveLinks(abs)
+		if err != nil {
+			return "", fmt.Errorf("无法解析目标路径真实位置，已拒绝：%w", err)
+		}
 		return anchor(realTarget)
 	}
 
@@ -66,16 +124,17 @@ func ResolveWithin(cwd, target string) (string, error) {
 	ancestor := filepath.Dir(abs)
 	rest := []string{filepath.Base(abs)}
 	for {
-		if realAnc, err := filepath.EvalSymlinks(ancestor); err == nil {
+		if _, lerr := os.Lstat(ancestor); lerr == nil {
+			realAnc, err := resolveLinks(ancestor)
+			if err != nil {
+				return "", fmt.Errorf("无法解析祖先目录真实路径，已拒绝：%w", err)
+			}
 			joined := filepath.Join(append([]string{realAnc}, rest...)...)
 			return anchor(joined)
 		}
 		parent := filepath.Dir(ancestor)
 		if parent == ancestor {
-			if lexicallyOutside {
-				return "", fmt.Errorf("路径超出工作目录，已拒绝：%s", target)
-			}
-			return abs, nil
+			return "", fmt.Errorf("无法定位目标路径的有效祖先目录，已拒绝：%s", target)
 		}
 		rest = append([]string{filepath.Base(ancestor)}, rest...)
 		ancestor = parent

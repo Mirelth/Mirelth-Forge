@@ -64,25 +64,34 @@ func TestM45ApplySupersedesAcrossProjectAndGlobalScopes(t *testing.T) {
 	if _, _, err := idx.AddWithOptions(cwd, MemoryCandidate{Content: projectRow, Scope: "project", Domain: "fact"}); err != nil {
 		t.Fatal(err)
 	}
-	// Project candidate explicitly supersedes the global row.
+	// Project candidate must NOT supersede the global row (strict same-scope SQL).
 	n, err := idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "project", Content: "当前项目改用空格缩进", Domain: "fact"}, []string{globalRow})
-	if err != nil || n != 1 {
-		t.Fatalf("project->global supersede n=%d err=%v, want 1", n, err)
+	if err != nil || n != 0 {
+		t.Fatalf("project->global supersede must stay same-scope: n=%d err=%v, want 0", n, err)
 	}
-	// Global candidate explicitly supersedes the project row.
+	// Global candidate must NOT supersede the project row.
 	n, err = idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "global", Content: "所有项目统一使用 tabs 缩进", Domain: "fact"}, []string{projectRow})
+	if err != nil || n != 0 {
+		t.Fatalf("global->project supersede must stay same-scope: n=%d err=%v, want 0", n, err)
+	}
+	// Same-scope supersede succeeds.
+	n, err = idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "project", Content: "项目改用 2 空格缩进", Domain: "fact"}, []string{projectRow})
 	if err != nil || n != 1 {
-		t.Fatalf("global->project supersede n=%d err=%v, want 1", n, err)
+		t.Fatalf("same-scope project supersede n=%d err=%v, want 1", n, err)
+	}
+	n, err = idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "global", Content: "全局改用 4 空格缩进", Domain: "fact"}, []string{globalRow})
+	if err != nil || n != 1 {
+		t.Fatalf("same-scope global supersede n=%d err=%v, want 1", n, err)
 	}
 
-	// Preference protection still holds across scopes.
+	// Preference protection still holds within scope.
 	pref := "用户偏好使用 tabs 缩进"
 	if _, _, err := idx.AddWithOptions("", MemoryCandidate{Content: pref, Scope: "global", Domain: "preference", Tags: "preference", Importance: 1.8}); err != nil {
 		t.Fatal(err)
 	}
-	n, err = idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "project", Content: "本项目改用空格缩进", Domain: "fact", Importance: 2.0}, []string{pref})
+	n, err = idx.ApplySupersedes(cwd, MemoryCandidate{Scope: "global", Content: "全局改用空格缩进", Domain: "fact", Importance: 2.0}, []string{pref})
 	if err != nil || n != 0 {
-		t.Fatalf("cross-scope preference protection failed: n=%d err=%v", n, err)
+		t.Fatalf("same-scope preference protection failed: n=%d err=%v", n, err)
 	}
 	rows, err := idx.Search(cwd, "", 10)
 	if err != nil {

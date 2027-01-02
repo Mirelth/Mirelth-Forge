@@ -381,6 +381,13 @@ func (s *DigestStore) Update(id, status, note string) (*DigestEntry, error) {
 // is one of fromStatuses. It is the compare-and-swap used by human approval and
 // rollback so two concurrent decisions cannot both win.
 func (s *DigestStore) Transition(id string, fromStatuses []string, status, note string) (*DigestEntry, error) {
+	return s.TransitionFields(id, fromStatuses, status, note, nil)
+}
+
+// TransitionFields is Transition plus an optional mutation applied in the same
+// locked read-modify-write, so fields such as MergeCommit are persisted
+// atomically with the status change.
+func (s *DigestStore) TransitionFields(id string, fromStatuses []string, status, note string, apply func(*DigestEntry)) (*DigestEntry, error) {
 	mu := s.lock()
 	mu.Lock()
 	defer mu.Unlock()
@@ -405,6 +412,9 @@ func (s *DigestStore) Transition(id string, fromStatuses []string, status, note 
 		entries[i].Status = status
 		if note != "" {
 			entries[i].DecisionNote = note
+		}
+		if apply != nil {
+			apply(&entries[i])
 		}
 		entries[i].UpdatedAt = time.Now().UTC()
 		if err := s.save(entries); err != nil {

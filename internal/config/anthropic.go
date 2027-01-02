@@ -13,7 +13,7 @@ import (
 	"time"
 
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -78,7 +78,7 @@ func newAnthropicProvider(cfg synth.Config) (synth.Provider, error) {
 		cfg:        cfg,
 		baseURL:    base,
 		httpClient: &http.Client{Timeout: 180 * time.Second},
-		streamHTTP: &http.Client{},
+		streamHTTP: newStreamHTTPClient(),
 	}, nil
 }
 
@@ -495,20 +495,25 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("User-Agent", "forge-go/"+forgeversion.Get())
 
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	httpReq = httpReq.WithContext(attemptCtx)
 	resp, err := p.streamHTTP.Do(httpReq)
 	if err != nil {
+		cancelAttempt()
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = resp.Body.Close()
+		cancelAttempt()
 		return nil, fmt.Errorf("anthropic HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
+	body := newIdleBody(&cancelBody{ReadCloser: resp.Body, cancel: cancelAttempt}, streamIdleTimeout())
 
 	ch := make(chan synth.Chunk, 32)
 	go func() {
 		defer close(ch)
-		defer resp.Body.Close()
+		defer body.Close()
 		send := func(c synth.Chunk) bool {
 			select {
 			case ch <- c:
@@ -518,7 +523,7 @@ func (p *nativeAnthropicProvider) Stream(ctx context.Context, req *synth.Complet
 			}
 		}
 
-		sc := bufio.NewScanner(resp.Body)
+		sc := bufio.NewScanner(body)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		var baseInput, inputTokens, cacheCreate, cacheRead int
 		var streamText, streamThinking strings.Builder

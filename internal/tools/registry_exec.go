@@ -14,7 +14,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // RecordCommandObservation stores the exit code and output tail of a shell or
@@ -154,7 +154,11 @@ func (g *guardedTool) isEffectiveReadOnly(args map[string]any) bool {
 	}
 	if g.inner.Name() == "bash" {
 		cmd, _ := strArg(args, "command")
-		return security.BashReadOnlyInCwd(cmd, g.guard.Cfg.Cwd)
+		cwd := g.guard.Cfg.Cwd
+		if persisted := g.guard.persistentShellCwd(cwd); persisted != "" {
+			cwd = persisted
+		}
+		return security.BashReadOnlyInCwd(cmd, cwd)
 	}
 	return false
 }
@@ -207,7 +211,11 @@ func isUntrustedSourceTool(name string) bool {
 		return true
 	}
 	switch name {
-	case "mcp_read_resource", "mcp_get_prompt", "mcp_list_resources", "mcp_list_prompts", "mcp_describe_tool":
+	case "mcp_read_resource", "mcp_get_prompt", "mcp_list_resources", "mcp_list_prompts", "mcp_describe_tool",
+		"computer_screenshot", "computer_ui_tree", "computer_windows",
+		"generate_image", "edit_image", "transcribe_audio", "text_to_speech",
+		"generate_video", "generate_music", "images_understand", "audios_understand",
+		"videos_understand", "image_reverse_search":
 		return true
 	}
 	return false
@@ -436,13 +444,22 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	}
 	taintEscalated := false
 	if decision == security.DecisionAllow && tainted &&
-		g.guard.Policy.Mode() != config.ApprovalNever &&
 		isExfilSensitiveTool(name, args, effReadOnly) {
-		decision = security.DecisionAsk
-		taintEscalated = true
 		g.guard.mu.Lock()
 		g.guard.turnMetrics.TaintedEscalations++
 		g.guard.mu.Unlock()
+		if g.guard.Policy.Mode() == config.ApprovalNever {
+			g.guard.recordAudit(security.AuditEntry{
+				Tool: name, Target: auditTarget(name, args), ReadOnly: effReadOnly, Tainted: tainted,
+				Decision: "taint_blocked", Rule: "taint:" + taintSrc, IsError: true, DurationMs: time.Since(startTime).Milliseconds(),
+			})
+			return synth.NewToolErrorResult(fmt.Sprintf(
+				"污点安全策略已拦截 %s：本会话已读取外部不可信数据源（%s），在 --yes/ApprovalNever 模式下禁止自动执行敏感/外泄工具。请切换交互审批模式或人工确认。",
+				name, taintSrc,
+			)), nil
+		}
+		decision = security.DecisionAsk
+		taintEscalated = true
 	}
 
 	ruleLabel := ""
@@ -610,11 +627,24 @@ func (g *guardedTool) Execute(ctx context.Context, raw json.RawMessage) (*synth.
 	}
 	if g.guard != nil && res != nil {
 		if ctxText := pre.ContextText(); ctxText != "" {
+			if redactedCtx, hits := security.RedactSecrets(ctxText); hits > 0 {
+				ctxText = redactedCtx
+				g.guard.mu.Lock()
+				g.guard.turnMetrics.RedactedSecrets += hits
+				g.guard.mu.Unlock()
+			}
 			res.Content = ctxText + "\n\n" + res.Content
 		}
 		if g.guard.Cfg != nil {
 			if post := RunToolHooks(ctx, *g.guard.Cfg, HookPostToolUse, name, args, res.Content); post.Message != "" {
-				res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + post.Message
+				postMsg := post.Message
+				if redactedPost, hits := security.RedactSecrets(postMsg); hits > 0 {
+					postMsg = redactedPost
+					g.guard.mu.Lock()
+					g.guard.turnMetrics.RedactedSecrets += hits
+					g.guard.mu.Unlock()
+				}
+				res.Content = strings.TrimRight(res.Content, "\n") + "\n\n" + postMsg
 			}
 		}
 	}

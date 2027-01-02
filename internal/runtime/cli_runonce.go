@@ -336,7 +336,7 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		},
 	})
 	if err != nil {
-		uerr := FormatUserError(err, eng.Cfg)
+		uerr := FormatUserError(err, cfg)
 		fmt.Fprintf(os.Stderr, "[error] %s\n", uerr.FormatString())
 		return 1
 	}
@@ -392,7 +392,7 @@ func RunOnce(ctx context.Context, cfg config.Config, prompt string, images []str
 		tracker.finish(err)
 	}
 	if err != nil {
-		uerr := FormatUserError(err, eng.Cfg)
+		uerr := FormatUserError(err, eng.cfgSnapshot())
 		fmt.Fprintf(os.Stderr, "[error] %s\n", uerr.FormatString())
 		return 1
 	}

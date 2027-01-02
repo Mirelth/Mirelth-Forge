@@ -1,9 +1,12 @@
 package i18n
 
 import (
+	"bytes"
+	"compress/gzip"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -165,8 +168,9 @@ func TestDetectSystemFollowsProcessLocaleOverPersisted(t *testing.T) {
 // Chinese text in English mode.
 func TestSourcesAreCovered(t *testing.T) {
 	tuiFiles, _ := filepath.Glob("../tui/*.go")
+	ternFiles, _ := filepath.Glob("../ternui/*.go")
 	var files []string
-	for _, f := range tuiFiles {
+	for _, f := range append(tuiFiles, ternFiles...) {
 		if !strings.HasSuffix(f, "_test.go") {
 			files = append(files, f)
 		}
@@ -211,6 +215,31 @@ func TestSourcesAreCovered(t *testing.T) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Fatalf("%d untranslated string(s) (add them to locales):\n%s", len(missing), strings.Join(missing, "\n"))
+	}
+}
+
+// TestEmbeddedCatalogMatchesSource guards against forgetting to regenerate
+// locales/en-US.json.gz after editing locales/en-US.json.
+func TestEmbeddedCatalogMatchesSource(t *testing.T) {
+	gz, err := localeFS.ReadFile("locales/en-US.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("locales/en-US.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != string(src) {
+		t.Fatal("locales/en-US.json.gz is stale; regenerate with: python -c \"import gzip; d=open('locales/en-US.json','rb').read(); open('locales/en-US.json.gz','wb').write(gzip.compress(d,9,mtime=0))\"")
 	}
 }
 

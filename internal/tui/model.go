@@ -181,6 +181,7 @@ type Model struct {
 	streamAnsCacheLen       int
 	streamAnsCacheW         int
 	streamAnsCacheLines     []string
+	streamAnsCacheAt        time.Time
 
 	IntroFrame    int
 	IntroActive   bool

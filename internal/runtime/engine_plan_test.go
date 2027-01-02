@@ -11,7 +11,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // planSameTurnProvider asks for exit_plan_mode first, then (after its tool
@@ -134,11 +134,11 @@ func TestInjectPlanReminderCoversMultimodalTextPart(t *testing.T) {
 	msg := synth.Message{
 		Role:    synth.RoleUser,
 		Content: "看这张图",
-		ContentParts: []synth.ContentPart{
-			{Type: string(synth.ContentTypeText), Text: "看这张图"},
-			{Type: string(synth.ContentTypeImageB64), Data: "aGVsbG8=", MIME: "image/png"},
-		},
 	}
+	synth.SetMessageContentParts(&msg, []synth.ContentPart{
+		{Type: string(synth.ContentTypeText), Text: "看这张图"},
+		{Type: string(synth.ContentTypeImageB64), Data: "aGVsbG8=", MIME: "image/png"},
+	})
 	reminder := "<plan-mode-reminder>exit_plan_mode</plan-mode-reminder>"
 	injectPlanReminder(&msg, reminder)
 
@@ -158,9 +158,9 @@ func TestInjectPlanReminderCoversMultimodalTextPart(t *testing.T) {
 	// An image-first message with no text part gets a new leading text part so
 	// runMultimodalTurn still sees the plan context.
 	imageOnly := synth.Message{
-		Role:         synth.RoleUser,
-		ContentParts: []synth.ContentPart{{Type: string(synth.ContentTypeImageB64), Data: "aGVsbG8=", MIME: "image/png"}},
+		Role: synth.RoleUser,
 	}
+	synth.SetMessageContentParts(&imageOnly, []synth.ContentPart{{Type: string(synth.ContentTypeImageB64), Data: "aGVsbG8=", MIME: "image/png"}})
 	injectPlanReminder(&imageOnly, reminder)
 	if len(imageOnly.ContentParts) != 2 || imageOnly.ContentParts[0].Type != string(synth.ContentTypeText) {
 		t.Fatalf("expected a leading text part, got %+v", imageOnly.ContentParts)

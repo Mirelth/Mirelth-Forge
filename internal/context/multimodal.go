@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const MaxImageBytes = 10 * 1024 * 1024
@@ -95,9 +95,10 @@ func BuildUserMessage(cwd, text string, explicitImages []string) (synth.Message,
 		return synth.UserMessage(expanded), refs, warnings, nil
 	}
 	allParts := append([]synth.ContentPart{{Type: string(synth.ContentTypeText), Text: expanded}}, parts...)
-	return synth.Message{
-		Role:         synth.RoleUser,
-		Content:      expanded,
-		ContentParts: allParts,
-	}, refs, warnings, nil
+	msg := synth.Message{
+		Role:    synth.RoleUser,
+		Content: expanded,
+	}
+	synth.SetMessageContentParts(&msg, allParts)
+	return msg, refs, warnings, nil
 }

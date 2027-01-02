@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // geminiContents converts Synth messages to Gemini generateContent contents.
@@ -32,7 +32,7 @@ func geminiNativeEndpoint(cfg Config, model string) string {
 	if m == "" {
 		m = cfg.Model
 	}
-	return base + "/models/" + url.PathEscape(m) + ":generateContent?key=" + url.QueryEscape(cfg.APIKey)
+	return base + "/models/" + url.PathEscape(m) + ":generateContent"
 }
 
 // geminiNativeCall issues one Gemini generateContent request with the native
@@ -81,6 +81,9 @@ func (p *toolStreamProvider) geminiNativeCallBudget(ctx context.Context, msgs []
 			return nil, rerr
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if key := strings.TrimSpace(p.cfg.APIKey); key != "" {
+			httpReq.Header.Set("x-goog-api-key", key)
+		}
 		return httpReq, nil
 	}, budget)
 	if err != nil {

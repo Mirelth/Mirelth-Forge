@@ -506,26 +506,11 @@ func (p *egressProxy) handleSOCKS5(conn net.Conn, reader *bufio.Reader) {
 	relayTunnel(conn, reader, upstream)
 }
 
-// isBlockedDialIP reports whether an address is unsafe to reach through the
-// egress proxy after hostname resolution: loopback, private, link-local
-// (including cloud metadata 169.254.169.254), CGNAT, unspecified, multicast,
-// and IPv4-mapped IPv6 forms of those ranges.
+// isBlockedDialIP delegates to the shared SSRF classifier (IsBlockedSSRFIP) so
+// egress_proxy, web_fetch, and browser share a single definition covering
+// loopback, private, link-local, CGNAT, NAT64, transition, and reserved ranges.
 func isBlockedDialIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	// Carrier-grade NAT 100.64.0.0/10 is not classified private by net.IP.
-	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-		return true
-	}
-	return false
+	return IsBlockedSSRFIP(ip)
 }
 
 // dialTarget resolves a host once and dials the resolved address, so the

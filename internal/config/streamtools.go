@@ -26,7 +26,7 @@ import (
 	"strings"
 	"sync"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // toolCallDelta is one incremental tool-call fragment from a provider stream.
@@ -274,6 +274,18 @@ func (p *toolStreamProvider) requestTemperature(req *synth.CompletionRequest) fl
 		return *req.Temperature
 	}
 	return p.cfg.Temperature
+}
+
+// modelRejectsTemperature reports whether the model is a reasoning model that
+// rejects an explicit temperature parameter (OpenAI o1/o3/o4 family).
+func modelRejectsTemperature(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if m == prefix || strings.HasPrefix(m, prefix+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveReasoningEffort resolves reasoning_effort for a request. Legacy

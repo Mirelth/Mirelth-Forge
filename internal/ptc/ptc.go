@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	"github.com/dop251/goja"
+	"github.com/Mirelth/Mirelth-Forge/js"
 )
 
 const (
@@ -256,7 +256,14 @@ func run(ctx context.Context, source string, exec Executor, prog Program, lim Li
 	wd.start()
 
 	start := time.Now()
-	value, runErr := vm.RunString(source)
+	value, runErr := func() (v goja.Value, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("脚本执行异常: %v", r)
+			}
+		}()
+		return vm.RunString(source)
+	}()
 	var rendered string
 	var renderErr error
 	if runErr == nil {

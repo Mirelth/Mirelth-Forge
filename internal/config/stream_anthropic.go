@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // anthropicStreamURL matches nativeAnthropicProvider.endpoint().
@@ -271,12 +271,6 @@ func (p *toolStreamProvider) openAnthropicTools(ctx context.Context, req *synth.
 				}
 			case "message_delta":
 				outputTokens = ev.Usage.OutputTokens
-				if ev.Usage.CacheCreationInputTokens > 0 {
-					cacheCreate = ev.Usage.CacheCreationInputTokens
-				}
-				if ev.Usage.CacheReadInputTokens > 0 {
-					cacheRead = ev.Usage.CacheReadInputTokens
-				}
 				if ev.Usage.CacheCreationInputTokens > 0 {
 					cacheCreate = ev.Usage.CacheCreationInputTokens
 				}

@@ -635,10 +635,7 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 	if m == nil || m.db == nil || len(targets) == 0 {
 		return 0, nil
 	}
-	pKey := ""
-	if strings.TrimSpace(cwd) != "" {
-		pKey = projectMemoryKey(cwd)
-	}
+	sc, pKey := normalizeMemoryScope(c.Scope, cwd)
 	own := normalizeMemoryContent(c.Content)
 	candidatePref := memoryIsPreference(c.Domain, c.Tags)
 	weight := c.Importance
@@ -655,13 +652,10 @@ func (m *MemoryIndex) ApplySupersedes(cwd string, c MemoryCandidate, targets []s
 			continue
 		}
 		longEnough := utf8.RuneCountInString(norm) >= 10
-		// Supersede across both project and global scopes: a global preference
-		// can replace a stale project copy and vice versa, subject to the same
-		// importance protection for preferences.
 		rows, err := m.db.Query(
 			`SELECT id, scope, content, tags, importance FROM memories
-			 WHERE scope='global' OR (scope='project' AND project_key=?)`,
-			pKey,
+			 WHERE scope=? AND project_key=?`,
+			sc, pKey,
 		)
 		if err != nil {
 			return deleted, err
@@ -1024,10 +1018,17 @@ func (q memoryFTSQuery) rescore(recs []MemoryRecord) {
 // ranking over hybrid-tokenized content; LIKE substring matching is kept only
 // as a fallback for very short symbol/punctuation queries.
 func (m *MemoryIndex) Search(cwd, query string, limit int) ([]MemoryRecord, error) {
-	return m.search(cwd, query, limit, true)
+	return m.search(context.Background(), cwd, query, limit, true)
 }
 
-func (m *MemoryIndex) search(cwd, query string, limit int, touch bool) ([]MemoryRecord, error) {
+func (m *MemoryIndex) SearchContext(ctx context.Context, cwd, query string, limit int) ([]MemoryRecord, error) {
+	return m.search(ctx, cwd, query, limit, true)
+}
+
+func (m *MemoryIndex) search(ctx context.Context, cwd, query string, limit int, touch bool) ([]MemoryRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if m == nil || m.db == nil {
 		return nil, nil
 	}
@@ -1098,7 +1099,7 @@ func (m *MemoryIndex) search(cwd, query string, limit int, touch bool) ([]Memory
 						topN = 16
 					}
 					candidates := m.finishMemoryRecords(recs, topN, false)
-					reranked := m.hybridRerankPersisted(context.Background(), emb, q, candidates, limit)
+					reranked := m.hybridRerankPersisted(ctx, emb, q, candidates, limit)
 					if touch {
 						m.touch(reranked)
 					}
@@ -1311,7 +1312,7 @@ func SearchPersistentMemoryRelated(dataDir, cwd, query string, limit int) ([]Mem
 		return nil, err
 	}
 	defer idx.Close()
-	return idx.search(cwd, query, limit, true)
+	return idx.search(context.Background(), cwd, query, limit, true)
 }
 
 // SearchPersistentMemory is a convenience wrapper opening the FTS5 index for a

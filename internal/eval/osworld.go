@@ -1,21 +1,42 @@
 package eval
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/computeruse"
 )
 
-//go:embed p3_5_osworld_lite.json
-var p35OSWorldLiteJSON []byte
+//go:embed p3_5_osworld_lite.json.gz
+var p35OSWorldLiteGZ []byte
+
+var (
+	p35RawOnce sync.Once
+	p35Raw     []byte
+)
+
+func p35OSWorldLiteJSONBytes() []byte {
+	p35RawOnce.Do(func() {
+		zr, err := gzip.NewReader(bytes.NewReader(p35OSWorldLiteGZ))
+		if err != nil {
+			return
+		}
+		p35Raw, _ = io.ReadAll(zr)
+		_ = zr.Close()
+	})
+	return p35Raw
+}
 
 // P35OSWorldLiteDefinition is the reproducible OSWorld-lite subset definition
 // used by the P3-5 Computer Use benchmark. The canonical copy checked into the
@@ -145,12 +166,12 @@ func P35OSWorldLiteDefinitionFromJSON(data []byte) (*P35OSWorldLiteDefinition, e
 
 // LoadP35OSWorldLiteDefinition returns the embedded OSWorld-lite definition.
 func LoadP35OSWorldLiteDefinition() (*P35OSWorldLiteDefinition, error) {
-	return P35OSWorldLiteDefinitionFromJSON(p35OSWorldLiteJSON)
+	return P35OSWorldLiteDefinitionFromJSON(p35OSWorldLiteJSONBytes())
 }
 
 // P35OSWorldLiteRawJSON returns the embedded definition bytes.
 func P35OSWorldLiteRawJSON() []byte {
-	return append([]byte(nil), p35OSWorldLiteJSON...)
+	return append([]byte(nil), p35OSWorldLiteJSONBytes()...)
 }
 
 // RunP35OSWorldLiteOffline runs the subset against the deterministic SimDesktop

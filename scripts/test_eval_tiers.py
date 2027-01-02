@@ -266,6 +266,21 @@ class L2Tests(unittest.TestCase):
             self.assertTrue(any("arguments" in e for e in result["errors"]))
             self.assertTrue(any("final_metrics" in e for e in result["errors"]))
 
+            empty = root / "empty.json"
+            empty.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "ATIF-v1.5",
+                        "steps": [{"source": "user", "message": "hi"}],
+                        "final_metrics": {"total_prompt_tokens": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = l2.validate_atif_trajectory(empty)
+            self.assertFalse(result["valid"])
+            self.assertTrue(any("no tool_calls" in e for e in result["errors"]))
+
     def test_l2_compliance_pass_and_fail_thresholds(self):
         passing = {
             "tasks": 89,

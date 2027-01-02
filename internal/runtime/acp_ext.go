@@ -17,9 +17,7 @@ func acpCfgSnapshot(eng *Engine) config.Config {
 	if eng == nil {
 		return config.Config{}
 	}
-	eng.metaMu.RLock()
-	defer eng.metaMu.RUnlock()
-	return eng.Cfg
+	return eng.cfgSnapshot()
 }
 
 // acpAvailableCommands returns the slash-command palette advertised to ACP

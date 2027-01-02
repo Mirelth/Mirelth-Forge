@@ -84,7 +84,8 @@ var s = $.NSScreen.screens;
 var out = [];
 for (var i = 0; i < s.count; i++) {
   var f = s.objectAtIndex(i).frame;
-  out.push({x: f.origin.x, y: f.origin.y, w: f.size.width, h: f.size.height, primary: i === 0});
+  var sc = s.objectAtIndex(i).backingScaleFactor;
+  out.push({x: f.origin.x, y: f.origin.y, w: f.size.width, h: f.size.height, scale: sc, primary: i === 0});
 }
 JSON.stringify(out);`
 	if out, err := runDarwinCmd(ctx, nil, "osascript", "-l", "JavaScript", "-e", script); err == nil {

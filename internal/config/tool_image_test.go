@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func p17TestPNG(t *testing.T, dir, name string) (string, []byte) {

@@ -533,25 +533,7 @@ func acpReplaySessionUpdates(sid string, t *session.Tree, send func(string, map[
 }
 
 func acpModeSwitch(eng *Engine, next config.Mode) {
-	eng.metaMu.Lock()
-	defer eng.metaMu.Unlock()
-	prevMode := eng.Cfg.Mode
-	eng.Cfg.Mode = next
-	if eng.Cfg.Mode == config.ModeAuto {
-		if eng.Guard != nil && eng.Guard.Policy != nil {
-			eng.Guard.Policy.SetMode(config.ApprovalNever)
-			eng.Cfg.Approval = eng.Guard.Policy.Mode()
-		} else {
-			eng.Cfg.Approval = config.ApprovalNever
-		}
-	} else if prevMode == config.ModeAuto {
-		if eng.Guard != nil && eng.Guard.Policy != nil {
-			eng.Guard.Policy.SetMode(config.ApprovalWrites)
-			eng.Cfg.Approval = eng.Guard.Policy.Mode()
-		} else {
-			eng.Cfg.Approval = config.ApprovalWrites
-		}
-	}
+	eng.SwitchMode(next)
 }
 
 // ServeACPStream serves full-duplex ACP JSON-RPC 2.0 over arbitrary reader/writer streams.
@@ -593,8 +575,23 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 	)
 	eofCh := make(chan struct{})
 
+	eng.SetHeadlessNotifier(func(notice string) {
+		stateMu.Lock()
+		sid := activeSessionID
+		closed := readerClosed
+		stateMu.Unlock()
+		if closed || strings.TrimSpace(notice) == "" {
+			return
+		}
+		sendSessionUpdate(sid, map[string]any{
+			"sessionUpdate": "_forge_idle_notification",
+			"content":       notice,
+		})
+	})
+	defer eng.SetHeadlessNotifier(nil)
+
 	eng.SetOnToolEvent(func(ev ToolEvent) {
-		cwd := eng.Cfg.Cwd
+		cwd := eng.cfgSnapshot().Cwd
 		stateMu.Lock()
 		sid := activeSessionID
 		switch ev.Phase {
@@ -1019,6 +1016,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 			if cw := strings.TrimSpace(p.Cwd); cw != "" && filepath.Clean(cw) != filepath.Clean(eng.Cfg.Cwd) {
 				eng.metaMu.Lock()
 				eng.Cfg.Cwd = cw
+				eng.storeCfg(eng.Cfg)
 				newTree := session.NewTree(cw)
 				eng.Tree = newTree
 				eng.Snapshots = snapshot.NewStore(cw, eng.Cfg.DataDir, newTree.ID)
@@ -1307,6 +1305,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				}
 				eng.metaMu.Lock()
 				eng.Cfg.ThinkingEffort = effort
+				eng.storeCfg(eng.Cfg)
 				eng.metaMu.Unlock()
 				_ = eng.RebuildAgent()
 			default:
@@ -1351,7 +1350,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 				Prompt    []acpContentBlock `json:"prompt"`
 			}
 			_ = json.Unmarshal(frame.Params, &p)
-			text, _, cleanup := acpExtractPrompt(p.Prompt, filepath.Join(eng.Cfg.DataDir, "acp-tmp"))
+			text, _, cleanup := acpExtractPrompt(p.Prompt, filepath.Join(acpCfgSnapshot(eng).DataDir, "acp-tmp"))
 			for _, fp := range cleanup {
 				_ = os.Remove(fp)
 			}
@@ -1525,7 +1524,7 @@ func ServeACPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 					Result: map[string]any{
 						"stopReason": "end_turn",
 						"_meta": map[string]any{
-							"quota": acpQuotaMeta(st, eng.Cfg.Model),
+							"quota": acpQuotaMeta(st, acpCfgSnapshot(eng).Model),
 						},
 					},
 				})

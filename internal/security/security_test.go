@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func TestResolveWithin(t *testing.T) {
@@ -141,8 +141,11 @@ func TestPersistentApprovalAndTrust(t *testing.T) {
 	if r := RuleFor("bash", map[string]any{"command": "git -C . status"}); r == nil || r.Pattern != "git -C . status" {
 		t.Fatalf("expected exact git rule with option, got %+v", r)
 	}
-	if r := RuleFor("bash", map[string]any{"command": "python -c print(1)"}); r == nil || r.Pattern != "python -c print(1)" {
+	if r := RuleFor("bash", map[string]any{"command": `python -c "print(1)"`}); r == nil || r.Pattern != `python -c "print(1)"` {
 		t.Fatalf("expected exact rule for flagged interpreter command, got %+v", r)
+	}
+	if r := RuleFor("bash", map[string]any{"command": "python -c print(1)"}); r != nil {
+		t.Fatalf("unquoted cmd grouping parens should not produce memorizable rule, got %+v", r)
 	}
 	if RuleFor("spawn_agent", map[string]any{"role": "coder", "task": "edit"}) != nil {
 		t.Fatal("spawn_agent should never produce memorizable rule")

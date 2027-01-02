@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // StreamTurn adapters let the native loop drive the middleware chain through

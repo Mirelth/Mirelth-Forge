@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // bedrockProvider talks to the Bedrock Runtime Converse API. Streaming is
@@ -154,10 +154,35 @@ func bedrockMessages(msgs []synth.ChatMessage) ([]bedrockMessage, string) {
 	return out, system
 }
 
+// promptCachingExtraEnabled interprets Extra["prompt_caching"] strictly:
+// an explicit false/off/0 disables cache points instead of enabling them.
+func promptCachingExtraEnabled(extra map[string]any) bool {
+	v, ok := extra["prompt_caching"]
+	if !ok || v == nil {
+		return false
+	}
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "", "0", "false", "off", "no", "none":
+			return false
+		}
+		return true
+	case float64:
+		return t != 0
+	case int:
+		return t != 0
+	default:
+		return true
+	}
+}
+
 func (p *bedrockProvider) call(ctx context.Context, msgs []synth.ChatMessage, tools []synth.ToolDefinition, maxTokens int) (*synth.CompletionResponse, []synth.FunctionCall, error) {
 	messages, system := bedrockMessages(msgs)
 	payload := map[string]any{"messages": messages}
-	cacheEnabled := p.cfg.Extra != nil && p.cfg.Extra["prompt_caching"] != nil
+	cacheEnabled := promptCachingExtraEnabled(p.cfg.Extra)
 	if cacheEnabled && len(messages) > 0 {
 		last := &messages[len(messages)-1]
 		last.Content = append(last.Content, bedrockContent{CachePoint: &struct {

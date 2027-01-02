@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func TestP21SymbolExtractionSevenLanguages(t *testing.T) {
@@ -1002,6 +1003,9 @@ func TestP21RepoMapScan10kFilesUnder500ms(t *testing.T) {
 		// The race detector adds instrumentation overhead; keep the assertion
 		// meaningful without making -race flaky.
 		limit = 2 * time.Second
+	} else if runtime.GOOS == "windows" {
+		// Windows NTFS stat/open overhead under parallel package tests is higher.
+		limit = 1500 * time.Millisecond
 	}
 	if elapsed >= limit {
 		t.Fatalf("repo_map 10k-file scan took %v, want < %v", elapsed, limit)

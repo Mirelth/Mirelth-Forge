@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // maxAskUserOptions keeps the interactive prompt readable in a terminal and

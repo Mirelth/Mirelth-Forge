@@ -11,6 +11,7 @@ type darwinScreenJSON struct {
 	Y       float64 `json:"y"`
 	W       float64 `json:"w"`
 	H       float64 `json:"h"`
+	Scale   float64 `json:"scale"`
 	Primary bool    `json:"primary"`
 }
 
@@ -41,14 +42,18 @@ func parseDarwinDisplaysJSON(raw []byte, scale float64) ([]Display, error) {
 		if primary && name == fmt.Sprintf("display-%d", i) {
 			name = "primary"
 		}
+		screenScale := s.Scale
+		if screenScale <= 0 {
+			screenScale = scale
+		}
 		out = append(out, Display{
 			Index:   i,
 			Name:    name,
 			Primary: primary,
-			X:       int(math.Round(s.X * scale)),
-			Y:       int(math.Round(s.Y * scale)),
-			Width:   int(math.Round(s.W * scale)),
-			Height:  int(math.Round(s.H * scale)),
+			X:       int(math.Round(s.X * screenScale)),
+			Y:       int(math.Round(s.Y * screenScale)),
+			Width:   int(math.Round(s.W * screenScale)),
+			Height:  int(math.Round(s.H * screenScale)),
 		})
 	}
 	if len(out) == 0 {

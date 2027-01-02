@@ -10,7 +10,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/computeruse"
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type p35InjectionFixture struct {

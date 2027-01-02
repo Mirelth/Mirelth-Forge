@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // ---- OS-level Command Sandbox ----
@@ -120,6 +120,14 @@ func (p SandboxPlan) Label() string {
 			parts = append(parts, "seccomp")
 		}
 		if p.EgressProxy {
+			parts = append(parts, "egress")
+		}
+		return strings.Join(parts, "+")
+	case SandboxSeatbelt:
+		parts := []string{"seatbelt"}
+		if !p.Network {
+			parts = append(parts, "net-off")
+		} else if p.EgressProxy {
 			parts = append(parts, "egress")
 		}
 		return strings.Join(parts, "+")
@@ -311,14 +319,14 @@ func SeatbeltProfile(opts SandboxOptions) string {
 		if p == "" {
 			return
 		}
-		clean := filepath.Clean(p)
+		clean := filepath.ToSlash(filepath.Clean(p))
 		if seenRead[clean] {
 			return
 		}
 		seenRead[clean] = true
 		lines = append(lines, fmt.Sprintf("(allow file-read* (subpath %s))", SeatbeltQuote(clean)))
-		if realP, rerr := filepath.EvalSymlinks(clean); rerr == nil {
-			realP = filepath.Clean(realP)
+		if realP, rerr := filepath.EvalSymlinks(p); rerr == nil {
+			realP = filepath.ToSlash(filepath.Clean(realP))
 			if !seenRead[realP] {
 				seenRead[realP] = true
 				lines = append(lines, fmt.Sprintf("(allow file-read* (subpath %s))", SeatbeltQuote(realP)))
@@ -386,20 +394,42 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 	case SandboxSeatbelt:
 		egressAllow := egressEntriesFor(opts)
 		useEgressProxy := opts.Network && len(egressAllow) > 0
+		profile := SeatbeltProfile(opts)
+		if useEgressProxy {
+			spec := sandboxExecSpec{
+				Kind:            sandboxSpecSeatbelt,
+				Argv:            []string{"/bin/sh", "-c", command},
+				Network:         opts.Network,
+				EgressProxy:     true,
+				EgressAllow:     egressAllow,
+				SeatbeltProfile: profile,
+			}
+			note := fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=仅允许经出口代理访问白名单：%s）", strings.Join(egressAllow, ", "))
+			if plan, err := sandboxWrapperPlan(SandboxSeatbelt, spec, note); err == nil {
+				plan.Network = opts.Network
+				plan.EgressProxy = true
+				return plan
+			} else {
+				return SandboxPlan{
+					Kind:        kind,
+					File:        "sandbox-exec",
+					Args:        []string{"-p", profile, "/bin/sh", "-c", command},
+					Network:     opts.Network,
+					EgressProxy: false,
+					Note:        fmt.Sprintf("OS 沙箱：macOS Seatbelt（出口代理包装启动失败：%v，已回退为仅允许 localhost 出站，外部网络已阻断）", err),
+				}
+			}
+		}
 		netLabel := "禁止"
 		if opts.Network {
-			if useEgressProxy {
-				netLabel = "仅允许经出口代理访问白名单"
-			} else {
-				netLabel = "允许"
-			}
+			netLabel = "允许"
 		}
 		return SandboxPlan{
 			Kind:        kind,
 			File:        "sandbox-exec",
-			Args:        []string{"-p", SeatbeltProfile(opts), "/bin/sh", "-c", command},
+			Args:        []string{"-p", profile, "/bin/sh", "-c", command},
 			Network:     opts.Network,
-			EgressProxy: useEgressProxy,
+			EgressProxy: false,
 			Note:        fmt.Sprintf("OS 沙箱：macOS Seatbelt（可写=工作目录+临时目录，网络=%s）", netLabel),
 		}
 	case SandboxBubblewrap:
@@ -413,6 +443,9 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 			"--die-with-parent",
 			"--new-session",
 		}
+		for _, dir := range opts.ExtraWritable {
+			args = append(args, "--bind", dir, dir)
+		}
 		denyDirs, denyFiles := SensitiveReadDenyPaths(opts.Cwd, opts.DataDir)
 		for _, d := range denyDirs {
 			if info, err := os.Stat(d); err == nil && info.IsDir() {
@@ -423,9 +456,6 @@ func planSandboxForKind(kind SandboxKind, command string, opts SandboxOptions) S
 			if info, err := os.Stat(f); err == nil && !info.IsDir() {
 				args = append(args, "--ro-bind", "/dev/null", f)
 			}
-		}
-		for _, dir := range opts.ExtraWritable {
-			args = append(args, "--bind", dir, dir)
 		}
 		if !opts.Network {
 			args = append(args, "--unshare-net")

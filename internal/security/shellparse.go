@@ -124,7 +124,11 @@ func analyzeCmd(command string) CommandAnalysis {
 			operators = true
 			continue
 		}
-		if !inQuote && strings.ContainsRune(";|&<>\n\r", rune(c)) {
+		if !inQuote && strings.ContainsRune(";|&<>()\n\r", rune(c)) {
+			operators = true
+			continue
+		}
+		if c == '!' && strings.IndexByte(command[i+1:], '!') >= 0 {
 			operators = true
 			continue
 		}
@@ -195,7 +199,34 @@ func isGitWriteOption(t string) bool {
 		strings.HasPrefix(t, "-O")
 }
 
+func hasUnsafeGitGlobalOption(tokens []string) bool {
+	for i := 1; i < len(tokens); i++ {
+		t := tokens[i]
+		if t == "-c" || t == "--config-env" || strings.HasPrefix(t, "--config-env=") || (strings.HasPrefix(t, "-c") && len(t) > 2) {
+			return true
+		}
+		if gitGlobalWithValue[t] {
+			i++
+			continue
+		}
+		if strings.HasPrefix(t, "--") && strings.Contains(t, "=") {
+			name := t[:strings.Index(t, "=")]
+			if gitGlobalWithValue[name] {
+				continue
+			}
+		}
+		if gitGlobalFlags[t] {
+			continue
+		}
+		break
+	}
+	return false
+}
+
 func GitCommandReadOnly(tokens []string) bool {
+	if hasUnsafeGitGlobalOption(tokens) {
+		return false
+	}
 	sub, rest := GitSubcommand(tokens)
 	switch sub {
 	case "status", "diff", "log", "show", "blame", "shortlog":
@@ -332,6 +363,9 @@ func pathArgWithinCwd(arg, cwd string) bool {
 }
 
 func gitPathsWithinCwd(tokens []string, cwd string) bool {
+	if hasUnsafeGitGlobalOption(tokens) {
+		return false
+	}
 	i := 1
 	for i < len(tokens) {
 		t := tokens[i]
@@ -405,7 +439,7 @@ func gitPathsWithinCwd(tokens []string, cwd string) bool {
 
 func isPathReadingFlag(first, flag string) bool {
 	switch flag {
-	case "-f", "--file", "--ignore-file", "--files0-from", "--exclude-from", "--path":
+	case "-f", "--file", "--ignore-file", "-files0-from", "--files0-from", "--exclude-from", "--path":
 		return true
 	case "-m", "--magic-file":
 		return first == "file"
@@ -508,6 +542,15 @@ func ReadOnlyCommandInCwd(tokens []string, cwd string) bool {
 				if isNonPathValueFlag(first, t) {
 					skipNonPathNext = true
 					if (first == "rg" || first == "fd") && (t == "-e" || t == "--regexp") && first == "rg" {
+						hasExplicitPattern = true
+					}
+					continue
+				}
+				if strings.HasPrefix(t, "-f") && len(t) > 2 && first != "find" {
+					if !pathArgWithinCwd(t[2:], cwd) {
+						return false
+					}
+					if first == "rg" {
 						hasExplicitPattern = true
 					}
 					continue

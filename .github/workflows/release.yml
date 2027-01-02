@@ -7,7 +7,7 @@ on:
       version:
         description: '发版版本号（例如 1.1.1，不带 v）'
         required: true
-        default: '1.1.1'
+        default: '1.2.0'
 
 permissions:
   contents: read
@@ -19,6 +19,7 @@ jobs:
     env:
       CGO_ENABLED: '0'
       VERSION: ${{ github.event.inputs.version }}
+      FORGE_RELEASE_ED25519_KEY: ${{ secrets.FORGE_RELEASE_ED25519_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -30,7 +31,7 @@ jobs:
         run: |
           go vet ./...
           go test -count=1 ./...
-          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /tmp/forge ./cmd/forge
+          go build -trimpath -gcflags="all=-l" -ldflags "-s -w -funcalign=1 -X main.version=${VERSION}" -o /tmp/forge ./cmd/forge
           /tmp/forge --version
           /tmp/forge --selftest
       - name: Cross-compile 6 static binaries
@@ -45,7 +46,8 @@ jobs:
             if [ "${GOOS}" = "windows" ]; then BIN="forge.exe"; fi
             GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 go build \
               -trimpath \
-              -ldflags "-s -w -X main.version=${VERSION}" \
+              -gcflags="all=-l" \
+              -ldflags "-s -w -funcalign=1 -X main.version=${VERSION}" \
               -o "${STAGE}/${BIN}" ./cmd/forge
             cp README.md LICENSE NOTICE CHANGELOG.md "${STAGE}/"
             if [ "${GOOS}" = "windows" ]; then
@@ -56,6 +58,11 @@ jobs:
             rm -rf "${STAGE}"
           done
           (cd dist-release && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          if [ -n "${FORGE_RELEASE_ED25519_KEY:-}" ]; then
+            go run ./scripts/sign_sha256sums dist-release/SHA256SUMS.txt
+          else
+            echo "warning: FORGE_RELEASE_ED25519_KEY secret not set; SHA256SUMS.txt.sig not produced" >&2
+          fi
           cat dist-release/SHA256SUMS.txt
       - name: Draft release notes
         run: bash scripts/release_notes.sh "${{ github.event.inputs.version }}"

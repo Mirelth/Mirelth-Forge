@@ -18,7 +18,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // rpcSyncWriter serializes JSON-RPC frames written by both the server loop and
@@ -248,8 +248,10 @@ func (x *rpcAskIO) ask(ctx context.Context, req tools.AskUserRequest) (tools.Ask
 // bridge: the client receives ask_user/request and answers with a normal
 // JSON-RPC response carrying {answer, selectedIndex, freeText}.
 // startHeadlessCronTicker drains due cron/background notifications in headless
-// server modes (AG-UI, RPC, ACP, MCP) so persisted scheduled tasks wake up even
-// without an interactive TUI event loop.
+// server modes (AG-UI, RPC, ACP, MCP) only when a live delivery callback is
+// available (explicit onDue or eng.SetHeadlessNotifier). Without a live
+// sink, notifications stay queued in eng so the next RunTurn delivers them
+// instead of silently discarding them to stderr.
 func startHeadlessCronTicker(ctx context.Context, eng *Engine, onDue func(notice string)) func() {
 	if eng == nil {
 		return func() {}
@@ -271,12 +273,16 @@ func startHeadlessCronTicker(ctx context.Context, eng *Engine, onDue func(notice
 			case <-tCtx.Done():
 				return
 			case <-tk.C:
+				notify := onDue
+				if notify == nil {
+					notify = eng.headlessNotifier()
+				}
+				if notify == nil {
+					// Preserve queued cron/background notices for the next RunTurn.
+					continue
+				}
 				if notices := eng.TakeIdleNotifications(); strings.TrimSpace(notices) != "" {
-					if onDue != nil {
-						onDue(notices)
-					} else {
-						fmt.Fprintf(os.Stderr, "[cron] %s\n", strings.TrimSpace(notices))
-					}
+					notify(notices)
 				}
 			}
 		}

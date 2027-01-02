@@ -99,7 +99,7 @@ func TestBestOfNFiltersVerifiesReranksMinimalChangeAndApplies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("impl.txt missing after apply: %v", err)
 	}
-	if string(raw) != "good\n" {
+	if got := strings.ReplaceAll(string(raw), "\r\n", "\n"); got != "good\n" {
 		t.Fatalf("impl.txt = %q, want good\\n", string(raw))
 	}
 	// Worktrees/branches are cleaned up after selection.

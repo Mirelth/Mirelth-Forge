@@ -13,7 +13,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type fuzzyHit struct {
@@ -559,7 +559,7 @@ func newEditFileTool(cwd string, guard *Guard) *simpleTool {
 					encNote = "，" + format.Encoding + " 编码已保留"
 				}
 			}
-			if err := os.WriteFile(abs, out, 0o644); err != nil {
+			if err := writeFilePreserveModeAtomic(abs, out, 0o644); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
@@ -724,7 +724,7 @@ func newMultiEditTool(cwd string, guard *Guard) *simpleTool {
 					encNote = "，" + format.Encoding + " 编码已保留"
 				}
 			}
-			if err := os.WriteFile(abs, out, 0o644); err != nil {
+			if err := writeFilePreserveModeAtomic(abs, out, 0o644); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {
@@ -784,12 +784,12 @@ func parseUnifiedDiff(patch string) []filePatch {
 			cur = &filePatch{path: p, kind: "delete"}
 		case strings.HasPrefix(line, "*** Begin Patch") || strings.HasPrefix(line, "*** End Patch"):
 			continue
-		case strings.HasPrefix(line, "--- "):
+		case strings.HasPrefix(line, "--- ") && (hunk == nil || (oldRem <= 0 && newRem <= 0)):
 			flushFile()
 			p := strings.TrimSpace(strings.TrimPrefix(line, "--- "))
 			p = strings.TrimPrefix(strings.TrimPrefix(p, "a/"), "b/")
 			cur = &filePatch{path: p, kind: "update"}
-		case strings.HasPrefix(line, "+++ "):
+		case strings.HasPrefix(line, "+++ ") && (hunk == nil || (oldRem <= 0 && newRem <= 0)):
 			if cur != nil {
 				p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
 				p = strings.TrimPrefix(strings.TrimPrefix(p, "a/"), "b/")
@@ -891,20 +891,28 @@ func applyHunks(content string, hunks []patchHunk) (string, error) {
 			found = min(hint, len(fileLines))
 		} else {
 			start := max(0, hint-3)
-			for _, fuzzy := range []bool{false, true} {
-				for _, from := range []int{start, 0} {
-					for i := from; i+len(h.oldLines) <= len(fileLines); i++ {
-						if matchAt(i, h.oldLines, fuzzy) {
-							found = i
-							break
-						}
-					}
-					if found >= 0 {
+			for _, from := range []int{start, 0} {
+				for i := from; i+len(h.oldLines) <= len(fileLines); i++ {
+					if matchAt(i, h.oldLines, false) {
+						found = i
 						break
 					}
 				}
 				if found >= 0 {
 					break
+				}
+			}
+			if found < 0 {
+				var fuzzyHits []int
+				for i := 0; i+len(h.oldLines) <= len(fileLines); i++ {
+					if matchAt(i, h.oldLines, true) {
+						fuzzyHits = append(fuzzyHits, i)
+					}
+				}
+				if len(fuzzyHits) == 1 {
+					found = fuzzyHits[0]
+				} else if len(fuzzyHits) > 1 {
+					return "", fmt.Errorf("第 %d 个 hunk 在模糊匹配下命中 %d 处，存在歧义，请提供更多上下文行", hi+1, len(fuzzyHits))
 				}
 			}
 		}
@@ -1021,7 +1029,7 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 						_ = os.Remove(b.abs)
 					} else {
 						_ = os.MkdirAll(filepath.Dir(b.abs), 0o755)
-						_ = os.WriteFile(b.abs, b.data, 0o644)
+						_ = writeFilePreserveModeAtomic(b.abs, b.data, 0o644)
 					}
 				}
 			}
@@ -1044,7 +1052,7 @@ func newApplyPatchTool(cwd string, guard *Guard) *simpleTool {
 					rollback()
 					return synth.NewToolErrorResult("写入中途失败，已回滚：" + err.Error()), nil
 				}
-				if err := os.WriteFile(item.abs, item.content, 0o644); err != nil {
+				if err := writeFilePreserveModeAtomic(item.abs, item.content, 0o644); err != nil {
 					rollback()
 					return synth.NewToolErrorResult("写入中途失败，已回滚：" + err.Error()), nil
 				}

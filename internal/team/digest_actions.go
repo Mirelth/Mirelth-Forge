@@ -77,18 +77,22 @@ func ApproveDigestEntry(ctx context.Context, store *DigestStore, id string, opts
 		_, _ = store.Transition(id, []string{DigestApproved}, DigestPending, "approve failed: "+mergeErr.Error())
 		return nil, mergeErr
 	}
-	syncDigestMissionStatus(store, target, MissionMerged)
-	_ = wt.CleanupWorktree(true)
-	merged, terr := store.Transition(id, []string{DigestApproved}, DigestMerged, "approved")
+	mergeCommit := ""
+	if strings.TrimSpace(headAfter) != "" && strings.TrimSpace(headAfter) != strings.TrimSpace(headBefore) {
+		mergeCommit = strings.TrimSpace(headAfter)
+	}
+	// Record status + MergeCommit atomically BEFORE removing the worktree, so a
+	// failed write can never strand a merged branch without rollback metadata.
+	merged, terr := store.TransitionFields(id, []string{DigestApproved}, DigestMerged, "approved", func(e *DigestEntry) {
+		if mergeCommit != "" {
+			e.MergeCommit = mergeCommit
+		}
+	})
 	if terr != nil {
 		return nil, terr
 	}
-	if strings.TrimSpace(headAfter) != "" && strings.TrimSpace(headAfter) != strings.TrimSpace(headBefore) {
-		merged.MergeCommit = strings.TrimSpace(headAfter)
-		if _, uerr := store.Add(*merged); uerr != nil {
-			return nil, uerr
-		}
-	}
+	syncDigestMissionStatus(store, target, MissionMerged)
+	_ = wt.CleanupWorktree(true)
 	cp := *merged
 	return &cp, nil
 }

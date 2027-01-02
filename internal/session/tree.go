@@ -303,6 +303,44 @@ func (t *Tree) EstimatedContextTokens() int {
 // Compact archives the current HEAD under a `pre-compact-<n>` branch, appends a
 // semantic `summary` checkpoint node, and re-attaches the last `keepRecent` nodes
 // so subsequent turns start cleanly from the summary + recent tail without losing history.
+func cloneNode(src *Node, id, parentID, branch string) *Node {
+	n := &Node{
+		ID:         id,
+		ParentID:   parentID,
+		Branch:     branch,
+		Role:       src.Role,
+		Content:    src.Content,
+		Reasoning:  src.Reasoning,
+		SnapshotID: src.SnapshotID,
+		CreatedAt:  src.CreatedAt,
+		Model:      src.Model,
+	}
+	if n.CreatedAt == 0 {
+		n.CreatedAt = time.Now().UnixMilli()
+	}
+	if len(src.Images) > 0 {
+		n.Images = append([]string(nil), src.Images...)
+	}
+	if len(src.ToolCalls) > 0 {
+		n.ToolCalls = append([]ToolCall(nil), src.ToolCalls...)
+	}
+	if len(src.ToolResults) > 0 {
+		n.ToolResults = append([]ToolResult(nil), src.ToolResults...)
+	}
+	if src.Usage != nil {
+		u := *src.Usage
+		n.Usage = &u
+	}
+	if len(src.ModelParams) > 0 {
+		mp := make(map[string]any, len(src.ModelParams))
+		for k, v := range src.ModelParams {
+			mp[k] = v
+		}
+		n.ModelParams = mp
+	}
+	return n
+}
+
 func (t *Tree) Compact(summary string, keepRecent int) (*Node, int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -383,7 +421,15 @@ func (t *Tree) Compact(summary string, keepRecent int) (*Node, int) {
 	head := sumNode.ID
 	if keepRecent > 0 {
 		for _, tail := range path[len(path)-keepRecent:] {
-			cloned := nextNode(head, tail.Role, tail.Content, tail.Reasoning, tail.SnapshotID, tail.Images)
+			t.seq++
+			id := fmt.Sprintf("n%d", t.seq)
+			for t.Nodes[id] != nil {
+				t.seq++
+				id = fmt.Sprintf("n%d", t.seq)
+			}
+			cloned := cloneNode(tail, id, head, t.CurrentBranch)
+			t.Nodes[id] = cloned
+			t.Order = append(t.Order, id)
 			head = cloned.ID
 		}
 	}
@@ -541,21 +587,7 @@ func (t *Tree) CloneActiveToNewSession(cwd string) *Tree {
 	prev := ""
 	for i, n := range path {
 		id := fmt.Sprintf("n%d", i+1)
-		var imgs []string
-		if len(n.Images) > 0 {
-			imgs = append([]string(nil), n.Images...)
-		}
-		cloned.Nodes[id] = &Node{
-			ID:         id,
-			ParentID:   prev,
-			Branch:     "main",
-			Role:       n.Role,
-			Content:    n.Content,
-			Reasoning:  n.Reasoning,
-			SnapshotID: n.SnapshotID,
-			Images:     imgs,
-			CreatedAt:  n.CreatedAt,
-		}
+		cloned.Nodes[id] = cloneNode(n, id, prev, "main")
 		cloned.Order = append(cloned.Order, id)
 		prev = id
 	}
@@ -588,6 +620,19 @@ func (t *Tree) Checkout(target string) error {
 		return nil
 	}
 	if n := t.Nodes[target]; n != nil {
+		// Preserve the previous branch tip in an archive branch so checking out
+		// an ancestor node never silently orphans descendant turns.
+		if prevHead := t.Branches[n.Branch]; prevHead != "" && prevHead != n.ID {
+			archiveBase := fmt.Sprintf("archive-%s-%s", n.Branch, n.ID)
+			archiveName := archiveBase
+			for i := 1; ; i++ {
+				if _, exists := t.Branches[archiveName]; !exists {
+					break
+				}
+				archiveName = fmt.Sprintf("%s-%d", archiveBase, i)
+			}
+			t.Branches[archiveName] = prevHead
+		}
 		t.CurrentBranch = n.Branch
 		t.HeadID = n.ID
 		t.Branches[n.Branch] = n.ID

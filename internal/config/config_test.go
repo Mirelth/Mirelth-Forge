@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func TestLoadAndBuildProvider(t *testing.T) {

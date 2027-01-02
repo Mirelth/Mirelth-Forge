@@ -1,8 +1,11 @@
 package tools
 
 import (
+	"bytes"
+	"compress/gzip"
 	"embed"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,8 +19,21 @@ import (
 // multi-repo-debug and devops-sre-runbook packs) are registered automatically
 // by the embed glob below and sorted by their frontmatter name.
 //
-//go:embed builtin_skills/*/SKILL.md
+//go:embed builtin_skills/*/SKILL.md.gz
 var builtinSkillsFS embed.FS
+
+func readGzipEmbedded(fs embed.FS, name string) ([]byte, error) {
+	gz, err := fs.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
 
 // BuiltinSkill is one bundled SKILL.md.
 type BuiltinSkill struct {
@@ -71,7 +87,7 @@ func BuiltinSkills() []BuiltinSkill {
 		if !e.IsDir() {
 			continue
 		}
-		raw, err := builtinSkillsFS.ReadFile("builtin_skills/" + e.Name() + "/SKILL.md")
+		raw, err := readGzipEmbedded(builtinSkillsFS, "builtin_skills/"+e.Name()+"/SKILL.md.gz")
 		if err != nil {
 			continue
 		}

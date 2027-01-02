@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func envString(key string) string { return os.Getenv(key) }
@@ -104,8 +104,10 @@ func (p *toolStreamProvider) openAIPayload(ctx context.Context, req *synth.Compl
 	if len(tools) > 0 {
 		payload["tools"] = openAIToolPayload(tools)
 	}
-	if temp := p.requestTemperature(req); temp > 0 {
-		payload["temperature"] = temp
+	if !modelRejectsTemperature(p.requestModel(req)) {
+		if temp := p.requestTemperature(req); temp > 0 {
+			payload["temperature"] = temp
+		}
 	}
 	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {
 		payload["max_tokens"] = maxTokens

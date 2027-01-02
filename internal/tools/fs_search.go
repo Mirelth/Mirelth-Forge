@@ -18,7 +18,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func newListDirTool(cwd string) *simpleTool {

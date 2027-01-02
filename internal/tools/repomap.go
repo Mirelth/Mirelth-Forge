@@ -14,7 +14,7 @@ import (
 	"sync"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // vertexProvider uses Vertex AI's generateContent REST API with API-key (express)

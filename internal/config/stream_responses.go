@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // useOpenAIResponsesAPI reports whether OpenAI-protocol requests should target
@@ -146,8 +146,10 @@ func (p *toolStreamProvider) openAIResponsesPayload(ctx context.Context, req *sy
 	if maxTokens := p.requestMaxTokens(req); maxTokens > 0 {
 		payload["max_output_tokens"] = maxTokens
 	}
-	if temp := p.requestTemperature(req); temp > 0 {
-		payload["temperature"] = temp
+	if !modelRejectsTemperature(p.requestModel(req)) {
+		if temp := p.requestTemperature(req); temp > 0 {
+			payload["temperature"] = temp
+		}
 	}
 	if effort := p.effectiveReasoningEffort(ctx); effort != "" {
 		payload["reasoning"] = map[string]any{"effort": effort}

@@ -13,7 +13,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // MCPProtocolVersion is the Model Context Protocol revision served over stdio.
@@ -42,9 +42,16 @@ type mcpServerResponse struct {
 // request-level hooks for the MCP stdio server. Guard still enforces the
 // normal approval/taint/sandbox policies underneath.
 type MCPStreamOptions struct {
-	AllowTools map[string]bool
-	DenyTools  map[string]bool
+	AllowTools     map[string]bool
+	DenyTools      map[string]bool
+	MaxConcurrency int // bounded worker pool size (default 8)
+	MaxPending     int // bounded in-flight / pending queue cap (default 128)
 }
+
+const (
+	defaultMCPConcurrency = 8
+	defaultMCPPending     = 128
+)
 
 // ServeMCP runs Forge as an MCP stdio server. With allowAll=false, tools that
 // require approval are denied (the client sees a clear error), so a read-only
@@ -109,23 +116,42 @@ func ServeMCPStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 
 // ServeMCPStreamWithOptions is ServeMCPStream with fine-grained tool policy.
 func ServeMCPStreamWithOptions(ctx context.Context, eng *Engine, r io.Reader, w io.Writer, opts MCPStreamOptions) error {
+	maxConc := opts.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = defaultMCPConcurrency
+	}
+	maxPending := opts.MaxPending
+	if maxPending <= 0 {
+		maxPending = defaultMCPPending
+	}
 	type orderedResult struct {
 		seq     int
 		resp    mcpServerResponse
 		respond bool
 	}
-	results := make(chan orderedResult, 64)
+	var writeMu sync.Mutex
+	enc := json.NewEncoder(w)
+	writeResp := func(res mcpServerResponse) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return enc.Encode(res)
+	}
+
+	results := make(chan orderedResult, maxPending)
 	collectorErr := make(chan error, 1)
+	var inflightMu sync.Mutex
+	inflightCond := sync.NewCond(&inflightMu)
+	flushedSeq := 0
 	go func() {
-		enc := json.NewEncoder(w)
 		pending := map[int]orderedResult{}
 		next := 0
-		encode := func(res mcpServerResponse) error {
-			return enc.Encode(res)
-		}
 		var writeErr error
 		for res := range results {
 			if writeErr != nil {
+				inflightMu.Lock()
+				flushedSeq++
+				inflightCond.Broadcast()
+				inflightMu.Unlock()
 				continue
 			}
 			pending[res.seq] = res
@@ -137,21 +163,34 @@ func ServeMCPStreamWithOptions(ctx context.Context, eng *Engine, r io.Reader, w 
 				delete(pending, next)
 				next++
 				if cur.respond {
-					if err := encode(cur.resp); err != nil {
+					if err := writeResp(cur.resp); err != nil {
 						writeErr = err
 					}
 				}
+				inflightMu.Lock()
+				flushedSeq = next
+				inflightCond.Broadcast()
+				inflightMu.Unlock()
 			}
 		}
 		collectorErr <- writeErr
 	}()
 
-	var activeMu sync.Mutex
-	active := map[string]context.CancelFunc{}
-	var wg sync.WaitGroup
-	sc := bufio.NewScanner(r)
+	var (
+		activeMu    sync.Mutex
+		active      = map[string]context.CancelFunc{}
+		toolRW      sync.RWMutex
+		concSem     = make(chan struct{}, maxConc)
+		wg          sync.WaitGroup
+		sc          = bufio.NewScanner(r)
+		seq         = 0
+	)
 	sc.Buffer(make([]byte, 64*1024), 8<<20)
-	seq := 0
+	canAccept := func() bool {
+		inflightMu.Lock()
+		defer inflightMu.Unlock()
+		return seq-flushedSeq < maxPending
+	}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -159,13 +198,13 @@ func ServeMCPStreamWithOptions(ctx context.Context, eng *Engine, r io.Reader, w 
 		}
 		var req mcpServerRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			if !canAccept() {
+				_ = writeResp(mcpServerResponse{JSONRPC: "2.0", Error: &mcpServerError{Code: -32004, Message: "server overloaded: pending queue full"}})
+				continue
+			}
 			mySeq := seq
 			seq++
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results <- orderedResult{seq: mySeq, resp: mcpServerResponse{JSONRPC: "2.0", Error: &mcpServerError{Code: -32700, Message: "parse error"}}, respond: true}
-			}()
+			results <- orderedResult{seq: mySeq, resp: mcpServerResponse{JSONRPC: "2.0", Error: &mcpServerError{Code: -32700, Message: "parse error"}}, respond: true}
 			continue
 		}
 		// notifications/cancelled: cancel the matching in-flight request.
@@ -183,29 +222,58 @@ func ServeMCPStreamWithOptions(ctx context.Context, eng *Engine, r io.Reader, w 
 			}
 			continue
 		}
-		mySeq := seq
-		seq++
 		if len(req.ID) == 0 {
 			// Other notifications carry no id and need no response.
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				results <- orderedResult{seq: mySeq, respond: false}
-			}()
+			if !canAccept() {
+				continue
+			}
+			mySeq := seq
+			seq++
+			results <- orderedResult{seq: mySeq, respond: false}
 			continue
 		}
 		idKey := mcpIDKey(req.ID)
-		reqCtx, cancel := context.WithCancel(ctx)
 		activeMu.Lock()
-		active[idKey] = cancel
+		if idKey != "" {
+			if _, dup := active[idKey]; dup {
+				activeMu.Unlock()
+				_ = writeResp(mcpServerResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpServerError{Code: -32600, Message: "duplicate active request id: " + idKey}})
+				continue
+			}
+		}
+		if !canAccept() {
+			activeMu.Unlock()
+			_ = writeResp(mcpServerResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpServerError{Code: -32004, Message: "server overloaded: pending queue full"}})
+			continue
+		}
+		reqCtx, cancel := context.WithCancel(ctx)
+		if idKey != "" {
+			active[idKey] = cancel
+		}
+		mySeq := seq
+		seq++
 		activeMu.Unlock()
 		wg.Add(1)
 		go func(req mcpServerRequest, reqCtx context.Context, cancel context.CancelFunc, idKey string, mySeq int) {
 			defer wg.Done()
 			defer cancel()
-			resp, respond := handleMCPRequestWithOptions(reqCtx, eng, req, opts)
+			select {
+			case concSem <- struct{}{}:
+				defer func() { <-concSem }()
+			case <-reqCtx.Done():
+				activeMu.Lock()
+				if idKey != "" {
+					delete(active, idKey)
+				}
+				activeMu.Unlock()
+				results <- orderedResult{seq: mySeq, resp: mcpServerResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpServerError{Code: -32800, Message: "request cancelled"}}, respond: true}
+				return
+			}
+			resp, respond := handleMCPRequestWithLock(reqCtx, eng, req, opts, &toolRW)
 			activeMu.Lock()
-			delete(active, idKey)
+			if idKey != "" {
+				delete(active, idKey)
+			}
 			activeMu.Unlock()
 			results <- orderedResult{seq: mySeq, resp: resp, respond: respond}
 		}(req, reqCtx, cancel, idKey, mySeq)
@@ -217,6 +285,18 @@ func ServeMCPStreamWithOptions(ctx context.Context, eng *Engine, r io.Reader, w 
 		return writeErr
 	}
 	return sc.Err()
+}
+
+// mcpToolNeedsWriteLock reports built-in/mutating MCP tools that must execute
+// exclusively against other tool calls to avoid racing workspace or shell state.
+func mcpToolNeedsWriteLock(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "write_file", "edit_file", "multi_edit", "apply_patch", "delete_file",
+		"bash", "shell", "run_command", "run_code", "lsp_rename", "lsp_code_action",
+		"computer_click", "computer_type", "computer_key", "computer_scroll", "computer_drag":
+		return true
+	}
+	return false
 }
 
 // mcpIDKey normalizes numeric or string JSON-RPC ids for cancellation lookup.
@@ -245,6 +325,10 @@ func handleMCPRequest(ctx context.Context, eng *Engine, req mcpServerRequest) (m
 }
 
 func handleMCPRequestWithOptions(ctx context.Context, eng *Engine, req mcpServerRequest, opts MCPStreamOptions) (mcpServerResponse, bool) {
+	return handleMCPRequestWithLock(ctx, eng, req, opts, nil)
+}
+
+func handleMCPRequestWithLock(ctx context.Context, eng *Engine, req mcpServerRequest, opts MCPStreamOptions, toolRW *sync.RWMutex) (mcpServerResponse, bool) {
 	// Notifications carry no id and must not receive a response.
 	if len(req.ID) == 0 {
 		return mcpServerResponse{}, false
@@ -298,6 +382,15 @@ func handleMCPRequestWithOptions(ctx context.Context, eng *Engine, req mcpServer
 		args := p.Arguments
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage(`{}`)
+		}
+		if toolRW != nil {
+			if mcpToolNeedsWriteLock(p.Name) {
+				toolRW.Lock()
+				defer toolRW.Unlock()
+			} else {
+				toolRW.RLock()
+				defer toolRW.RUnlock()
+			}
 		}
 		res, err := tool.Execute(ctx, args)
 		if ctx.Err() != nil {

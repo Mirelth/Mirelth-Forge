@@ -1,6 +1,6 @@
 package config
 
-import synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+import synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 
 // openAIUsage is the usage block shared by OpenAI-compatible streaming chunks
 // and non-streaming responses. It understands both the OpenAI prompt caching

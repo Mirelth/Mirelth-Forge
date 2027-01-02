@@ -89,7 +89,7 @@ func VisualSearch(ctx context.Context, imagePath string, limit int) ([]VisualHit
 	}
 	req.Header.Set("Ocp-Apim-Subscription-Key", key)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	resp, err := newMediaHTTPClient(60 * time.Second).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("视觉搜索请求失败：%w", err)
 	}

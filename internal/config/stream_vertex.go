@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // streamVertexTools performs one SSE request against Vertex AI's

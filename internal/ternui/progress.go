@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/stencil-hq/tern/sdk/go/tern"
 	"github.com/stencil-hq/tern/sdk/go/tern/ui"
 )
@@ -35,15 +36,15 @@ func (a *chatApp) progressBannerCard() ui.Card {
 		if r := []rune(goal); len(r) > 60 {
 			goal = string(r[:60]) + "…"
 		}
-		metaParts = append(metaParts, "目标: "+goal)
+		metaParts = append(metaParts, i18n.T("目标: ")+goal)
 	}
 	if info.TodoCount > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("清单 %d/%d", info.DoneCount, info.TodoCount))
+		metaParts = append(metaParts, i18n.T("清单 %d/%d", info.DoneCount, info.TodoCount))
 	}
 	meta := strings.Join(metaParts, " · ")
 	return ui.Card{
 		Common: ui.Common{Key: "progress-resume"},
-		Head:   ui.T("检测到上次未归档的工作区进度账本"),
+		Head:   ui.T(i18n.T("检测到上次未归档的工作区进度账本")),
 		Meta:   ui.T(meta),
 		Children: ui.Nodes(
 			ui.Text{
@@ -57,19 +58,19 @@ func (a *chatApp) progressBannerCard() ui.Card {
 				Children: ui.Nodes(
 					ui.Button{
 						Common:  ui.Common{Key: "progress-continue", OnClick: func(*tern.Action) { a.handleProgressBannerAction("continue") }},
-						Text:    "继续",
+						Text:    i18n.T("继续"),
 						Variant: ui.ButtonPrimary,
 						Size:    ui.SizeSM,
 					},
 					ui.Button{
 						Common:  ui.Common{Key: "progress-archive", OnClick: func(*tern.Action) { a.handleProgressBannerAction("archive") }},
-						Text:    "归档",
+						Text:    i18n.T("归档"),
 						Variant: ui.ButtonQuiet,
 						Size:    ui.SizeSM,
 					},
 					ui.Button{
 						Common:  ui.Common{Key: "progress-ignore", OnClick: func(*tern.Action) { a.handleProgressBannerAction("ignore") }},
-						Text:    "忽略",
+						Text:    i18n.T("忽略"),
 						Variant: ui.ButtonQuiet,
 						Size:    ui.SizeSM,
 					},
@@ -88,20 +89,20 @@ func (a *chatApp) handleProgressBannerAction(action string) {
 	switch action {
 	case "continue":
 		a.eng.AcceptProgressResume()
-		notice = "已继续上次进度账本，下一条消息将附带轻量续接提示"
+		notice = i18n.T("已继续上次进度账本，下一条消息将附带轻量续接提示")
 		tone = ui.ToneSuccess
 	case "archive":
 		archivePath, err := a.eng.ArchiveWorkspaceProgress()
 		if err != nil {
-			notice = "归档进度账本失败: " + err.Error()
+			notice = i18n.T("归档进度账本失败: ") + err.Error()
 			tone = ui.ToneError
 		} else {
-			notice = "已归档并移除活跃进度账本: " + archivePath
+			notice = i18n.T("已归档并移除活跃进度账本: ") + archivePath
 			tone = ui.ToneSuccess
 		}
 	case "ignore":
 		a.eng.IgnoreProgressResume()
-		notice = "已忽略本次进度续接提示（账本文件保留）"
+		notice = i18n.T("已忽略本次进度续接提示（账本文件保留）")
 		tone = ui.ToneMuted
 	default:
 		return
@@ -123,7 +124,7 @@ func (a *chatApp) handleProgressCommand(arg string) {
 	}
 	out, err := a.eng.HandleProgressSlash(a.ctx, arg)
 	if err != nil {
-		a.setNotice("进度账本操作失败: "+err.Error(), ui.ToneError)
+		a.setNotice(i18n.T("进度账本操作失败: ")+err.Error(), ui.ToneError)
 		a.render()
 		return
 	}
@@ -152,7 +153,7 @@ func (a *chatApp) handleProgressCommand(arg string) {
 		return
 	}
 	tone := ui.ToneSuccess
-	if strings.Contains(out, "没有活跃") || strings.Contains(out, "用法") {
+	if strings.Contains(out, i18n.T("没有活跃")) || strings.Contains(out, i18n.T("用法")) {
 		tone = ui.ToneWarning
 	}
 	a.setNotice(out, tone)

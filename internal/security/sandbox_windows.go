@@ -60,14 +60,38 @@ func windowsCurrentUserSID() (*windows.SID, error) {
 	return user.User.Sid.Copy()
 }
 
-// windowsSandboxSID derives a stable per-user capability SID. The writable
-// roots are granted to this SID; only the restricted token carries it.
+// windowsNormalizeWorkspaceKey canonicalizes cwd so the same workspace maps to
+// the same per-workspace Windows sandbox SID across casing or symlink aliases.
+func windowsNormalizeWorkspaceKey(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if resolved, err := resolveLinks(cwd); err == nil {
+		cwd = resolved
+	}
+	if abs, err := filepath.Abs(cwd); err == nil {
+		cwd = abs
+	}
+	return strings.ToLower(filepath.Clean(cwd))
+}
+
+// windowsSandboxSID derives a capability SID scoped to the current user (no
+// workspace key). Prefer windowsSandboxSIDFor(cwd) for workspace isolation.
 func windowsSandboxSID() (*windows.SID, error) {
+	return windowsSandboxSIDFor("")
+}
+
+// windowsSandboxSIDFor derives a stable capability SID scoped to both the
+// current user and the canonicalized workspace path so sandboxed commands in
+// workspace A cannot read/write workspace B via a shared SID.
+func windowsSandboxSIDFor(cwd string) (*windows.SID, error) {
 	userSID, err := windowsCurrentUserSID()
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte("Mirelth.Forge.Sandbox|" + userSID.String()))
+	key := "Mirelth.Forge.Sandbox|" + userSID.String() + "|" + windowsNormalizeWorkspaceKey(cwd)
+	sum := sha256.Sum256([]byte(key))
 	values := make([]uint32, 4)
 	for i := range values {
 		values[i] = binary.BigEndian.Uint32(sum[i*4 : i*4+4])
@@ -77,9 +101,13 @@ func windowsSandboxSID() (*windows.SID, error) {
 
 // windowsSandboxToken builds the write-restricted token used for sandboxed
 // native commands: reads and traversal keep working through Everyone, while
-// writes must be allowed by the sandbox SID.
+// writes must be allowed by the workspace-scoped sandbox SID.
 func windowsSandboxToken() (windows.Token, error) {
-	sid, err := windowsSandboxSID()
+	return windowsSandboxTokenFor("")
+}
+
+func windowsSandboxTokenFor(cwd string) (windows.Token, error) {
+	sid, err := windowsSandboxSIDFor(cwd)
 	if err != nil {
 		return 0, err
 	}
@@ -398,7 +426,7 @@ func windowsSandboxEnv(tmpDir string) []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env, "TMP="+tmpDir, "TEMP="+tmpDir, "TMPDIR="+tmpDir)
+	return append(SanitizeChildEnv(env), "TMP="+tmpDir, "TEMP="+tmpDir, "TMPDIR="+tmpDir)
 }
 
 // windowsIsMSYSExecutable reports whether path is an MSYS2 / Cygwin binary (or
@@ -711,13 +739,13 @@ func planAppContainerSandboxArgv(argv []string, opts SandboxOptions) SandboxPlan
 		plan.Note = "AppContainer 不可用（" + reason + "）：" + plan.Note
 		return plan
 	}
-	sid, err := windowsAppContainerSID()
-	if err != nil {
-		return fallback(err.Error())
-	}
 	writable := sandboxWritablePaths(opts, true, false)
 	if len(writable) == 0 {
 		return degradeWindowsPlan("没有可写目录")
+	}
+	sid, err := windowsAppContainerSIDFor(writable[0])
+	if err != nil {
+		return fallback(err.Error())
 	}
 	for _, path := range writable {
 		if err := windowsCanEditDACL(path); err != nil {
@@ -800,11 +828,15 @@ func applySandboxAndExec(spec *sandboxExecSpec) error {
 }
 
 func applyRestrictedTokenAndExec(spec *sandboxExecSpec) error {
-	sid, err := windowsSandboxSID()
+	wsKey := ""
+	if len(spec.Writable) > 0 {
+		wsKey = spec.Writable[0]
+	}
+	sid, err := windowsSandboxSIDFor(wsKey)
 	if err != nil {
 		return err
 	}
-	token, err := windowsSandboxToken()
+	token, err := windowsSandboxTokenFor(wsKey)
 	if err != nil {
 		return err
 	}
@@ -835,7 +867,11 @@ func applyRestrictedTokenAndExec(spec *sandboxExecSpec) error {
 // token has no user SID, so the user's profile and credential directories are
 // unreadable; only the granted roots are reachable.
 func applyAppContainerAndExec(spec *sandboxExecSpec) error {
-	sid, err := windowsAppContainerSID()
+	wsKey := ""
+	if len(spec.Writable) > 0 {
+		wsKey = spec.Writable[0]
+	}
+	sid, err := windowsAppContainerSIDFor(wsKey)
 	if err != nil {
 		return err
 	}

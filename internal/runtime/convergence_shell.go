@@ -1,10 +1,7 @@
 package runtime
 
 import (
-	"runtime"
 	"strings"
-
-	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 // shellSegment is one simple command extracted from a shell string with
@@ -726,10 +723,62 @@ func guardSegmentTokens(text string) []string {
 	if text == "" {
 		return nil
 	}
-	tokens := security.AnalyzeCommand(text, runtime.GOOS).Tokens
+	tokens := splitGuardSegmentWords(text)
 	for len(tokens) > 0 && looksLikeGuardEnvAssignment(tokens[0]) {
 		tokens = tokens[1:]
 	}
+	return tokens
+}
+
+// splitGuardSegmentWords splits one shell segment on unquoted whitespace while
+// preserving POSIX case labels (`pat)`) and function headers (`name()`).
+// Used only for read/edit/verify phase heuristics; security decisions always
+// go through security.AnalyzeCommand.
+func splitGuardSegmentWords(text string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			} else if c == '\\' && quote == '"' && i+1 < len(text) {
+				i++
+				cur.WriteByte(text[i])
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			inToken = true
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '\\' && i+1 < len(text) {
+			inToken = true
+			cur.WriteByte(c)
+			i++
+			cur.WriteByte(text[i])
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			flush()
+			continue
+		}
+		inToken = true
+		cur.WriteByte(c)
+	}
+	flush()
 	return tokens
 }
 

@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // TurnStreamRequest carries the full single-request context for one model round.

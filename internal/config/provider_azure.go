@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // azureOpenAIProvider talks to Azure OpenAI's deployment-scoped REST API. It is

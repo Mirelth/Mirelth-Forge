@@ -15,9 +15,11 @@
 - **M5-5 静态二进制体积测量与上游 PR 文档更新**：新增 `scripts/measure_binary_size.py`（十进制 MB ≤28 MB 目标、ELF 静态链接校验、`--build`/`--enforce`/JSON/Markdown 输出）；当前 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w"` 实测 36.77 MB，**≤28 MB 目标未达成**（需上游 `Mirelth-Synth` 依赖瘦身）；`docs/eval-baselines/harbor-upstream-pr.md` 更新至 v1.3 适配器/评测能力与待提交状态。
 - **待发版前阻塞项（未完成，不得视为 v1.3.0 已发布）**：真实 L2-89 全量运行与真 ATIF 校验、Multi-SWE L1-40 空 patch 率实测、BFCL/ITBench 抽样实测、`tb2-18`+Multi-SWE 14 题多 Harness 横向对比、安全红线线上复跑、`forge_agent.py` 透传开关在真实 Harbor 的验证、版本号 bump/打 tag/push 与 GitHub Release。
 
-## [Unreleased]
+## [1.2.0] - 2027-01-03
 
 - **文档口径与当前实现同步**：`--selftest` 为 13 项；`realworld` 21 题、`all` = `smoke` 27 + `realworld` 21 + `ask_user` 2 = 50 题；内置 Agent Skills 28 个（27 个文件技能 + `mcp-config`）；常驻 LSP 工具 11 个；provider 工厂 15 个（+`azure-openai` 别名，含离线 `demo`/`mock` 共 17 个预设名）。
+- **S+ 修复与发布前加固（2027-01-03）**：补全 `ternui` 异步语音/锁外补全缓存/`busy` 护栏/安全与预算徽标与全量 i18n（词库 1054 条）；修复 `tui` 剪贴板注入与流式 Markdown 节流、`config` 凭据回退/Gemini Header/Bedrock/Responses/Anthropic 超时；修复 Browser IPv6 SSRF、PTC 负长度 panic 与 `runtime/metrics` 看门狗、`upgrade` Ed25519 验签、MCP `--ro-bind`/Rug-Pull、Merge Gate 沙箱与新增测试拦截、Digest 原子 `MergeCommit`、DAG token 估算、LSP 帧上限/JSON-RPC 错误/重复 `Wait`、computeruse per-display scale 与 Wayland 鼠标副作用、media SSRF 拨号；Eval Judge 盲评、ATIF 零工具调用门禁、Harbor 用量归因与非双计、Windows 测试与 Python 单测全部转绿。
+- **静态二进制体积达标（M5-5）**：Linux 静态二进制由 37.00 MiB/33.52 MB 降至 **27.90 MB（≤28 MB）**；内置精简 goja（`js/`，去除 `x/text/collate`、sourcemap、pprof 剖析依赖，生成 Unicode SpecialCasing 表并保留 `normalize`）、i18n/内置技能/提示词/OSWorld 定义 gzip 嵌入，构建统一使用 `-gcflags=all=-l -ldflags "-s -w -funcalign=1"`；`go vet`、`go test ./...`、`go test -race ./...`、`--selftest 13/13`、Python 133 项与 6 平台交叉构建全部通过。
 
 ### v1.2 S+ 与 v1.3 追平核心演进（`01c600b`、`dcdc964`、`ffd392a`、`d862f08`）
 

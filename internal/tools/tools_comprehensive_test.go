@@ -19,7 +19,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func newTestExecutor(t *testing.T, mode config.Mode, yes bool, confirm ConfirmFunc, subRunner func(context.Context, []string) ([]string, error)) (*synth.ToolExecutor, *Guard, string, string) {
@@ -601,6 +601,8 @@ func TestWebSearchParserSkillsAndTrustGatedHooks(t *testing.T) {
 	}
 
 	// 3. Project hooks.json SHA-256 trust gate + PreToolUse block + PostToolUse note
+	// Reset taint left by the project use_skill test above so this sub-test isolates hook gating.
+	guard.ResetTaint()
 	blockCmd := "echo blocked-by-hook >&2 && exit 1"
 	postCmd := "echo post-hook-ran"
 	if runtime.GOOS == "windows" {

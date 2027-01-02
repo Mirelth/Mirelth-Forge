@@ -17,7 +17,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func historyBudgetForContext(ctxLen int) (maxNodes int, maxRunesPerNode int) {
@@ -178,11 +178,11 @@ func (e *Engine) AnalyzeImage(ctx context.Context, imgPath, question string) (st
 	msg := synth.Message{
 		Role:    "user",
 		Content: q,
-		ContentParts: []synth.ContentPart{
-			{Type: string(synth.ContentTypeText), Text: q},
-			part,
-		},
 	}
+	synth.SetMessageContentParts(&msg, []synth.ContentPart{
+		{Type: string(synth.ContentTypeText), Text: q},
+		part,
+	})
 	return e.describeMultimodalParts(ctx, msg, q)
 }
 

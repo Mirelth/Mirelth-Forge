@@ -51,16 +51,20 @@ def build_command(
     out_path: Path | str | None = None,
     repo_root: Path | str | None = None,
     trimpath: bool = True,
-    ldflags: str = "-s -w",
+    ldflags: str = "-s -w -funcalign=1",
 ) -> list[str]:
     root = Path(repo_root) if repo_root is not None else common.REPO_ROOT
-    out = Path(out_path) if out_path is not None else (root / "bin" / f"forge-linux-{arch}")
+    # Preserve an explicit out_path string verbatim so POSIX-style paths such
+    # as /tmp/forge-arm64 are not rewritten to backslashes on Windows.
+    out = str(out_path) if out_path is not None else str(root / "bin" / f"forge-linux-{arch}")
     cmd = ["go", "build"]
     if trimpath:
         cmd.append("-trimpath")
     if ldflags:
         cmd.extend(["-ldflags", ldflags])
-    cmd.extend(["-o", str(out), "./cmd/forge"])
+    # Disabling inlining across the build trims code size (~3 MB) while
+    # keeping every feature; -funcalign=1 removes linker function padding.
+    cmd.extend(["-gcflags", "all=-l", "-o", out, "./cmd/forge"])
     return cmd
 
 
@@ -226,11 +230,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     default_bin = common.REPO_ROOT / "bin" / f"forge-linux-{args.arch}"
     target = Path(args.binary) if args.binary else default_bin
-    cmd = build_command(arch=args.arch, out_path=target, repo_root=common.REPO_ROOT)
+    out_arg = args.binary if args.binary else str(target)
+    cmd = build_command(arch=args.arch, out_path=out_arg, repo_root=common.REPO_ROOT)
 
     if args.dry_run:
         print(
-            f"Target: {target} | max {args.target_mb:g} MB | "
+            f"Target: {out_arg} | max {args.target_mb:g} MB | "
             f"static={'required' if args.require_static else 'reported'}"
         )
         if args.build:

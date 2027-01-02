@@ -74,6 +74,16 @@ func AppendPersistentMemory(dataDir, cwd, scope, entry string) (string, error) {
 	if entry == "" {
 		return "", fmt.Errorf("记忆内容不能为空")
 	}
+	if looksLikePrivateKey(entry) {
+		return "", fmt.Errorf("拒绝保存私钥内容到长期记忆")
+	}
+	if containsMemorySecret(entry) {
+		redacted, _ := redactMemorySecrets(entry)
+		if meaningfulMemoryRunes(redacted) < 4 {
+			return "", fmt.Errorf("拒绝保存纯敏感凭据到长期记忆")
+		}
+		entry = redacted
+	}
 	gPath, pPath := MemoryPaths(dataDir, cwd)
 	target := pPath
 	if strings.EqualFold(strings.TrimSpace(scope), "global") || target == "" {

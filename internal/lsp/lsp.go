@@ -343,6 +343,19 @@ func ResolveOnPath(command, cwd string) string {
 	return ""
 }
 
+const maxLSPMessageBytes = 16 << 20
+
+type lspRPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+type lspResponse struct {
+	Result json.RawMessage
+	Error  *lspRPCError
+}
+
 type Client struct {
 	mu       sync.Mutex
 	poolKey  string
@@ -351,7 +364,7 @@ type Client struct {
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
 	nextID   int
-	pending  map[int]chan json.RawMessage
+	pending  map[int]chan lspResponse
 	diags    map[string][]Diagnostic
 	diagSeq  map[string]int
 	waiters  map[string][]chan struct{}
@@ -360,6 +373,7 @@ type Client struct {
 	initErr  error
 	closed   bool
 	lastUse  time.Time
+	waitDone chan struct{}
 }
 
 var (
@@ -387,17 +401,19 @@ func newClient(poolKey, binary string, spec ServerSpec, cwd string) (*Client, er
 		cwd:     cwd,
 		cmd:     cmd,
 		stdin:   stdin,
-		nextID:  1,
-		pending: map[int]chan json.RawMessage{},
-		diags:   map[string][]Diagnostic{},
-		diagSeq: map[string]int{},
-		waiters: map[string][]chan struct{}{},
-		openDoc: map[string]int{},
-		lastUse: time.Now(),
+		nextID:   1,
+		pending:  map[int]chan lspResponse{},
+		diags:    map[string][]Diagnostic{},
+		diagSeq:  map[string]int{},
+		waiters:  map[string][]chan struct{}{},
+		openDoc:  map[string]int{},
+		lastUse:  time.Now(),
+		waitDone: make(chan struct{}),
 	}
 	go c.readLoop(stdout)
 	go func() {
 		_ = cmd.Wait()
+		close(c.waitDone)
 		c.markClosed()
 	}()
 	return c, nil
@@ -451,6 +467,10 @@ func (c *Client) readLoop(r io.Reader) {
 		if contentLen <= 0 {
 			continue
 		}
+		if contentLen > maxLSPMessageBytes {
+			c.markClosed()
+			return
+		}
 		body := make([]byte, contentLen)
 		if _, err := io.ReadFull(br, body); err != nil {
 			c.markClosed()
@@ -466,7 +486,7 @@ func (c *Client) handleFrame(body []byte) {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
+		Error  *lspRPCError     `json:"error"`
 	}
 	if json.Unmarshal(body, &msg) != nil {
 		return
@@ -477,11 +497,7 @@ func (c *Client) handleFrame(body []byte) {
 		delete(c.pending, *msg.ID)
 		c.mu.Unlock()
 		if ch != nil {
-			res := msg.Result
-			if len(res) == 0 {
-				res = msg.Error
-			}
-			ch <- res
+			ch <- lspResponse{Result: msg.Result, Error: msg.Error}
 			close(ch)
 		}
 		return
@@ -533,7 +549,7 @@ func (c *Client) request(ctx context.Context, method string, params any) (json.R
 	}
 	id := c.nextID
 	c.nextID++
-	ch := make(chan json.RawMessage, 1)
+	ch := make(chan lspResponse, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
 
@@ -548,7 +564,10 @@ func (c *Client) request(ctx context.Context, method string, params any) (json.R
 		if !ok {
 			return nil, fmt.Errorf("LSP 连接已断开")
 		}
-		return res, nil
+		if res.Error != nil {
+			return nil, fmt.Errorf("LSP %s 错误（%d）：%s", method, res.Error.Code, res.Error.Message)
+		}
+		return res.Result, nil
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)
@@ -1054,6 +1073,21 @@ func (c *Client) checkDocument(ctx context.Context, abs string, spec ServerSpec)
 	c.mu.Lock()
 	gotSeq := c.diagSeq[key]
 	diags := append([]Diagnostic(nil), c.diags[key]...)
+	// Remove our waiter if the notification did not arrive, so timed-out or
+	// cancelled checks do not accumulate closed channels in the map.
+	if list := c.waiters[key]; len(list) > 0 {
+		kept := list[:0]
+		for _, ch := range list {
+			if ch != waitCh {
+				kept = append(kept, ch)
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.waiters, key)
+		} else {
+			c.waiters[key] = kept
+		}
+	}
 	c.mu.Unlock()
 
 	if gotSeq > prevSeq {
@@ -1086,16 +1120,24 @@ func (c *Client) Dispose() {
 		cancel()
 		c.notify("exit", map[string]any{})
 	}
-	if c.cmd.Process != nil {
-		done := make(chan struct{})
-		go func() {
-			_, _ = c.cmd.Process.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(300 * time.Millisecond):
-			_ = c.cmd.Process.Kill()
+	if c.cmd != nil && c.cmd.Process != nil {
+		if c.waitDone != nil {
+			select {
+			case <-c.waitDone:
+			case <-time.After(300 * time.Millisecond):
+				_ = c.cmd.Process.Kill()
+				select {
+				case <-c.waitDone:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		} else {
+			done := make(chan struct{})
+			go func() {
+				_ = c.cmd.Process.Kill()
+				close(done)
+			}()
+			<-done
 		}
 	}
 	c.markClosed()

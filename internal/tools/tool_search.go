@@ -9,7 +9,7 @@ import (
 	"unicode"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // coreToolNames are always advertised, even in deferred mode: they cover
@@ -632,7 +632,7 @@ func newToolSearchTool(reg *synth.ToolRegistry, guard *Guard) *simpleTool {
 			"type":"object",
 			"properties":{
 				"query":{"type":"string","description":"工具名或能力关键词，支持中英文、驼峰/下划线拆词与多词乱序，例如 lsp、browser、screenshot、截屏、跳转定义、定时任务"},
-				"limit":{"type":"integer","description":"最多返回数量，默认 8"}
+				"limit":{"type":"integer","description":"最多返回数量，默认 12"}
 			},
 			"required":["query"]
 		}`),

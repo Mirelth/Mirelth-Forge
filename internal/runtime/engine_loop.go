@@ -17,7 +17,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/telemetry"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // advertisedRegistry returns the tools published to the model. With deferred
@@ -813,10 +813,10 @@ func injectPlanReminder(msg *synth.Message, reminder string) {
 		}
 	}
 	if len(msg.ContentParts) > 0 {
-		msg.ContentParts = append([]synth.ContentPart{{
+		synth.PrependMessageContentPart(msg, synth.ContentPart{
 			Type: string(synth.ContentTypeText),
 			Text: reminder,
-		}}, msg.ContentParts...)
+		})
 	}
 }
 

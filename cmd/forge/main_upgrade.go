@@ -60,9 +60,28 @@ func runUpgrade(ctx context.Context, apply, checkOnly bool) int {
 		fmt.Fprintln(os.Stderr, "该版本缺少 SHA256SUMS.txt，已拒绝自动更新。")
 		return 1
 	}
+	sigURL, ok := rel.Assets[upgrade.SignatureAssetName()]
+	if !ok {
+		fmt.Fprintln(os.Stderr, "该版本缺少 SHA256SUMS.txt.sig 签名，已拒绝自动更新。")
+		return 1
+	}
 	fmt.Printf("下载校验和与 %s …\n", asset)
 	sumsRaw, err := upgrade.Download(ctx, client, sumsURL)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	sigRaw, err := upgrade.Download(ctx, client, sigURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	pub, err := upgrade.ReleasePublicKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	if err := upgrade.VerifyChecksumSignature(sumsRaw, sigRaw, pub); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}

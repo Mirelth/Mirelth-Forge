@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	"github.com/dop251/goja"
+	"github.com/Mirelth/Mirelth-Forge/js"
 )
 
 // bridge wires the sandbox globals (tools, store/load, console) to the host
@@ -359,6 +359,9 @@ func (b *bridge) parallel(call goja.FunctionCall) goja.Value {
 	}
 	arr := arg.ToObject(b.vm)
 	length := int(arr.Get("length").ToInteger())
+	if length < 0 {
+		panic(b.vm.NewTypeError("tools.parallel 长度不能为负数"))
+	}
 	if length > b.lim.MaxToolCalls {
 		panic(b.vm.NewTypeError("tools.parallel 一次最多 %d 项（工具调用配额）", b.lim.MaxToolCalls))
 	}

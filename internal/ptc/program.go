@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dop251/goja"
+	"github.com/Mirelth/Mirelth-Forge/js"
 )
 
 // Program installs extra sandbox globals on top of the standard tools/console

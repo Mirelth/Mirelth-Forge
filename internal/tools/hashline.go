@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 )
 
 // hashlineEnvEnabled reports whether FORGE_HASHLINE opts read_file into
@@ -126,8 +128,8 @@ func validateAnchorRange(lines []string, startRaw, endRaw string) (lineAnchor, l
 		actual := lineHash(lines[a.Line-1])
 		if actual != a.Hash {
 			preview := strings.TrimSpace(strings.TrimRight(lines[a.Line-1], "\r\n"))
-			if len(preview) > 80 {
-				preview = preview[:80] + "…"
+			if trunc, cut := textutil.TruncateRunes(preview, 80); cut {
+				preview = trunc + "…"
 			}
 			return fmt.Sprintf("%s 哈希不匹配：第 %d 行期望 #%s，实际 #%s（内容：%q）。请先 read_file(hashlines=true) 核对最新锚点",
 				label, a.Line, a.Hash, actual, preview)

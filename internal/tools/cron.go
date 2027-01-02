@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -75,6 +75,7 @@ type CronManager struct {
 	now           func() time.Time
 	dataDir       string
 	misfirePolicy string
+	loadErr       error
 }
 
 // CronStorePath returns the persistence path for a dataDir.
@@ -104,9 +105,22 @@ func NewPersistentCronManager(dataDir string, maxTasks int, ttl time.Duration, p
 		m.misfirePolicy = CronMisfireRunOnce
 	}
 	if m.dataDir != "" {
-		m.loadLocked()
+		if err := m.loadLocked(); err != nil {
+			m.loadErr = err
+			fmt.Fprintf(os.Stderr, "[cron] failed to load persisted tasks from %s: %v\n", CronStorePath(m.dataDir), err)
+		}
 	}
 	return m
+}
+
+// LoadErr returns any error encountered while initially loading persisted tasks.
+func (m *CronManager) LoadErr() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loadErr
 }
 
 // Load restores persisted tasks (used after restart). It is a no-op for
@@ -201,11 +215,36 @@ func (m *CronManager) persistLocked() error {
 		return err
 	}
 	target := CronStorePath(m.dataDir)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".tasks-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // parseCronSchedule parses a standard 5-field cron expression.
@@ -381,7 +420,10 @@ func (m *CronManager) Create(schedule, prompt string, recurring bool) (*CronTask
 		expr:      expr,
 	}
 	m.tasks = append(m.tasks, task)
-	_ = m.persistLocked()
+	if err := m.persistLocked(); err != nil {
+		m.tasks = m.tasks[:len(m.tasks)-1]
+		return nil, fmt.Errorf("持久化定时任务失败：%w", err)
+	}
 	cp := *task
 	return &cp, nil
 }
@@ -428,8 +470,13 @@ func (m *CronManager) Delete(id string) error {
 		if t.ID != key {
 			continue
 		}
+		removed := m.tasks[i]
 		m.tasks = append(m.tasks[:i], m.tasks[i+1:]...)
-		_ = m.persistLocked()
+		if err := m.persistLocked(); err != nil {
+			// Restore task on persistence failure.
+			m.tasks = append(m.tasks[:i], append([]*CronTask{removed}, m.tasks[i:]...)...)
+			return fmt.Errorf("持久化删除定时任务失败：%w", err)
+		}
 		return nil
 	}
 	return fmt.Errorf("未找到定时任务：%s", key)
@@ -466,7 +513,9 @@ func (m *CronManager) TakeDue(now time.Time) []CronTask {
 	}
 	m.tasks = kept
 	if len(due) > 0 {
-		_ = m.persistLocked()
+		if err := m.persistLocked(); err != nil {
+			fmt.Fprintf(os.Stderr, "[cron] failed to persist after TakeDue: %v\n", err)
+		}
 	}
 	return due
 }
@@ -480,7 +529,9 @@ func (m *CronManager) PurgeExpired(now time.Time) int {
 	defer m.mu.Unlock()
 	removed := m.purgeLocked(now)
 	if removed > 0 {
-		_ = m.persistLocked()
+		if err := m.persistLocked(); err != nil {
+			fmt.Fprintf(os.Stderr, "[cron] failed to persist after PurgeExpired: %v\n", err)
+		}
 	}
 	return removed
 }

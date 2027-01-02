@@ -3,11 +3,11 @@ package ptc
 import (
 	"context"
 	"fmt"
-	"runtime"
+	"runtime/metrics"
 	"sync/atomic"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/Mirelth/Mirelth-Forge/js"
 )
 
 // memorySampleInterval bounds how often the watchdog accounts CPU time and
@@ -77,9 +77,14 @@ func (w *watchdog) start() {
 }
 
 func heapAlloc() uint64 {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return ms.HeapAlloc
+	// runtime/metrics reads without the stop-the-world pause that
+	// runtime.ReadMemStats imposes on the 20ms watchdog tick.
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(samples)
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		return samples[0].Value.Uint64()
+	}
+	return 0
 }
 
 func (w *watchdog) loop() {

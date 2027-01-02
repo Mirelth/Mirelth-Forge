@@ -24,7 +24,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	forgeversion "github.com/Mirelth/Mirelth-Forge/internal/version"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const protocolVersion = "2024-11-05"
@@ -344,7 +344,8 @@ func (c *Client) buildStdioCommand() *exec.Cmd {
 	return exec.Command(argv[0], argv[1:]...)
 }
 
-// insertBwrapBind inserts a --bind pair right before the final "--" separator.
+// insertBwrapBind inserts a read-only --ro-bind pair right before the final
+// "--" separator so the server binary directory is visible but not writable.
 func insertBwrapBind(args []string, dir string) []string {
 	idx := -1
 	for i, a := range args {
@@ -356,9 +357,9 @@ func insertBwrapBind(args []string, dir string) []string {
 	if idx < 0 {
 		return args
 	}
-	out := make([]string, 0, len(args)+2)
+	out := make([]string, 0, len(args)+3)
 	out = append(out, args[:idx]...)
-	out = append(out, "--bind", dir, dir)
+	out = append(out, "--ro-bind", dir, dir)
 	out = append(out, args[idx:]...)
 	return out
 }
@@ -686,7 +687,10 @@ func (c *Client) callHTTP(ctx context.Context, method string, params any) (json.
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	if c.isHTTP {
+	c.mu.Lock()
+	isHTTP := c.isHTTP
+	c.mu.Unlock()
+	if isHTTP {
 		return c.callHTTP(ctx, method, params)
 	}
 	c.mu.Lock()
@@ -1348,10 +1352,10 @@ func (m *Manager) SynthTools() []ToolEntry {
 					desc:   desc,
 					params: params,
 					fn: func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
+						if srv.RugPullWarning != "" {
+							return synth.NewToolErrorResult(srv.RugPullWarning), nil
+						}
 						if lazy {
-							if srv.RugPullWarning != "" {
-								return synth.NewToolErrorResult(srv.RugPullWarning), nil
-							}
 							schema, serr := srv.Client.ToolSchema(ctx, spec.Name)
 							if serr != nil {
 								// One-shot reconnect covers a dead transport or a

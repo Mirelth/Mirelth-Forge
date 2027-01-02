@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 const (
@@ -81,9 +83,75 @@ func New(cfg Config) (*Client, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
+		client = newMediaHTTPClient(120 * time.Second)
 	}
 	return &Client{baseURL: base, apiKey: key, imageModel: im, audioModel: am, http: client}, nil
+}
+
+// mediaURLAllowed enforces the media transport policy: HTTPS everywhere, plus
+// plain HTTP only for explicit loopback hosts.
+func mediaURLAllowed(u *url.URL) bool {
+	if u == nil || u.Hostname() == "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return u.Scheme == "http" && isLoopbackHost(u.Hostname())
+}
+
+// safeMediaDialContext resolves the host once, rejects any non-public address
+// via the shared SSRF classifier (loopback remains allowed only when the host
+// itself is loopback), and dials the validated IP directly so DNS rebinding
+// cannot swap in an internal address after the check.
+func safeMediaDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	if ip := net.ParseIP(host); ip != nil {
+		if security.IsBlockedSSRFIP(ip) && !(isLoopbackHost(host) && ip.IsLoopback()) {
+			return nil, fmt.Errorf("拒绝连接非公网地址 %s", host)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	loopbackHost := isLoopbackHost(host)
+	for _, ip := range ips {
+		if security.IsBlockedSSRFIP(ip) && !(loopbackHost && ip.IsLoopback()) {
+			return nil, fmt.Errorf("拒绝连接非公网地址 %s (%s)", host, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("无法解析主机 %s", host)
+	}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+}
+
+func newMediaHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           safeMediaDialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if !mediaURLAllowed(req.URL) {
+				return fmt.Errorf("拒绝重定向到不允许的地址 %s", req.URL.Redacted())
+			}
+			return nil
+		},
+	}
 }
 
 func isLoopbackHost(host string) bool {
@@ -192,7 +260,7 @@ func (c *Client) DownloadImage(ctx context.Context, rawURL string) ([]byte, erro
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("无效的图片地址")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+	if !mediaURLAllowed(u) {
 		return nil, fmt.Errorf("图片地址必须使用 HTTPS（本机回环地址除外）")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

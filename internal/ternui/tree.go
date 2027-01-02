@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/stencil-hq/tern/sdk/go/tern"
 	"github.com/stencil-hq/tern/sdk/go/tern/ui"
@@ -50,18 +51,18 @@ type treeNotice struct {
 func checkoutTreeNode(tree *session.Tree, dataDir, target string) treeNotice {
 	target = strings.TrimSpace(target)
 	if target == "" {
-		return treeNotice{msg: "请先选择一个节点", tone: ui.ToneWarning}
+		return treeNotice{msg: i18n.T("请先选择一个节点"), tone: ui.ToneWarning}
 	}
 	if target == tree.HeadID {
-		return treeNotice{msg: "已在当前节点 " + target, tone: ui.ToneInfo}
+		return treeNotice{msg: i18n.T("已在当前节点 ") + target, tone: ui.ToneInfo}
 	}
 	if err := tree.Checkout(target); err != nil {
-		return treeNotice{msg: "切换失败: " + err.Error(), tone: ui.ToneError}
+		return treeNotice{msg: i18n.T("切换失败: ") + err.Error(), tone: ui.ToneError}
 	}
 	if err := tree.Save(dataDir); err != nil {
-		return treeNotice{msg: "已切换但保存失败: " + err.Error(), tone: ui.ToneError}
+		return treeNotice{msg: i18n.T("已切换但保存失败: ") + err.Error(), tone: ui.ToneError}
 	}
-	return treeNotice{msg: "已切换至 " + target, tone: ui.ToneSuccess}
+	return treeNotice{msg: i18n.T("已切换至 ") + target, tone: ui.ToneSuccess}
 }
 
 // forkTreeNode creates a branch from fromNodeID (head when blank), switches
@@ -72,12 +73,12 @@ func forkTreeNode(tree *session.Tree, dataDir, name, fromNodeID string) treeNoti
 		name = fmt.Sprintf("branch-%d", time.Now().Unix()%10000)
 	}
 	if err := tree.Fork(name, strings.TrimSpace(fromNodeID)); err != nil {
-		return treeNotice{msg: "创建分支失败: " + err.Error(), tone: ui.ToneError}
+		return treeNotice{msg: i18n.T("创建分支失败: ") + err.Error(), tone: ui.ToneError}
 	}
 	if err := tree.Save(dataDir); err != nil {
-		return treeNotice{msg: "分支已创建但保存失败: " + err.Error(), tone: ui.ToneError}
+		return treeNotice{msg: i18n.T("分支已创建但保存失败: ") + err.Error(), tone: ui.ToneError}
 	}
-	return treeNotice{msg: "已创建并切换分支: " + name, tone: ui.ToneSuccess}
+	return treeNotice{msg: i18n.T("已创建并切换分支: ") + name, tone: ui.ToneSuccess}
 }
 
 func runTreeSession(ctx context.Context, sess *tern.Session, tree *session.Tree, dataDir string) int {
@@ -104,7 +105,7 @@ func runTreeSession(ctx context.Context, sess *tern.Session, tree *session.Tree,
 			ui.Row{
 				Gap: ui.GapSM,
 				Children: ui.Nodes(
-					ui.Text{Spans: []ui.Span{{T: "Forge 会话分支树", S: "title"}}},
+					ui.Text{Spans: []ui.Span{{T: i18n.T("Forge 会话分支树"), S: "title"}}},
 					ui.Text{Common: ui.Common{Tone: ui.ToneMuted, Grow: 1}, Text: fmt.Sprintf("%s · %s", tree.ID, tree.Title)},
 				),
 			},
@@ -124,8 +125,8 @@ func runTreeSession(ctx context.Context, sess *tern.Session, tree *session.Tree,
 			Dock: ui.Nodes(ui.Status{
 				Children: ui.Nodes(
 					ui.Seg{Icon: ui.IconBranch, Text: tree.CurrentBranch},
-					ui.Seg{Text: "↑/↓ 选择 · enter/c 切换节点 · f 从选中节点分叉 · esc/q 退出"},
-					ui.Seg{Side: ui.SideRight, Text: fmt.Sprintf("恢复命令: forge --resume %s", tree.ID)},
+					ui.Seg{Text: i18n.T("↑/↓ 选择 · enter/c 切换节点 · f 从选中节点分叉 · esc/q 退出")},
+					ui.Seg{Side: ui.SideRight, Text: i18n.T("恢复命令: forge --resume %s", tree.ID)},
 				),
 			}),
 		}
@@ -229,15 +230,15 @@ func buildTreeCard(tree *session.Tree, selected string, onSelect func(string), o
 			},
 		},
 		Cols: []ui.Column{
-			{ID: "id", Head: ui.T("节点"), Mono: true, Priority: 4},
-			{ID: "role", Head: ui.T("角色"), Priority: 3},
-			{ID: "branch", Head: ui.T("分支"), Priority: 2},
-			{ID: "preview", Head: ui.T("内容预览"), Grow: 1, Priority: 5},
+			{ID: "id", Head: ui.T(i18n.T("节点")), Mono: true, Priority: 4},
+			{ID: "role", Head: ui.T(i18n.T("角色")), Priority: 3},
+			{ID: "branch", Head: ui.T(i18n.T("分支")), Priority: 2},
+			{ID: "preview", Head: ui.T(i18n.T("内容预览")), Grow: 1, Priority: 5},
 		},
 		Rows:       rows,
 		Selectable: true,
 		Selected:   selected,
-		Empty:      ui.T("空会话，尚无节点。"),
+		Empty:      ui.T(i18n.T("空会话，尚无节点。")),
 	})
 	if chosen != nil {
 		children = append(children, ui.Md{
@@ -247,8 +248,8 @@ func buildTreeCard(tree *session.Tree, selected string, onSelect func(string), o
 	}
 	return ui.Card{
 		Common:   ui.Common{Key: "tree-card"},
-		Head:     ui.T("分支节点"),
-		Meta:     ui.T(fmt.Sprintf("当前分支 %s · 共 %d 个节点", tree.CurrentBranch, len(rows))),
+		Head:     ui.T(i18n.T("分支节点")),
+		Meta:     ui.T(i18n.T("当前分支 %s · 共 %d 个节点", tree.CurrentBranch, len(rows))),
 		Children: children,
 	}
 }

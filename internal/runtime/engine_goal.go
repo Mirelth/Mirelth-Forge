@@ -15,7 +15,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -373,14 +373,31 @@ Use VERIFY only when the evidence is insufficient to confirm that files really c
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},
 	}
+	judgeCfg := e.cfgSnapshot()
+	judgeModel := judgeCfg.Model
+	judgeSID := e.MemorySessionID()
 	for step := 0; step <= maxGoalVerifySteps; step++ {
+		if e.Cost != nil && e.Cost.CheckBudget() {
+			return false, "成本预算已熔断，停止目标评估", nil
+		}
 		resp, err := e.Provider.Complete(ctx, &synth.CompletionRequest{
+			Model:       judgeModel,
 			Messages:    messages,
 			Temperature: &temp,
 			MaxTokens:   400,
 		})
 		if err != nil {
 			return false, "", err
+		}
+		if resp == nil {
+			return false, "评估器返回为空，按未达成处理", nil
+		}
+		if resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0 || resp.Usage.TotalTokens > 0 {
+			u := resp.Usage
+			if e.Cost != nil {
+				_ = e.Cost.Record(judgeModel, judgeSID, "goal_eval", u)
+			}
+			e.recordBilling(ctx, "goal_eval", "", judgeModel, "goal_eval", &u, 0, 0, false)
 		}
 		text := strings.TrimSpace(resp.Content)
 		tool, rawArgs, isVerify, perr := parseGoalVerify(text)

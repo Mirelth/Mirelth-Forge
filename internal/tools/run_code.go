@@ -14,7 +14,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const runCodeBaseDescription = "仅用于高 ROI 批量场景的 opt-in 脚本工具（默认关闭，需 --run-code 或 FORGE_RUN_CODE=1 显式开启）：多文件聚合、大日志分析、批量变换，用一个脚本调用替代 N 次工具往返。" +

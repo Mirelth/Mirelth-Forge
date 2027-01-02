@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -432,6 +433,24 @@ func pluginTrustFile(dataDir string) string {
 	return filepath.Join(dataDir, "trusted-plugins.json")
 }
 
+func pluginTrustKey(projectDir string) string {
+	p := projectDir
+	if resolved, err := resolvePathLinks(p); err == nil {
+		p = resolved
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		p = real
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
 // ProjectPluginsTrusted reports whether the project plugin directory hash is
 // pinned. Project plugin MCP definitions never launch processes until this is
 // true, so cloning a repository cannot execute an MCP command silently.
@@ -451,11 +470,7 @@ func ProjectPluginsTrusted(dataDir, projectDir string) bool {
 	if json.Unmarshal(raw, &m) != nil {
 		return false
 	}
-	abs := projectDir
-	if a, err := filepath.Abs(projectDir); err == nil {
-		abs = a
-	}
-	return m[abs] == hash
+	return m[pluginTrustKey(projectDir)] == hash
 }
 
 // ProjectPluginPreview describes exactly what /mcp-trust would pin: the
@@ -529,11 +544,7 @@ func TrustProjectPlugins(dataDir, projectDir string) (bool, error) {
 	if m == nil {
 		m = map[string]string{}
 	}
-	abs := projectDir
-	if a, err := filepath.Abs(projectDir); err == nil {
-		abs = a
-	}
-	m[abs] = hash
+	m[pluginTrustKey(projectDir)] = hash
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return false, err
 	}

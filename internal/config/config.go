@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type Mode string
@@ -1111,7 +1111,7 @@ func Load(ov Overrides) Config {
 		presetKey = os.Getenv(preset.KeyEnv)
 	}
 	var genericFallback string
-	if provider != "anthropic" && provider != "gemini" && provider != "cohere" && provider != "mistral" {
+	if provider == "openai" {
 		genericFallback = os.Getenv("OPENAI_API_KEY")
 	}
 	apiKey := firstNonEmpty(

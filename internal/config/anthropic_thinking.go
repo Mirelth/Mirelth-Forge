@@ -4,7 +4,7 @@ import (
 	"strings"
 	"sync"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // anthropicThinking carries one assistant thinking block as returned by the

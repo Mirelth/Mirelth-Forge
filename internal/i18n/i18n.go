@@ -6,15 +6,19 @@
 // to Chinese instead of showing empty text, and makes it obvious in review when
 // a new user-facing string still needs an English entry.
 //
-// `zh-CN` is the source locale: its catalog maps every key to itself, so it also
-// doubles as the inventory of translatable strings. `en-US` holds the English
-// text. Both live in locales/*.json and are embedded into the binary.
+// `zh-CN` is the source locale: its catalog maps every key to itself, so it can
+// be derived from the en-US key set at startup instead of embedding a second
+// 100+ KB identity table. en-US.json holds the keys (Chinese source strings) and
+// their English translations. Both Catalog(ZH) and Catalog(EN) remain available.
 package i18n
 
 import (
+	"bytes"
+	"compress/gzip"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +37,7 @@ const (
 	configName = "language.json"
 )
 
-//go:embed locales/*.json
+//go:embed locales/en-US.json.gz
 var localeFS embed.FS
 
 var (
@@ -43,17 +47,29 @@ var (
 )
 
 func init() {
-	for _, l := range []Lang{ZH, EN} {
-		name := map[Lang]string{ZH: "locales/zh-CN.json", EN: "locales/en-US.json"}[l]
-		raw, err := localeFS.ReadFile(name)
-		if err != nil {
-			continue
-		}
-		var m map[string]string
-		if json.Unmarshal(raw, &m) == nil {
-			catalogs[l] = m
-		}
+	gz, err := localeFS.ReadFile("locales/en-US.json.gz")
+	if err != nil {
+		return
 	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil {
+		return
+	}
+	var en map[string]string
+	if json.Unmarshal(raw, &en) != nil {
+		return
+	}
+	zh := make(map[string]string, len(en))
+	for k := range en {
+		zh[k] = k
+	}
+	catalogs[ZH] = zh
+	catalogs[EN] = en
 	current = Detect("")
 }
 

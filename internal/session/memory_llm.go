@@ -288,15 +288,22 @@ func finalizeLLMItem(item llmMemoryItem, userInput string) (MemoryCandidate, boo
 		content = redacted
 	}
 	low := strings.ToLower(content)
-	// A model can paraphrase a one-off instruction into durable-looking text;
-	// check the original user message and quoted evidence as well before
-	// accepting the rewritten content. Expiry markers use the same source set.
+	// Check content and quoted evidence for transient/TTL markers, plus only
+	// the relevant sentence(s) of userInput that actually relate to this item
+	// so unrelated clauses in a mixed message cannot suppress or expire a
+	// durable preference.
 	transientSource := low
 	if evidence != "" {
 		transientSource += "\n" + strings.ToLower(evidence)
 	}
 	if strings.TrimSpace(userInput) != "" {
-		transientSource += "\n" + strings.ToLower(userInput)
+		evLow := strings.ToLower(evidence)
+		for _, sent := range splitMemorySentences(userInput) {
+			sLow := strings.ToLower(sent)
+			if (evLow != "" && strings.Contains(sLow, evLow)) || evidenceBacksContent(content, sent) {
+				transientSource += "\n" + sLow
+			}
+		}
 	}
 	if isTransientMemory(transientSource) {
 		return MemoryCandidate{}, false

@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/plugins"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func capturePluginOutput(t *testing.T, fn func() int) (int, string, string) {

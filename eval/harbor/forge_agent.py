@@ -1056,6 +1056,7 @@ def forge_session_to_atif(
     steps: list[dict[str, Any]] = []
     step_by_node: dict[str, dict[str, Any]] = {}
     last_agent_step: dict[str, Any] | None = None
+    saw_step_usage = False
 
     def ensure_agent_step() -> dict[str, Any]:
         nonlocal last_agent_step
@@ -1156,6 +1157,8 @@ def forge_session_to_atif(
         metrics = _node_metrics(node)
         if metrics:
             step["metrics"] = metrics
+            if any(k in metrics for k in ("prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd")):
+                saw_step_usage = True
 
         results = _extract_tool_results(node, [c["tool_call_id"] for c in calls])
         add_observation(step, results)
@@ -1219,22 +1222,28 @@ def forge_session_to_atif(
     if "cache_create" in normalized_usage:
         final_metrics["extra"] = {"cache_creation_tokens": normalized_usage["cache_create"]}
 
-    # Forge only records aggregate usage, so attribute it to the final agent
-    # step; Harbor derives per-model usage from step metrics.
+    # Forge sometimes records only aggregate usage. Attribute it once to the
+    # final agent step only when no step carries its own usage metrics;
+    # otherwise Harbor's per-model aggregation would sum both the per-step
+    # usage and the aggregate totals (double counting).
     agent_steps = [s for s in steps if s.get("source") == "agent"]
-    if agent_steps and any(k in normalized_usage for k in ("prompt", "completion", "cached", "cost")):
+    if (
+        agent_steps
+        and not saw_step_usage
+        and any(k in normalized_usage for k in ("prompt", "completion", "cached", "cost"))
+    ):
         step_metrics = agent_steps[-1].get("metrics")
         if not isinstance(step_metrics, dict):
             step_metrics = {}
             agent_steps[-1]["metrics"] = step_metrics
         if "prompt" in normalized_usage:
-            step_metrics.setdefault("prompt_tokens", normalized_usage["prompt"])
+            step_metrics["prompt_tokens"] = normalized_usage["prompt"]
         if "completion" in normalized_usage:
-            step_metrics.setdefault("completion_tokens", normalized_usage["completion"])
+            step_metrics["completion_tokens"] = normalized_usage["completion"]
         if "cached" in normalized_usage:
-            step_metrics.setdefault("cached_tokens", normalized_usage["cached"])
+            step_metrics["cached_tokens"] = normalized_usage["cached"]
         if "cost" in normalized_usage:
-            step_metrics.setdefault("cost_usd", normalized_usage["cost"])
+            step_metrics["cost_usd"] = normalized_usage["cost"]
 
     sid = session_id or session.get("id") or "forge-session"
     agent: dict[str, Any] = {

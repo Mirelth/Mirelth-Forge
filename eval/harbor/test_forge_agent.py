@@ -777,6 +777,39 @@ class ForgeSessionToATIFTests(unittest.TestCase):
         self.assertEqual(final["extra"], {"cache_creation_tokens": 10})
         self.assertAlmostEqual(final["total_cost_usd"], 0.002)
 
+    def test_per_step_usage_is_not_double_counted_with_aggregate(self):
+        tree = {
+            "id": "sess-usage",
+            "headId": "a2",
+            "nodes": {
+                "u1": {"id": "u1", "role": "user", "content": "fix it"},
+                "a1": {
+                    "id": "a1",
+                    "parentId": "u1",
+                    "role": "assistant",
+                    "content": "step one",
+                    "usage": {"inputTokens": 100, "outputTokens": 10, "costUsd": 0.001},
+                },
+                "a2": {
+                    "id": "a2",
+                    "parentId": "a1",
+                    "role": "assistant",
+                    "content": "step two",
+                    "usage": {"inputTokens": 50, "outputTokens": 5, "costUsd": 0.0005},
+                },
+            },
+        }
+        trajectory = forge_session_to_atif(tree)
+        steps = [s for s in trajectory["steps"] if s["source"] == "agent"]
+        self.assertEqual(steps[0]["metrics"]["prompt_tokens"], 100)
+        self.assertEqual(steps[1]["metrics"]["prompt_tokens"], 50)
+        self.assertEqual(steps[1]["metrics"]["completion_tokens"], 5)
+        self.assertAlmostEqual(steps[1]["metrics"]["cost_usd"], 0.0005)
+        final = trajectory["final_metrics"]
+        self.assertEqual(final["total_prompt_tokens"], 150)
+        self.assertEqual(final["total_completion_tokens"], 15)
+        self.assertAlmostEqual(final["total_cost_usd"], 0.0015)
+
     def test_missing_tool_calls_are_not_fabricated_from_logs(self):
         tree = _sample_tree()
         for key in ("toolCalls", "toolResults"):

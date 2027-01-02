@@ -14,7 +14,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/session"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 var (
@@ -65,10 +65,14 @@ func (e *Engine) shouldUseNativeLoop() bool {
 // when Anthropic native defer_loading is explicitly enabled via
 // FORGE_ANTHROPIC_DEFER_LOADING=1.
 func (e *Engine) anthropicDeferredToolsForRequest() map[string]bool {
-	if e == nil || !e.Cfg.DeferTools {
+	if e == nil {
 		return nil
 	}
-	if !strings.EqualFold(strings.TrimSpace(e.Cfg.Provider), "anthropic") {
+	cfg := e.cfgSnapshot()
+	if !cfg.DeferTools {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(cfg.Provider), "anthropic") {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("FORGE_ANTHROPIC_DEFER_LOADING"))) {
@@ -426,10 +430,14 @@ func (e *Engine) runNativeLoopAttempt(
 		if e.loopProvider != nil {
 			if updated := config.AsNativeToolStreamer(e.loopProvider); updated != nil {
 				streamer = updated
-				model = e.Cfg.Model
 			}
 		}
 		e.metaMu.RUnlock()
+		updatedCfg := e.cfgSnapshot()
+		model = updatedCfg.Model
+		temp = updatedCfg.Temperature
+		maxTokens = updatedCfg.MaxTokens
+		thinking = updatedCfg.ThinkingEffort
 		// Drain only after the whole tool batch finishes so concurrent read-only
 		// tools never race to consume the same steering instruction, and deliver
 		// it as an independent user frame after every tool result.
@@ -483,7 +491,7 @@ func (e *Engine) executeNativeToolRoundWithTiming(ctx context.Context, reg *synt
 			"tool":         tc.Name,
 			"toolCallId":   tc.ID,
 			"argsValid":    argsValid,
-			"approvalMode": string(e.Cfg.Approval),
+			"approvalMode": string(e.cfgSnapshot().Approval),
 		})
 		res := execInner(spanCtx, tc)
 		durations[idx] = time.Since(start).Milliseconds()

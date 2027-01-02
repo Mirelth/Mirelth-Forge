@@ -19,7 +19,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 const (
@@ -528,6 +528,20 @@ func (m *TaskManager) recordCompletion(c BGCompletion) {
 		m.completions = append([]BGCompletion(nil), m.completions[len(m.completions)-bgCompletionLimit:]...)
 	}
 	m.mu.Unlock()
+}
+
+// waitDone blocks until task id finishes (or returns immediately if unknown).
+func (m *TaskManager) waitDone(id string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	t := m.tasks[strings.TrimSpace(id)]
+	m.mu.Unlock()
+	if t == nil {
+		return
+	}
+	<-t.done
 }
 
 // DrainCompletions consumes the finished-task event queue.

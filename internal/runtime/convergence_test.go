@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 func p2BaseMessages() []synth.ChatMessage {

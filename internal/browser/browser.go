@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 // Find returns the first available Chromium-family browser path.
@@ -587,37 +589,10 @@ func pageWebSocketURL(ctx context.Context, port int) (string, error) {
 }
 
 func isPublicIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-		if v4[0] == 0 || v4[0] == 10 || v4[0] == 127 {
-			return false
-		}
-		if v4[0] == 169 && v4[1] == 254 {
-			return false
-		}
-		if v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31 {
-			return false
-		}
-		if v4[0] == 192 && v4[1] == 168 {
-			return false
-		}
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return false
-		}
-		if v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
-			return false
-		}
-		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
-			return false
-		}
-		if v4[0] >= 224 {
-			return false
-		}
-	}
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() && !ip.IsMulticast()
+	// Delegate to the shared SSRF classifier so browser navigation and tool
+	// fetches block the same IPv4/IPv6 special-purpose and transition ranges
+	// (NAT64, 6to4, Teredo, documentation, reserved, ...).
+	return security.IsPublicSSRFIP(ip)
 }
 
 func (s *Session) hostPublic(host string) bool {

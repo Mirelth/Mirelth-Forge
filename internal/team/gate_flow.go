@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // steeringTool decorates a subagent tool so any user steering posted to the

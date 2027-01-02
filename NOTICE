@@ -16,6 +16,8 @@ Apache License, Version 2.0 (the "Apache License"):
 
 Key upstream open-source Go components transitively included in zero-CGO
 binary distributions:
+- github.com/dop251/goja (MIT) — embedded patched copy under js/ (JavaScript VM for run_code / browser programs)
+- github.com/dlclark/regexp2/v2 (MIT) — ECMAScript regular-expression engine for the embedded JS VM
 - github.com/tetratelabs/wazero (Apache-2.0) — WebAssembly sandbox runtime
 - modernc.org/sqlite (BSD-3-Clause) — Pure-Go embedded SQLite persistence
 - golang.org/x/term, golang.org/x/sys, golang.org/x/net, golang.org/x/text (BSD-3-Clause)

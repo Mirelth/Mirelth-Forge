@@ -43,7 +43,8 @@ func (p *Policy) ApplyManaged(managed *config.ManagedPolicy) {
 		switch effect {
 		case EffectAllow, EffectAsk, EffectDeny:
 		default:
-			effect = EffectAllow
+			// Fail closed on unknown or missing effect values.
+			effect = EffectDeny
 		}
 		label := strings.TrimSpace(r.Label)
 		if label == "" {

@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // ModelSpec captures context limits, token/cache pricing (USD per 1M tokens),

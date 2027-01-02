@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // bindReasoningBridge subscribes to out-of-band reasoning deltas from an

@@ -12,7 +12,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // JudgeScore holds a structured 1-5 rubric score produced by an LLM-as-a-Judge.
@@ -70,13 +70,9 @@ func (j *LLMJudge) ScoreWithEvidence(ctx context.Context, tc EvalCase, out *runt
 		toolCalls = out.ToolCalls
 	}
 	var extra strings.Builder
-	if ev.VerifyPassed || ev.VerifyError != "" {
-		if ev.VerifyPassed {
-			extra.WriteString("\nAutomated Verification: PASS\n")
-		} else {
-			extra.WriteString("\nAutomated Verification: FAIL (" + ev.VerifyError + ")\n")
-		}
-	}
+	// Blind judging: do not reveal the automated verification verdict, which
+	// anchors the model's correctness score. Only objective workspace diff
+	// evidence is included.
 	if wd := strings.TrimSpace(ev.WorkspaceDiff); wd != "" {
 		if trunc, cut := textutil.TruncateRunes(wd, 6000); cut {
 			wd = trunc + "\n…(truncated)"

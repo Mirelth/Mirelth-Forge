@@ -386,7 +386,7 @@ class BinarySizeTests(unittest.TestCase):
             arch="arm64", out_path="/tmp/forge-arm64", repo_root="/repo"
         )
         self.assertEqual(cmd[:4], ["go", "build", "-trimpath", "-ldflags"])
-        self.assertIn("-s -w", cmd)
+        self.assertIn("-s -w", cmd[cmd.index("-ldflags") + 1])
         self.assertEqual(cmd[cmd.index("-o") + 1], "/tmp/forge-arm64")
         self.assertEqual(cmd[-1], "./cmd/forge")
         env = binary_size.build_env("arm64")

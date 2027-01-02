@@ -21,8 +21,10 @@ builds:
       - arm64
     flags:
       - -trimpath
+    gcflags:
+      - all=-l
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -funcalign=1 -X main.version={{.Version}}
 
 archives:
   - id: forge

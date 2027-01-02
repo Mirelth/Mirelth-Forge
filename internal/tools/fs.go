@@ -15,7 +15,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // FileReadTracker tracks SHA-256 hashes of files read or written during a session
@@ -660,6 +660,60 @@ func readFileStreamed(abs string, offset, limit, maxChars int, useHash ...bool) 
 	return page, nil
 }
 
+// writeFilePreserveModeAtomic writes data to abs via a same-directory temp file
+// and os.Rename, refusing to overwrite a symlink and preserving existing file
+// permission bits (e.g. +x scripts).
+func writeFilePreserveModeAtomic(abs string, data []byte, defaultPerm os.FileMode) error {
+	perm := defaultPerm
+	if info, err := os.Lstat(abs); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝通过符号链接写入文件：%s", abs)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("目标不是常规文件：%s", abs)
+		}
+		if p := info.Mode().Perm(); p != 0 {
+			perm = p
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(abs)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".forge-write-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 	return &simpleTool{
 		name:     "write_file",
@@ -729,7 +783,7 @@ func newWriteFileTool(cwd string, guard *Guard) *simpleTool {
 			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
-			if err := os.WriteFile(abs, data, 0o644); err != nil {
+			if err := writeFilePreserveModeAtomic(abs, data, 0o644); err != nil {
 				return synth.NewToolErrorResult(err.Error()), nil
 			}
 			if guard != nil && guard.Files != nil {

@@ -12,7 +12,7 @@ import (
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 type rpcFrame struct {
@@ -221,6 +221,13 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		}()
 	}
 
+	eng.SetHeadlessNotifier(func(notice string) {
+		if strings.TrimSpace(notice) != "" {
+			notify("notification", map[string]any{"text": notice})
+		}
+	})
+	defer eng.SetHeadlessNotifier(nil)
+
 	var pendingImages []string
 	var imgMu sync.Mutex
 	lineCh := make(chan string)
@@ -242,14 +249,21 @@ func ServeRPCStream(ctx context.Context, eng *Engine, r io.Reader, w io.Writer) 
 		}
 		scanDone <- sc.Err()
 	}()
+	closeScannerReader := func() {
+		if c, ok := r.(io.Closer); ok && r != os.Stdin {
+			_ = c.Close()
+		}
+	}
 	for {
 		var text string
 		select {
 		case <-quitCh:
+			closeScannerReader()
 			closePendingClientReqs(true)
 			activeTurnWG.Wait()
 			return nil
 		case <-ctx.Done():
+			closeScannerReader()
 			closePendingClientReqs(true)
 			activeTurnWG.Wait()
 			return nil

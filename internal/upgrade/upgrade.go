@@ -13,7 +13,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -104,6 +106,49 @@ func AssetName(version, goos, goarch string) string {
 
 // ChecksumAssetName is the checksum manifest published beside the archives.
 func ChecksumAssetName() string { return "SHA256SUMS.txt" }
+
+// SignatureAssetName is the detached Ed25519 signature over SHA256SUMS.txt.
+func SignatureAssetName() string { return "SHA256SUMS.txt.sig" }
+
+// OfficialReleaseKeyB64 is the built-in Ed25519 public key that signs release
+// checksum manifests. FORGE_UPGRADE_PUBKEY_B64 overrides it for self-hosted
+// release mirrors and tests.
+const OfficialReleaseKeyB64 = "d4xFB0Ie2147F+Z9pPjnnlXOS4iHingcQ+6hOKFEptA="
+
+// ReleasePublicKey returns the trusted release-signing public key.
+func ReleasePublicKey() ([]byte, error) {
+	raw := strings.TrimSpace(os.Getenv("FORGE_UPGRADE_PUBKEY_B64"))
+	if raw == "" {
+		raw = OfficialReleaseKeyB64
+	}
+	pub, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("无效的发布签名公钥（需要 32 字节 base64 Ed25519 公钥）")
+	}
+	return pub, nil
+}
+
+// VerifyChecksumSignature verifies the detached Ed25519 signature over the
+// SHA256SUMS.txt bytes. The signature asset may be raw 64 bytes or base64 text.
+func VerifyChecksumSignature(checksums, sig []byte, pub []byte) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("无效的 Ed25519 公钥")
+	}
+	// A raw Ed25519 signature may legitimately begin or end with whitespace
+	// bytes, so only trim when the payload is base64 text.
+	sigBytes := sig
+	if len(sigBytes) != ed25519.SignatureSize {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
+		if err != nil || len(decoded) != ed25519.SignatureSize {
+			return errors.New("发布签名格式无效（需要 64 字节 Ed25519 签名）")
+		}
+		sigBytes = decoded
+	}
+	if !ed25519.Verify(pub, checksums, sigBytes) {
+		return errors.New("SHA256SUMS.txt Ed25519 验签失败，已拒绝更新")
+	}
+	return nil
+}
 
 // ParseChecksums parses GNU/coreutils sha256sum output. Both the text (" "),
 // binary ("*") and Windows-style separators are accepted.

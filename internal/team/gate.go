@@ -10,6 +10,8 @@ import (
 	goruntime "runtime"
 	"strings"
 	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
 )
 
 // GateOptions configures the review/merge gate for isolated worker branches.
@@ -77,14 +79,33 @@ func splitVerifyCommands(raw string) []string {
 	return out
 }
 
+func shellJoinGate(argv []string) string {
+	parts := make([]string, 0, len(argv))
+	for _, a := range argv {
+		parts = append(parts, "'"+strings.ReplaceAll(a, "'", `'\''`)+"'")
+	}
+	return strings.Join(parts, " ")
+}
+
 func runShellCommand(ctx context.Context, dir, command string) (string, error) {
-	var cmd *exec.Cmd
+	argv := []string{"sh", "-c", command}
 	if goruntime.GOOS == "windows" {
-		cmd = exec.CommandContext(ctx, "cmd", "/C", command)
+		argv = []string{"cmd", "/C", command}
+	}
+	var cmd *exec.Cmd
+	plan := security.PlanSandbox(shellJoinGate(argv), security.SandboxOptions{
+		Cwd:           dir,
+		DataDir:       os.TempDir(),
+		Network:       true,
+		ExtraWritable: []string{os.TempDir()},
+	})
+	if plan.File != "" {
+		cmd = exec.CommandContext(ctx, plan.File, plan.Args...)
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", command)
+		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
 	}
 	cmd.Dir = dir
+	cmd.Env = security.SanitizeChildEnv(os.Environ())
 	configureShellCmd(cmd)
 	out, err := cmd.CombinedOutput()
 	text := string(out)
@@ -298,24 +319,43 @@ func pathBase(name string) string {
 }
 
 // branchTamperedTests returns a human-readable list of test tampering detected
-// on the branch: modified/deleted test files, newly added skip markers, or
-// focused-only markers.
+// on the branch: modified/deleted/added test files, newly added skip markers, or
+// focused-only markers. Paths are parsed from NUL-delimited name-status output
+// so paths containing spaces are handled correctly.
 func branchTamperedTests(h *WorktreeHandle, target string) ([]string, error) {
-	out, err := runGit(h.Path, "diff", "--name-status", target+"...HEAD")
+	out, err := runGit(h.Path, "diff", "--name-status", "-z", target+"...HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("检查测试改动失败：%w", err)
 	}
 	var issues []string
-	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	parts := strings.Split(out, "\x00")
+	for i := 0; i < len(parts); {
+		status := strings.TrimSpace(parts[i])
+		if status == "" {
+			i++
 			continue
 		}
-		status, name := fields[0], fields[len(fields)-1]
+		var name string
+		if status[0] == 'R' || status[0] == 'C' {
+			if i+2 >= len(parts) {
+				break
+			}
+			name = parts[i+2]
+			i += 3
+		} else {
+			if i+1 >= len(parts) {
+				break
+			}
+			name = parts[i+1]
+			i += 2
+		}
+		name = strings.TrimSpace(name)
 		if !isProtectedTestPath(name) {
 			continue
 		}
-		if strings.HasPrefix(status, "M") || strings.HasPrefix(status, "D") || strings.HasPrefix(status, "R") {
+		if strings.HasPrefix(status, "M") || strings.HasPrefix(status, "D") ||
+			strings.HasPrefix(status, "R") || strings.HasPrefix(status, "A") ||
+			strings.HasPrefix(status, "C") {
 			issues = append(issues, fmt.Sprintf("%s %s", status, name))
 		}
 	}

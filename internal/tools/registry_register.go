@@ -12,7 +12,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
 	"github.com/Mirelth/Mirelth-Forge/internal/mcpext"
 	"github.com/Mirelth/Mirelth-Forge/internal/security"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // ReadOnlyTools returns the guarded built-in read-only toolset suitable for

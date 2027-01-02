@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"bytes"
+	"compress/gzip"
 	"embed"
+	"io"
 	"strings"
 )
 
@@ -9,13 +12,22 @@ import (
 // reviewable as Markdown. Keep the static prefix order stable (base, mode,
 // agent, surface) so prompt caching stays effective.
 //
-//go:embed prompts/base.md prompts/modes/*.md prompts/surfaces/*.md prompts/agents/*.md
+//go:embed prompts/base.md.gz prompts/modes/*.md.gz prompts/surfaces/*.md.gz prompts/agents/*.md.gz
 var promptFS embed.FS
 
 var basePrompt = renderPromptFile("prompts/base.md")
 
 func renderPromptFile(path string) string {
-	raw, err := promptFS.ReadFile(path)
+	gz, err := promptFS.ReadFile(path + ".gz")
+	if err != nil {
+		return ""
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return ""
+	}
+	raw, err := io.ReadAll(zr)
+	_ = zr.Close()
 	if err != nil {
 		return ""
 	}

@@ -14,7 +14,7 @@ import (
 	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
 	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
-	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+	synth "github.com/Mirelth/Mirelth-Forge/internal/synthcompat"
 )
 
 // foldAgedContent collapses verbose older turns (>1200 runes) while preserving

@@ -27,6 +27,9 @@ func TestIsPublicIP(t *testing.T) {
 		{"::1", false},
 		{"fc00::1", false},
 		{"fe80::1", false},
+		{"64:ff9b::7f00:1", false},
+		{"2002:7f00:1::", false},
+		{"2001::1", false},
 		{"2001:4860:4860::8888", true},
 	}
 	for _, tc := range cases {

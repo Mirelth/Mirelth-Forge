@@ -24,8 +24,11 @@ func PasteClipboardImage(dataDir string) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(dir, fmt.Sprintf("paste-%d.png", time.Now().UnixMilli()))
-	script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png)`, dst)
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script)
+	quotedDst := strings.ReplaceAll(dst, "'", "''")
+	script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 2 }; $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png)`, quotedDst)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf(i18n.T("剪贴板中未检测到图片 (%v: %s)"), err, string(out))
 	}

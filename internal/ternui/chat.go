@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	"github.com/Mirelth/Mirelth-Forge/internal/i18n"
 	"github.com/Mirelth/Mirelth-Forge/internal/runtime"
 	"github.com/Mirelth/Mirelth-Forge/internal/team"
 	"github.com/Mirelth/Mirelth-Forge/internal/tools"
@@ -111,6 +112,15 @@ type chatApp struct {
 	renderTimer       *time.Timer
 	clip              *clipboardDecoder
 	progressResume    *runtime.ProgressResumeInfo
+
+	ghostMu   sync.Mutex
+	ghostKey  string
+	ghostVal  string
+	ghostExp  time.Time
+	digestMu  sync.Mutex
+	digestVal int
+	digestExp time.Time
+	voiceBusy bool
 }
 
 // RunChat launches Forge's native Go TSP interactive chat surface.
@@ -243,9 +253,9 @@ func runChatSession(
 	if openSetup || config.NeedsOnboarding(eng.Cfg) {
 		hint := config.Warning(eng.Cfg)
 		if hint == "" {
-			hint = "运行 `forge --setup --no-surface` 启动交互配置向导，或设置 FORGE_API_KEY / ANTHROPIC_API_KEY；离线体验可用 `--provider demo`。"
+			hint = i18n.T("运行 `forge --setup --no-surface` 启动交互配置向导，或设置 FORGE_API_KEY / ANTHROPIC_API_KEY；离线体验可用 `--provider demo`。")
 		} else {
-			hint += "（亦可用 `forge --setup --no-surface` 打开向导）"
+			hint += i18n.T("（亦可用 `forge --setup --no-surface` 打开向导）")
 		}
 		app.setNotice(hint, ui.ToneWarning)
 	}
@@ -295,7 +305,7 @@ func runChatSession(
 		select {
 		case app.ask.reply <- askUserReply{
 			resp: tools.AskUserResponse{SelectedIndex: -1},
-			err:  errors.New("本轮已结束，未收到回答"),
+			err:  errors.New(i18n.T("本轮已结束，未收到回答")),
 		}:
 		default:
 		}
@@ -410,7 +420,7 @@ func (a *chatApp) askUser(ctx context.Context, req tools.AskUserRequest) (tools.
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return tools.AskUserResponse{SelectedIndex: -1}, errors.New("本轮已结束，未收到回答")
+		return tools.AskUserResponse{SelectedIndex: -1}, errors.New(i18n.T("本轮已结束，未收到回答"))
 	}
 	a.ask = &pendingQuestion{req: req, answers: map[string]any{}, reply: reply}
 	a.mu.Unlock()
@@ -452,8 +462,12 @@ func (a *chatApp) resolveAsk(r askUserReply) {
 }
 
 func (a *chatApp) submitPrompt(prompt string, images []string) {
-	turnCtx, turnCancel := context.WithCancel(a.ctx)
 	a.mu.Lock()
+	if a.busy {
+		a.mu.Unlock()
+		return
+	}
+	turnCtx, turnCancel := context.WithCancel(a.ctx)
 	if len(a.attachments) > 0 {
 		merged := make([]string, 0, len(images)+len(a.attachments))
 		merged = append(merged, images...)
@@ -546,7 +560,7 @@ func (a *chatApp) submitPrompt(prompt string, images []string) {
 			}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				uerr := runtime.FormatUserError(err, a.eng.Cfg)
-				a.messages[asstIdx].text += "\n\n> 错误：" + uerr.FormatString()
+				a.messages[asstIdx].text += i18n.T("\n\n> 错误：") + uerr.FormatString()
 			}
 		}
 		a.mu.Unlock()
